@@ -27,7 +27,7 @@ record: `OUTLINE.md` (approved 2026-11-19). Conventions: `CONTRIBUTING.md`; fami
   the usual English computing terms (*commit*, *stack*, *deadlock*…), listed in the Dutch allow-list of
   `tools/check_latin_prose.py`; code stays English as in French.
 - **Spanish editions (2026-11-29), pilot method**: all five books in `es`, same run. Pilot tier, 88 each,
-  413/537/543/674/619 pp, 0/0/0 and gate-green; 1,773 calls, about $13 of Haiku list price; uncommitted, not in the HTML
+  412/537/542/674/619 pp, 0/0/0 and gate-green; 1,773 calls, about $13 of Haiku list price; uncommitted, not in the HTML
   reader. *computadora* throughout (never *ordenador*), impersonal register even in grades 1–5 (*Obsérvese*), grade N is
   *año~N* and University Year volumes *volumen del segundo año*; *front end* / *back end* stay English as the glossary
   says. The ch. 10 trap diagram of Book 5 was re-laid out in `es`, `fr` and `nl` (it overlapped in all three).
