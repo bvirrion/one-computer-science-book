@@ -1,0 +1,311 @@
+\chapter{Replicação e consenso}\label{ch:b3:replication-and-consensus}
+
+Um serviço mantido em uma única máquina para quando essa máquina para. Manter cópias em várias máquinas permite que ele sobreviva e levanta a questão que o capítulo anterior preparou: as cópias recebem requisições em ordens diferentes e perdem mensagens, então o que um cliente vê e como as cópias permanecem semelhantes? Este capítulo estabelece o que um cliente pode esperar de um conjunto de cópias, conta quantas cópias uma leitura e uma escrita precisam alcançar, prova que o acordo entre máquinas é impossível em geral e mostra como um protocolo real, o \omterm{def:b3:replication-and-consensus:raft}{Raft}, o alcança mesmo assim, e então faz o commit de uma transação em várias máquinas e identifica o caso em que ela precisa esperar.
+
+\begin{recall}
+Um histórico é \omterm{def:b3:concurrency:linearisability}{linearizável} se suas operações puderem ser ordenadas de modo que essa ordem seja um histórico sequencial correto e mantenha antes de outra toda operação que retornou antes de a outra ser chamada; a \omterm{def:b3:concurrency:memory-model}{consistência sequencial} exige apenas que as operações de cada thread mantenham a ordem de programa (\cref{def:b3:concurrency:linearisability,def:b3:concurrency:memory-model}). A \omterm{def:b3:distributed-systems:clocks}{relação acontece-antes} ordena eventos ligados pela ordem de processo e por mensagens; processos podem falhar, e mensagens podem ser perdidas (\cref{def:b3:distributed-systems:clocks,def:b3:distributed-systems:failures}). Um \omterm{def:b3:transactions-and-recovery:wal}{log de escrita antecipada} registra cada mudança em disco antes da própria mudança, de modo que uma falha possa ser recuperada (\cref{def:b3:transactions-and-recovery:wal}).
+\end{recall}
+
+\section{Replicação e modelos de consistência}\label{sec:b3:replication-and-consensus:consistency}
+
+\begin{definition}[Replicação, replicação primário-backup, replicação de máquina de estados]\label{def:b3:replication-and-consensus:replication}
+\emph{Replicação}\index{replicação} mantém cópias dos mesmos dados, as réplicas, em várias máquinas. Na \emph{replicação primário-backup}\index{replicação primário-backup}, uma réplica, a primária, recebe toda requisição, aplica-a e encaminha o resultado às cópias de segurança; se ela falhar, uma das cópias assume o seu lugar. Na \emph{replicação de máquina de estados}\index{replicação de máquina de estados}, cada réplica é uma máquina de estados determinística iniciada no mesmo estado, e as réplicas aplicam os mesmos comandos na mesma ordem, de modo que passam pelos mesmos estados.
+\end{definition}
+
+A \omterm{def:b3:replication-and-consensus:replication}{replicação de máquina de estados} transforma o problema em um problema de ordem: se toda réplica concordar com a sequência de comandos, o determinismo faz o resto. Chegar a esse acordo sobre a sequência é o tema da terceira e da quarta seções. Antes disso, um cliente precisa saber o que pode esperar quando conversa com réplicas que podem ficar defasadas umas em relação às outras.
+
+\begin{definition}[Modelo de consistência, consistência causal, consistência eventual]\label{def:b3:replication-and-consensus:consistency}
+Um \emph{modelo de consistência}\index{modelo de consistência} é um conjunto de históricos permitidos: as leituras e escritas de um conjunto de clientes sobre registradores compartilhados, com o valor que cada leitura retornou. Sob a \emph{consistência causal}\index{consistência causal}, cada cliente vê todas as escritas em uma ordem que respeita a ordem causal, a \omterm{def:b3:distributed-systems:clocks}{relação acontece-antes} na qual uma escrita precede toda leitura que retorna o seu valor, e cada leitura retorna a escrita mais recente na ordem que o seu cliente vê. Sob a \emph{consistência eventual}\index{consistência eventual}, se as escritas cessarem, todas as réplicas acabam por manter os mesmos valores, de modo que as leituras de cada cliente acabam por retornar o mesmo valor para cada registrador.
+\end{definition}
+
+\omterm{def:b3:concurrency:linearisability}{Linearizabilidade}, \omterm{def:b3:concurrency:memory-model}{consistência sequencial} e \omterm{def:b3:replication-and-consensus:consistency}{consistência causal} formam uma cadeia, cada uma mais fraca que a anterior: um histórico \omterm{def:b3:concurrency:linearisability}{linearizável} é sequencialmente consistente, pois manter a ordem de tempo real mantém a ordem de cada cliente, e um histórico sequencialmente consistente é causalmente consistente, pois uma única ordem total serve a todos os clientes. A \omterm{def:b3:replication-and-consensus:consistency}{consistência eventual} diz algo de outra natureza: permite quaisquer leituras enquanto as escritas continuam e exige apenas convergência depois. O programa abaixo decide cada modelo por força bruta, testando todas as ordens das operações, em quatro pequenos históricos de dois registradores $x$ e $y$, ambos 0 no início.
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/consistency.py}{36}{65}{Uma ordem é legal se cada leitura retornar a última escrita antes dela; um modelo exige uma ordem legal que respeite o tempo real, ou a ordem de programa, ou, para cada cliente separadamente, a ordem causal.}\label{lst:b3:replication-and-consensus:consistency}
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/consistency.txt}{Cada histórico separa dois modelos: H2 é sequencial, mas não \omterm{def:b3:concurrency:linearisability}{linearizável}; H3 é causal, mas não sequencial; H4 é eventualmente consistente, mas não causal.}\label{out:b3:replication-and-consensus:consistency}
+
+Em H2, a escrita de 1 em $x$ por A termina antes de B ler 0: nenhuma ordem que respeite o tempo real coloca a leitura antes da escrita, mas as duas leituras de B, na ordem de programa, 0 e depois 1, encaixam-se em torno da escrita. Em H3, A escreve $x$ e B escreve $y$ ao mesmo tempo; C lê $x = 1$ e depois $y = 0$, enquanto D lê $y = 1$ e depois $x = 0$. C viu $x$ primeiro e D viu $y$ primeiro, de modo que nenhuma ordem única serve a ambos, mas as duas escritas são concorrentes e cada cliente pode ordená-las do seu próprio modo. Em H4, B lê a escrita de $x$ feita por A e depois escreve $y$; C lê esse $y$ e depois o $x$ antigo, o que nenhuma ordem causal permite, mas ambos os registradores se estabilizam em 1 no fim.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, box/.style={draw, rounded corners=6pt, thick}]
+  \draw[box, omDef!35] (0,0) rectangle (11,4.2); \node[anchor=north west] at (0.1,4.15) {eventual};
+  \draw[box, omDef!55] (0.4,0.3) rectangle (8.2,3.6); \node[anchor=north west] at (0.5,3.55) {causal};
+  \draw[box, omDef!75] (0.8,0.6) rectangle (5.6,3.0); \node[anchor=north west] at (0.9,2.95) {sequencial};
+  \draw[box, omDef] (1.2,0.9) rectangle (3.2,2.4); \node[anchor=north west] at (1.3,2.35) {linearizável};
+  \node at (2.2,1.4) {H1}; \node at (4.4,1.4) {H2}; \node at (6.9,1.4) {H3}; \node at (9.6,1.4) {H4};
+\end{tikzpicture}
+\par\smallskip{\small Os quatro modelos e os históricos da \cref{out:b3:replication-and-consensus:consistency}, cada um no menor modelo que o contém. A caixa externa conta apenas históricos que convergem: um histórico causal no qual dois clientes nunca concordam fica fora dela.}
+\end{omfigure}
+
+Alguns dados não precisam de acordo algum sobre a ordem. Um contador de visualizações de página pode ser mantido por cada réplica como sua própria contagem dos incrementos que recebeu, e duas réplicas podem unir os seus estados tomando, para cada réplica, a maior contagem: as junções podem acontecer em qualquer ordem, quantas vezes forem, e todas as réplicas acabam com o mesmo total.
+
+\begin{definition}[Tipo de dado replicado livre de conflitos]\label{def:b3:replication-and-consensus:crdt}
+Um \emph{tipo de dado replicado livre de conflitos}\index{tipo de dado replicado livre de conflitos} (CRDT) é um tipo de dado cujas réplicas aceitam atualizações sem coordenação e trocam os seus estados, unidos por uma operação comutativa, associativa e \omterm{def:b3:file-systems:consistency}{idempotente}, de modo que réplicas que receberam as mesmas atualizações mantêm o mesmo estado, qualquer que seja a ordem das junções.
+\end{definition}
+
+O nome e um estudo sistemático são devidos a Shapiro, Preguiça, Baquero e Zawirski em 2011. % ledger: b3:crdt-2011
+O exercício~\ref{exo:b3:replication-and-consensus:12} mostra o que dá errado quando o contador é mantido, em vez disso, como um único valor em que vence a escrita mais recente.
+
+\section{Quóruns}\label{sec:b3:replication-and-consensus:quorums}
+
+\begin{definition}[Quórum, quórum de leitura, quórum de escrita]\label{def:b3:replication-and-consensus:quorum}
+Em um sistema de $N$ réplicas, cada valor é armazenado com um número de versão; uma escrita é enviada a todas as réplicas e tem sucesso quando $W$ delas o tiverem armazenado; uma leitura consulta todas e retorna, entre as primeiras $R$ respostas, o valor de maior versão. Os conjuntos de $W$ réplicas são os \emph{quóruns de escrita}\index{quórum de escrita}, os conjuntos de $R$ réplicas são os \emph{quóruns de leitura}\index{quórum de leitura}; um \emph{quórum}\index{quórum} é qualquer um deles.
+\end{definition}
+
+Gifford descreveu um esquema desse tipo em 1979, com um número de votos para cada réplica no lugar de uma réplica, um voto. % ledger: b3:gifford-1979
+
+\begin{theorem}[Interseção de quóruns]\label{thm:b3:replication-and-consensus:quorums}
+Todo \omterm{def:b3:replication-and-consensus:quorum}{quórum de leitura} encontra todo \omterm{def:b3:replication-and-consensus:quorum}{quórum de escrita} se e somente se $R + W > N$.
+\end{theorem}
+
+\begin{proof}
+Se $R + W > N$, um \omterm{def:b3:replication-and-consensus:quorum}{quórum de leitura} e um \omterm{def:b3:replication-and-consensus:quorum}{quórum de escrita} juntos têm $R + W > N$ elementos contados com repetição, escolhidos entre $N$ réplicas, de modo que alguma réplica está nos dois. Se $R + W \le N$, tome o \omterm{def:b3:replication-and-consensus:quorum}{quórum de escrita} formado pelas primeiras $W$ réplicas e o \omterm{def:b3:replication-and-consensus:quorum}{quórum de leitura} formado pelas últimas $R$: eles são disjuntos.
+\end{proof}
+
+Assim, quando $R + W > N$, uma leitura que começa depois de uma escrita ter tido sucesso alcança pelo menos uma réplica que contém essa escrita e, com ela, a maior versão. Algumas leituras nunca veem uma escrita que ainda está em andamento: quóruns que se sobrepõem, por si sós, não tornam um histórico \omterm{def:b3:concurrency:linearisability}{linearizável}.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small]
+  \foreach \k in {1,...,5} \node[gnode] (r\k) at ({90 - 72*(\k-1)}:1.6) {\k};
+  \begin{scope}[on background layer]
+    \fill[omDef!20, rounded corners=12pt] ($(r1)+(0,0.55)$) -- ($(r2)+(0.55,0.1)$) -- ($(r3)+(0.3,-0.55)$) -- ($(r3)+(-0.45,-0.2)$) -- ($(r1)+(-0.5,0)$) -- cycle;
+  \end{scope}
+  \draw[omThm, very thick, dashed, rounded corners=12pt] ($(r3)+(0.2,-0.6)$) -- ($(r4)+(-0.2,-0.6)$) -- ($(r5)+(-0.6,0.1)$) -- ($(r5)+(0,0.55)$) -- ($(r3)+(0.65,0.3)$) -- cycle;
+  \node[omDef, right=0.6cm of r2] {quórum de escrita $\{1, 2, 3\}$};
+  \node[omThm, left=0.6cm of r5] {quórum de leitura $\{3, 4, 5\}$};
+\end{tikzpicture}
+\par\smallskip{\small Cinco réplicas com $R = W = 3$. A escrita alcançou as réplicas 1, 2 e 3; qualquer três réplicas que uma leitura alcance incluem uma delas, aqui a réplica 3.}
+\end{omfigure}
+
+O preço de um \omterm{def:b3:replication-and-consensus:quorum}{quórum} é a disponibilidade. Se cada réplica estiver fora do ar com probabilidade $p$, de forma independente, uma escrita falha quando há menos de $W$ réplicas no ar, isto é, quando pelo menos $N - W + 1$ estão fora do ar:
+\[ P(\text{escrita indisponível}) = \sum_{d = N - W + 1}^{N} \binom{N}{d} p^d (1 - p)^{N - d}, \]
+e o mesmo com $R$ para uma leitura. O programa calcula essa probabilidade tanto por esta fórmula quanto somando as probabilidades dos $2^N$ estados de réplicas no ar e fora do ar.
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/quorum.py}{9}{28}{Interseção verificada em todo par de quóruns, e indisponibilidade calculada por enumeração e pela cauda binomial.}\label{lst:b3:replication-and-consensus:quorum}
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/quorum.txt}{A sobreposição ocorre exatamente quando $R + W > N$. Com $p = 0.01$, escrever em todas as cinco réplicas falha cerca de 5\,\% das vezes; escrever em três, cerca de uma vez em 100\,000.}\label{out:b3:replication-and-consensus:quorum}
+
+Aumentar $W$ torna as leituras mais baratas e as escritas frágeis, e o inverso também vale: com $N = 5$, $R = 1$ e $W = 5$, uma leitura precisa de uma réplica qualquer, e uma escrita falha assim que uma delas estiver fora do ar.
+
+\section{Consenso}\label{sec:b3:replication-and-consensus:consensus}
+
+\begin{definition}[Problema do consenso, sincronia parcial]\label{def:b3:replication-and-consensus:consensus}
+No \emph{problema do consenso}\index{problema do consenso}, cada um dos $n$ processos propõe um valor, e cada um deve decidir por um valor de modo que: nenhum par de processos decida de forma diferente (acordo); o valor decidido tenha sido proposto por algum processo (validade); e todo processo que não falhe acabe por decidir (terminação). Um sistema tem \emph{sincronia parcial}\index{sincronia parcial} se existirem limites para os atrasos de mensagens e para as velocidades de processamento, mas esses limites não forem conhecidos, ou valerem apenas após algum tempo desconhecido.
+\end{definition}
+
+O consenso é o que a \omterm{def:b3:replication-and-consensus:replication}{replicação de máquina de estados} precisa, uma vez para cada posição da sequência de comandos. Sem falhas, ele é fácil: cada processo envia seu valor a todos e decide pelo menor que recebe. Com uma única falha, ele é impossível em um \omterm{def:b3:distributed-systems:model}{sistema assíncrono}.
+
+\begin{theorem}[Impossibilidade de FLP]\label{thm:b3:replication-and-consensus:flp}
+Em um \omterm{def:b3:distributed-systems:model}{sistema assíncrono} no qual no máximo um processo pode falhar, nenhum protocolo determinístico resolve o \omterm{def:b3:replication-and-consensus:consensus}{problema do consenso} em todas as execuções.\index{impossibilidade de FLP}
+\end{theorem}
+
+\admitted
+
+O teorema é devido a Fischer, Lynch e Paterson em 1985. % ledger: b3:flp-1985
+Sua prova mostra que todo protocolo tem um estado inicial a partir do qual ambas as decisões ainda são possíveis, e que, a partir de qualquer um desses estados, a rede sempre pode entregar alguma mensagem cuja chegada deixe ambas ainda possíveis, de modo que um escalonamento adversário adia a decisão para sempre. O teorema proíbe a terminação garantida, não o acordo. Sistemas reais escapam dele de duas maneiras. Eles mantêm sempre o acordo e a validade, e garantem a terminação apenas quando o sistema se comporta de forma síncrona por tempo suficiente, o que a \omterm{def:b3:replication-and-consensus:consensus}{sincronia parcial} promete; ou usam aleatoriedade, o que faz a não terminação ocorrer com probabilidade 0. O Paxos de Lamport, publicado em 1998, e o \omterm{def:b3:replication-and-consensus:raft}{Raft}, a seguir, seguem o primeiro caminho. % ledger: b3:paxos-1998
+
+\section{Raft}\label{sec:b3:replication-and-consensus:raft}
+
+Ongaro e Ousterhout projetaram o \omterm{def:b3:replication-and-consensus:raft}{Raft} como uma alternativa ao Paxos, feita para ser mais fácil de entender; o artigo deles apareceu em uma conferência em 2014. % ledger: b3:raft-2014
+Ele resolve o consenso sobre uma sequência inteira de comandos, um log, elegendo um líder que decide sozinho a ordem.
+
+\begin{definition}[Raft, termo de eleição, eleição de líder, log replicado, propriedade de correspondência de logs, índice de efetivação]\label{def:b3:replication-and-consensus:raft}
+\emph{Raft}\index{Raft} é um protocolo de \omterm{def:b3:replication-and-consensus:replication}{replicação de máquina de estados} entre $N$ servidores, cada um seguidor, candidato ou líder. O tempo é dividido em \emph{termos de eleição}\index{termo de eleição}, numerados $1, 2, \ldots$; toda mensagem carrega o termo de eleição de seu remetente, e um servidor que vê um termo maior o adota e se torna seguidor. Em uma \emph{eleição de líder}\index{eleição de líder}, um seguidor que não ouviu nenhum líder por um tempo limite aleatório inicia um novo termo de eleição, vota em si mesmo e pede aos outros os seus votos; cada servidor vota no máximo uma vez por termo de eleição, somente em um candidato cujo log esteja pelo menos tão atualizado quanto o seu próprio (último termo de eleição maior, ou o mesmo e com comprimento pelo menos igual), e um candidato com votos de uma maioria torna-se líder. O \emph{log replicado}\index{log replicado} é a sequência de entradas de cada servidor, cada uma um comando com o termo de eleição em que um líder o criou. O líder acrescenta ao seu log os comandos dos clientes e envia a cada seguidor as entradas que lhe faltam, junto com o índice e o termo de eleição da entrada imediatamente anterior a elas; um seguidor aceita somente se o seu próprio log tiver essa entrada, e substitui quaisquer entradas conflitantes. O \emph{índice de efetivação}\index{índice de efetivação} é o maior índice conhecido como efetivado: o líder efetiva uma entrada de seu próprio termo de eleição assim que uma maioria a armazena, e com ela todas as entradas anteriores a ela. A \emph{propriedade de correspondência de logs}\index{propriedade de correspondência de logs} afirma que, se dois logs têm uma entrada com o mesmo índice e o mesmo termo de eleição, então eles são idênticos até esse índice.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, node distance=3.6cm, every state/.style={minimum size=1.7cm, draw, thick}, >={Stealth}]
+  \node[state, initial, initial text={start}] (f) {seguidor};
+  \node[state, right=of f] (c) {candidato};
+  \node[state, right=of c] (l) {líder};
+  \path[->, thick]
+    (f) edge[bend left=20] node[above, align=center] {tempo limite:\\ novo termo de eleição} (c)
+    (c) edge[loop above] node[above] {tempo limite: novo termo de eleição} (c)
+    (c) edge node[above] {maioria dos votos} (l)
+    (c) edge[bend left=20] node[below, align=center, font=\footnotesize, pos=0.45] {ouve um líder ou\\ um termo de eleição maior} (f)
+    (l) edge[bend left=62] node[below] {vê um termo de eleição maior} (f);
+\end{tikzpicture}
+\par\smallskip{\small Os três papéis de um servidor \omterm{def:b3:replication-and-consensus:raft}{Raft}. Somente um seguidor ou um candidato avança por conta própria, em um tempo limite; toda outra transição, e toda transição do líder, é causada por uma mensagem.}
+\end{omfigure}
+
+Os tempos limite aleatórios tornam provável que um servidor atinja o tempo limite sozinho e vença antes que os outros iniciem, sem torná-lo certo. Cinco servidores começam como seguidores:
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/raft_election.txt}{S3 e S5 atingem o tempo limite no mesmo tique, e S5 recebe três votos primeiro: uma maioria de cinco. S3 cede quando o primeiro batimento de S5 o alcança.}\label{out:b3:replication-and-consensus:election}
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/raft.py}{79}{87}{Um voto: concedido no máximo uma vez por \omterm{def:b3:replication-and-consensus:raft}{termo de eleição}, e somente a um candidato cujo log esteja pelo menos tão atualizado.}\label{lst:b3:replication-and-consensus:vote}
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/raft.py}{122}{140}{Um seguidor que recebe entradas: recusa, a menos que seu log tenha a entrada anterior a elas com o \omterm{def:b3:replication-and-consensus:raft}{termo de eleição} correto; corta um sufixo conflitante; copia o restante; aprende o \omterm{def:b3:replication-and-consensus:raft}{índice de efetivação}.}\label{lst:b3:replication-and-consensus:append}
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/raft.py}{142}{155}{O líder conta as cópias de cada entrada e efetiva a mais alta de seu próprio \omterm{def:b3:replication-and-consensus:raft}{termo de eleição} armazenada por uma maioria.}\label{lst:b3:replication-and-consensus:commit}
+
+\begin{theorem}[Correspondência de logs]\label{thm:b3:replication-and-consensus:log-matching}
+Em toda execução de \omterm{def:b3:replication-and-consensus:raft}{Raft}, se dois logs contêm uma entrada com o mesmo índice e o mesmo \omterm{def:b3:replication-and-consensus:raft}{termo de eleição}, os dois logs são idênticos em todas as entradas até esse índice.
+\end{theorem}
+
+\begin{proof}
+Fatos usados: no máximo um líder por \omterm{def:b3:replication-and-consensus:raft}{termo de eleição} (exercício~\ref{exo:b3:replication-and-consensus:10}); um líder nunca apaga nem altera entradas de seu próprio log. \emph{Mesma entrada.} Uma entrada com \omterm{def:b3:replication-and-consensus:raft}{termo de eleição} $t$ é criada somente pelo líder de $t$, que cria no máximo uma entrada em cada índice, e os seguidores apenas copiam entradas. Assim, duas entradas com o mesmo índice e o mesmo \omterm{def:b3:replication-and-consensus:raft}{termo de eleição} carregam o mesmo comando. \emph{Mesmo prefixo,} por indução sobre o número de mensagens de anexação aceitas na execução. A propriedade vale para os logs vazios. O log de um seguidor muda somente ao aceitar entradas após o índice $k$, enviadas com o \omterm{def:b3:replication-and-consensus:raft}{termo de eleição} $t_k$ da entrada do líder em $k$; ele aceita somente se sua própria entrada em $k$ tiver \omterm{def:b3:replication-and-consensus:raft}{termo de eleição} $t_k$, logo, pela hipótese de indução, seu log é igual ao do líder até $k$; em seguida corta o que conflita e copia as entradas do líder após $k$, de modo que seu log, até a última entrada copiada, é prefixo do log do líder, e todo par de logs continua satisfazendo a propriedade. O log de um líder muda somente ao acrescentar uma entrada com um novo índice, que nenhum outro log ainda tem com esse \omterm{def:b3:replication-and-consensus:raft}{termo de eleição}.
+\end{proof}
+
+A condição da regra de efetivação, uma entrada do próprio \omterm{def:b3:replication-and-consensus:raft}{termo de eleição} do líder, não é um detalhe. Um líder que efetivasse uma entrada mais antiga apenas porque uma maioria a armazena poderia ver essa entrada substituída depois por um líder eleito com os votos de servidores que nunca a armazenaram; o exercício~\ref{exo:b3:replication-and-consensus:5} reproduz uma execução desse tipo. Com a regra, uma entrada efetivada está no log de todo líder posterior, uma propriedade chamada completude do líder: nenhum servidor que a não tenha consegue reunir uma maioria de votos, já que toda maioria contém um servidor que a armazena e a recusa. O exercício~\ref{exo:b3:replication-and-consensus:9} prova o primeiro passo, para o próximo \omterm{def:b3:replication-and-consensus:raft}{termo de eleição}.
+
+A próxima execução mostra os logs em funcionamento. O líder S5 replica cinco comandos enquanto S2 está fora do ar, depois é isolado dos demais, acrescenta um sexto comando que não chega a ninguém e falha.
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/raft_replicate.txt}{A transcrição da execução. No \omterm{def:b3:replication-and-consensus:raft}{termo de eleição} 2, três candidatos dividem os votos; S3 vence o \omterm{def:b3:replication-and-consensus:raft}{termo de eleição} 3 e recebe os dois comandos que esperavam. A execução termina imprimindo todos os logs, como estavam em $t = 113$ e em $t = 300$.}\label{out:b3:replication-and-consensus:replicate}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, x=1.12cm, y=0.62cm, e/.style={draw, minimum width=1.05cm, minimum height=0.52cm, inner sep=0pt, fill=white}, e3/.style={e, fill=omDef!22}]
+  \node[anchor=west, font=\small] at (-0.6,6.1) {antes da mudança ($t = 113$)};
+  \foreach \s/\y/\n in {S1/5/5, S2/4/2, S3/3/5, S4/2/5, S5/1/6} {
+    \node[left] at (0,\y) {\s};
+    \foreach \c [count=\i] in {x=1, y=2, x=3, z=4, y=5, x=6} { \ifnum\i>\n\else \node[e] at (\i,\y) {1:\,\c}; \fi }
+  }
+  \node[right, align=left] at (6.6,1) {fora do ar};
+  \node[anchor=west, font=\small] at (-0.6,-0.2) {depois ($t = 300$)};
+  \foreach \s/\y in {S1/-1, S2/-2, S3/-3, S4/-4, S5/-5} {
+    \node[left] at (0,\y) {\s};
+    \foreach \c [count=\i] in {x=1, y=2, x=3, z=4, y=5} \node[e] at (\i,\y) {1:\,\c};
+    \node[e3] at (6,\y) {3:\,z=7}; \node[e3] at (7,\y) {3:\,y=8};
+  }
+  \node[right] at (7.6,-3) {líder};
+\end{tikzpicture}
+\par\smallskip{\small Os logs da \cref{out:b3:replication-and-consensus:replicate}, cada entrada escrita como \omterm{def:b3:replication-and-consensus:raft}{termo de eleição}:comando. Antes da mudança, a sexta entrada de S5 existe somente em seu próprio log, e S2 perdeu três entradas enquanto esteve fora do ar. Depois dela, as entradas de S3 do \omterm{def:b3:replication-and-consensus:raft}{termo de eleição} 3 substituíram a entrada não efetivada de S5, e S2 se atualizou.}
+\end{omfigure}
+
+S2 não poderia ter vencido: seu log termina no índice 2 com \omterm{def:b3:replication-and-consensus:raft}{termo de eleição} 1, atrás dos logs de S1, S3 e S4, que todos recusariam seu voto. Quando o servidor isolado é um líder que continua em execução, suas novas entradas nunca são efetivadas, porque ele não consegue alcançar uma maioria:
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/raft_partition.txt}{S5 e S1 estão isolados de S2, S3 e S4. S5 aceita dois comandos e não consegue efetivá-los; a maioria elege S2, que efetiva y=9. Quando a partição é reparada, S5 deixa de ser líder e suas duas entradas são substituídas.}\label{out:b3:replication-and-consensus:partition}
+
+Os clientes de S5 tiveram seus dois comandos aceitos, mas nunca confirmados como efetivados; um cliente espera a efetivação antes de informar sucesso e, após um tempo limite, tenta novamente em outro servidor, com os identificadores de requisição do capítulo anterior. O último programa executa \omterm{def:b3:replication-and-consensus:raft}{Raft} 1\,000 vezes, com falhas e reinicializações aleatórias e 5\,\% das mensagens perdidas, e verifica três \omterm{def:b3:concurrency:properties}{propriedades de segurança} em cada execução.
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/raft_check.txt}{Mil execuções com semente fixa: nenhum \omterm{def:b3:replication-and-consensus:raft}{termo de eleição} teve dois líderes, nenhum par de logs violou a correspondência de logs, e nenhum índice foi efetivado com duas entradas diferentes.}\label{out:b3:replication-and-consensus:check}
+
+Mil execuções aleatórias não provam nada, mas encontram bugs: a mesma verificação encontra a regra de efetivação quebrada do exercício~\ref{exo:b3:replication-and-consensus:5} quando as falhas são colocadas à mão. \omterm{def:b3:replication-and-consensus:raft}{Raft} também altera seu conjunto de servidores durante a execução, efetivando a nova configuração como uma entrada de log, de um modo que precisa evitar duas maiorias, da configuração antiga e da nova, decidindo ao mesmo tempo; os detalhes estão no artigo de \omterm{def:b3:replication-and-consensus:raft}{Raft}.
+
+\section{Efetivação atômica e os compromissos}\label{sec:b3:replication-and-consensus:commit}
+
+\omterm{def:b3:replication-and-consensus:raft}{Raft} copia um log para vários servidores. Uma transação que altera dados mantidos por servidores diferentes, uma transferência entre dois bancos, por exemplo, precisa de outro tipo de acordo: cada servidor efetiva a sua parte, ou nenhum o faz.
+
+\begin{definition}[Efetivação em duas fases, coordenador, protocolo bloqueante]\label{def:b3:replication-and-consensus:2pc}
+Na \emph{efetivação em duas fases}\index{efetivação em duas fases} (2PC), um \emph{coordenador}\index{coordenador} pergunta a cada participante se ele pode efetivar a sua parte de uma transação. Um participante que pode grava a sua parte e o seu voto em seu log e responde sim; a partir daí ele não pode efetivar nem abortar por conta própria. Se todos os votos forem sim, o coordenador registra no log a decisão de efetivar, caso contrário a de abortar, e envia a decisão a todos. Um \emph{protocolo bloqueante}\index{protocolo bloqueante} é aquele em que a falha de um processo pode deixar outros processos corretos impedidos de terminar até que ele se recupere.
+\end{definition}
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/twopc.py}{49}{77}{Um participante: vota e, se o voto for sim, espera a decisão, perguntando ao \omterm{def:b3:replication-and-consensus:2pc}{coordenador} e aos outros participantes a cada 20 unidades de tempo.}\label{lst:b3:replication-and-consensus:twopc}
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/twopc.txt}{Três execuções. Quando o \omterm{def:b3:replication-and-consensus:2pc}{coordenador} falha depois de registrar sua decisão e antes de enviá-la, os participantes mantêm suas travas por quase 300 unidades de tempo e perguntam catorze vezes cada um, até que ele reinicie.}\label{out:b3:replication-and-consensus:twopc}
+
+A \omterm{def:b3:replication-and-consensus:2pc}{efetivação em duas fases} é um \omterm{def:b3:replication-and-consensus:2pc}{protocolo bloqueante}: um participante que votou sim espera a decisão, e se o \omterm{def:b3:replication-and-consensus:2pc}{coordenador} falhar definitivamente, alguns participantes nunca resolvem suas transações. % ledger: b3:2pc-blocking
+Os participantes poderiam perguntar uns aos outros, como aqui; isso ajuda somente se um deles tiver recebido a decisão, ou tiver votado não. O exercício~\ref{exo:b3:replication-and-consensus:11} prova que nenhuma pergunta pode ajudar quando todos votaram sim e nenhum ouviu a decisão. Executar a decisão do \omterm{def:b3:replication-and-consensus:2pc}{coordenador} por meio de um protocolo de consenso replicado em várias máquinas elimina o ponto único de falha.
+
+O último compromisso diz respeito à própria rede.
+
+\begin{definition}[Partição de rede]\label{def:b3:replication-and-consensus:cap}
+Uma \emph{partição de rede}\index{partição de rede} é uma falha da rede que divide os servidores em grupos que podem se comunicar dentro de cada grupo, mas não entre grupos; toda mensagem entre grupos é perdida.
+\end{definition}
+
+\begin{theorem}[Teorema CAP]\label{thm:b3:replication-and-consensus:cap}
+Nenhum registrador replicado em uma rede assíncrona pode ser \omterm{def:b3:concurrency:linearisability}{linearizável} e também disponível, isto é, toda requisição a um servidor não travado recebendo uma resposta, em toda execução em que ocorram partições de rede.\index{teorema CAP}
+\end{theorem}
+
+\begin{proof}[Esboço da prova]
+Suponha um registrador replicado em servidores divididos, desde o início, por uma partição em dois grupos não vazios $G_1$ e $G_2$, com valor $v_0$. Um cliente escreve $v_1$ em um servidor de $G_1$; pela disponibilidade, a escrita se completa, embora nenhuma mensagem chegue a $G_2$. Em seguida, um cliente lê em um servidor de $G_2$; pela disponibilidade, a leitura retorna e, como $G_2$ não recebeu nada, seu estado, e portanto sua resposta, é o que seria se a escrita nunca tivesse ocorrido: $v_0$. A escrita se completou antes de a leitura começar, logo a \omterm{def:b3:concurrency:linearisability}{linearizabilidade} exigia $v_1$.
+\end{proof}
+
+Brewer apresentou o compromisso como uma conjectura em uma palestra magistral de 2000, e Gilbert e Lynch o provaram em 2002. % ledger: b3:brewer-2000, b3:gilbert-lynch-2002
+Durante uma partição, um serviço precisa escolher. \omterm{def:b3:replication-and-consensus:raft}{Raft} escolhe a consistência: o lado minoritário deixa de aceitar comandos. Um armazenamento que permite que cada lado aceite escritas e depois as una escolhe a disponibilidade e abre mão da \omterm{def:b3:concurrency:linearisability}{linearizabilidade}. O PACELC de Abadi acrescenta que, mesmo sem partição, um sistema replicado troca consistência por latência, já que esperar pelas outras réplicas leva tempo. % ledger: b3:pacelc
+O banco da cidade precisa de consistência para seus saldos, qualquer que seja a espera; um contador de visualizações de página em seu site pode ser um CRDT e permanecer disponível; o catálogo da biblioteca, no problema de fim de semana, fica entre os dois.
+
+\section{Exercícios}\label{sec:b3:replication-and-consensus:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:replication-and-consensus:1}
+O cliente A escreve 1 em $x$, do tempo 0 ao tempo 1, e depois lê $x$ do tempo 2 ao tempo 3, obtendo 0. Qual dos quatro modelos da \cref{out:b3:replication-and-consensus:consistency} este histórico satisfaz? O que um armazenamento que o permite deixa de oferecer a seus clientes?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:replication-and-consensus:2}
+Para cada um dos casos $(N, R, W) = (3, 1, 3)$, $(4, 2, 2)$, $(4, 2, 3)$, $(7, 4, 4)$ e $(6, 3, 3)$, diga se todo \omterm{def:b3:replication-and-consensus:quorum}{quórum de leitura} intercepta todo \omterm{def:b3:replication-and-consensus:quorum}{quórum de escrita} e quantas réplicas podem estar fora do ar enquanto leituras e escritas ainda funcionam.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:replication-and-consensus:3}
+Cinco servidores têm estes logs, escritos como os mandatos de eleição de suas entradas: S1: 1 1 2; S2: 1 1 3 3; S3: 1 1; S4: 1 1 2 2; S5: 1 1 3. Todos estão no mandato de eleição 3, e nenhum votou no mandato de eleição 4. Quais servidores podem vencer uma eleição para o mandato de eleição 4, se os cinco estiverem no ar, e de quem cada um pode obter votos?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:replication-and-consensus:4}
+Na \cref{out:b3:replication-and-consensus:partition}, qual é o \omterm{def:b3:replication-and-consensus:raft}{índice de efetivação} de cada servidor em $t = 199$, e por que o de S5 não é 3? O que ele passa a ser em $t = 260$?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:5}
+\code{exercises/ex5_figure8.py} roteiriza uma execução com \code{buggy_commit=True}, em que um líder efetiva qualquer entrada que a maioria armazena, independentemente de seu mandato de eleição. Execute-a, acompanhe os logs passo a passo e explique por que uma entrada é efetivada duas vezes, com comandos diferentes, no índice 2. Mostre que a execução com a regra correta não efetiva nada no índice 2 antes do mandato de eleição 4.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:6}
+Um log que só cresce enche o disco. Escreva uma classe \code{CompactLog} que substitua as entradas até um índice efetivado pelo estado que elas produziram, um dicionário, e pelo mandato de eleição da última delas: \code{last()}, \code{term_at(i)} para todo índice a partir do snapshot, \code{append}, \code{matches(prev, prev_term)} para a verificação do seguidor, \code{compact(upto)} e \code{install(base, base_term, state)} para um seguidor que recebe o snapshot de um líder. Teste-a contra um log não compactado.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:7}
+Na votação ponderada, a réplica $i$ tem $v_i$ votos, $V = \sum v_i$; uma leitura deve reunir $r$ votos e uma escrita, $w$. Prove que, se $r + w > V$, todo \omterm{def:b3:replication-and-consensus:quorum}{quórum de leitura} intercepta todo \omterm{def:b3:replication-and-consensus:quorum}{quórum de escrita}, e que, se $2w > V$, quaisquer dois \omterm{def:b3:replication-and-consensus:quorum}{quóruns de escrita} se interceptam. Mostre, com um exemplo, que, ao contrário do \cref{thm:b3:replication-and-consensus:quorums}, a recíproca pode falhar. Dê pesos para três réplicas, uma delas em uma máquina muito mais rápida, de modo que apenas ela possa atender leituras.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:8}
+Com $N = 5$ e $p = 0.01$, calcule a probabilidade de que uma leitura e de que uma escrita fiquem indisponíveis para $R = 2, W = 4$, e compare com $R = W = 3$. Qual escolha convém a um catálogo que é lido mil vezes para cada escrita?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:9}
+Um líder $L$ do mandato de eleição $t$ efetiva uma entrada $e$ do mandato de eleição $t$ no índice $i$, armazenada por uma maioria. Prove que nenhum servidor cujo log não contém $e$ pode ser eleito líder do mandato de eleição $t + 1$. Onde a prova usa que $e$ tem o mandato de eleição de $L$?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:replication-and-consensus:10}
+Prove a segurança da eleição: em toda execução do \omterm{def:b3:replication-and-consensus:raft}{Raft}, no máximo um servidor se torna líder em cada mandato de eleição, mesmo quando servidores travam e reiniciam. Qual parte do estado precisa sobreviver a uma falha para que a prova valha?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:replication-and-consensus:11}
+Prove que, no commit em duas fases, se o \omterm{def:b3:replication-and-consensus:2pc}{coordenador} travar depois que todos os participantes votarem sim e antes que algum deles receba a decisão, nenhum participante pode decidir sem arriscar uma decisão que contradiga a do \omterm{def:b3:replication-and-consensus:2pc}{coordenador}, quaisquer que sejam as mensagens trocadas entre os participantes. O commit em três fases acrescenta uma rodada em que os participantes conhecem a decisão antes que alguém aja com base nela; diga por que ele depende de um limite para os atrasos das mensagens.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:replication-and-consensus:12}
+Três réplicas de um contador de visualizações de página aceitam incrementos isoladamente e, de vez em quando, fundem seus estados. Execute \code{exercises/ex12_crdt.py}: com um registrador do tipo último-a-escrever-vence, cada réplica escreve seu valor mais 1 com um carimbo de tempo, e uma fusão mantém o carimbo mais recente. Explique por que 207 incrementos aparecem como 85. Prove que a fusão do contador apenas-crescente é comutativa, associativa e \omterm{def:b3:file-systems:consistency}{idempotente}, e que, depois de cada réplica ter se fundido com todas as outras, cada uma mostra o número de incrementos feitos.
+\end{exercise}
+
+\section{Problema de fim de semana}\label{sec:b3:replication-and-consensus:problem}
+
+\begin{problem}[{Problema de fim de semana --- uma loja em três cidades}]\label{pb:b3:replication-and-consensus:1}
+A biblioteca de Brenmoor compartilha seu catálogo com as bibliotecas de Kelsford e Wenmouth, duas cidades vizinhas. O catálogo lista cada livro e se ele está na estante; os leitores pesquisam nele e reservam livros nas três cidades. Ele é mantido em cinco réplicas: duas em Brenmoor, duas em Kelsford, uma em Wenmouth. Cada réplica fica fora do ar com probabilidade $p = 0.01$, independentemente das outras.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- O que o catálogo precisa.}
+\begin{enumerate}
+  \item Um leitor pesquisa um título. Qual \omterm{def:b3:replication-and-consensus:consistency}{modelo de consistência} basta para uma pesquisa, e por quê?
+  \item Dois leitores em duas cidades reservam ao mesmo tempo o último exemplar de um livro. Qual modelo a reserva deve ter para que apenas uma dê certo?
+  \item Um leitor reserva um livro e recarrega a página. O que o armazenamento deve garantir, no mínimo, para que o leitor veja a reserva?
+  \item Um bibliotecário acrescenta um livro e depois uma nota sobre ele. Qual modelo garante que ninguém veja a nota sem o livro?
+  \item O número de reservas de um livro poderia ser um contador CRDT? E a própria reserva?
+  \item Resuma as necessidades do catálogo em uma frase para cada uma das operações de pesquisar e reservar.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- Quóruns.}
+\begin{enumerate}[resume]
+  \item Com $N = 5$, quais pares $(R, W)$ fazem todo \omterm{def:b3:replication-and-consensus:quorum}{quórum de leitura} interceptar todo \omterm{def:b3:replication-and-consensus:quorum}{quórum de escrita}?
+  \item Tome $R = W = 3$. Uma reserva pode ser lida desatualizada logo depois de confirmada?
+  \item Por que quóruns que se sobrepõem, por si só, não impedem que dois leitores reservem ambos o último exemplar?
+  \item Onde devem estar as réplicas que a leitura de um leitor de Brenmoor alcança, para uma leitura rápida, e isso basta para a sobreposição?
+  \item O que $R = 1$, $W = 5$ oferecem para as pesquisas e para as reservas?
+  \item Qual escolha você faria para o catálogo, e por quê?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- Disponibilidade.}
+\begin{enumerate}[resume]
+  \item Escreva a probabilidade de que uma escrita fique indisponível para $N = 5$, $W = 3$, como uma soma.
+  \item Calcule-a e compare com $10p^3$.
+  \item Calcule-a para $W = 5$ e compare com $5p$.
+  \item O enlace entre Kelsford e as outras cidades falha, e as duas réplicas de Kelsford ficam isoladas. Qual dos lados ainda pode escrever com $W = 3$?
+  \item Uma falha no prédio de Brenmoor derruba suas duas réplicas ao mesmo tempo. Por que a fórmula da questão 13 deixa de valer?
+  \item Como as cinco réplicas devem ser distribuídas pelas três cidades para que a perda de uma cidade deixe uma maioria?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Raft ou quóruns.}
+\begin{enumerate}[resume]
+  \item Com o catálogo sobre \omterm{def:b3:replication-and-consensus:raft}{Raft}, quantos servidores devem estar no ar para que as reservas continuem?
+  \item Sob \omterm{def:b3:replication-and-consensus:raft}{Raft}, o que acontece às reservas feitas em um líder isolado, como os comandos de S5 na \cref{out:b3:replication-and-consensus:partition}?
+  \item O que as reservas do \omterm{def:b3:replication-and-consensus:raft}{Raft} oferecem que as escritas por quóruns com números de versão não oferecem?
+  \item Quanto o \omterm{def:b3:replication-and-consensus:raft}{Raft} custa em mensagens e em espera por cada reserva?
+  \item Durante uma partição, qual das operações, pesquisar ou reservar, deve continuar disponível, e qual deve parar? Diga o teorema que força a escolha.
+  \item Resumindo: dê a probabilidade de que uma reserva seja recusada por haver réplicas em número insuficiente no ar, com $W = 3$ e com $W = 5$.
+\end{enumerate}
+\end{problem}

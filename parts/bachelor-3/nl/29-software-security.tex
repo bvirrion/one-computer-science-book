@@ -1,0 +1,301 @@
+\chapter{Softwarebeveiliging}\label{ch:b3:software-security}
+
+Cryptografie beschermt gegevens onderweg tussen programma's. De meeste aanvallen breken haar niet: ze omzeilen haar, via de programma's zelf. Een inlogbalie die een naam kopieert zonder de lengte te controleren, een query die wordt samengesteld door tekst in SQL te plakken, een pagina die een commentaar toont zoals het is getypt, een dienst die doet wat hem gevraagd wordt met meer rechten dan de vrager heeft: elk daarvan is een programmeerfout die een ingang wordt. Dit hoofdstuk neemt de eigen speelgoedprogramma's van de bibliotheek, een inlogbalie in C en een kleine webapp in Python, spoort elke fout op, laat precies zien wat ze toestaat, en verhelpt haar. Elke aanval draait op de eigen code van het hoofdstuk, op de eigen machine van de lezer, tegen niets anders: een aanval begrijpen is de manier om code te schrijven die er bestand tegen is.
+
+\begin{recall}
+Een lokale variabele van een functie leeft in haar stackframe, onder de opgeslagen framepointer en het returnadres. Een schrijfactie voorbij het einde van een array is een bufferoverloop: ongedefinieerd gedrag, waarvan de compiler mag aannemen dat het nooit gebeurt, en AddressSanitizer meldt het tijdens de uitvoering (deel over Jaar~1). HTTP-verzoeken dragen cookies, die een server zet om een terugkerende browser te herkennen (deel over leerjaar~10 en Jaar~2). SQL-query's komen uit het deel over Jaar~1, de gecontroleerde indexering van Rust uit het deel over Jaar~2, en \omterm{def:b3:public-key-cryptography:passwords}{wachtwoordhashing} uit \cref{ch:b3:public-key-cryptography}.
+\end{recall}
+
+\section{Dreigingsmodellen}\label{sec:b3:software-security:threat}
+
+\begin{definition}[Dreigingsmodel, beschermd goed, tegenstander, vertrouwensgrens, aanvalsoppervlak]\label{def:b3:software-security:threat}
+Een \emph{dreigingsmodel}\index{dreigingsmodel} is een schriftelijke beschrijving van wat een systeem moet beschermen, tegen wie, en hoe het aangevallen kan worden. Een \emph{beschermd goed}\index{beschermd goed} is iets van waarde dat het systeem moet beschermen: gegevens, een dienst, een reputatie. Een \emph{tegenstander}\index{tegenstander} is iemand die een beschermd goed wil schaden, beschreven door zijn doelen en door wat hij kan doen, zijn \omterm{def:b3:symmetric-cryptography:security}{aanvalsmodel} (\cref{def:b3:symmetric-cryptography:security}). Een \emph{vertrouwensgrens}\index{vertrouwensgrens} is een lijn in het systeem waarover gegevens of commando's gaan van een minder vertrouwd deel naar een meer vertrouwd deel. Het \emph{aanvalsoppervlak}\index{aanvalsoppervlak} is de verzameling plaatsen waar een tegenstander gegevens of commando's het systeem in kan sturen.
+\end{definition}
+
+De webapp van de bibliotheek laat lezers inloggen, commentaar lezen en plaatsen, en hun leningen verlengen. Zijn beschermde goederen zijn de accounts en hun wachtwoorden, de leningen, het commentaar en de bestanden van de app; zijn \omterm{def:b3:software-security:threat}{tegenstanders} zijn een buitenstaander op het netwerk en, vaker, een lezer met een account die meer wil dan de rechten van een lezer. Elk verzoek van een browser passeert een \omterm{def:b3:software-security:threat}{vertrouwensgrens}; dat geldt ook voor elke waarde die wordt doorgegeven aan de database, de shell van het besturingssysteem of het bestandssysteem, die wat ze ontvangen interpreteren. De STRIDE-checklist noemt zes soorten dreiging om bij elke grens na te gaan: identiteit vervalsen, gegevens manipuleren, een handeling ontkennen, informatie lekken, een dienst onbeschikbaar maken en bevoegdheden escaleren. % ledger: b3:stride
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, node distance=0.6cm and 1.1cm, b/.style={draw, rounded corners=2pt, fill=omDef!8, minimum height=0.7cm, align=center}, st/.style={draw, fill=black!5, minimum height=0.7cm, align=center}, ar/.style={-{Stealth}, thick}]
+  \node[b] (ada) {Ada's browser};
+  \node[b, below=of ada, fill=omThm!12] (eve) {Eve's browser};
+  \node[b, right=2.1cm of $(ada)!0.5!(eve)$, minimum height=2.2cm, text width=2.4cm] (app) {webapp\\ (Python-proces)\\ sessies, routes};
+  \node[st, right=2.6cm of app, yshift=1.1cm] (db) {SQLite\\ database};
+  \node[st, right=2.6cm of app] (fs) {openbare bestanden};
+  \node[st, right=2.6cm of app, yshift=-1.1cm] (sh) {shell};
+  \draw[ar] (ada) -- (app); \draw[ar] (eve) -- (app);
+  \draw[ar] (app) -- node[pos=0.7, above, sloped, font=\footnotesize] {SQL} (db.west);
+  \draw[ar] (app) -- node[pos=0.7, above, font=\footnotesize] {pad} (fs);
+  \draw[ar] (app) -- node[pos=0.7, below, sloped, font=\footnotesize] {commando} (sh.west);
+  \draw[omThm, dashed, very thick] ($(app.west)+(-0.55,1.6)$) -- ($(app.west)+(-0.55,-1.6)$) node[below, font=\footnotesize] {netwerk};
+  \draw[omThm, dashed, very thick] ($(app.east)+(0.6,1.6)$) -- ($(app.east)+(0.6,-1.6)$) node[below, font=\footnotesize, align=center] {interpreters};
+\end{tikzpicture}
+\par\smallskip{\small De gegevensstromen van de speelgoedapp en zijn vertrouwensgrenzen, gestippeld. Gegevens uit een browser passeren de eerste grens; tekst die de app doorgeeft aan de database, het bestandssysteem of de shell passeert de tweede, waar een ander programma hem interpreteert.}
+\end{omfigure}
+
+\section{Geheugenveiligheidsfouten en hun verdedigingen}\label{sec:b3:software-security:memory}
+
+De inlogbalie is een C-programma. Zijn functie \code{check} kopieert de getypte naam met \code{strcpy} in een array van 16 bytes, en wel tot aan het afsluitende nulbyte, hoe ver dat ook ligt.
+
+\omcode{code/bachelor-3/29-software-security/listings/toy_login.c}{7}{13}{De check van de inlogbalie. De vlag \code{is_admin} wordt nergens in het programma op 1 gezet.}\label{lst:b3:software-security:login}
+
+\begin{definition}[Stack smashing, kwetsbaarheid door integer-overloop]\label{def:b3:software-security:memory}
+\emph{Stack smashing}\index{stack smashing} is een bufferoverloop in een stackframe die andere gegevens van het frame overschrijft: een andere lokale variabele, de opgeslagen framepointer of het returnadres. Een \emph{kwetsbaarheid door integer-overloop}\index{kwetsbaarheid door integer-overloop} is een rekenkundige overloop in een berekening van een grootte of index, waardoor een latere controle of allocatie een verkeerde, meestal te kleine, waarde gebruikt.
+\end{definition}
+
+Waar de bytes terechtkomen hangt af van het frame dat de compiler heeft opgebouwd. De disassemblage van \code{check} laat het zien.
+
+\omoutput{code/bachelor-3/29-software-security/outputs/frame.txt}{De gewone build houdt \code{is_admin} op \texttt{-0x4(\%rbp)} en \code{name} op \texttt{-0x20(\%rbp)}. De build met de stackbeschermer verplaatst \code{is_admin} onder de array, naar \code{-0x24}, en slaat de canary op bij \code{-0x8} op.}\label{out:b3:software-security:frame}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, x=1cm, y=0.13cm, cell/.style={draw, minimum width=2.9cm, anchor=south west, inner sep=0pt}]
+  \foreach \x/\t in {0/{gewone build}, 6.9/{met de stackbeschermer}} \node[font=\small\bfseries] at (\x+1.45,50) {\t};
+  % plain: offsets from rbp, top is higher addresses
+  \draw[fill=black!8] (0,40) rectangle (2.9,48) node[midway] {returnadres};
+  \draw[fill=black!8] (0,32) rectangle (2.9,40) node[midway] {opgeslagen rbp};
+  \draw[fill=omThm!20] (0,28) rectangle (2.9,32) node[midway] {\code{is_admin}};
+  \draw[fill=white] (0,16) rectangle (2.9,28) node[midway] {opvulling, 12 bytes};
+  \draw[fill=omDef!15] (0,0) rectangle (2.9,16) node[midway] {\code{name[16]}};
+  \foreach \y/\l in {32/{rbp}, 28/{$-4$}, 16/{$-16$}, 0/{$-32$}} \node[anchor=east] at (0,\y) {\l};
+  \draw[-{Stealth}, thick, omThm] (3.2,0) -- (3.2,30) node[midway, right, align=left] {strcpy schrijft\\ omhoog: byte 28\\ is \code{is_admin}};
+  % canary
+  \begin{scope}[xshift=6.9cm]
+  \draw[fill=black!8] (0,40) rectangle (2.9,48) node[midway] {returnadres};
+  \draw[fill=black!8] (0,32) rectangle (2.9,40) node[midway] {opgeslagen rbp};
+  \draw[fill=omThm!35] (0,24) rectangle (2.9,32) node[midway] {canary};
+  \draw[fill=white] (0,16) rectangle (2.9,24) node[midway] {opvulling, 8 bytes};
+  \draw[fill=omDef!15] (0,0) rectangle (2.9,16) node[midway] {\code{name[16]}};
+  \draw[fill=omThm!20] (0,-4) rectangle (2.9,0) node[midway] {\code{is_admin}};
+  \foreach \y/\l in {32/{rbp}, 24/{$-8$}, 0/{$-32$}, -4/{$-36$}} \node[anchor=east] at (0,\y) {\l};
+  \draw[-{Stealth}, thick, omThm] (3.2,0) -- (3.2,26) node[midway, right, align=left] {byte 24 begint\\ de canary};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Het frame van \code{check} in de twee builds, uit \cref{out:b3:software-security:frame}, met offsets vanaf de framepointer in bytes. In de gewone build komt het 29e byte van een naam in \code{is_admin} terecht; met de beschermer ligt de array vlak onder de canary, en de vlag is daaronder onbereikbaar.}
+\end{omfigure}
+
+Het 29e getypte byte belandt dus in het laagste byte van \code{is_admin}, en het afsluitende nulbyte van een naam van 28 bytes belandt daar ook, zonder kwaad. Het programma wordt met vijf namen gedraaid; de opgenomen uitvoeringen hebben, zoals elk gecompileerd programma in dit boek, adresrandomisatie uitgeschakeld, wat deze aanval toch niet nodig heeft.
+
+\omoutput{code/bachelor-3/29-software-security/outputs/toy_login.txt}{Namen van 16, 17 en 28 bytes schrijven al voorbij de array, zonder zichtbaar effect. De naam van 29 bytes opent de adminbalie.}\label{out:b3:software-security:login}
+
+Niets in de uitvoer waarschuwt dat de eerste overlopen al hebben plaatsgevonden: ongedefinieerd gedrag hoeft zich niet te tonen. AddressSanitizer, wiens shadow memory de bytes rond elke array markeert, stopt bij de eerste, de naam van 16 bytes, waarvan het afsluitende nulbyte het 17e byte is.
+
+\omoutput[1-9,14-18]{code/bachelor-3/29-software-security/outputs/toy_login_asan.txt}{Dezelfde invoer onder AddressSanitizer: een schrijfactie van 17 bytes op offset 48 van het frame, direct na \code{name}, dat de offsets 32 tot en met 47 beslaat.}\label{out:b3:software-security:asan}
+
+Elias Levy's artikel ``Smashing the Stack for Fun and Profit'', in 1996 gepubliceerd onder de naam Aleph One, beschreef hoe een overloop die het returnadres bereikt een functie laat terugkeren naar code naar keuze van de aanvaller. % ledger: b3:aleph-one-1996
+Jaren eerder, in november 1988, had de Morris-worm zich deels verspreid via een bufferoverloop in een netwerkdienst, de finger-daemon. % ledger: b3:morris-worm-1988
+Sindsdien zijn er verdedigingen bijgekomen, elk tegen één stap van zo'n aanval.
+
+\begin{definition}[Stack-canary, address space layout randomization, niet-uitvoerbaar geheugen, controle-stroomintegriteit]\label{def:b3:software-security:defences}
+Een \emph{stack-canary}\index{stack-canary} is een waarde die de compiler bij het binnengaan van een functie opslaat tussen de arrays van die functie en de opgeslagen registers, en bij het verlaten controleert; als de waarde is veranderd, beëindigt het programma. \emph{Address space layout randomization}\index{address space layout randomization} (ASLR) laadt de stack, de heap, de bibliotheken en het programma bij elke uitvoering op willekeurige adressen, zodat een \omterm{def:b3:software-security:threat}{tegenstander} niet kan weten waar code of gegevens staan. \emph{Niet-uitvoerbaar geheugen}\index{niet-uitvoerbaar geheugen} markeert de stack en de heap als niet-uitvoerbaar, zodat bytes die daar zijn geschreven niet als instructies kunnen worden uitgevoerd. \emph{Controle-stroomintegriteit}\index{controle-stroomintegriteit} (CFI) controleert tijdens de uitvoering dat elke indirecte sprong, aanroep en terugkeer naar een doel gaat dat de code van het programma toestaat.
+\end{definition}
+
+StackGuard introduceerde de \omterm{def:b3:software-security:defences}{stack-canary} in 1997 en publiceerde haar in 1998; de vlag \code{-fstack-protector} van GCC beschermt de functies die arrays van 8 bytes of meer hebben, en \code{-fstack-protector-all} beschermt ze allemaal; een \omterm{def:b3:software-security:defences}{stack-canary} die overschreven blijkt, beëindigt het programma met een melding. % ledger: b3:stackguard-1998, b3:gcc-stack-protector
+Het PaX-project publiceerde de eerste ASLR, voor Linux, in juli 2001. % ledger: b3:pax-aslr-2001
+
+\omoutput{code/bachelor-3/29-software-security/outputs/toy_login_canary.txt}{Met een \omterm{def:b3:software-security:defences}{stack-canary} in elke functie overschrijft de naam van 28 bytes de canary, en de controle bij het verlaten van de functie beëindigt het programma met signaal 6, een abort, voordat \code{check} terugkeert.}\label{out:b3:software-security:canary}
+
+Een \omterm{def:b3:software-security:defences}{stack-canary} detecteert de overloop pas nadat ze heeft plaatsgevonden, bij het verlaten van de functie; ze kan geen overloop stoppen die een variabele wijzigt die vóór het verlaten wordt gebruikt. Hier heeft de compiler de vlag ook onder de array verplaatst, en dat is wat haar redt. De oplossing is een lengtecontrole vóór de kopie, of een functie die de grootte van de bestemming meekrijgt.
+
+\omcode{code/bachelor-3/29-software-security/listings/toy_login_fixed.c}{7}{17}{De lengte wordt gecontroleerd vóór de kopie: de naam en het afsluitende nulbyte moeten in de array passen.}\label{lst:b3:software-security:fixed}
+
+\omoutput{code/bachelor-3/29-software-security/outputs/toy_login_fixed.txt}{Dezelfde vijf namen: elke naam van 16 bytes of meer wordt geweigerd vóór de kopie, en de balie blijft een lezersbalie.}\label{out:b3:software-security:fixed}
+
+Groottes kunnen ook vóór elke kopie verkeerd zijn. Een bestandslezer die \code{count * sizeof(loan)} in 32 bits berekent, alloceert 8 bytes voor $2^{29} + 1$ records, want $(2^{29} + 1) \cdot 8 = 2^{32} + 8$ loopt om naar 8, en schrijft vervolgens zoveel records als \code{count} aangeeft.
+
+\omoutput[1-6,11-14]{code/bachelor-3/29-software-security/outputs/short_alloc.txt}{De integer-overloop, dan de heapoverloop die die veroorzaakt, bij het tweede record: AddressSanitizer meldt een schrijfactie net voorbij een gebied van 8 bytes.}\label{out:b3:software-security:shortalloc}
+
+Rust verwijdert de fout bij de wortel: indexeren en slicen worden gecontroleerd, en een kopie die niet past stopt het programma met een panic, voordat één byte buiten de array wordt geschreven.
+
+\omcode{code/bachelor-3/29-software-security/listings/bounds.rs}{7}{13}{Dezelfde kopie in Rust: \code{name[..typed.len()]} geeft een panic als de naam langer is dan 16 bytes.}\label{lst:b3:software-security:bounds}
+
+\omoutput{code/bachelor-3/29-software-security/outputs/bounds.txt}{De naam van 16 bytes past precies, want Rust-strings hebben geen afsluitend nulbyte nodig; de naam van 17 bytes geeft een panic. De panicmelding wordt afgedrukt door een hook die het nummer van de thread weglaat.}\label{out:b3:software-security:bounds}
+
+De controles kosten een paar instructies, en de canary nog een paar; AddressSanitizer, een debugtool, meer dan verdubbelt de grootte van \code{main}, en de documentatie geeft een typische vertraging van 2 keer. % ledger: b3:asan
+
+\omoutput[3-10]{code/bachelor-3/29-software-security/outputs/costs.txt}{Elke build met \code{-O2}: de instructies van \code{main}, waarin \code{check} is ingelijnd, en de grootte van het programmabestand.}\label{out:b3:software-security:costs}
+
+\section{Invoer en validatie van invoer}\label{sec:b3:software-security:injection}
+
+\begin{definition}[SQL-injectie, geparametriseerde query, commando-injectie, padtraversal]\label{def:b3:software-security:injection}
+Een \emph{SQL-injectie}\index{SQL-injectie} ontstaat wanneer tekst van een \omterm{def:b3:software-security:threat}{tegenstander} in de tekst van een SQL-statement wordt geplakt, zodat die het statement verandert in plaats van een waarde erin te zijn. Een \emph{geparametriseerde query}\index{geparametriseerde query} stuurt het statement met plaatshouders en de waarden apart mee, zodat de database het statement ontleedt voordat zij een waarde ziet. Een \emph{commando-injectie}\index{commando-injectie} is dezelfde fout met een commandoregel die aan een shell wordt gegeven. Een \emph{padtraversal}\index{padtraversal} is een bestandsnaam van een \omterm{def:b3:software-security:threat}{tegenstander} die, aan een map toegevoegd, een bestand buiten die map aanduidt, bijvoorbeeld met \code{..}.
+\end{definition}
+
+\omcode{code/bachelor-3/29-software-security/listings/login_sql.py}{17}{27}{Twee logins: de ene bouwt de SQL-tekst met de ingetikte naam erin; de andere geeft de naam en de hash als parameters door. Om kort te blijven gebruikt het speelgoed gewone SHA-256, niet de trage, gezouten hash die een echte balie nodig heeft.}\label{lst:b3:software-security:sql}
+
+\omoutput{code/bachelor-3/29-software-security/outputs/login_sql.txt}{De naam \code{admin' --} sluit de string af, en \code{--} maakt de rest van het statement, de wachtwoordcontrole, tot commentaar. De \omterm{def:b3:software-security:injection}{geparametriseerde query} zoekt een gebruiker met precies die naam en vindt er geen.}\label{out:b3:software-security:sql}
+
+Python-documentatie van \code{sqlite3} zegt dat men altijd plaatshouders moet gebruiken in plaats van stringopmaak om waarden te binden; de documentatie van \code{subprocess} geeft dezelfde waarschuwing voor een commando dat met \code{shell=True} wordt uitgevoerd. % ledger: b3:web-defences
+
+\omoutput{code/bachelor-3/29-software-security/outputs/cmd_inject.txt}{Met \code{shell=True} begint de puntkomma in de titel een tweede commando, hier een onschadelijke tweede \code{echo}; met een lijst van argumenten bereikt de titel \code{echo} als één argument.}\label{out:b3:software-security:cmd}
+
+\begin{definition}[Invoervalidatie, uitvoercodering]\label{def:b3:software-security:validation}
+\emph{Invoervalidatie}\index{invoervalidatie} controleert, op het punt waar gegevens binnenkomen, dat ze de verwachte vorm hebben, bij voorkeur aan de hand van een lijst van wat is toegestaan, en verwerpt de rest. \emph{Uitvoercodering}\index{uitvoercodering} herschrijft gegevens op de plaats waar ze voor een interpreter vertrekken, volgens de syntaxis van die interpreter, zodat elk teken als gegeven wordt gelezen: HTML-escaping voor een webpagina, quoting voor een shell, plaatshouders voor SQL.
+\end{definition}
+
+De twee vullen elkaar aan: validatie verwerpt wat voor de toepassing geen zin heeft, een lening van $-3$ weken of een naam van 4\,000 tekens, maar een geldige naam kan nog steeds een aanhalingsteken bevatten, en alleen codering op het punt van gebruik, voor de taal van die plek, maakt die onschadelijk.
+
+\section{Webkwetsbaarheden en hun oplossingen}\label{sec:b3:software-security:web}
+
+\begin{definition}[Cross-site scripting, cross-site request forgery, sessietoken]\label{def:b3:software-security:web}
+\emph{Cross-site scripting}\index{cross-site scripting} (XSS) ontstaat wanneer een pagina tekst van een \omterm{def:b3:software-security:threat}{tegenstander} opneemt zonder die te coderen, zodat een script in de tekst draait in de browsers van andere gebruikers met de rechten van de site. \emph{Cross-site request forgery}\index{cross-site request forgery} (CSRF) ontstaat wanneer een pagina op een andere site de browser van een gebruiker een verzoek naar de site laat sturen, dat de browser vergezelt met de cookies van de gebruiker, zodat de site het uitvoert als de gebruiker. Een \emph{sessietoken}\index{sessietoken} is de willekeurige waarde die een site een browser na het inloggen geeft, meestal in een cookie, en die de sessie identificeert in elk volgend verzoek.
+\end{definition}
+
+De speelgoedapp serveert zijn pagina's op \code{127.0.0.1}, poort 45291, met Pythons \code{http.server}. Zijn tokens komen van \code{secrets}. Met \code{safe=False} toont hij opmerkingen zoals ze zijn ingetikt; met \code{safe=True} escapet hij ze met \code{html.escape}, die \code{<}, \code{>}, \code{&} en aanhalingstekens omzet in entiteiten. % ledger: b3:web-defences
+
+\omcode{code/bachelor-3/29-software-security/listings/webapp.py}{23}{33}{De pagina: de opmerkingen, geëscaped of niet, en een formulier dat het CSRF-token van de sessie meedraagt.}\label{lst:b3:software-security:page}
+
+\omoutput{code/bachelor-3/29-software-security/outputs/xss_demo.txt}{De opmerking van Eve bereikt de pagina van Ada als script in de onveilige app, en als tekst in de veilige. De veilige app markeert de sessiecookie ook als \code{HttpOnly} en \code{SameSite=Strict}.}\label{out:b3:software-security:xss}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, node distance=0.5cm and 0.9cm, b/.style={draw, rounded corners=2pt, fill=omDef!8, align=center, minimum height=0.8cm}, ar/.style={-{Stealth}, thick}]
+  \node[b, fill=omThm!12] (eve) {Eve plaatst\\ \code{<script>...</script>}};
+  \node[b, right=of eve] (db) {app slaat\\ de opmerking op};
+  \node[b, right=of db] (page) {app bouwt\\ de pagina van Ada};
+  \node[b, right=of page] (ada) {browser van Ada\\ geeft die weer};
+  \draw[ar] (eve) -- (db); \draw[ar] (db) -- (page); \draw[ar] (page) -- (ada);
+  \node[below=0.5cm of page, draw, omThm, very thick, rounded corners=2pt, align=center, font=\footnotesize] (esc) {escapen hier, voor HTML:\\ \code{&lt;script&gt;}};
+  \draw[omThm, -{Stealth}] (esc) -- (page);
+\end{tikzpicture}
+\par\smallskip{\small\sloppy Opgeslagen \omterm{def:b3:software-security:web}{cross-site scripting}. De opmerking is onschadelijk in de database; ze wordt pas code wanneer ze in HTML wordt geplakt, dus daar moet ze worden gecodeerd, voor die context.}
+\end{omfigure}
+
+Een \code{HttpOnly}-cookie kan niet door scripts worden gelezen, wat beperkt wat een ingespoten script kan stelen; een content security policy, door de server verstuurd, vertelt de browser welke scripts een pagina mag draaien, en is een standaardverdediging tegen zulke injectie. Beide verkleinen de schade; geen van beide vervangt de codering. % ledger: b3:web-defences
+
+Tegen CSRF schrijft de app in elk van zijn formulieren een willekeurig token, gekoppeld aan de sessie, en weigert elk verzoek dat de staat wijzigt waarvan het formulier het niet meedraagt. Een pagina op een andere site kan de browser van Ada het verzoek laten sturen, met haar cookie, maar kan de pagina's van de app niet lezen om het token te weten te komen.
+
+\omoutput{code/bachelor-3/29-software-security/outputs/csrf_demo.txt}{De vervalste verlenging wordt uitgevoerd door de onveilige app en geweigerd door de veilige; het eigen verzoek van Ada, vanuit het formulier van de app, slaagt in beide.}\label{out:b3:software-security:csrf}
+
+Een browser weigert ook een \code{SameSite=Strict}-cookie mee te sturen bij een verzoek dat van een andere site komt; de tokencontrole hangt niet af van de hulp van de browser.
+
+\section{Authenticatie en toegangscontrole}\label{sec:b3:software-security:access}
+
+Authenticatie stelt vast wie een verzoek stuurt: een wachtwoord, gecontroleerd tegen de trage, gezouten hash zoals in \cref{ch:b3:public-key-cryptography}, dan een \omterm{def:b3:software-security:web}{sessietoken}, willekeurig, lang, alleen over HTTPS verstuurd, en ongeldig gemaakt bij uitloggen. Toegangscontrole beslist daarna wat die gebruiker mag doen.
+
+\begin{definition}[Toegangscontrolematrix, toegangscontrolelijst, capability, op rollen gebaseerde toegangscontrole]\label{def:b3:software-security:access}
+Een \emph{toegangscontrolematrix}\index{toegangscontrolematrix} heeft een rij voor elk subject (een gebruiker of een proces), een kolom voor elk object (een bestand, een route, een record), en in elke cel de rechten van het subject op het object. Een \emph{toegangscontrolelijst}\index{toegangscontrolelijst} (ACL) is een kolom van de matrix, opgeslagen bij het object. Een \emph{capability}\index{capability (beveiliging)} is een niet te vervalsen verwijzing die een object en enkele rechten erop aanduidt; de capabilities die een subject bezit, vormen zijn rij. \emph{Op rollen gebaseerde toegangscontrole}\index{op rollen gebaseerde toegangscontrole} kent rechten toe aan rollen, zoals lezer of bibliothecaris, en rollen aan gebruikers.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=2.35cm, y=0.62cm]
+  \foreach \o [count=\j] in {loans.csv, fines.csv, ada-notes.txt, eve-notes.txt} \node[font=\footnotesize\ttfamily] at (\j,0) {\o};
+  \foreach \s [count=\i] in {ada, eve, export-service} \node[anchor=east, font=\footnotesize\ttfamily] at (0.45,-\i) {\s};
+  \foreach \i/\j/\r in {1/1/r, 1/3/rw, 2/1/r, 2/4/rw, 3/1/r, 3/2/rw, 3/3/w, 3/4/w} \node at (\j,-\i) {\r};
+  \foreach \i/\j in {1/2, 1/4, 2/2, 2/3} \node[black!40] at (\j,-\i) {--};
+  \draw[omThm, very thick, rounded corners=3pt] (1.55,0.45) rectangle (2.45,-3.45);
+  \draw[omDef, very thick, rounded corners=3pt] (0.5,-1.55) rectangle (4.5,-2.45);
+  \node[omThm, font=\footnotesize] at (2,-4.0) {ACL van fines.csv};
+  \node[omDef, font=\footnotesize, anchor=west] at (4.55,-2) {capabilities van eve};
+\end{tikzpicture}
+\par\smallskip{\small De \omterm{def:b3:software-security:access}{toegangscontrolematrix} van de speelgoedapp. Een kolom is de \omterm{def:b3:software-security:access}{toegangscontrolelijst} van een object; een rij de capabilities die zijn subject bezit.}
+\end{omfigure}
+
+\omcode{code/bachelor-3/29-software-security/listings/acl.py}{24}{39}{De exportservice schrijft een rapport naar een bestand dat door zijn aanroeper is genoemd. De verwarde versie controleert zijn eigen rechten; de gecorrigeerde controleert ook die van de aanroeper.}\label{lst:b3:software-security:acl}
+
+\begin{definition}[Minimale privileges, privilegescheiding, confused deputy]\label{def:b3:software-security:privilege}
+\emph{Minimale privileges}\index{minimale privileges} geven elk subject alleen de rechten die zijn legitieme doel nodig heeft. \emph{Privilegescheiding}\index{privilegescheiding} splitst een programma in delen met verschillende rechten, zodat het deel dat aan \omterm{def:b3:software-security:threat}{tegenstanders} bloot staat er weinig heeft. Een \emph{confused deputy}\index{confused deputy} is een programma dat eigen rechten heeft en, handelend voor een minder bevoegde aanroeper, die rechten gebruikt op een object dat de aanroeper koos, waar de aanroeper zelf niet aan had kunnen komen.
+\end{definition}
+
+Saltzer en Schroeder noemden \omterm{def:b3:software-security:privilege}{minimale privileges} in 1975 onder hun ontwerpprincipes, en Hardy gaf de \omterm{def:b3:software-security:privilege}{confused deputy} in 1988 een naam, naar aanleiding van een compiler die zijn uitvoer schreef naar een bestand dat door zijn gebruiker was genoemd, een factuurbestand inbegrepen. % ledger: b3:saltzer-schroeder-1975, b3:hardy-1988
+
+\omoutput{code/bachelor-3/29-software-security/outputs/acl.txt}{De matrix, van beide kanten gelezen. Eve kan \code{fines.csv} niet schrijven, maar de verwarde exportservice schrijft het voor haar; de gecorrigeerde weigert.}\label{out:b3:software-security:acl}
+
+De ACL-controle stelde de verkeerde vraag: mag de service het bestand schrijven? De juiste vraag is of het verzoek dat mag, en een capability-systeem beantwoordt die vanzelf, omdat de aanroeper de deputy de \omterm{def:b3:software-security:access}{capability} voor het uitvoerbestand geeft, en niemand een \omterm{def:b3:software-security:access}{capability} kan doorgeven die hij zelf niet bezit.
+
+\begin{dated}{2026}
+OWASP's Top Ten, een lijst van de meest kritieke beveiligingsrisico's van webapplicaties, verscheen voor het eerst in 2003 en is sindsdien regelmatig herzien, de laatste editie in 2025. Het is een bruikbare checklist voor een \omterm{def:b3:software-security:threat}{dreigingsmodel}, geen vervanging ervan. % ledger: b3:owasp-top10
+\end{dated}
+
+\section{Oefeningen}\label{sec:b3:software-security:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:software-security:1}
+Het gemeentehuis publiceert een formulier waarin inwoners een zaal reserveren; de boekingen gaan in een database, een medewerker keurt ze goed op een back-office-pagina, en een nachtelijk script stuurt de bevestigingen per e-mail. Noem de beschermde goederen, twee \omterm{def:b3:software-security:threat}{tegenstanders} en de vertrouwensgrenzen die een boeking passeert.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:software-security:2}
+De naam van een lezer wordt getoond in een HTML-pagina, binnen een HTML-attribuut, in een URL-querystring, in een SQL-query en in een shell-commando. Zeg voor elke plek wat er met de naam moet gebeuren, en waarom validatie alleen bij het inloggen niet genoeg is.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:software-security:3}
+Ada wil de leesclub een van haar notities een week lang laten lezen, en dat later intrekken. Vergelijk dat met een \omterm{def:b3:software-security:access}{toegangscontrolelijst} en met een \omterm{def:b3:software-security:access}{capability}. Welke maakt het makkelijker te weten wie de notitie kan lezen? Om in te trekken?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:software-security:4}
+Voorspel wat de veilige app afdrukt voor de opmerking \code{Tom & Jerry's <b>"best"</b>}, na \code{html.escape} met zijn standaardargumenten.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:software-security:5}
+\code{serve_buggy} in \code{exercises/ex5_path.py} levert bestanden uit een publieke map door de gevraagde naam daaraan vast te koppelen. Toon een naam die een bestand buiten de map leest, schrijf daarna \code{serve_fixed}, die het pad oplost, symbolische links volgt en alles buiten de map weigert.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:software-security:6}
+Schrijf de CSRF-controle van de oefenapp: een willekeurig token per sessie, een functie die het token van een formulier vergelijkt met dat van de sessie in constante tijd, en een decorator \code{require_csrf} die verzoeken die de toestand wijzigen weigert zonder token. Waarom moet de vergelijking in constante tijd gebeuren?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:software-security:7}
+Bereken uit de tweede helft van \cref{out:b3:software-security:frame} de kortste naam waarmee de build met \omterm{def:b3:software-security:defences}{stack-canary} afbreekt, en controleer dat. Kan een naam, van welke lengte ook, deze build het beheerloket laten openen?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:software-security:8}
+Bewijs dat een \omterm{def:b3:software-security:injection}{geparametriseerde query} de structuur van zijn statement niet kan veranderen: modelleer het statement als een reeks tokens die de SQL-tokenizer uit de tekst met plaatshouders oplevert, en toon aan dat de waarden, die na het tokenizen worden gebonden, in de afleidingsboom alleen als literal voorkomen. Waarom gaat dit argument niet op voor stringopmaak?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:software-security:9}
+Leg uit hoe \code{count * sizeof(loan)} in \code{short_alloc.c} omloopt, en schrijf \code{alloc_loans(count)}, die elk aantal weigert waarvan de grootte niet in 32 bits past. Welke aantallen worden geweigerd?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:software-security:10}
+Modelleer de HTML-tokenizer in tekstinhoud als een machine met een datatoestand, die tekens als tekst uitgeeft, en toestanden die bij \code{<} overgaan naar (begin van een tag) en bij \code{&} naar (tekenverwijzing). Bewijs dat na \code{html.escape} elke invoer teken voor teken als tekst wordt uitgegeven, en dat de weergegeven tekst gelijk is aan de invoer.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:software-security:11}
+Ontwerp rollen met \omterm{def:b3:software-security:privilege}{minimale privileges} voor de oefenapp, onder bezoeker, lezer, bibliothecaris en beheerder, voor de routes webpagina bekijken, reactie plaatsen, eigen uitlening verlengen, elke uitlening verlengen, reactie verwijderen, uitleningen exporteren en gebruikers beheren. Schrijf de matrix, een functie die elke route aanroept, en onderbouw waarom de beheerder niet de rechten van de bibliothecaris moet hebben.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:software-security:12}
+Voer \code{aslr.py} uit. Welke bits van de adressen veranderen van keer tot keer, en welke niet? Leg uit waarom ASLR de overschrijving van de vlag uit \cref{out:b3:software-security:login} niet tegenhoudt, wat het wel moeilijker maakt, en waarom stack-canaries toch nodig blijven.
+\end{exercise}
+
+\section{Weekendprobleem}\label{sec:b3:software-security:problem}
+
+\begin{problem}[{Weekendprobleem --- Het inlogloket van de bibliotheek}]\label{pb:b3:software-security:1}
+Het inlogloket van \cref{lst:b3:software-security:login} draait al jaren. Een lezer meldt dat een lange naam ooit het beheerloket heeft geopend. Het probleem reconstrueert de aanval uit het gecompileerde programma en past daarna elke verdediging om de beurt toe.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel I --- De indeling van het stackframe.}
+\begin{enumerate}
+  \item In de eerste helft van \cref{out:b3:software-security:frame}, welke instructie schrijft 0 naar \code{is_admin}, en op welke offset?
+  \item Welke instructie geeft het adres van \code{name} door aan \code{strcpy}, en op welke offset staat \code{name}?
+  \item Wat bevat \texttt{-0x28(\%rbp)}?
+  \item Hoeveel bytes liggen er tussen het begin van \code{name} en het begin van \code{is_admin}? Hoeveel daarvan horen bij \code{name}?
+  \item Waarom laat de compiler misschien 12 bytes ongebruikt tussen die twee?
+  \item Garandeert de C-standaard deze indeling? Wat betekent dat voor de aanval?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel II --- De minimale invoer.}
+\begin{enumerate}[resume]
+  \item Welke byte van de getypte naam komt terecht in de laagste byte van \code{is_admin}?
+  \item Waarom opent de naam van 28 bytes het loket niet, hoewel hij 29 bytes schrijft?
+  \item Geef de lengte van de kortste naam die het beheerloket opent, en controleer die in \cref{out:b3:software-security:login}.
+  \item Werkt de naam \code{X} die 29 keer herhaald wordt? En een naam waarvan de 29e byte de nulbyte is?
+  \item Welke lengtes van de naam schrijven voorbij \code{name} zonder de uitkomst te veranderen?
+  \item Het geheel getal is 4 bytes groot en de machine is little-endian. Welke waarde bevat \code{is_admin} na de naam van 29 bytes die eindigt op \code{X}?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel III --- Elke verdediging om de beurt.}
+\begin{enumerate}[resume]
+  \item Wat doet de stack-canary-build met dezelfde vijf namen, en waarom stopt hij bij de vierde?
+  \item Waarom kan geen naam \code{is_admin} \omterm{def:b3:lexical-analysis:scanner}{bereiken} in de stack-canary-build?
+  \item Bij welke invoer stopt AddressSanitizer, en waarom juist die?
+  \item Wat drukt de C-versie met grenscontrole af voor de vijf namen?
+  \item Wat doet de Rust-versie, en waarom gaat het daar bij 17 bytes en niet bij 16 mis?
+  \item Welke van deze vier zou men uitleveren, en welke alleen tijdens het testen gebruiken?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel IV --- Wat elke verdediging vangt en wat ze kost.}
+\begin{enumerate}[resume]
+  \item Hoeveel instructies voegt de canary aan \code{main} toe volgens \cref{out:b3:software-security:costs}? En hoeveel de lengtecontrole?
+  \item Hoeveel voegt AddressSanitizer toe aan de instructies en aan het programmabestand, en wat heeft het daarnaast nodig tijdens de uitvoering?
+  \item Welke verdedigingen detecteren de overloop, en welke voorkomen die?
+  \item Welke zou een overloop vangen die een variabele wijzigt die gebruikt wordt voordat de functie terugkeert?
+  \item Wat kost de lengtecontrole tijdens de uitvoering, per login?
+  \item Vat samen: hoeveel bytes heeft de aanval nodig en waarom, wat doet de canary ermee, en wat kost de grenscontrole?
+\end{enumerate}
+\end{problem}

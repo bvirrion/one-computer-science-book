@@ -1,0 +1,304 @@
+% Book 5, Year 3, chapter 32 -- project: a replicated key-value store in Rust.
+% Provenance (never printed): sources/book5/BRIEFS.md, chapter 32.
+\chapter{مشروع: مخزن مفتاح-قيمة مكرَّر}\label{ch:b3:project-replicated-store}
+
+يحتفظ خادم مفتاح-قيمة في كتاب السنة الثانية بخريطته على جهاز واحد: حين يتوقف ذلك الجهاز تتوقف الخدمة، وحين يتلف قرصه تفقد البيانات معه. يبني هذا الفصل الخادم نفسه من جديد بلغة Rust وبالمكتبة القياسية وحدها، ويشغّله في ثلاث نسخ متماثلة تتفق على كل كتابة عبر \omterm{def:b3:replication-and-consensus:raft}{Raft}. ويتحمّل النظام انهيار أيّ نسخة واحدة، وانهيارًا في منتصف كتابة إلى القرص، وانهيار القائد أثناء كتابة العملاء؛ ثم يُفحص سجلّ مسجَّل لعمليات العملاء للتحقّق من قابلية التخطيط الخطي. ويُنجَز العمل في ستة معالم، لكل منها شيفرته ومخرجاته واختباراته، وينتهي بقياس.
+
+\begin{recall}
+خوارزمية \omterm{def:b3:replication-and-consensus:raft}{Raft} (\cref{def:b3:replication-and-consensus:raft}): \omterm{def:b3:replication-and-consensus:raft}{فترات الانتخاب}، \omterm{def:b3:replication-and-consensus:raft}{وانتخاب القائد}، والسجل المكرّر، وقاعدة الالتزام بمدخلات فترة \omterm{def:b3:replication-and-consensus:raft}{انتخاب القائد} نفسه، وتطابق السجل (\cref{thm:b3:replication-and-consensus:log-matching}) واكتمال القائد. قابلية التخطيط الخطي، والمدقِّق بالقوة الغاشمة الذي يجرّب كل ترتيب مسموح (\cref{def:b3:concurrency:linearisability}). \omterm{def:b3:transactions-and-recovery:wal}{سجل الكتابة المسبقة}، الذي تصل سجلاته إلى القرص قبل الاعتماد على التغييرات التي تصفها (\cref{def:b3:transactions-and-recovery:wal}). أعطال الانهيار الواردة في \cref{def:b3:distributed-systems:failures}. ومن كتاب السنة الثانية: بروتوكول مفتاح-قيمة السطري فوق TCP، الذي يجب أن يؤطّر رسائله لأن TCP ينقل تدفقًا من البايتات؛ والخيوط والقنوات في Rust؛ وخوارزمية CRC-32 التي تكشف كل دفعة أخطاء يبلغ طولها 32 بتًّا على الأكثر.
+\end{recall}
+
+\textbf{المواصفة.} يحتفظ المخزن بخريطة تربط المفاتيح بالقيم، وكلاهما كلمة بلا مسافات. يفتح العميل اتصال TCP إلى نسخة متماثلة، ويرسل أمرًا واحدًا في كل سطر، وهو \code{SET key value} أو \code{GET key} أو \code{DEL key}، ويتلقّى سطرًا لكل أمر: \code{OK} أو \code{VALUE v} أو \code{NOTFOUND} أو \code{ERR} مع سبب، أو \code{REDIRECT n} حين ينبغي سؤال النسخة $n$ بدلًا منها؛ وأمران آخران، هما \code{STATUS} و\code{DUMP}، يُبلّغان عن دور النسخة وعن خريطتها كاملة، وذلك للاختبار. تستمع النسخ الثلاث إلى \code{127.0.0.1:24321} حتى \code{24323}. تمرّ كل كتابة عبر قائد \omterm{def:b3:replication-and-consensus:raft}{Raft} ولا تُقرّ إلا بعد التزامها، ومنه فالكتابات قابلة للتخطيط الخطي؛ ويجيب القائد على القراءات من خريطته. تُلزم كل نسخة حالة \omterm{def:b3:replication-and-consensus:raft}{Raft} لديها \omterm{def:b3:transactions-and-recovery:wal}{بسجل الكتابة المسبقة} قبل أن تتصرّف بها، فتستعيد النسخة التي تعاد تشغيلها بعد انهيار في أي بايت من كتابة، كل ما أقرّته. يجوز أن تنهار أيّ نسخة واحدة في أي وقت؛ ويواصل المخزن الإجابة، وتلحق النسخة بالباقين حين تعود.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >={Stealth[length=1.8mm]},
+  b/.style={draw, rounded corners=2pt, align=center, minimum height=13mm, minimum width=34mm},
+  w/.style={draw, font=\scriptsize, fill=omMeth!12, minimum width=20mm, minimum height=5mm}]
+\node[b, fill=omDef!8] (n1) at (0,0) {\foreignlanguage{arabic}{النسخة 1، القائد}\\[-1pt]{\scriptsize\code{127.0.0.1:24321}}\\[-1pt]{\scriptsize \foreignlanguage{arabic}{\mbox{\textdir TLT Raft}، خريطة، خيوط تنفيذ}}};
+\node[b] (n2) at (7,1.6) {\foreignlanguage{arabic}{النسخة 2، تابع}\\[-1pt]{\scriptsize\code{127.0.0.1:24322}}};
+\node[b] (n3) at (7,-1.6) {\foreignlanguage{arabic}{النسخة 3، تابع}\\[-1pt]{\scriptsize\code{127.0.0.1:24323}}};
+\foreach \n in {1,2,3} \node[w, below=1.5mm of n\n] (w\n) {\texttt{node\n/wal.log}};
+\foreach \n in {1,2,3} \draw[->, omMeth] (n\n) -- (w\n);
+\node[draw, rounded corners=2pt, minimum width=15mm, minimum height=9mm] (c) at (-4.4,0) {عميل};
+\draw[->] ([yshift=1.8mm]c.east) -- node[above, font=\scriptsize] {\code{SET k v}} ([yshift=1.8mm]n1.west);
+\draw[<-] ([yshift=-1.8mm]c.east) -- node[below, font=\scriptsize] {\code{OK}} ([yshift=-1.8mm]n1.west);
+\draw[->, omProp] ([yshift=1.2mm]n1.east) -- node[above, sloped, font=\scriptsize] {\code{APPEND}} ([yshift=1.2mm]n2.west);
+\draw[<-, omProp] ([yshift=-1.2mm]n1.east) -- node[below, sloped, font=\scriptsize] {\code{APPENDED}} ([yshift=-1.2mm]n2.west);
+\draw[->, omProp] ([yshift=1.2mm]n1.east) -- node[above, sloped, font=\scriptsize] {\code{APPEND}} ([yshift=1.2mm]n3.west);
+\draw[<-, omProp] ([yshift=-1.2mm]n1.east) -- node[below, sloped, font=\scriptsize] {\code{APPENDED}} ([yshift=-1.2mm]n3.west);
+\draw[->, dashed] (c.south) to[bend right=22] node[below, font=\scriptsize, pos=0.6] {\foreignlanguage{arabic}{\mbox{\textdir TLT \code{GET k}} إلى النسخة 3: \mbox{\textdir TLT \code{REDIRECT 1}}}} (n3.south west);
+\end{tikzpicture}
+\par\smallskip{\small المخزن أثناء العمل. يكتب العميل إلى القائد، فيُلحق القائد الأمر بسجله، ويُلزمه بملف سجله، ثم يرسله إلى التابعين كليهما؛ يُلزِم كل تابع الأمر بملفه ويُجيب. وبإجابة تابع واحد يصبح المدخل على أغلبية الأقراص، فيُطبّقه القائد على خريطته ويُرجع الردّ \code{OK}. وحين يسأل عميل تابعًا، يُعيد التابع توجيهه إلى القائد.}
+\end{omfigure}
+
+تتألف الشيفرة من حزمة Cargo واحدة هي \code{store}، تبلغ نحو 1\,400 سطر في ثماني وحدات: \code{protocol} (بروتوكول العميل)، \code{wal} (ملف السجل)، \code{raft} (خوارزمية الإجماع)، \code{sim} (شبكة محاكاة لاختبار \code{raft})، \code{node} (نسخة متماثلة بوصفها عملية)، \code{client}، \code{lincheck} (مدقِّق قابلية التخطيط الخطي) و\code{main} (سطر الأوامر). ملف تنفيذي واحد، \code{store}، يُشغّل نسخة متماثلة بالأمر \code{store node 2}، ويعمل عميلًا وأداةً بأوامره الفرعية الأخرى.
+
+\section{المعلم 1: نسخة واحدة وبروتوكولها}\label{sec:b3:project-replicated-store:protocol}
+
+الأمر سطر نصّي واحد: كلمات مفصولة بمسافات، ينتهي بمحرف السطر الجديد. ومحرف السطر الجديد هو وسيلة التأطير: فقد يُسلّم TCP السطر في عدة قطع، أو عدة أسطر في قطعة واحدة، فيقرأ الخادم البايتات حتى يحصل على سطر كامل قبل أن يحلّله. يحوّل المحلِّل السطر إلى أمر أو إلى سبب كونه ليس أمرًا؛ ويعود السبب إلى العميل بعد \code{ERR}.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/protocol.rs}{26}{47}{المحلِّل. لا يجوز أن يحتوي المفتاح على \code{=}، لأن \code{DUMP} يطبع أزواجه بالصيغة \code{key=value}؛ ويُرفض السطر الذي يتجاوز 1\,024 بايتًا قبل تقسيمه.}\label{lst:b3:project-replicated-store:parse}
+
+تخدم كل وصلة اتصال خيطُ تنفيذ خاص بها، يقرأ الأسطر ويحلّلها، ويسلّم كل أمر صالح إلى الحلقة الرئيسية للنسخة مع قناة يُستقبل عليها الردّ. ولا يمسّ خيطُ التنفيذ الخريطةَ أبدًا؛ ولا يمسّها إلا الحلقة الرئيسية، فلا تحتاج الخريطة إلى قفل. ويستقبل المنفذ نفسه أيضًا رسائل النسخ الأخرى: فالاتصال الذي يكون سطره الأول \code{PEER n} يأتي من النسخة $n$، ومن ذلك الحين يحمل رسائل \omterm{def:b3:replication-and-consensus:raft}{Raft}.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{87}{118}{اتصال. يعود \code{read_line} فقط عند محرف السطر الجديد أو عند نهاية التدفق؛ ويُسلَّم سطر العميل إلى الحلقة الرئيسية حدثًا، وينتظر الخيطُ الردَّ على قناته الخاصة.}\label{lst:b3:project-replicated-store:serve}
+
+المجموعة المكوّنة من نسخة واحدة هي بالفعل مجموعة \omterm{def:b3:replication-and-consensus:raft}{Raft}: أغلبيتها واحد، فتنتخب نفسها حين تنقضي مهلة انتظار الانتخاب، وتلتزم بالمدخل حين يصبح في ملف سجلها. تشغّل الجلسةُ الآتية نسخة كهذه وتخاطبها مرتين: أولًا عبر اتصال TCP خام تفتحه الصدفة، ثم بالعميل \code{store send}.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m1_session.txt}{نسخة واحدة. تعود ستة أسطر كُتبت دفعة واحدة على هيئة ستة ردود، بالترتيب، اثنان منها أخطاء. يُظهر سجل النسخة أنها وجدت ملف سجل فارغًا عند البدء، وتولّت القيادة في فترة الانتخاب~1.}\label{out:b3:project-replicated-store:m1}
+
+يفتح العميل في \code{store send} اتصالًا، ويكتب الأمر، ويقرأ سطرًا واحدًا، ويطبع النسخة التي ردّت. فإذا كان الردّ \code{REDIRECT n}، سأل النسخة $n$ بدورها، على الأكثر أربع مرات؛ ويُظهر المخرج عندئذ كل نسخة في الطريق. وتطبع اختبارات هذا المعلم كل أمر وكل ردّ وتحلّلها مرة أخرى، وتتحقّق من رسالة الخطأ للأسطر المعيبة.
+
+\section{المعلم 2: سجل الكتابة المسبقة}\label{sec:b3:project-replicated-store:wal}
+
+يحفظ \omterm{def:b3:replication-and-consensus:raft}{Raft} ثلاثة أشياء عبر الانهيار: فترة الانتخاب الحالية، والنسخة التي صوّتت لها في تلك الفترة، وسجله؛ وتشترط ورقة \omterm{def:b3:replication-and-consensus:raft}{Raft} أن تُحدَّث هذه على التخزين المستقر قبل أن تردّ النسخة على أيّ رسالة. % ledger: b3:raft-persist
+يكتبها المخزن سجلاتٍ تُلحَق بملف واحد لكل نسخة، اسمه \code{wal.log}. يحمل سجل التصويت فترة انتخاب وصوتًا؛ ويحمل سجل المدخل فهرسًا وفترة انتخاب وأمرًا. يبدأ كل سجل بطول حمولته وبقيمة CRC-32 لها، وكلاهما عدد صحيح من 4 بايتات بترتيب البايتات الصغير الأولوية.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=4.6mm, y=1cm,
+  f/.style={draw, minimum height=9mm, inner sep=1pt, align=center, anchor=south west}]
+\foreach \x/\n/\top/\val in {0/4/length/13, 4/4/CRC-32/{\tiny 0x85028524}, 8/1/V/{}, 9/8/election term/1, 17/4/voted for/1} {
+  \node[f, minimum width=\n*4.6mm, fill=omDef!8] at (\x,1.3) {\top\\\val};
+  \node[anchor=north] at (\x+\n/2,1.3) {\n};
+}
+\node[anchor=east, align=right, font=\small] at (-0.3,1.75) {تصويت\\[-2pt]{\scriptsize \foreignlanguage{arabic}{\mbox{\textdir TLT 21} بايتًا، عند \mbox{\textdir TLT 0}}}};
+\foreach \x/\n/\top/\val in {0/4/length/21, 4/4/CRC-32/{\tiny 0xDA839FBB}, 8/1/E/{}, 9/8/index/1, 17/8/election term/1, 25/4/command/\code{NOOP}} {
+  \node[f, minimum width=\n*4.6mm, fill=omMeth!10] at (\x,-0.2) {\top\\\val};
+  \node[anchor=north] at (\x+\n/2,-0.2) {\n};
+}
+\node[anchor=east, align=right, font=\small] at (-0.3,0.25) {مدخل\\[-2pt]{\scriptsize \foreignlanguage{arabic}{\mbox{\textdir TLT 29} بايتًا، عند \mbox{\textdir TLT 21}}}};
+\end{tikzpicture}
+\par\smallskip{\small أول سجلّين من ملف السجل الوارد في \cref{out:b3:project-replicated-store:m2}، مع حجم كل حقل بالبايت. ويعدّ الطولُ الحمولةَ وحدها، من الحرف فصاعدًا؛ ويُحسب مجموع التحقق على البايتات ذاتها. ويأخذ أمر المدخل ما تبقّى من الحمولة، فيساوي طوله طول الحمولة ناقص 17.}
+\end{omfigure}
+
+\omcodes{code/bachelor-3/32-project-replicated-store/listings/store/src/wal.rs}{28-47,68-86}{ترميز سجل، وفكّ ترميز ملف كامل. يتوقف فكّ الترميز عند أول سجل يكون مقطوعًا أو يفشل مجموع تحققه، ويُعيد طول الجزء السليم.}\label{lst:b3:project-replicated-store:decode}
+
+يترك الانهيار في منتصف الإلحاق سجلًا مبتورًا في نهاية الملف: ترويسته، أو جزءًا من حمولته، أو لا شيء البتّة. ولا يكفي حقل الطول وحده لملاحظة حالة سجل تكون حمولته كاملة، لكن بايتاته ليست تلك المكتوبة، كأن يُكتب قطاع جزئيًّا فحسب؛ أما مجموع التحقق فيكشفها (التمرين~\ref{exo:b3:project-replicated-store:5} يُفسد مفكّك الترميز بالطريقة الأخرى).
+
+\begin{proposition}[إعادة تشغيل سجل مبتور]\label{prop:b3:project-replicated-store:replay}
+ليكن ملف السجل هو الترميزات $e_1 e_2 \cdots e_n$ للسجلات $r_1, \ldots, r_n$، ولتكن $P$ أيَّ بادئة منه، طولها $L$. فإنّ \code{decode_all} على $P$ يُعيد $r_1, \ldots, r_k$ والطول $|e_1 \cdots e_k|$، حيث $k$ هو العدد الأكبر الذي يحقق $|e_1 \cdots e_k| \leq L$.
+\end{proposition}
+
+\begin{proof}
+حقائق مستعملة: \code{decode_payload} يعكس جزء الحمولة من \code{encode}، ومجموع التحقق لحمولة لم تتغير يطابق. بالاستقراء على $j \leq k$: بعد $j$ خطوة يكون المفكّك قد أعاد $r_1, \ldots, r_j$ ويقف عند الإزاحة $|e_1 \cdots e_j|$: فإذا كان $j < k$ فإنّ السجل $e_{j+1}$ يقع داخل $P$ كله، فتُقرأ ترويسته وحمولته كاملتين، ويطابق مجموع تحققه، وتُفكّ حمولته إلى $r_{j+1}$. عند الإزاحة $|e_1 \cdots e_k|$ إما أن يبقى أقل من 8 بايتات فلا تُقرأ الترويسة، أو أن تكون ترويسة $e_{k+1}$ موجودة لكن البايتات $len$ من حمولتها ليست كلها داخل $P$، لأن $e_{k+1}$ لا ينتهي داخل $P$؛ وفي الحالتين تتوقف الحلقة.
+\end{proof}
+
+عند البدء يقرأ \code{Wal::open} الملف، ويُبقي السجلات السليمة ويقطع الملف عند نهاية آخرها، حتى يُلحَق السجل التالي مباشرةً بعده لا بعد البايتات المبتورة، حيث لا تبلغه إعادة تشغيل أبدًا. والإلحاق عملية \code{write_all} واحدة لكل سجلات الخطوة، تتبعها \code{sync_all}، وهي دالة لا تعود إلا بعد أن تُرسَل بيانات الملف وبياناته الوصفية إلى القرص. % ledger: b3:rust-sync-all
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/wal.rs}{92}{117}{فتح ملف سجل، والإلحاق به: كتابة واحدة وتفريغ إجباري واحد لكل سجلات الخطوة.}\label{lst:b3:project-replicated-store:wal}
+
+تكتب الجلسة مرتين، وتُظهر بداية ملف السجل بالنظام السادس عشر، وتوقف النسخة، وتقطع آخر 5 بايتات من الملف. ولا يستطيع الانهيار الحقيقي أن يبتر إلا سجلًا لم تكن \code{sync_all} قد عادت عنه بعدُ، أي سجلًا لم يتلقَّ عميله \code{OK} أبدًا؛ أمّا الجلسة فتبتر سجلًا أُقرّ لأن الصدفة لا تستطيع أن تُسبّب انهيار عملية في منتصف كتابة عند الطلب.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m2_session.txt}{ملف السجل بعد كتابتين: تصويت، ومدخل القائد الفارغ \code{NOOP}، ثم الكتابتان، 21 و29 و40 و42 بايتًا، أي 132 بايتًا في المجموع. فإذا قُطع الملف إلى 127 بايتًا أُعيد تشغيله إلى ثلاثة سجلات؛ وتقطعه النسخة إلى 90 بايتًا، فتفوز بفترة الانتخاب~2 وتُلحق تصويتًا ومدخلًا فارغًا جديدًا: $90 + 21 + 29 = 140$. اختفت الكتابة المبتورة، وأُعيدت قراءة السابقة.}\label{out:b3:project-replicated-store:m2}
+
+تقطع اختبارات هذا المعلم ملفًّا من ستة سجلات عند كل بايت من بايتاته، وتتحقّق من أنّ \code{Wal::open} يُعيد السجلات الكاملة قبل القطع بالضبط، ويترك الملف بطولها، ويقبل سجلًا جديدًا بعدها؛ وتقلب كل بايت من الملف تباعًا، وتتحقّق من أن إعادة التشغيل تتوقف عند السجل الذي يحمله؛ وتتحقّق من CRC-32 بقيمته المعيارية للفحص، \code{0xCBF43926} للسلسلة \code{123456789} بترميز ASCII.
+
+\section{المعلم 3: آلة الحالات النقية في Raft}\label{sec:b3:project-replicated-store:raft}
+
+تتفاعل نسخة \omterm{def:b3:replication-and-consensus:raft}{Raft} مع ثلاثة أشياء: مرور الوقت، ووصول رسالة، وأمر عميل. وفي \code{raft.rs} يكون كل منها استدعاءً لدالة، هي \code{tick} و\code{receive} و\code{propose}، ولا تقرأ أيٌّ منها ساعةً ولا مقبسًا ولا ملفًا. وتملأ كلٌّ منها \code{Output} بما يجب على النسخة فعله بعد ذلك: السجلات التي يجب إلزامها بملف السجل، والرسائل المطلوب إرسالها، والمدخلات الملتزم بها حديثًا لتُطبَّق. ويُعدّ الترتيب جزءًا من العقد: السجلات أولًا، ثم الرسائل. ولأن الوحدة لا تفعل شيئًا غير ذلك، فيمكن تشغيلها دون تغيير داخل اختبار، أو فوق شبكة محاكاة، أو داخل عملية على شبكة حقيقية.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{151}{188}{الوقت. يبدأ التابع أو المرشح الذي ينتهي مؤقّته انتخابًا في فترة انتخاب جديدة، فيحفظ تصويته لنفسه قبل أن يطلب أصوات الآخرين؛ ويُرسل القائد رسائل الإلحاق كل \code{HEARTBEAT} نبضة. ويقترح القائد الجديد فورًا مدخلًا فارغًا.}\label{lst:b3:project-replicated-store:tick}
+
+المدخل الفارغ \code{NOOP} هو الحيلة التي وردت في ورقة \omterm{def:b3:replication-and-consensus:raft}{Raft}: لا يعرف القائد الجديد أيّ مدخلات في سجله مُلتزَم بها، وقاعدة الالتزام تسمح له بالالتزام بمدخلات فترة انتخابه وحدها، فيلتزم بمدخل فارغ، ومعه المدخلات السابقة له. % ledger: b3:raft-noop
+يتبع التصويت قيدَ الانتخاب الوارد في \cref{ch:b3:replication-and-consensus}: لا يحصل المرشح على صوت إلا إذا كان سجله أحدث من سجل الناخب أو مساويًا له، ويُقارَن ذلك أولًا بفترة انتخاب آخر مدخل، ثم بالطول.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{236}{255}{طلب تصويت. رسالة ذات فترة انتخاب أكبر قد جعلت النسخة تابعًا في تلك الفترة. يُحفظ التصويت في التخزين المستقر قبل أن يُرسَل الردّ.}\label{lst:b3:project-replicated-store:vote}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{309}{345}{تابع يتلقّى مدخلات، بعد أن رفض أيّ رسالة من فترة انتخاب أقدم. يرفض إذا لم يكن لديه مدخل عند \code{prev_index} يحمل فترة \omterm{def:b3:replication-and-consensus:raft}{انتخاب القائد} هناك، ويُبيّن ردّه للقائد أين يحاول في المرة التالية؛ وإلا فإنه يحذف اللاحقة المتعارضة ويُلحق المدخلات الجديدة.}\label{lst:b3:project-replicated-store:append}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{347}{358}{قاعدة الالتزام لدى القائد، تُجرَّب بعد كل ردّ ناجح يصل من تابع.}\label{lst:b3:project-replicated-store:commit}
+
+إذا اختُبر هذا الكود على عمليات حقيقية فلن يكشف إلا القليل من الأخطاء: الشبكات الحقيقية تفقد رسائل قليلة، والأعطال تحدث حين يقرر المختبِر ذلك. يشغّل المحاكي الوارد في \code{sim.rs} ثلاث عُقد في عملية واحدة، على شبكة خاصة به. يتقدّم الزمن بالنبضات. تُسلَّم الرسالة بعد 1 إلى 3 نبضات من إرسالها، أو تُفقد باحتمال معيّن؛ وعند كل نبضة تنهار كل عقدة باحتمال معيّن، وتبقى متوقفة من 20 إلى 59 نبضة، ثم تُعاد تشغيلها من السجلات التي فرضت كتابتها على قرصها المحاكى، ولا شيء غيرها. يقترح القائد أمرًا جديدًا كل نبضتين. تأتي كل قيمة عشوائية من مولِّد واحد، تُهيَّأ بقيمة مرتبطة برقم التشغيل، فيمكن إعادة تشغيل التشغيل الفاشل بدقّة.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/sim.rs}{173}{210}{نبضة من المحاكي: إعادة التشغيل، ثم الانهيارات، ثم نبضة كل عقدة قيد التشغيل والأمر التالي للقائد. يحفظ الانهيارُ قرصَ العقدة ويفقد كل ما عداه.}\label{lst:b3:project-replicated-store:sim}
+
+بعد كل خطوة يتحقق المحاكي من خصائص الأمان في \omterm{def:b3:replication-and-consensus:raft}{Raft}. أمان الانتخاب: لا تحوي أي فترة انتخاب قائدين. اكتمال القائد: العقدة التي تصير قائدًا تحمل كل مدخل طُبِّق من قبل في أي مكان. أمان آلة الحالات: لا يُطبَّق فهرس واحد بمدخلين مختلفين. وفي نهاية التشغيل يُتحقَّق من تطابق السجلات: إذا اتفق سجلّان على فترة الانتخاب عند فهرس ما، اتفقا على كل ما قبله.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m3_session.txt}{تشغيل واحد يُروى حدثًا حدثًا، وألف تشغيل مع فقد 5\,\% من الرسائل واحتمال انهيار 0.2\,\% لكل عقدة ونبضة: 2\,217 انهيارًا، و1\,699 انتخابًا، و182\,137 مدخلًا ملتزَمًا، ولم تُكسر أي خاصية.}\label{out:b3:project-replicated-store:m3}
+
+لا يُثبت تشغيلٌ بلا خرق شيئًا عن التشغيل التالي، لكن المحاكي يكشف التنفيذات المعطوبة فعلًا. يمكن تفعيل خطأين فيه، مع زيادة الانهيارات إلى 0.5\,\% لكل عقدة ونبضة: عقدة تفقد سجلات صوتها عند إعادة التشغيل، وانهيار يفقد سجلات الخطوة الأخيرة للعقدة، كأنها أرسلت رسائلها قبل فرض سجلّها. من بين 2\,000 تشغيل، يكسر الخطأ الأول الأمان في 107 تشغيلات والثاني في 18، بينما لا يكسره الكود الصحيح في أي منها (التمرين~\ref{exo:b3:project-replicated-store:11}).
+
+\section{المرحلة الرابعة: ثلاث عمليات}\label{sec:b3:project-replicated-store:network}
+
+النسخة المتماثلة عملية لها ثلاثة أنواع من الخيوط. يقبل المستمع الاتصالات ويشغّل خيطًا لكل اتصال (\cref{lst:b3:project-replicated-store:serve}). ولكل نسخة أخرى يملك خيط مرسِل الاتصالَ بها: يتلقى رسائل \omterm{def:b3:replication-and-consensus:raft}{Raft} عبر قناة، ويكتبها، ويعيد الاتصال إذا انقطع؛ والرسالة التي لا يمكن كتابتها تُسقط، وهذا مقبول في \omterm{def:b3:replication-and-consensus:raft}{Raft} لأن القائد يعيد الإرسال عند النبضة التالية. أما الحلقة الرئيسية فتملك كل ما عدا ذلك: عقدة \omterm{def:b3:replication-and-consensus:raft}{Raft} والخريطة وملف السجل. يصل كل إدخال إليها حدثًا على قناة واحدة، فتعالج إدخالًا واحدًا في كل مرة، ولا تحتاج إلى قفل.
+
+تنتقل رسائل \omterm{def:b3:replication-and-consensus:raft}{Raft} سطورًا نصية، كما تفعل أوامر العميل:
+
+\begin{center}
+\small
+\begin{tabular}{p{0.45\linewidth}p{0.45\linewidth}}
+\hline
+السطر & الرسالة \\
+\hline
+\texttt{VOTE?\ t last\_index last\_term} & طلب صوت في فترة الانتخاب $t$ \\
+\code{VOTE t g} & الجواب، و$g = 1$ إذا مُنح الصوت \\
+\code{APPEND t prev prev_term commit n} & مدخلات بعد الفهرس \code{prev}؛ تليها $n$ أسطر هي المدخلات، كل منها \code{term command} \\
+\code{APPENDED t s match} & الجواب، و$s = 1$ عند النجاح؛ \code{match} هو آخر فهرس يُعلم أنه متفق \\
+\hline
+\end{tabular}
+\end{center}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{192}{211}{تنتظر الحلقة الرئيسية حدثًا إلى أن يحين موعد النبضة التالية؛ وتحين نبضة كل 10 ms سواء استمرت الأحداث في الوصول أم لا. ومع \code{--batch} تأخذ أيضًا كل حدث آخر ينتظر أصلًا، لأجل القياس في نهاية الفصل.}\label{lst:b3:project-replicated-store:loop}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{212}{243}{الأحداث. تُقترح كتابة العميل على \omterm{def:b3:replication-and-consensus:raft}{Raft} ويُحفظ قناة ردّها في \code{pending} تحت فهرس المدخل؛ تُجاب القراءة فورًا من الخريطة؛ ويجيب التابع بالقائد الذي يعرفه.}\label{lst:b3:project-replicated-store:events}
+
+تُختار مهلات انتخاب النسخة بين 15 و30 نبضة من 10 ms، أي من 150 إلى 300 ms، وهو المجال الذي يقدّمه \omterm{def:b3:replication-and-consensus:raft}{Raft} مثالًا في ورقته. % ledger: b3:raft-timeouts
+أما في جلسات هذا الفصل فإن الراية \code{--stagger} تمنح النسخة $n$ مهلة قدرها نحو $100 + 200(n - 1)$ ms بدلًا من ذلك، فتكون النسخة~1 أول من يترشح، ويمكن إعادة الجلسات بالقائد نفسه. تكتب كل نسخة إلى دليلها الخاص، \code{node1} إلى \code{node3}، مع ملف سجلها وملف \code{pid} يحمل رقم عمليتها، وتستعمله الجلسات لإيقافها.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m4_session.txt}{ثلاث نسخ. تُنتخب النسخة~1 في فترة الانتخاب~1؛ وحين يطلب عميل شيئًا منها، يحوّله التابعون إليها. تُطبِّق النسخة~3 الكتابة حين تعلم أنها ملتزَمة، من إلحاق لاحق، لذلك تنتظر الجلسة حتى تساوي خريطتها خريطة القائد قبل طباعتها.}\label{out:b3:project-replicated-store:m4}
+
+\section{المرحلة الخامسة: قتل القائد}\label{sec:b3:project-replicated-store:kill}
+
+تكتب جلسة هذه المرحلة خمسة مفاتيح عبر النسخة~1، ثم تقتلها بالأمر \code{kill -9}، وهو لا يترك للعملية فرصة لعمل أي شيء بعد ذلك: تختفي خيوطها واتصالاتها وخريطتها، ولا يبقى إلا ملف سجلها.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m5_session.txt}{قُتل القائد. تُنتخب النسخة~2 في فترة الانتخاب~2 وتخدم المفاتيح الخمسة المكتوبة عبر النسخة~1؛ وبعد إعادة تشغيلها، تعيد النسخة~1 تشغيل سجلها، وفيه ستة مدخلات، ويرسل لها القائد الجديد المدخلين اللذين فاتاها.}\label{out:b3:project-replicated-store:m5}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1.12cm, y=1cm, >={Stealth[length=1.6mm]},
+  ev/.style={fill, circle, inner sep=1.2pt}]
+\foreach \n/\y in {1/2.8, 2/1.4, 3/0} \node[anchor=east, font=\small] at (-0.2,\y) {\foreignlanguage{arabic}{عقدة \mbox{\textdir TLT \n}}};
+\draw[thick] (0,2.8) -- (3.2,2.8); \draw[thick, dashed, black!40] (3.2,2.8) -- (8.8,2.8); \draw[thick] (8.8,2.8) -- (12,2.8);
+\draw[thick] (0,1.4) -- (12,1.4); \draw[thick] (0,0) -- (12,0);
+\node[ev] at (0.4,2.8) {}; \node[above, align=center] at (0.4,2.8) {\foreignlanguage{arabic}{قائد،}\\\foreignlanguage{arabic}{فترة \mbox{\textdir TLT 1}}};
+\node[above, align=center] at (1.8,2.8) {\foreignlanguage{arabic}{\mbox{\textdir TLT \code{SET}} \mbox{\textdir TLT a} إلى \mbox{\textdir TLT e}،}\\\foreignlanguage{arabic}{ملتزَمة}};
+\draw[->, omProp] (1.5,2.8) -- (1.7,1.4); \draw[->, omProp] (1.9,2.8) -- (2.3,0);
+\node[font=\normalsize, red!70!black] at (3.2,2.8) {$\times$}; \node[above=1.5mm] at (3.2,2.8) {\code{kill -9}};
+\node[ev] at (4.2,1.4) {}; \node[above, align=center] at (4.2,1.4) {\foreignlanguage{arabic}{مرشّح،}\\\foreignlanguage{arabic}{فترة \mbox{\textdir TLT 2}}};
+\draw[->] (4.2,1.4) -- node[left] {\code{VOTE?}} (4.5,0);
+\draw[->] (4.9,0) -- node[right] {\code{VOTE}} (5.2,1.4);
+\node[ev] at (5.6,1.4) {}; \node[above, align=center] at (5.7,1.4) {\foreignlanguage{arabic}{قائد،}\\\foreignlanguage{arabic}{فترة \mbox{\textdir TLT 2}}};
+\node[ev] at (6.8,0) {}; \node[below, align=center] at (6.8,0) {\code{GET c}:\\\code{REDIRECT 2}};
+\node[ev] at (7.1,1.4) {}; \node[below] at (7.1,1.4) {\code{VALUE 1}};
+\node[ev] at (8.0,1.4) {}; \node[above, align=center] at (8.0,1.4) {\code{SET f 2}:\\\code{OK}};
+\node[ev] at (8.8,2.8) {}; \node[above, align=center] at (8.8,2.8) {\foreignlanguage{arabic}{يعمل: \mbox{\textdir TLT 6} مدخلات،}\\\foreignlanguage{arabic}{فترة \mbox{\textdir TLT 1}}};
+\draw[->, omProp] (9.6,1.4) -- node[right, align=left] {\foreignlanguage{arabic}{\mbox{\textdir TLT \code{APPEND}}، السابق \mbox{\textdir TLT 6}،}\\\foreignlanguage{arabic}{المدخلان \mbox{\textdir TLT 7} و\mbox{\textdir TLT 8}}} (9.9,2.8);
+\node[ev] at (11.3,2.8) {}; \node[above, align=center] at (11.3,2.8) {\foreignlanguage{arabic}{\mbox{\textdir TLT 6} مفاتيح،}\\\foreignlanguage{arabic}{متزامنة}};
+\end{tikzpicture}
+\par\smallskip{\small أحداث \cref{out:b3:project-replicated-store:m5} بترتيبها، غير مرسومة بمقياس. والنسخة~1 متوقفة، فتشكّل النسختان 2 و3 أغلبية: تنتخبان قائدًا وتلتزمان. والمدخل~7 هو \code{NOOP} القائد الجديد، والمدخل~8 هو كتابة \code{f}.}
+\end{omfigure}
+
+لا يمكن أن تضيع أيٌّ من الكتابات الخمس المُقرّة. كلٌّ منها لم يُقرّ إلا بعد أن صار في ملفات سجلّ أغلبية، أي النسخة~1 وواحدة على الأقل من الأخرى؛ وأي قائد جديد يحتاج إلى صوت إحدى هاتين النسختين إلى جانب صوته، وقاعدة الانتخاب تجعل هذه النسخة ترفض مرشحًا لا يحوي سجلّه المدخل. وهذا هو اكتمال القائد الذي ذُكر أعلاه؛ الجلسة لا تُظهر إلا حالة واحدة منه، أما الاختبار \code{kill_the_leader} في الحزمة فيكرره بعشرين كتابة موزعة على النسخ الثلاث.
+
+يقع العميل الذي كانت كتابته قيد الطريق حين مات القائد في موقف مختلف: ينقطع اتصاله، أو لا يأتيه ردّه أبدًا، ولا يعرف إن كانت كتابته قد أُقرّت. قد يحمل القائد الجديد المدخل فيلتزم به، وقد لا يحمله. وحين تفقد نسخة كانت قائدًا دورها، تجيب كل كتابة ما زالت معلّقة برسالة \code{ERR unknown outcome}، وهو الجواب الصادق الوحيد؛ ويحدث الأمر نفسه لكتابة كان فهرسها قد ملأه لاحقًا مدخل لقائد آخر.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{244}{272}{نهاية الحلقة الرئيسية: المدخلات التي فُرضت كتابتها قبل أن تغادر أي رسالة، ثم الرسائل، ثم المدخلات الملتزَمة مطبَّقة بترتيبها، فيُجيب كل منها عميله إن كانت هذه النسخة قد اقترحته.}\label{lst:b3:project-replicated-store:apply}
+
+\section{المرحلة السادسة: فحص الاتساق}\label{sec:b3:project-replicated-store:check}
+
+يشغّل الأمر \code{store load} أربعة خيوط عميل، يرسل كل منها 150 أمرًا عشوائيًا على ثلاثة مفاتيح، ويسجّل كل أمر سطرًا: العميل، وزمن إرسال الطلب وزمن استلام الردّ، بالميكروثانية على ساعة واحدة مشتركة بين الخيوط، والمفتاح، والنتيجة. يُسجَّل الطلب الذي لم يأتِه ردّ أبدًا، أو جاءه ردّ خطأ، بالعلامة \code{?} بدلًا من زمن انتهائه وبدلًا من أي نتيجة كان سيحملها: فقد يكون أثّر أو لم يؤثّر، وفي أي زمن بعد بدئه.
+
+يعامل الفاحص كل مفتاح كسجلّ، أي قيمة تستبدلها الكتابة، وتعيدها القراءة، ويفرغها الحذف، ويبحث كما في \cref{ch:b3:concurrency}: يختار عملية يجوز أن تأتي أولًا، أي عملية بدأت قبل أن تنتهي كل العمليات الباقية التي لها ردّ؛ ويطبّقها على السجلّ إن تطابقت نتيجتها المسجّلة؛ ثم يتكرر. ويتذكر الحالات التي دحضها، وهي مجموعة من العمليات الباقية مع قيمة السجل، حتى لا يستكشفها مرتين. وتُحذف في النهاية العمليات التي لا ردّ لها.
+
+\omcodes{code/bachelor-3/32-project-replicated-store/listings/store/src/lincheck.rs}{46-55,57-86}{البحث عن مفتاح واحد. يبيّن \code{step} كيف يتغيّر السجلّ إن أثّرت العملية الآن، أو أنها لا تستطيع ذلك لأن نتيجتها ستختلف.}\label{lst:b3:project-replicated-store:lincheck}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1.05cm, y=0.75cm, >={Stealth[length=1.6mm]},
+  op/.style={draw, fill=omDef!10, minimum height=4mm, inner sep=0pt}]
+\draw[->] (0,-0.6) -- (12,-0.6) node[right] {ms};
+\foreach \t in {0,2,...,10} { \draw (\t,-0.65) -- (\t,-0.55); \node[below] at (\t,-0.65) {\t}; }
+\foreach \c/\y in {1/4, 2/3, 3/2, 4/1} \node[anchor=east, font=\small] at (-0.2,\y) {\foreignlanguage{arabic}{عميل \mbox{\textdir TLT \c}}};
+\newcommand{\hop}[4]{\node[op, minimum width=#3*1.05cm-0.4pt, anchor=west] at (#1,#2) {}; \node at (#1+#3/2,#2+0.45) {#4};}
+\hop{0}{4}{4}{\code{SET a}}
+\hop{2}{3}{4}{\code{GET}: \code{a}}
+\hop{3}{2}{5}{\code{SET b}}
+\hop{7}{3}{2}{\code{GET}: \code{b}}
+\hop{10}{4}{1}{\code{GET}: ?}
+\node[op, minimum width=5.6cm, anchor=west, fill=omDef!4, dashed] at (5,1) {}; \node at (7.5,1.45) {\foreignlanguage{arabic}{\mbox{\textdir TLT \code{DEL}}، بلا ردّ}};
+\draw[dashed, ->] (10.4,1) -- (11.8,1);
+\foreach \x/\y/\k in {1/4/1, 3.5/3/2, 5/2/3, 8/3/4, 9.5/1/5} { \fill[omProp] (\x,\y) circle (2pt); \node[omProp, below=1pt] at (\x,\y-0.15) {\k}; }
+\end{tikzpicture}
+\par\smallskip{\small تاريخ صغير لمفتاح واحد، يُرسم كل طلب من إرساله إلى ردّه. والنقاط المرقّمة تسلسل واحد: كتابة \code{a}، ثم قراءة \code{a}، ثم كتابة \code{b}، ثم قراءة \code{b}، ثم الحذف، الذي قد لا يكون وقع أبدًا. لذلك قد تعيد القراءة الأخيرة \code{b} أو لا شيء، ويقبل الفاحص كلتيهما؛ ويرفض \code{a}، لأنها استُبدلت قبل أن تبدأ تلك القراءة.}
+\end{omfigure}
+
+يكفي فحص كل مفتاح على حدة، لأن قابلية التخطيط الخطي محلية.
+
+\begin{proposition}[المحلية]\label{prop:b3:project-replicated-store:local}
+يكون تاريخ العمليات على عدة مفاتيح \omterm{def:b3:concurrency:linearisability}{قابلًا للتخطيط الخطي} إذا كانت العمليات على كل مفتاح، مأخوذةً وحدها، تكوّن تاريخًا \omterm{def:b3:concurrency:linearisability}{قابلًا للتخطيط الخطي}.
+\end{proposition}
+
+\begin{proof}
+الحقائق المستعملة: \cref{def:b3:concurrency:linearisability}. نثبّت لكل مفتاح $k$ تسلسلًا خطيًا، أي ترتيبًا $o_1, o_2, \ldots$ لعملياته يكوّن تاريخًا صحيحًا لسجلّ ويحفظ ترتيب الزمن الحقيقي. نُعطي كل عملية $o_j$ الزمن $t(o_j) = \max_{i \leq j} \mathrm{start}(o_i)$. عندئذ $t(o_j) \geq \mathrm{start}(o_j)$، و$t(o_j) \leq \mathrm{end}(o_j)$: فلو بدأت عملية $o_i$ مع $i \leq j$ بعد أن انتهت $o_j$، لكانت $o_j$ تسبق $o_i$ في الزمن الحقيقي، ولجاءت قبلها في الترتيب، فيلزم $i > j$، وهذا تناقض. والأزمنة لا تنقص على طول الترتيب. ثم نرتب كل العمليات على كل المفاتيح بحسب زمنها، ونرتب العمليات ذات الزمن المتساوي على مفتاح واحد بحسب موضعها في ترتيب ذلك المفتاح. فيحفظ الترتيب الناتج ترتيب كل مفتاح، فيرى كل مفتاح تاريخ سجلّ صحيحًا، ولا تتداخل العمليات على مفاتيح مختلفة. كما يحفظ ترتيب الزمن الحقيقي: فإذا انتهت $a$ قبل أن تبدأ $b$، فإن $t(a) \leq \mathrm{end}(a) < \mathrm{start}(b) \leq t(b)$.
+\end{proof}
+
+تُشغِّل الجلسة الحمل على ثلاث نسخ متماثلة وتقتل القائد بعد 0.4 ثانية من بدئه، ثم تفحص التاريخ.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m6_session.txt}{ستمائة عملية، منها ما كان قيد التنفيذ لحظة القتل ونتائجه مجهولة؛ للتاريخ تخطيط خطي على كل مفتاح من المفاتيح الثلاثة.}\label{out:b3:project-replicated-store:m6}
+
+لا يدلّ تاريخ وُجد \omterm{def:b3:concurrency:linearisability}{قابلًا للتخطيط الخطي} إلا على أنّ هذا التشغيل لم يُخطئ. غير أنّ قراءات المخزن ليست قابلة للتخطيط الخطي دائمًا: يجيب القائد عن القراءة من خريطته، وفي حالتين تتأخّر خريطته عن الحالة المُلتزَم بها (التمرين~\ref{exo:b3:project-replicated-store:7}). ويكمن علاج ورقة \omterm{def:b3:replication-and-consensus:raft}{Raft} في أن يتأكّد القائد من أنه لم يُعزَل قبل أن يجيب عن القراءة، وذلك بتبادل نبضات القلب مع الأغلبية أولًا؛ أمّا عقد الإيجار المبني على نبضات القلب فيُغني عن هذا التبادل، لكنه يجعل السلامة متوقفة على انحراف محدود في الساعة. % ledger: b3:raft-reads
+تغطي اختبارات الحزمة المراحل الستّ:
+
+\begin{center}
+\small
+\begin{tabular}{p{0.22\linewidth}p{0.68\linewidth}}
+\hline
+ملف الاختبار & ما يتحقّق منه \\
+\hline
+\code{lincheck.rs} & البروتوكول المطبوع والمحلَّل مرة أخرى؛ المدقّق على تواريخ مصنوعة يدويًا، منها تاريخ الشكل أعلاه، وقراءة قديمة، وعمليات كتابة وحذف بلا ردّ \\
+\code{wal_crash.rs} & قطع عند كل بايت (انظر \cref{prop:b3:project-replicated-store:replay})؛ كل بايت مقلوب يوقف إعادة التشغيل عند سجلّه؛ قيمة التحقق CRC-32 \\
+\code{raft_sim.rs} & 2\,000 تشغيل محاكى دون خرق للسلامة؛ ملخّص ما في \cref{out:b3:project-replicated-store:m3}؛ اكتُشف الخطآن كلاهما؛ تقييد الانتخاب؛ قراءة قديمة من قائد عُزل \\
+\code{cluster.rs} & ثلاث عمليات: قتل القائد، وقراءة كل كتابة مُقرّ بها من القائد الجديد، ولحاق القائد القديم بالركب؛ تاريخ تحت القتل فُحص فوُجد \omterm{def:b3:concurrency:linearisability}{قابلًا للتخطيط الخطي} \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{القياس}\label{sec:b3:project-replicated-store:measure}
+
+للتكرار ثمن. يشغّل الأمر \code{store bench} ستة عشر عميلًا يرسلون أوامر \code{SET} إلى القائد مدة 3 ثوانٍ، ينتظر كلٌّ منهم ردّه قبل أن يرسل التالي، ويعدّ الكتابات المُقرّ بها. وتجعل الراية \code{--batch} الحلقة الرئيسية تأخذ كل حدث ينتظر من قبلُ، حتى 256، قبل أن تفرض تفريغ السجل، فيغطّي استدعاء \code{sync_all} واحد كتابات عدد كبير من العملاء.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/bench.txt}{عدد الكتابات في الثانية على حاسوب المؤلف المحمول، نسخة واحدة وثلاث نسخ متماثلة على الجهاز نفسه، كلٌّ منها دون تجميع وبالتجميع.}\label{out:b3:project-replicated-store:bench}
+
+من دون تجميع تكلّف كل كتابة تفريغًا قسريًا للسجل عند القائد، ومع ثلاث نسخ متماثلة يُضاف تفريغ ثانٍ عند تابع قبل أن يحسب القائد أغلبية: تُقرّ نسخة واحدة نحو 260 كتابة في الثانية، وثلاث نسخ نحو 150. ومع التجميع تتشارك الكتابات المنتظرة في اللحظة نفسها تفريغاتها، والمكسب كبير، يزيد على ستة أضعاف لنسخة واحدة، ويزيد على ضعفين لثلاث نسخ. يبني التمرين~\ref{exo:b3:project-replicated-store:12} نموذجًا لهذه الأرقام.
+
+\begin{inpractice}
+ثلاثة أمور يحتاجها مخزن للاستعمال الفعلي غائبة عن هذا المخزن. الأول الإرسال المتراكب: يجوز للقائد أن يرسل مدخلات جديدة إلى تابع قبل أن يُقرّ بالمدخلات السابقة، فتعمل الشبكة والأقراص معًا في الوقت نفسه. والثاني حدّ على السجل، وهو هنا ينمو إلى ما لا نهاية: يستطيع أن تكتب نسخة متماثلة لقطةً من خريطتها بين حين وآخر، وأن تحذف السجل الذي قبلها، وأن ترسل اللقطة إلى تابع تأخّر كثيرًا (التمرين~\ref{exo:b3:project-replicated-store:9} يضغط الملف فقط). والثالث تغيير مجموعة النسخ، وقد ذكره \cref{ch:b3:replication-and-consensus}: ينبغي ألا تسمح إضافة نسخة أبدًا بأن تشكّل المجموعتان القديمة والجديدة أغلبيتين معًا في آن واحد.
+\end{inpractice}
+
+\section{التمارين}\label{sec:b3:project-replicated-store:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:1}
+اكتب البايتات التي يرسلها العميل لضبط المفتاح \code{ferry} على \code{8h15}، واحسب عددها. ثم أعطِ ردّ الخادم على كل سطر من الأسطر \code{SET a=b 1}، و\code{SET a b=c}، و\code{GET a b}، و\code{DEL}\,{\ttfamily\textvisiblespace}\,{\ttfamily\textvisiblespace}\code{a} (مسافتان)، و\code{status}، وعلى البايتات الثلاثة \code{GET} التي يرسلها العميل دون سطر جديد قبل أن يغلق الاتصال.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:2}
+تتعطّل النسخة المتماثلة الواردة في \cref{out:b3:project-replicated-store:m2} حين يبلغ القرص 100 بايت بالضبط من ملف سجلّها. أيّ السجلات تجدها عند إعادة التشغيل، وكم يبلغ طول الملف بعد \code{Wal::open}، وأيّ قيمة للمفتاح \code{bridge} يمكن للعميل أن يقرأها؟ أيّ العملاء قد تلقّى \code{OK}؟
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:3}
+تحتفظ ثلاث نسخ متماثلة بسجلات مدخلاتها ذات \omterm{def:b3:replication-and-consensus:raft}{فترات الانتخاب} \babelsublr{S1: 1, 1, 2}؛ \babelsublr{S2: 1, 1, 3}؛ \babelsublr{S3: 1, 1}. الثلاث كلها في فترة الانتخاب 3، ولم يصوّت أيٌّ منها فيها. أيّ منها يمكن أن يفوز بفترة الانتخاب 4؟ إذا فاز S1، فماذا يحدث للمدخل الثالث من S2، ولماذا لا يُفقد بذلك أيّ كتابة مُقرّ بها؟
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:4}
+تُشغَّل ثلاث نسخ متماثلة مع \code{--stagger}، وتُشغِّل الجلسة \code{store send 1 SET x 1}، وتقتل النسخة~2 بالأمر \code{kill -9}، وتُشغِّل \code{store send 3 SET y 2}، وتقتل النسخة~3 بالطريقة نفسها، وتُشغِّل \code{store send 1 SET z 3}، و\code{store send 1 GET x} و\code{store send 1 STATUS}. توقّع كل سطر تطبعه الأوامر، واشرح السطر الثالث منها.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:5}
+كانت النسخة الأولى من \code{decode_all} تثق بحقل الطول: تأخذ البايتات من نهاية الترويسة حتى \code{min(at + 8 + len, bytes.len())} حمولةً، دون التحقّق من مجموع التحقق. اقطع ملف السجل الخاص بالكتابتين \code{SET bridge open} و\code{SET bridge closed} بمقدار 5 بايتات قبل نهايته، واعرض ما تعيد هذه النسخة تشغيله. أصلِحها، واختبر الإصلاح عند كل قطع.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:6}
+أضِف أمرًا \code{CAS key old new}، يضبط \code{key} على \code{new} إذا كان يحمل \code{old}، ويردّ \code{OK} إن فعل، و\code{VALUE v} مع القيمة الموجودة إن لم يفعل، و\code{NOTFOUND} إذا كان المفتاح غير موجود. هل ينبغي للقائد أن يقرّر فيه عند استلامه، أم عند تطبيقه؟ نفّذ هذا القرار، واختبر أن كل نسخة متماثلة تعطي الإجابات نفسها على سجل من أربعة أوامر.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:7}
+أرِ تشغيلين يُرجع فيهما \code{GET} أجاب عنه المخزن قيمةً لا يمكن للتاريخ أن يكون \omterm{def:b3:concurrency:linearisability}{قابلًا للتخطيط الخطي} معها: أحدهما بقائد مقطوع عن النسختين المتماثلتين الأخريين، والآخر بقائد انتُخب للتوّ. ثم صِف فهرس القراءة: ماذا يسجّل القائد عند استلام \code{GET}، وما الذي ينتظره، ولماذا يُجاب عن كل من التشغيلين بعد ذلك بصورة صحيحة أو لا يُجاب عنه أصلًا.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:8}
+مع ثلاث نسخ متماثلة، دون فقد ودون أي حركة مرور أخرى، احسب رسائل \omterm{def:b3:replication-and-consensus:raft}{Raft} من لحظة اقتراح القائد كتابةً إلى لحظة تطبيقها، والرسائل التي يعلم منها التابعون أن الكتابة مُلتزَم بها. ما قيم هذه الأعداد من أجل $N$ نسخة متماثلة؟
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:9}
+لا يفعل ملف السجل سوى النموّ: يبقى كل سجل تصويت، ويبقى كذلك كل مدخل استُبدل لاحقًا بمدخل مختلف. اكتب دالة تضغط قائمة السجلات إلى أقصر قائمة تُعيد التشغيل إلى فترة الانتخاب والصوت والسجل نفسها، واختبر أن القائمتين تعيدان التشغيل إلى الحالة نفسها على سجل يبدأ بمدخل فارغ في الفهرس 1، ثم فيه 20 فترة انتخاب تكتب فيها كل فترة $t$ سجل تصويت وخمسة مدخلات ابتداءً من الفهرس $2t$. كم سجلًا من سجلاتها البالغة 121 يبقى؟
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:10}
+أثبِت أن البحث الوارد في \cref{lst:b3:project-replicated-store:lincheck} يُرجع true إذا وفقط إذا كان للتاريخ الخاص بالمفتاح تخطيط خطي حُذفت منه بعض العمليات التي بلا ردّ. أثبِت أولًا أن عملية لا تكون أولَ مثل هذا التخطيط الخطي إلا إذا بدأت قبل أن تنتهي كل عملية ذات ردّ، ثم أثبِت أن تذكّر الحالات المفنَّدة لا يغيّر أيّ نتيجة.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:11}
+يُعيد العطب الأول في المحاكي تشغيل عقدة دون سجلات تصويتها، ويُفقد العطب الثاني عند الانهيار سجلات آخر خطوة للعقدة، بعد أن أُرسلت رسائلها. لكلٍّ منهما، اشرح أيّ خاصية أمان تنكسر وكيف، وابنِ تشغيلًا قصيرًا يكسرها. من بين 2\,000 تشغيل بفقد 5\,\% وانهيار 0.5\,\% لكل عقدة ولكل خطوة زمنية، يكسر العطب الأول السلامة في 107 تشغيلات، منها 106 تنكسر فيها أولًا عبر سلامة الانتخاب، ويكسرها العطب الثاني في 18 تشغيلًا، منها 17 تنكسر فيها أولًا عبر اكتمال القائد. لماذا يكسر كل عطب تلك الخاصية في أغلب الأحيان؟
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:12}
+انطلاقًا مما في \cref{out:b3:project-replicated-store:bench}، قدّر زمن تفريغ قسري واحد على حاسوب المؤلف المحمول. ابنِ نموذجًا للأعداد الأربعة، بزمن \omterm{def:b3:program-optimisation:spill}{التفريغ} وعدد الكتابات المنتظرة حين تأخذ الحلقة الرئيسية أحداثها، وبيّن ما يحدّ مكسب التجميع مع 16 عميلًا. لماذا يكون المكسب أصغر مع ثلاث نسخ متماثلة منه مع نسخة واحدة؟
+\end{exercise}

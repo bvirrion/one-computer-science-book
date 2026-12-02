@@ -1,0 +1,327 @@
+\chapter{Perangkat Penyimpanan dan Sistem Berkas}\label{ch:b3:file-systems}
+
+Memori melupakan segalanya ketika daya padam; berkas tidak boleh begitu. Bab ini turun ke perangkat yang menyimpannya, sebuah disk yang kepalanya harus bergerak dan menunggu piringan berputar, sebuah chip flash yang tidak dapat menimpa halaman di tempatnya, dan kembali ke struktur yang dibangun sistem berkas di atasnya: sebuah \omterm{def:b3:file-systems:layout}{superblok}, bitmap, inode, blok yang dijangkau langsung atau melalui blok penunjuk, serta direktori yang berupa berkas itu sendiri. Sebuah sistem berkas kecil yang lengkap, \code{minifs}, ditulis dalam C di atas berkas citra; lalu mesin dihentikan di tengah pembaruan, pada setiap momen yang mungkin, untuk melihat apa yang rusak akibat kegagalan dan bagaimana sebuah journal memperbaikinya. Dua gagasan terakhir membuat penyimpanan cepat dan aman dalam skala besar: menulis semuanya sebagai log, dan menyebar data ke beberapa disk sehingga salah satunya boleh gagal.
+
+\begin{recall}
+Pada volume Tahun~2, sebuah proses mencapai berkas melalui deskriptor berkas, sebuah bilangan kecil yang diberikan kernel kepadanya ketika berkas itu dibuka. Berkas itu sendiri dijelaskan oleh sebuah inode, yang menyimpan ukurannya, pemiliknya, izinnya, dan letak datanya, tetapi bukan namanya: nama adalah entri dalam sebuah direktori, berupa tautan ke sebuah inode, dan sebuah inode dapat memiliki beberapa tautan. Volume-volume sebelumnya menggambarkan hard disk dan SSD sebagai memori jangka panjang komputer, dan exclusive or (XOR) dua bit bernilai 1 ketika keduanya berbeda.
+\end{recall}
+
+\section{Disk dan flash}\label{sec:b3:file-systems:devices}
+
+Hard disk menyimpan bit sebagai bintik termagnetisasi pada piringan yang berputar, dibaca dan ditulis oleh sebuah kepala di ujung lengan yang bergerak melintasinya.
+
+\begin{omfigure}
+\raisebox{-0.5\height}{\includegraphics[width=0.44\linewidth]{images/book5/b3-12-hard-disk.jpg}}\hfill
+\begin{tikzpicture}[font=\scriptsize, >=Stealth, baseline=(current bounding box.center)]
+  \coordinate (c) at (0, 0);
+  \fill[black!8] (0, 0) circle (2.1);
+  \foreach \r in {0.7, 1.05, 1.4, 1.75} \draw[black!40] (0, 0) circle (\r);
+  \fill[omThm!45] (0, 0) ++(20:1.4) arc (20:45:1.4) -- ++(45:0.35) arc (45:20:1.75) -- cycle;
+  \fill[black!60] (0, 0) circle (0.25);
+  \draw[very thick, black!70] (3.3, -1.6) -- (1.5, 0.75);
+  \fill[omDef] (1.5, 0.75) circle (0.08);
+  \fill[black!70] (3.3, -1.6) circle (0.12);
+  \draw[->, omDef] (2.6, -0.9) arc (-60:-20:0.9);
+  \node[align=left, anchor=west] at (2.2, 1.8) {sektor: unit terkecil\\yang dibaca atau ditulis};
+  \draw[black!50] (2.2, 1.8) -- (1.2, 0.9);
+  \node[anchor=north] at (0, -2.2) {track: satu lingkaran};
+  \node[anchor=west] at (3.0, -0.9) {pencarian};
+  \draw[->, black!60] (-1.9, 1.5) arc (140:100:1.6);
+  \node[anchor=east] at (-1.9, 1.5) {rotasi};
+\end{tikzpicture}
+\par\smallskip{\small Kiri: hard disk laptop 2.5 inci, dibuka, dengan piringannya dan, di sebelah kanan, lengan yang membawa kepala. % ledger: b3:hd-photo
+Kanan: geometrinya. Lengan memindahkan kepala ke sebuah track, yaitu \emph{pencarian}; lalu putaran piringan membawa \omterm{def:b3:file-systems:disk}{sektor} yang dituju ke bawah kepala.}
+\end{omfigure}
+
+\begin{definition}[Blok disk, sektor, waktu pencarian, latensi rotasi]\label{def:b3:file-systems:disk}
+Sebuah \emph{sektor}\index{sektor} adalah unit terkecil yang dibaca atau ditulis disk. Sebuah \emph{blok disk}\index{blok disk} adalah unit yang dialokasikan dan dipindahkan sistem berkas, berupa sejumlah tetap sektor yang berurutan. \emph{Waktu pencarian}\index{waktu pencarian} dari sebuah akses adalah waktu yang dibutuhkan lengan untuk membawa kepala ke track yang tepat; \emph{latensi rotasi}\index{latensi rotasi} adalah waktu yang kemudian dibutuhkan piringan untuk membawa sektor pertama ke bawah kepala.
+\end{definition}
+
+Waktu satu akses adalah \omterm{def:b3:file-systems:disk}{waktu pencarian}, ditambah \omterm{def:b3:file-systems:disk}{latensi rotasi}, ditambah waktu transfer:
+\[ T = t_{\text{pencarian}} + \frac{1}{2}\,\frac{60}{\mathit{rpm}} + \frac{\text{byte}}{\text{laju transfer}}, \]
+Di sini rata-rata piringan harus berputar setengah putaran. Untuk sebuah disk hipotetis yang berputar pada 7\,200 putaran per menit dengan \omterm{def:b3:file-systems:disk}{waktu pencarian} rata-rata 9~ms, \omterm{def:b3:file-systems:disk}{latensi rotasi} saja adalah 4.2~ms, dan pembacaan sebesar 4~KiB pada 150~MB/s membutuhkan 0.03~ms untuk transfer: hampir seluruh 13~ms habis untuk menggerakkan mekanisnya, tidak ada yang untuk data. Karena itu disk membaca blok berurutan yang panjang jauh lebih cepat daripada blok yang tersebar, dan urutan disk melayani permintaan yang menunggu juga penting.
+
+\begin{definition}[Penjadwalan disk, SCAN]\label{def:b3:file-systems:disk-scheduling}
+\emph{Penjadwalan disk}\index{penjadwalan disk} memilih urutan disk melayani permintaan dalam antreannya. \emph{Shortest seek time first} melayani permintaan yang paling dekat dengan kepala. \emph{Algoritma scan}\index{algoritma scan}, atau elevator, menggerakkan kepala ke satu arah hingga silinder terakhir, melayani setiap permintaan di sepanjang jalan, lalu berbalik dan melakukan hal yang sama ke arah sebaliknya.
+\end{definition}
+
+\omcode{code/bachelor-3/12-file-systems/listings/disk_sched.py}{8}{41}{Tiga penjadwal, dan jarak yang ditempuh kepala. Silinder adalah himpunan track di bawah kepala pada satu posisi lengan.}\label{lst:b3:file-systems:sched}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/disk_sched.txt}{Sepuluh permintaan pada disk dengan 200 silinder, kepala berada di 100.}\label{out:b3:file-systems:sched}
+
+Shortest seek time first menempuh jarak paling sedikit di sini, tetapi ia melayani permintaan dekat kepala lebih dahulu, dan permintaan yang jauh dapat menunggu selamanya selama permintaan baru terus berdatangan dekat kepala; SCAN menempuh sedikit lebih jauh dan membatasi setiap \omterm{def:b3:kernel-and-scheduling:metrics}{waktu tunggu} (latihan~\ref{exo:b3:file-systems:11}). Pengontrol disk sendiri juga dapat mengurutkan ulang permintaan yang dipegangnya, karena ia tahu di mana piringan berada.
+
+Memori flash tidak memiliki bagian yang bergerak dan tidak mengenal \omterm{def:b3:file-systems:disk}{waktu pencarian}, tetapi memiliki batasan tersendiri. Ia ditulis per \emph{halaman} berukuran beberapa kilobyte, dan sebuah halaman hanya dapat ditulis sekali: untuk menulisnya lagi, seluruh \emph{\omterm{def:b3:file-systems:flash}{blok penghapusan}} yang memuatnya, berisi banyak halaman, harus dihapus terlebih dahulu.
+
+\begin{definition}[Blok penghapusan, lapisan translasi flash, perataan keausan, amplifikasi penulisan]\label{def:b3:file-systems:flash}
+Sebuah \emph{blok penghapusan}\index{blok penghapusan} adalah unit flash terkecil yang dapat dihapus. \emph{Lapisan translasi flash}\index{lapisan translasi flash} (FTL) adalah perangkat lunak pengontrol yang memetakan halaman logis yang ditulis komputer ke halaman fisik: penimpaan dikirim ke halaman baru dan salinan lama menjadi sampah, sedangkan \emph{pembersihan} menghapus sebuah blok setelah menyalin keluar halaman-halamannya yang masih valid. \emph{Perataan keausan}\index{perataan keausan} menyebarkan penghapusan ke seluruh blok, karena setiap blok hanya bertahan terhadap sejumlah penghapusan yang terbatas. \emph{Amplifikasi penulisan}\index{amplifikasi penulisan} adalah rasio antara jumlah halaman yang ditulis ke flash dan jumlah halaman yang diminta komputer untuk ditulis.
+\end{definition}
+
+\omcode{code/bachelor-3/12-file-systems/listings/ftl.py}{8}{43}{FTL atas 64 \omterm{def:b3:file-systems:flash}{blok penghapusan} berisi masing-masing 64 halaman. Ia menulis ke satu blok dalam satu waktu; ketika tidak ada blok yang sudah dihapus tersisa, ia membersihkan blok dengan halaman valid paling sedikit.}\label{lst:b3:file-systems:ftl}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/ftl.txt}{\omterm{def:b3:file-systems:flash}{Amplifikasi penulisan} ketika pecahan $u$ dari flash menyimpan data yang ditimpa komputer secara acak. Pecahan halaman valid pada blok-blok yang dibersihkan memprediksinya dengan tepat.}\label{out:b3:file-systems:ftl}
+
+Membersihkan blok yang pecahan halaman validnya $v$ berarti menyalin $vP$ halaman untuk membebaskan $(1 - v)P$ halaman bagi data baru: setiap halaman yang ditulis komputer menghabiskan $1/(1 - v)$ halaman flash, dan inilah amplifikasi yang terukur hingga dua desimal. Pembersihan serakah memilih blok yang lebih kosong daripada rata-rata, sehingga amplifikasinya tetap jauh di bawah $1/(1 - u)$; tetapi ia tetap tumbuh tanpa batas seiring flash semakin penuh. Dalam model ini, dua cara menurunkan $u$: menyembunyikan sebagian flash dari komputer, dan memberi tahu drive halaman mana yang tidak lagi dipakai berkas yang dihapus.
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.72\linewidth, height=5.2cm, xmin=0.48, xmax=0.92, ymin=0, ymax=10.5,
+      xlabel={pecahan $u$ dari flash yang digunakan}, ylabel={amplifikasi penulisan}, legend pos=north west,
+      legend cell align=left]
+    \addplot[omThm, thick, mark=*] table[x=u, y=wa] {code/bachelor-3/12-file-systems/figures/wa.dat};
+    \addlegendentry{pembersihan serakah, terukur}
+    \addplot[black!60, dashed, thick] table[x=u, y=average] {code/bachelor-3/12-file-systems/figures/wa.dat};
+    \addlegendentry{membersihkan blok dengan pemakaian rata-rata, $1/(1 - u)$}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Biaya menimpa di tempat pada flash, dari \cref{out:b3:file-systems:ftl}. Pada kondisi 90~\% penuh, setiap halaman yang ditulis menghabiskan 5.6 halaman flash.}
+\end{omfigure}
+
+\section{Tata letak sistem berkas}\label{sec:b3:file-systems:layout}
+
+Sebuah sistem berkas mengubah sebuah perangkat, yaitu larik blok, menjadi pohon berkas yang diberi nama. Setiap sistem berkas mirip Unix bertumpu pada beberapa struktur yang sama.
+
+\begin{definition}[Superblok, bitmap blok, tabel inode, blok langsung dan blok tidak langsung, entri direktori]\label{def:b3:file-systems:layout}
+\emph{Superblok}\index{superblok} menjelaskan sistem berkas: ukurannya dan letak struktur lainnya. \emph{Bitmap blok}\index{bitmap blok} memiliki satu bit untuk setiap blok, diset ketika blok sedang digunakan, dan sebuah bitmap inode melakukan hal yang sama untuk inode. \emph{Tabel inode}\index{tabel inode} memuat inode-inode pada tempat yang tetap, sehingga sebuah nomor inode memberi tahu posisinya. \emph{Blok langsung}\index{blok langsung} dari sebuah inode adalah blok yang nomornya dimuat inode itu sendiri; \emph{blok tidak langsung}\index{blok tidak langsung} adalah blok yang memuat nomor-nomor blok, dijangkau dari inode. \emph{Entri direktori}\index{entri direktori} memasangkan sebuah nama dengan nomor inode; sebuah direktori adalah berkas yang datanya berupa entri-entrinya.
+\end{definition}
+
+\code{minifs} menyimpan 1\,024 blok masing-masing 1~KiB dalam sebuah berkas citra (\cref{lst:b3:file-systems:layout}): sebuah \omterm{def:b3:file-systems:layout}{superblok}, kedua bitmap, delapan blok inode, sebuah journal berisi 32 blok untuk kelak, dan data. Inodenya memuat sepuluh nomor \omterm{def:b3:file-systems:layout}{blok langsung} dan satu \omterm{def:b3:file-systems:layout}{blok tidak langsung} berisi 256 nomor.
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.h}{9}{22}{Tata letak, dan sebuah inode berukuran 64 byte.}\label{lst:b3:file-systems:layout}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1mm, y=1mm]
+  \foreach \a/\b/\l/\c in {0/12/{0}/black!25, 12/21/{1}/omDef!25, 21/30/{2}/omDef!25, 30/55/{3--10}/omThm!20,
+                          55/85/{11--42}/omMeth!20, 85/140/{43--1023}/black!5} {
+    \draw[fill=\c] (\a, 0) rectangle (\b, 8);
+    \node at ({(\a + \b) / 2}, 4) {\l};
+  }
+  \node[below, align=center] at (6, 0) {super-\\blok};
+  \node[below, align=center] at (21, 0) {bitmap};
+  \node[below, align=center] at (42.5, 0) {tabel inode\\128 inode};
+  \node[below, align=center] at (70, 0) {journal\\(\cref{sec:b3:file-systems:crash})};
+  \node[below, align=center] at (112.5, 0) {blok data};
+\end{tikzpicture}
+\par\smallskip{\small Seluruh 1\,024 blok sebuah citra \code{minifs}, menurut nomor blok, dari baris-baris pertama \cref{out:b3:file-systems:demo} (tidak sesuai skala). Blok 1 adalah bitmap inode, blok 2 \omterm{def:b3:file-systems:layout}{bitmap blok}.}
+\end{omfigure}
+
+Untuk menemukan blok ke-$k$ sebuah berkas, \code{bmap} mencari di inode untuk $k < 10$, dan jika tidak, di \omterm{def:b3:file-systems:layout}{blok tidak langsung}; ketika diminta, ia mengalokasikan blok itu, dan \omterm{def:b3:file-systems:layout}{blok tidak langsungnya} sendiri, di sepanjang jalan (\cref{lst:b3:file-systems:bmap}). Menulis byte kemudian berupa loop atas blok: cari atau alokasikan blok, baca jika hanya sebagian yang ditimpa, ubah, tulis; dan di akhir tulis inode, dengan ukuran dan penunjuk barunya (\cref{lst:b3:file-systems:write}).
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{136}{156}{Blok ke-$k$ berkas. Alokasi mengatur \code{*fresh}.}\label{lst:b3:file-systems:bmap}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, >=Stealth, x=10mm, y=5mm,
+  s/.style={draw, minimum width=16mm, minimum height=5mm, inner sep=1pt},
+  d/.style={draw, fill=black!6, minimum width=8mm, minimum height=5mm}]
+  \node[font=\small] at (0, 1.4) {inode};
+  \node[s, fill=omThm!12] at (0, 0.2) {tipe, ukuran};
+  \foreach \i/\l in {1/direct[0], 2/direct[1], 3/{\dots}, 4/direct[9], 5/indirect} \node[s, fill=omThm!12] (p\i) at (0, -\i + 0.2) {\l};
+  \node[d] (b0) at (3, 1) {47};
+  \node[d] (b1) at (3, -0.4) {48};
+  \node[d] (b9) at (3, -2.4) {56};
+  \draw[->] (p1.east) -- (b0.west);
+  \draw[->] (p2.east) -- (b1.west);
+  \draw[->] (p4.east) -- (b9.west);
+  \node[draw, fill=omDef!12, minimum width=14mm, minimum height=18mm, align=center] (ind) at (3.2, -5.6) {256 nomor\\blok};
+  \draw[->] (p5.east) -- (ind.west);
+  \node[d] (c0) at (6, -4.6) {58};
+  \node[d] (c1) at (6, -5.8) {59};
+  \node at (6, -6.8) {\dots};
+  \draw[->] (ind.east) -- (c0.west);
+  \draw[->] (ind.east) -- (c1.west);
+  \node[anchor=west, align=left] at (6.6, -5.3) {blok berkas 10 sampai 265:\\3 pembacaan per blok, termasuk inode-nya};
+  \node[anchor=west, align=left] at (3.6, -0.6) {blok berkas 0 sampai 9:\\2 pembacaan per blok};
+\end{tikzpicture}
+\par\smallskip{\small Sebuah \code{minifs} inode, dengan nomor blok \code{big.dat} pada \cref{out:b3:file-systems:demo}, yang \omterm{def:b3:file-systems:layout}{blok tidak langsungnya} adalah 57. Berkas kecil hanya memerlukan inode; berkas yang lebih besar memerlukan satu blok lagi berisi penunjuk, dan satu pembacaan tambahan untuk setiap blok di luar blok kesepuluh. Inode ext2 memiliki 12 penunjuk langsung serta satu penunjuk tidak langsung tunggal, satu ganda, dan satu rangkap tiga, setiap tingkat berupa pohon satu tingkat lebih dalam. % ledger: b3:ext2-pointers
+}
+\end{omfigure}
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{158}{186}{Menulis byte: blok data dahulu, lalu inode. \code{fs_write} membungkusnya dalam sebuah transaksi, yang tidak berbuat apa-apa sebelum journal diaktifkan.}\label{lst:b3:file-systems:write}
+
+Sebuah direktori adalah berkas berisi entri 32 byte, dibaca dan ditulis dengan fungsi yang sama. Membuat berkas mengalokasikan sebuah inode di bitmap inode, menulis inode itu, dan menambahkan entri ke direktori (\cref{lst:b3:file-systems:create}).
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{214}{228}{Membuat berkas: empat penulisan blok, dalam urutan ini.}\label{lst:b3:file-systems:create}
+
+\omcode{code/bachelor-3/12-file-systems/listings/fs_demo.c}{8}{35}{Sebuah sistem berkas dalam berkas citra: dua berkas, sebuah direktori, sebuah berkas di dalamnya, dan sebuah berkas 12~KiB.}\label{lst:b3:file-systems:demo}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/fs_demo.txt}{Tata letak, daftar tiap direktori dengan nomor inode dan blok, serta satu berkas yang dibaca kembali.}\label{out:b3:file-systems:demo}
+
+Blok 43, blok data pertama, adalah milik direktori akar; setiap berkas kemudian mengambil blok bebas terendah. Berkas 12~KiB mengisi sepuluh \omterm{def:b3:file-systems:layout}{blok langsungnya}, dan dua blok terakhirnya diletakkan di belakang \omterm{def:b3:file-systems:layout}{blok tidak langsung}, 57.
+
+\section{Konsistensi setelah kegagalan}\label{sec:b3:file-systems:crash}
+
+Membuat berkas dan menulis 1\,500 byte ke dalamnya menghasilkan sembilan penulisan blok di \code{minifs}: bitmap inode, inode, data direktori dan inode direktori, lalu untuk masing-masing dari dua blok data, \omterm{def:b3:file-systems:layout}{bitmap blok} dan blok itu, dan inode berkas. Disk menulis satu blok dalam satu waktu. Jika daya padam di antara dua penulisan tersebut, disk menyimpan suatu keadaan yang tidak mungkin dihasilkan oleh urutan operasi yang benar mana pun.
+
+\begin{definition}[Konsistensi setelah kegagalan, journaling, replay idempoten]\label{def:b3:file-systems:consistency}
+Sebuah sistem berkas memiliki \emph{konsistensi setelah kegagalan}\index{konsistensi setelah kegagalan} apabila, kapan pun mesin berhenti, disk sesudahnya menyimpan keadaan yang konsisten: setiap blok yang sedang dipakai ditandai di bitmap dan termasuk milik satu berkas, setiap inode yang dialokasikan berada dalam sebuah direktori. \emph{Journaling}\index{journaling} mencapainya dengan menulis blok-blok yang akan diubah oleh sebuah operasi lebih dahulu ke journal, lalu sebuah rekaman commit, dan baru kemudian blok-blok di tempatnya; setelah kegagalan, operasi-operasi yang sudah di-commit disalin ulang dari journal. \emph{Putar ulang} itu \emph{idempoten}\index{idempoten replay}: memutarnya sekali atau beberapa kali menghasilkan keadaan yang sama.
+\end{definition}
+
+Sebuah pemeriksa dengan gaya \code{fsck} milik Unix menemukan kerusakannya: ia menelusuri pohon direktori dari akar, menandai setiap inode dan blok yang dicapainya, lalu membandingkannya dengan bitmap (\cref{lst:b3:file-systems:check}). \Cref{lst:b3:file-systems:crash} menghentikan mesin setelah setiap jumlah penulisan yang mungkin, memulai ulang, dan memeriksa.
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{346}{364}{Putusan pemeriksa: bitmap dibandingkan dengan apa yang dipakai pohon.}\label{lst:b3:file-systems:check}
+
+\omcode{code/bachelor-3/12-file-systems/listings/crash.c}{31}{56}{Kegagalan setelah setiap penulisan secara bergiliran. \code{crash_at} membuat setiap penulisan berikutnya lenyap.}\label{lst:b3:file-systems:crash}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/crash.txt}{Tanpa journal: blok-blok yang ditulis, berurutan, lalu keadaan setelah setiap kegagalan.}\label{out:b3:file-systems:crash}
+
+Kerusakannya hanya dari satu jenis, yaitu inode atau blok yang ditandai terpakai tetapi tidak dipakai apa pun: sebuah kebocoran, yang dapat diperbaiki pemeriksa dengan menghapus bit tersebut. Hal ini karena \code{minifs} menulis dengan urutan yang hati-hati: bitmap sebelum blok yang dialokasikannya, blok sebelum penunjuk ke blok itu, inode sebelum \omterm{def:b3:file-systems:layout}{entri direktori} yang menamainya. Urutan sebaliknya akan meninggalkan penunjuk ke blok yang masih bebas di bitmap, yang akan diberikan oleh alokasi berikutnya kepada berkas lain: dua berkas berbagi satu blok, kerusakan terburuk dari semuanya. Urutan yang hati-hati membatasi kerusakan; ia tidak mencegahnya. Pemeriksa tetap harus membaca seluruh disk setelah kegagalan, dan sebuah berkas berukuran 0 byte, yang dibuat tetapi tidak pernah ditulis, dapat bertahan setelah kegagalan di tengah operasi yang seharusnya menuliskannya secara utuh.
+
+Journal membuat setiap operasi menjadi semua-atau-tidak-sama-sekali. \Cref{lst:b3:file-systems:commit} menulis blok-blok operasi ke journal, lalu sebuah deskriptor yang mencatat di mana setiap blok seharusnya berada dan memuat tanda commit, dalam satu penulisan blok; lalu blok-blok di tempatnya; lalu deskriptor itu dihapus.
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{51}{81}{Commit, dan replay saat mount: sebuah blok journal disalin ke tempat asalnya hanya jika deskriptornya memuat tanda commit.}\label{lst:b3:file-systems:commit}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=15mm, y=6mm]
+  \foreach \x/\l/\c in {0/{log 12}/omMeth!20, 1/{log 13}/omMeth!20, 2/{log 14}/omMeth!20, 3/{commit 11}/omThm!35,
+                        4/{di tempat 1}/black!8, 5/{di tempat 3}/black!8, 6/{di tempat 43}/black!8, 7/{penghapusan 11}/omDef!20}
+    \node[draw, fill=\c, minimum width=14.4mm, minimum height=6mm] at (\x, 0) {\l};
+  \draw[omThm, very thick] (3.5, -0.9) -- (3.5, 0.9);
+  \node[align=center, omThm] at (3.5, 1.6) {titik commit};
+  \node[align=center] at (1, -1.6) {kegagalan di sini: operasi\\tidak pernah terjadi};
+  \node[align=center] at (5.5, -1.6) {kegagalan di sini: putar ulang\\menyelesaikannya};
+\end{tikzpicture}
+\par\smallskip{\small Transaksi pertama \cref{out:b3:file-systems:journal}, membuat \code{log.txt}: tiga blok dicatat, commit, tiga blok ditulis di tempatnya, journal dibersihkan. Kegagalan sebelum commit menghilangkan operasi secara utuh; setelah itu, replay pada mount berikutnya menulis ulang ketiga blok, baik atau tidak blok-blok itu sudah sampai di tempatnya.}
+\end{omfigure}
+
+\omcode{code/bachelor-3/12-file-systems/listings/journal.c}{1}{4}{Kegagalan yang sama, dengan journal aktif.}\label{lst:b3:file-systems:journal}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/journal.txt}{Dengan journal: dua kali lipat jumlah penulisan, dan disk yang konsisten setelah setiap kegagalan. \code{log.txt} tidak ada, kosong, atau lengkap dengan 1\,500 byte-nya.}\label{out:b3:file-systems:journal}
+
+Setiap blok ditulis dua kali, dan inilah harganya. Karena itu, sebuah sistem berkas hanya perlu mencatat metadata (bitmap, inode, direktori) ke journal dan menulis blok data di tempatnya; latihan~\ref{exo:b3:file-systems:12} menunjukkan mengapa urutan itu penting.
+
+\section{Sistem berkas terstruktur log}\label{sec:b3:file-systems:lfs}
+
+\begin{definition}[Sistem berkas terstruktur log, pembersihan segmen]\label{def:b3:file-systems:lfs}
+Sebuah \emph{sistem berkas terstruktur log}\index{sistem berkas terstruktur log} menulis setiap perubahan, data maupun metadata, di ujung sebuah log, dalam segmen berurutan yang besar, tidak pernah di tempatnya; sebuah peta inode mencatat di mana salinan terbaru setiap inode berada. \emph{Pembersihan segmen}\index{pembersihan segmen} membebaskan ruang: ia membaca sebuah segmen, menulis blok-blok yang masih \omterm{def:b3:program-optimisation:liveness}{hidup} di ujung log, lalu membebaskan segmen itu.
+\end{definition}
+
+Pada disk, menulis segmen utuh membuat setiap penulisan menjadi berurutan, jenis yang tercepat; dan kegagalan hanya dapat memotong ujung log. Harganya adalah pembersihan, mekanisme yang sama seperti milik FTL, dengan aljabar yang sama: membersihkan segmen yang sebagian $u$ masih \omterm{def:b3:program-optimisation:liveness}{hidup} memerlukan, per blok data baru, pembacaan segmen, penulisan blok-blok \omterm{def:b3:program-optimisation:liveness}{hidupnya}, dan penulisan blok baru, yaitu $2/(1 - u)$ blok lalu lintas disk (latihan~\ref{exo:b3:file-systems:10}). Mendel Rosenblum dan John Ousterhout menerbitkan rancangan sistem berkas semacam itu pada 1992. % ledger: b3:rosenblum-ousterhout-1992
+Sebuah FTL seperti pada \cref{lst:b3:file-systems:ftl} sendiri bersifat terstruktur log, apa pun sistem berkas yang berjalan di atasnya.
+
+\section{Redundansi antar-disk}\label{sec:b3:file-systems:raid}
+
+\begin{definition}[RAID, striping, mirroring, blok paritas]\label{def:b3:file-systems:raid}
+\emph{RAID}\index{RAID} (larik redundan dari disk independen) menyajikan beberapa disk sebagai satu. \emph{Striping}\index{striping} menyebarkan blok-blok berurutan ke seluruh disk, sehingga transfer besar memakai semuanya sekaligus (RAID 0, tanpa redundansi). \emph{Mirroring}\index{mirroring} menyimpan salinan setiap blok di dua disk (RAID 1). Sebuah \emph{blok paritas}\index{blok paritas} menyimpan XOR dari blok-blok satu stripe di disk-disk lain, sehingga salah satunya dapat dibangun kembali sebagai XOR dari yang lain (RAID 5, dengan paritas berpindah dari satu disk ke disk lain).
+\end{definition}
+
+Jika $p = d_0 \oplus d_1 \oplus d_2 \oplus d_3$, maka $d_1 = d_0 \oplus d_2 \oplus d_3 \oplus p$, karena $x \oplus x = 0$: blok yang hilang adalah XOR dari blok-blok yang selamat.
+
+\omcode{code/bachelor-3/12-file-systems/listings/raid5.py}{9}{35}{Paritas, \omterm{def:b3:file-systems:raid}{striping} dengan paritas yang berputar, dan pembacaan kembali.}\label{lst:b3:file-systems:raid}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/raid5.txt}{Lima stripe pertama, ringkasan data, dan ringkasan setelah disk 2 hilang lalu dibangun kembali.}\label{out:b3:file-systems:raid}
+
+Paritas berpindah agar tidak ada disk yang menjadi hambatan: setiap penulisan kecil juga harus memperbarui paritas stripe-nya. \omterm{def:b3:file-systems:raid}{RAID} 6 menambahkan satu blok redundansi kedua yang independen per stripe, untuk bertahan dari dua kegagalan. Seberapa amankah \omterm{def:b3:file-systems:raid}{RAID} 5? Misalkan masing-masing dari $N$ disk gagal secara acak, dengan waktu rata-rata sampai gagal $M$, dan sebuah disk yang gagal diganti serta dibangun kembali dalam waktu $R$ yang jauh lebih kecil daripada $M$. Kegagalan pertama terjadi setelah rata-rata $M/N$; data hilang hanya jika salah satu dari $N - 1$ disk lainnya gagal selama $R$ jam pembangunan kembali, yang terjadi dengan peluang sekitar $(N - 1)R/M$. Waktu rata-rata hingga kehilangan data kira-kira
+\[ \frac{M/N}{(N - 1)R/M} = \frac{M^2}{N(N - 1)R}, \]
+kuadrat dari lifetime disk: itulah keuntungan dari satu \omterm{def:b3:file-systems:raid}{blok paritas}. Model itu mengasumsikan kegagalan yang independen; disk yang dibeli bersama, dalam kotak yang sama, gagal bersama lebih sering daripada yang diperkirakan model. David Patterson, Garth Gibson, dan Randy Katz mengajukan argumen untuk array disk berbiaya rendah pada 1988. % ledger: b3:patterson-gibson-katz-1988
+
+\begin{history}[Penyimpanan]
+\emph{A case for redundant arrays of inexpensive disks} karya Patterson, Gibson, dan Katz terbit di SIGMOD pada 1988, % ledger: b3:patterson-gibson-katz-1988
+dan \omterm{def:b3:file-systems:lfs}{sistem berkas terstruktur log} karya Rosenblum dan Ousterhout terbit di ACM Transactions on Computer Systems pada Februari 1992. % ledger: b3:rosenblum-ousterhout-1992
+\end{history}
+
+\section{Latihan}\label{sec:b3:file-systems:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:file-systems:1}
+Sebuah disk hipotetis berputar pada 7\,200 rpm, rata-rata \omterm{def:b3:file-systems:disk}{waktu pencariannya} 9~ms, dan kecepatan transfernya 150~MB/s. Berapa lama membaca 4~KiB di lokasi acak? Dan 4~MiB?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:file-systems:2}
+Kepala berada di silinder 50 dan bergerak naik, pada disk dengan 200 silinder; antrean berisi 82, 17, 43, 140, 24, 16, dan 190. Tentukan urutan SCAN dan jarak yang ditempuh kepala.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:file-systems:3}
+Berapa blok, dan dari jenis apa saja, yang dipakai berkas berukuran 50~KiB di \code{minifs}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:file-systems:4}
+Setelah \cref{lst:b3:file-systems:demo}, program melepas tautan \code{notes.txt}, lalu membuat \code{todo.txt} dan menulis 3 byte ke dalamnya. Inode dan blok mana yang didapat \code{todo.txt}, dan di mana ia muncul dalam daftar direktori akar?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:5}
+Versi pertama \code{fs_unlink} ada di bawah. Setelah ia menghapus berkas berukuran 3\,000 byte, pemeriksa melaporkan tiga masalah. Yang mana saja, dan apa yang kurang?
+
+\omcode{code/bachelor-3/12-file-systems/exercises/ex5_unlink_bug.c}{2}{19}{\code{unlink}, seperti pertama kali ditulis.}\label{lst:b3:file-systems:unlinkbug}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:6}
+Berikan \code{minifs} sebuah pointer double-indirect, yaitu field \code{dindirect}: tulis \code{bmap_double(in, k, fresh)}, yang dipanggil \code{bmap} untuk blok-blok di luar \omterm{def:b3:file-systems:layout}{blok tidak langsung} ketika \code{DOUBLE_INDIRECT} didefinisikan. Berapa pembacaan yang dibutuhkan satu byte pada 290~KiB sesudah itu?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:7}
+Buktikan bahwa putar ulang \cref{lst:b3:file-systems:commit} bersifat \omterm{def:b3:file-systems:consistency}{idempoten}, dan bahwa setelah kegagalan pada saat apa pun, diikuti putar ulang (yang itu sendiri mungkin terputus oleh kegagalan), disk memuat keadaan sebelum operasi atau keadaan sesudahnya.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:8}
+Berapa pembacaan blok yang dilakukan \code{fs_read} untuk membaca satu byte pada offset $k$ dari berkas \code{minifs}, jika nomor inode-nya diberikan? Periksa hasilnya terhadap \cref{out:b3:file-systems:reads}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:9}
+Satu stripe \omterm{def:b3:file-systems:raid}{RAID} 5 memuat byte data \code{0x3C}, \code{0xA5}, \code{0x0F}, dan \code{0x81}. Hitung byte paritasnya, lalu bangun kembali \code{0xA5} setelah disknya hilang.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:file-systems:10}
+Sebuah \omterm{def:b3:file-systems:lfs}{sistem berkas terstruktur log} membersihkan segmen yang fraksi $u$ bloknya masih \omterm{def:b3:program-optimisation:liveness}{hidup}, dengan membaca setiap segmen secara utuh. Tunjukkan bahwa menulis data baru membutuhkan $2/(1 - u)$ blok lalu lintas disk untuk setiap blok data baru, dan $1$ saat $u = 0$. Mengapa membersihkan segmen yang tidak paling kosong bisa tetap menguntungkan?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:file-systems:11}
+Tunjukkan bahwa shortest seek time first dapat membuat sebuah permintaan menunggu selamanya, sedangkan SCAN melayani setiap permintaan dalam dua sapuan disk; batasi jarak tempuh kepala sebelum sebuah permintaan pada disk dengan $C$ silinder dilayani.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:file-systems:12}
+\omterm{def:b3:file-systems:consistency}{Journaling} metadata hanya mencatat bitmap, inode, dan direktori; blok data ditulis di tempatnya, di luar jurnal. Tunjukkan kegagalan yang dimungkinkan oleh \omterm{def:b3:file-systems:consistency}{journaling} metadata jika blok data baru ditulis setelah commit, dan jelaskan mengapa menulis blok data di tempat sebelum commit, mode \emph{ordered}, mencegahnya.
+\end{exercise}
+
+\section{Soal akhir pekan}\label{sec:b3:file-systems:problem}
+
+\begin{problem}[{Soal akhir pekan --- Seberapa besar berkas dapat tumbuh?}]\label{pb:b3:file-systems:1}
+Ukuran pointer sebuah inode menentukan seberapa besar berkas dapat tumbuh dan berapa banyak pembacaan yang diperlukan untuk mencapai byte terakhirnya. Soal ini menghitung keduanya untuk inode klasik, mengukurnya pada \code{minifs}, dan membandingkannya dengan extent.
+
+\omcode{code/bachelor-3/12-file-systems/listings/max_file.py}{1}{28}{Berkas terbesar, wilayah demi wilayah, untuk 12 pointer langsung serta pointer tidak langsung tingkat tunggal, ganda, dan tripel.}\label{lst:b3:file-systems:max}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/max_file.txt}{Wilayah berkas untuk tiga ukuran blok.}\label{out:b3:file-systems:max}
+
+\omcode{code/bachelor-3/12-file-systems/listings/file_reads.c}{7}{29}{\code{minifs} diukur: isi sebuah berkas sampai pointer habis, lalu hitung pembacaan satu byte.}\label{lst:b3:file-systems:reads}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/file_reads.txt}{Berkas \code{minifs} terbesar, dan pembacaan per byte.}\label{out:b3:file-systems:reads}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian I --- Inode klasik.}
+\begin{enumerate}
+\item Dengan blok 4~KiB dan nomor blok 4 byte, berapa nomor blok yang dapat menampung sebuah blok pointer?
+\item Berapa byte yang dapat dijangkau melalui 12 pointer langsung, dan melalui pointer tidak langsung tingkat tunggal, ganda, dan tripel?
+\item Berikan ukuran berkas terbesar secara tepat, dalam byte, dan periksa terhadap \cref{out:b3:file-systems:max}.
+\item Bagian berkas mana yang mendominasi, dan mengapa hal itu membuat pointer langsung hampir tidak berpengaruh pada ukuran maksimumnya?
+\item ext2 memakai blok berukuran 1, 2, atau 4~KiB, % ledger: b3:ext2-blocksize
+dan dokumentasinya memberikan batas ukuran berkas 16~GB, 256~GB, dan 2\,048~GB untuk masing-masing. % ledger: b3:ext2-file-limit
+Dari batas-batas ini, yang mana dijelaskan oleh pohon pointer?
+\item Misalkan inode juga menghitung ukuran berkas dalam satuan 512 byte, dalam field 32-bit. Batas apa yang dihasilkan, dan ukuran blok mana yang dibatasinya?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian II --- Pembacaan per akses.}
+\begin{enumerate}[resume]
+\item Tanpa cache, berapa pembacaan blok untuk mencapai satu byte di setiap wilayah, dan apa yang dibaca setiap kali?
+\item Di wilayah mana byte pada offset 1~GiB berada, dan berapa biaya membacanya?
+\item Bagaimana dengan byte pada offset 10~GiB?
+\item Saat membaca berkas 4~GiB dari awal sampai akhir, berapa blok pointer yang dibaca, dan berapa fraksi dari seluruh pembacaan itu?
+\item Jika setiap blok pointer disimpan di memori, berapa biaya pembacaan pada offset acak?
+\item Mengapa inode juga harus dibaca, dan di mana ia ditemukan dari nomornya?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian III --- \code{minifs} diukur.}
+\begin{enumerate}[resume]
+\item Prediksikan berkas terbesar \code{minifs} dari inode-nya, dan bandingkan dengan \cref{out:b3:file-systems:reads}.
+\item Jelaskan pembacaan 2 dan 3 blok.
+\item Berapa \omterm{def:b3:file-systems:disk}{blok disk} yang dipakai berkas terbesar, termasuk blok pointernya?
+\item Apa yang dilakukan \code{fs_write} yang akhirnya mengembalikan 0, dan mengapa ia membuat disk tetap konsisten?
+\item Dengan latihan~\ref{exo:b3:file-systems:6}, seberapa besar berkas dapat menjadi, dan apa yang membatasinya lebih dulu pada citra ini?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian IV --- Extent.}
+\begin{enumerate}[resume]
+\item Sebuah \emph{extent} menggambarkan rangkaian blok yang berurutan dengan blok pertamanya dan panjangnya. Berapa extent yang menggambarkan berkas 4~GiB yang ditulis dalam satu rangkaian pada disk kosong, dan berapa byte pointer yang dibutuhkan inode klasik untuknya?
+\item Apa kasus terburuk untuk extent, dan bagaimana bandingannya dengan pointer?
+\item Dengan extent yang terurut menurut offset berkas dalam inode, berapa pembacaan untuk mencapai byte mana pun, dan bagaimana extent itu ditemukan?
+\item Mengapa extent juga membantu disk, selain menghemat ruang?
+\item Untuk berkas 3~KiB, representasi mana yang lebih baik, dan apakah itu penting?
+\item Rangkumlah: seberapa besar berkas dapat menjadi dengan inode klasik dan blok 4~KiB, berapa biaya mencapai blok terakhirnya, dan apa yang berubah dengan extent?
+\end{enumerate}
+\end{problem}

@@ -1,0 +1,310 @@
+\chapter{Almacenamiento de bases de datos e índices}\label{ch:b3:database-storage}
+
+Una tabla de los préstamos del pueblo es, para el programador que la consulta, un conjunto de filas. Para el disco, es un archivo de páginas, y el costo de cada consulta es el número de páginas que lee y escribe. Este capítulo construye ese archivo desde la base: la \omterm{def:b3:database-storage:page}{página con ranuras} que contiene los registros, el \omterm{def:b3:database-storage:buffer}{grupo de búferes} que mantiene en memoria las páginas de acceso frecuente y tres tipos de índice sobre ellos: el \omterm{def:b3:database-storage:bptree}{árbol B+}, el índice de hash y el \omterm{def:b3:database-storage:lsm}{árbol de fusión estructurado por registros}. Cada estructura cuenta sus lecturas de página, de modo que cada afirmación sobre el costo es un número que imprime un programa. El capítulo termina con SQLite, cuyo archivo se lee byte a byte y cuyo planificador de consultas se observa eligiendo un índice sobre los préstamos del pueblo.
+
+\begin{recall}
+Un árbol de búsqueda equilibrado mantiene $n$ claves ordenadas con altura $O(\log n)$; una tabla de hash encuentra una clave en tiempo constante esperado (volumen del primer año). Un filtro de Bloom responde «quizá presente» o «seguro ausente» con unos pocos bits por clave y una tasa de falsos positivos ajustable (volumen del segundo año). Una tabla relacional es un conjunto de filas consultado con SQL, y un índice sobre una columna hace rápidas las búsquedas sobre esa columna (volúmenes del primer año y del segundo año). El \omterm{def:b3:virtual-memory:replacement}{algoritmo del reloj} aproxima el reemplazo por menos recientemente usado con un bit de referencia por marco (la \cref{def:b3:virtual-memory:replacement}). La \omterm{def:b3:file-systems:flash}{amplificación de escritura} es la razón entre los bytes escritos físicamente y los bytes que el programa pidió escribir (la \cref{def:b3:file-systems:flash}).
+\end{recall}
+
+\section{Páginas, registros y el grupo de búferes}\label{sec:b3:database-storage:pages}
+
+\begin{definition}[Página de base de datos, página con ranuras, identificador de registro]\label{def:b3:database-storage:page}
+Una \emph{página de base de datos}\index{página de base de datos} es la unidad en que se leen y escriben los archivos de una base de datos: un número fijo de bytes, aquí 4\,096, en una posición conocida del archivo. Una \emph{página con ranuras}\index{página con ranuras} almacena registros de longitud variable en una página: una cabecera, luego un \emph{arreglo de ranuras} que crece desde el frente, una entrada (desplazamiento, longitud) por registro, después el espacio libre y, por último, los propios registros, que crecen desde el final de la página. Un \emph{identificador de registro}\index{identificador de registro} es el par (número de página, número de ranura); designa un registro mientras exista, dondequiera que el registro se mueva dentro de su página.
+\end{definition}
+
+El arreglo de ranuras es la indirección que hace estables los \omterm{def:b3:database-storage:page}{identificadores de registro}: un índice puede apuntar a (17, 3), y la página puede desplazar sus registros para juntar el espacio libre, ya que solo cambia el desplazamiento de la ranura. \code{pagefile.py} es el archivo del capítulo, mantenido en memoria pero contando cada lectura y escritura de página; \code{slotted.py} organiza una página con una cabecera de 4 bytes (el número de ranuras y el inicio de los registros) y ranuras de 4 bytes.
+
+\omcode{code/bachelor-3/21-database-storage/listings/pagefile.py}{4}{22}{Un archivo de páginas que cuenta sus lecturas y escrituras.}\label{lst:b3:database-storage:pagefile}
+
+\omcode{code/bachelor-3/21-database-storage/listings/slotted.py}{29}{47}{Una \omterm{def:b3:database-storage:page}{página con ranuras}: insert reutiliza una ranura vacía o hace crecer el arreglo; delete vacía la ranura.}\label{lst:b3:database-storage:slotted}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/slotted_demo.txt}{Cinco habitantes del pueblo en una misma página. La inserción reutiliza la ranura 1; la compactación mueve registros pero conserva cada número de ranura, así que el registro 4 se encuentra de nuevo.}\label{out:b3:database-storage:slotted}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, cell/.style={draw, minimum height=0.8cm, inner sep=1pt}]
+  \node[cell, fill=omDef!25, minimum width=0.9cm, anchor=west] (h) at (0, 0) {cab};
+  \foreach \i/\x in {0/0.9, 1/1.6, 2/2.3, 3/3.0, 4/3.7} {
+    \node[cell, fill=omDef!10, minimum width=0.7cm, anchor=west] (s\i) at (\x, 0) {\i};
+  }
+  \node[cell, minimum width=3.2cm, anchor=west] at (4.4, 0) {espacio libre};
+  \foreach \i/\x/\w in {4/7.6/1.0, 3/8.6/1.0, 2/9.6/0.8, 1/10.4/1.06, 0/11.46/1.14} {
+    \node[cell, fill=omThm!15, minimum width=\w cm, anchor=west] (r\i) at (\x, 0) {r\i};
+  }
+  \foreach \i in {0, ..., 4} { \draw[->, omDef] (s\i.north) to[bend left=28] (r\i.north); }
+  \node[font=\scriptsize, anchor=north] at (0, -0.45) {0};
+  \node[font=\scriptsize, anchor=north] at (0.9, -0.45) {4};
+  \node[font=\scriptsize, anchor=north] at (4.4, -0.45) {24};
+  \node[font=\scriptsize, anchor=north] at (7.6, -0.45) {4021};
+  \node[font=\scriptsize, anchor=north] at (12.6, -0.45) {4096};
+  \draw[->] (4.6, -1.15) -- node[below, font=\scriptsize] {las ranuras crecen} (5.8, -1.15);
+  \draw[->] (7.4, -1.15) -- node[below, font=\scriptsize] {los registros crecen} (6.2, -1.15);
+\end{tikzpicture}
+\par\smallskip{\small La primera página de la \cref{out:b3:database-storage:slotted}, no a escala: una cabecera de 4 bytes, cinco ranuras de 4 bytes que terminan en el byte 24, 3\,997 bytes libres, y los registros desde el byte 4\,021 hasta el final, con el registro 0 en último lugar.}
+\end{omfigure}
+
+Una base de datos no puede mantener todo su archivo en memoria, y tampoco puede permitirse leer una página del disco en cada acceso. Mantiene un número fijo de \emph{marcos} del tamaño de una página en memoria y almacena en caché las páginas en ellos.
+
+\begin{definition}[Grupo de búferes, contador de fijación, página sucia]\label{def:b3:database-storage:buffer}
+Un \emph{grupo de búferes}\index{grupo de búferes} es un conjunto fijo de marcos en memoria, cada uno con una página del archivo de la base de datos, junto con una tabla que lleva de números de página a marcos. El \emph{contador de fijación}\index{contador de fijación} de un marco es el número de usuarios que mantienen actualmente su página; un marco fijado nunca se elige para reemplazo. Una \emph{página sucia}\index{página sucia} es una página modificada en su marco y todavía no escrita en disco; se escribe en el archivo antes de que se reutilice su marco.
+\end{definition}
+
+El \omterm{def:b3:database-storage:buffer}{grupo de búferes} es la caché de páginas del sistema operativo trasladada a la base de datos, que decide por sí misma cuándo una página va al disco: un registro de escritura anticipada, que se explica en el \cref{ch:b3:transactions-and-recovery}, necesita exactamente ese control. Las víctimas se eligen con el \omterm{def:b3:virtual-memory:replacement}{algoritmo del reloj}, saltando los marcos fijados.
+
+\omcode{code/bachelor-3/21-database-storage/listings/bufferpool.py}{16}{49}{Fetch, unpin y el reloj: un fallo escribe en disco una víctima sucia antes de leer la página.}\label{lst:b3:database-storage:bufferpool}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/buffer_demo.txt}{Tasa de aciertos frente al tamaño del grupo sobre 50\,000 accesos a 1\,000 páginas, el 80\,\% de ellos a una quinta parte de acceso frecuente. Uno de cada diez accesos modifica su página.}\label{out:b3:database-storage:buffer}
+
+Con 200 marcos el grupo tiene el mismo tamaño que el conjunto de acceso frecuente, y sin embargo solo acierta en el 61\,\% de los casos: los accesos fríos siguen desalojando páginas de acceso frecuente. El doble del conjunto de acceso frecuente da el 86\,\%, y un grupo tan grande como el archivo solo falla en el primer acceso a cada página, 1\,000 lecturas en total. Las escrituras de página también disminuyen con el grupo, ya que una página modificada diez veces en su marco se escribe una sola vez.
+
+SQLite, la base de datos incluida en el módulo \code{sqlite3} de Python, documenta con exactitud su formato de archivo, y el archivo puede leerse con nada más que \code{struct}. Los primeros 100 bytes de la página 1 son la cabecera del archivo, con todos los enteros en big-endian: la cadena \texttt{SQLite format 3} y un byte cero, el tamaño de página en el desplazamiento 16, el tamaño de la base de datos en páginas en el desplazamiento 28, la codificación del texto en el desplazamiento 56. % ledger: b3:sqlite-header
+Sus páginas también son \omterm{def:b3:database-storage:page}{páginas con ranuras}: tras una cabecera de página de 8 o 12 bytes viene un \emph{arreglo de punteros a celdas}, luego el espacio no asignado y después las celdas, es decir, los registros, al final de la página. % ledger: b3:sqlite-btree-page
+El tamaño de página predeterminado es de 4\,096 bytes desde la versión 3.12.0 de 2016; antes era casi siempre de 1\,024. % ledger: b3:sqlite-page-size
+
+\omcode{code/bachelor-3/21-database-storage/listings/sqlite_header.py}{21}{32}{Los campos de la cabecera decodificados en los desplazamientos indicados en la documentación del formato.}\label{lst:b3:database-storage:sqlite-header}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/sqlite_header.txt}{Una tabla de 2\,000 filas cortas ocupa nueve páginas de 4\,096 bytes; el número de páginas de la cabecera coincide con el tamaño del archivo.}\label{out:b3:database-storage:sqlite-header}
+
+\section{Árboles B+}\label{sec:b3:database-storage:bptree}
+
+Un árbol de búsqueda en disco debe ser bajo y ancho: cada nodo visitado es una lectura de página, así que un nodo debe ocupar una página y tener tantos hijos como una página pueda nombrar. Rudolf Bayer y Edward McCreight publicaron tales árboles en 1972 para los índices de archivos grandes; el estudio de Douglas Comer de 1979 los llama omnipresentes y describe la variante que guarda todos los registros en las hojas, el \omterm{def:b3:database-storage:bptree}{árbol B+}. % ledger: b3:bayer-mccreight-1972, b3:comer-1979
+
+\begin{definition}[Árbol B+, orden, factor de llenado, división de nodo, carga masiva]\label{def:b3:database-storage:bptree}
+Un \emph{árbol B+}\index{arbol B+@árbol B+} de \emph{orden}\index{orden (de un árbol B+)} $m \ge 3$ es un árbol de búsqueda cuyos nodos son páginas. Un nodo interno contiene $k$ claves ordenadas y $k + 1$ hijos, como máximo $m$ hijos; el subárbol a la izquierda de la clave $K$ contiene claves menores que $K$, y el de su derecha, claves mayores o iguales que $K$. Las hojas contienen los pares (clave, valor), como máximo $m - 1$ de ellos, todos a la misma profundidad y encadenados de izquierda a derecha. Todo nodo salvo la raíz tiene al menos $\lceil m/2 \rceil$ hijos (si es interno) o $\lceil (m - 1)/2 \rceil$ pares (si es hoja). El \emph{factor de llenado}\index{factor de llenado} es la fracción de la capacidad de un nodo que está en uso. Una \emph{división de nodo}\index{division de nodo@división de nodo} divide un nodo sobrecargado en dos y añade una clave separadora al padre. La \emph{carga masiva}\index{carga masiva} construye un árbol a partir de pares ordenados de abajo arriba, llenando primero las hojas en orden y después cada nivel superior, sin ninguna división.
+\end{definition}
+
+La búsqueda sigue un único camino desde la raíz: en cada nodo interno, se toma el hijo que sigue a la última clave que no supera la clave buscada.
+
+\omcode{code/bachelor-3/21-database-storage/listings/bptree.py}{27}{36}{Búsqueda: una lectura de página por nivel.}\label{lst:b3:database-storage:search}
+
+La inserción coloca el par en su hoja. Una hoja que se desborda se divide en dos y \emph{copia} la primera clave de su mitad derecha hacia el padre, ya que esa clave debe permanecer en una hoja con su valor; un nodo interno que se desborda se divide alrededor de su clave central y \emph{mueve} esa clave hacia arriba, sin conservarla en ninguna de las dos mitades. Una división puede subir hasta la raíz, y una raíz que se divide da al árbol una nueva raíz, un nivel más arriba: un \omterm{def:b3:database-storage:bptree}{árbol B+} crece por arriba, y por eso todas sus hojas siguen a la misma profundidad.
+
+\omcode{code/bachelor-3/21-database-storage/listings/bptree.py}{51}{78}{Inserción: se recurre hasta la hoja, y la división se propaga hacia arriba.}\label{lst:b3:database-storage:insert}
+
+\omcode{code/bachelor-3/21-database-storage/listings/bptree.py}{80}{96}{Las dos divisiones: una clave de hoja se copia hacia arriba, y una clave interna se mueve hacia arriba.}\label{lst:b3:database-storage:split}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, nd/.style={draw, fill=omDef!10, minimum height=0.6cm, inner sep=3pt}, lf/.style={draw, fill=omThm!12, minimum height=0.6cm, inner sep=3pt}]
+  \node[nd] (r) at (5.4, 3.0) {35};
+  \node[nd] (a) at (2.6, 1.6) {15 \quad 25};
+  \node[nd] (b) at (9.0, 1.6) {45};
+  \node[lf] (l0) at (0, 0) {5 \quad 10};
+  \node[lf] (l1) at (2.6, 0) {15 \quad 20};
+  \node[lf] (l2) at (5.2, 0) {25 \quad 30};
+  \node[lf] (l3) at (7.8, 0) {35 \quad 40};
+  \node[lf] (l4) at (10.2, 0) {45 \quad 50};
+  \draw (r) -- (a); \draw (r) -- (b);
+  \draw (a) -- (l0); \draw (a) -- (l1); \draw (a) -- (l2);
+  \draw (b) -- (l3); \draw (b) -- (l4);
+  \draw[->, omDef] (l0) -- (l1); \draw[->, omDef] (l1) -- (l2);
+  \draw[->, omDef] (l2) -- (l3); \draw[->, omDef] (l3) -- (l4);
+\end{tikzpicture}
+\par\smallskip{\small El árbol de \omterm{def:b3:database-storage:bptree}{orden} 4 de la \cref{out:b3:database-storage:bptree} tras insertar 5, 15, 25, 35, 45, 20, 30, 10, 40, 50. Toda clave de un nodo interno está también en una hoja, la primera de la hoja situada a su derecha; la cadena de hojas permite recorrer rangos de claves.}
+\end{omfigure}
+
+\begin{theorem}[Altura de un árbol B+]\label{thm:b3:database-storage:height}
+Un \omterm{def:b3:database-storage:bptree}{árbol B+} de \omterm{def:b3:database-storage:bptree}{orden} $m$ con $n \ge 1$ claves y $h \ge 2$ niveles cumple $n \ge 2 \lceil m/2 \rceil^{h-2} \lceil (m-1)/2 \rceil$, de modo que
+\[ h \le 2 + \log_{\lceil m/2 \rceil} \frac{n}{2 \lceil (m-1)/2 \rceil}, \qquad\text{que para } m \text{ par es } h \le 1 + \log_{m/2} \frac{n}{2}. \]
+Una búsqueda lee $h$ páginas, $O(\log_m n)$, y una inserción lee $h$ y escribe como máximo $2h + 1$.
+\end{theorem}
+
+\begin{proof}
+La raíz, al ser interna cuando $h \ge 2$, tiene al menos 2 hijos. Cada nodo interno de los $h - 2$ niveles situados debajo de ella tiene al menos $\lceil m/2 \rceil$ hijos, así que hay al menos $2 \lceil m/2 \rceil^{h-2}$ hojas, cada una con al menos $\lceil (m-1)/2 \rceil$ claves. Tomando logaritmos se obtiene la cota para $h$. Para $m$ par, $\lceil (m-1)/2 \rceil = m/2$ y $\log_{m/2}(n/m) = \log_{m/2}(n/2) - 1$. Una inserción lee los $h$ nodos de su camino; cada división escribe el nodo, su nuevo hermano y, en la cima, una raíz nueva.
+\end{proof}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/bptree_demo.txt}{100\,000 claves en páginas de 4\,096 bytes: tres niveles en ambos casos. La inserción aleatoria deja las hojas más o menos llenas hasta tres cuartas partes, así que un recorrido por rango lee más hojas que después de la \omterm{def:b3:database-storage:bptree}{carga masiva}. A continuación, el árbol de \omterm{def:b3:database-storage:bptree}{orden} 4 de la figura, página por página.}\label{out:b3:database-storage:bptree}
+
+El \omterm{def:b3:database-storage:bptree}{orden} procede del formato de página: con una cabecera de nodo de 16 bytes, claves de 8 bytes y números de página de 8 bytes, un nodo interno nombra $(4096 - 16)/16 = 255$ hijos. Un árbol de 100\,000 claves tiene, por tanto, una raíz, un nivel de como máximo 255 nodos y las hojas: cada búsqueda cuesta 3 lecturas de página, tal como se ha contado. Un recorrido por rango desciende una sola vez y después sigue la cadena de hojas, una página por hoja: 10\,000 claves en 52 lecturas tras la inserción aleatoria, y 42 tras la \omterm{def:b3:database-storage:bptree}{carga masiva}, cuyas hojas están llenas.
+
+\omcode{code/bachelor-3/21-database-storage/listings/bptree.py}{105}{134}{\omterm{def:b3:database-storage:bptree}{Carga masiva}: hojas de tamaño casi igual y, después, cada nivel superior, con una escritura de página por nodo.}\label{lst:b3:database-storage:bulk}
+
+El borrado es la inserción recorrida al revés: un nodo que queda por debajo de su mínimo toma una entrada prestada de un hermano que pueda cederla o, si no, se fusiona con un hermano, lo que elimina una clave del padre y puede dejar a su vez al padre demasiado pequeño; una raíz que queda con un solo hijo se sustituye por él, y el árbol se reduce por arriba. \Cref{exo:b3:database-storage:6} lo desarrolla.
+
+\section{Índices hash}\label{sec:b3:database-storage:hashing}
+
+Un \omterm{def:b3:database-storage:bptree}{árbol B+} responde a los rangos; cuando solo se pregunta por igualdad, un índice hash encuentra una clave en aproximadamente una lectura de página, sea cual sea el tamaño del archivo.
+
+\begin{definition}[Hashing estático, hashing extensible, hashing lineal]\label{def:b3:database-storage:hashing}
+\emph{Hashing estático}\index{hashing estático} envía la clave $k$ al cubo $h(k) \bmod N$, para un número fijo $N$ de páginas de cubo; un cubo lleno encadena páginas de desbordamiento. \emph{Hashing extensible}\index{hashing extensible} mantiene un \emph{directorio} de $2^d$ punteros indexados por los últimos $d$ bits de $h(k)$, la \emph{profundidad global}; cada cubo tiene una \emph{profundidad local} $d' \le d$, el número de bits que comparten sus claves, y es nombrado por $2^{d-d'}$ entradas del directorio. Un cubo lleno se divide según el bit $d'$; si $d' = d$, el directorio se duplica antes. \emph{Hashing lineal}\index{hashing lineal} no tiene directorio: los cubos se dividen uno a uno, en un \omterm{def:b3:database-storage:bptree}{orden} fijo de turno rotatorio, cada vez que la carga supera un umbral, y un cubo ya dividido en la ronda actual se direcciona con un bit más.
+\end{definition}
+
+El \omterm{def:b3:database-storage:hashing}{hashing extensible} fue publicado por Ronald Fagin, Jurg Nievergelt, Nicholas Pippenger y Raymond Strong en 1979, y el \omterm{def:b3:database-storage:hashing}{hashing lineal} por Witold Litwin en 1980. % ledger: b3:fagin-1979, b3:litwin-1980
+Ninguno de los dos reorganiza todo el archivo al crecer: una división mueve las claves de un solo cubo. El \omterm{def:b3:database-storage:hashing}{hashing extensible} paga con un directorio, que se duplica; el \omterm{def:b3:database-storage:hashing}{hashing lineal} paga con páginas de desbordamiento en los cubos cuyo turno de dividirse aún no ha llegado.
+
+\omcode{code/bachelor-3/21-database-storage/listings/extendible.py}{18}{36}{\omterm{def:b3:database-storage:hashing}{Hashing extensible}: se duplica el directorio si hace falta y, después, se divide un cubo según su siguiente bit.}\label{lst:b3:database-storage:extendible}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, dir/.style={draw, minimum width=0.9cm, minimum height=0.5cm, inner sep=1pt}, bk/.style={draw, fill=omThm!12, minimum width=1.9cm, minimum height=0.5cm, inner sep=2pt}]
+  \node at (0.45, 1.6) {$d = 1$};
+  \node[dir] (a0) at (0.45, 0.7) {0}; \node[dir] (a1) at (0.45, 0.2) {1};
+  \node[bk] (ba) at (3.0, 0.9) {4, 16}; \node[font=\scriptsize, anchor=west] at (4.0, 0.9) {$d' = 1$};
+  \node[bk] (bb) at (3.0, 0.0) {1, 9}; \node[font=\scriptsize, anchor=west] at (4.0, 0.0) {$d' = 1$};
+  \draw[->] (a0.east) -- (ba.west); \draw[->] (a1.east) -- (bb.west);
+  \draw[->, thick, omDef] (5.0, 0.45) -- node[above, font=\scriptsize] {insertar 3} (6.3, 0.45);
+  \node at (7.15, 1.6) {$d = 2$};
+  \node[dir] (c0) at (7.15, 1.0) {00}; \node[dir] (c1) at (7.15, 0.5) {01};
+  \node[dir] (c2) at (7.15, 0.0) {10}; \node[dir] (c3) at (7.15, -0.5) {11};
+  \node[bk] (d0) at (9.9, 1.0) {4, 16}; \node[font=\scriptsize, anchor=west] at (10.9, 1.0) {$d' = 1$};
+  \node[bk] (d1) at (9.9, 0.1) {1, 9}; \node[font=\scriptsize, anchor=west] at (10.9, 0.1) {$d' = 2$};
+  \node[bk] (d3) at (9.9, -0.8) {3}; \node[font=\scriptsize, anchor=west] at (10.9, -0.8) {$d' = 2$};
+  \draw[->] (c0.east) -- (d0.west); \draw[->] (c2.east) -- (d0.west);
+  \draw[->] (c1.east) -- (d1.west); \draw[->] (c3.east) -- (d3.west);
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b3:database-storage:hashing}{Hashing extensible} con cubos de dos claves y $h(k) = k$. Insertar 3 (binario 11) en el cubo lleno de las claves que terminan en 1 requiere un segundo bit: el directorio se duplica, el cubo se divide en 01 y 11, y el cubo 0, que sigue con profundidad local 1, queda nombrado ahora por dos entradas.}
+\end{omfigure}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/extendible.txt}{Las mismas claves con ocho inserciones, cada cubo impreso una vez bajo los bits que comparten sus claves. Las claves 1, 9 y 25 coinciden en sus últimos tres bits, así que insertar 25 duplica tres veces el directorio; un buen hash, más abajo, mantiene el directorio tan pequeño como necesitan los cubos.}\label{out:b3:database-storage:extendible}
+
+Con $h(k) = k$, las claves que coinciden en muchos bits bajos se amontonan en un cubo y hacen crecer el directorio: insertar solo 25 divide tres veces y multiplica por ocho el directorio; las ocho inserciones terminan con 16 \omterm{def:b3:file-systems:layout}{entradas de directorio} para 8 cubos. Con un hash multiplicativo, 100\,000 claves en cubos de 64 necesitan 2\,048 \omterm{def:b3:file-systems:layout}{entradas de directorio} y 2\,048 cubos: una lectura de página por búsqueda cuando el directorio está en memoria. \Cref{exo:b3:database-storage:11} construye el \omterm{def:b3:database-storage:hashing}{hashing lineal}.
+
+Un índice hash no puede responder a \texttt{WHERE out\_date > '2025-06-01'}: las claves vecinas caen en cubos sin relación. Por eso el \omterm{def:b3:database-storage:bptree}{árbol B+} es el índice por defecto de casi todas las bases de datos, y el índice hash, el caso especial.
+
+\section{Árboles de fusión estructurados por registros}\label{sec:b3:database-storage:lsm}
+
+Un \omterm{def:b3:database-storage:bptree}{árbol B+} actualiza las páginas en su sitio: cada inserción lee un camino y escribe al menos una hoja, una escritura aleatoria. Cuando dominan las escrituras, es más barato escribir solo en \omterm{def:b3:database-storage:lsm}{secuencias ordenadas} y grandes, la idea del \omterm{def:b3:file-systems:lfs}{sistema de archivos estructurado en registro} aplicada a un índice, de la que se ocupa el \cref{ch:b3:file-systems}.
+
+\begin{definition}[Árbol de fusión estructurado por registros, memtable, secuencia ordenada, amplificación de lectura]\label{def:b3:database-storage:lsm}
+Un \emph{árbol de fusión estructurado por registros}\index{árbol de fusión estructurado por registros} mantiene las escrituras recientes en una \emph{memtable}\index{memtable}, una estructura ordenada en memoria. Una memtable llena se escribe en disco como una \emph{secuencia ordenada}\index{secuencia ordenada}, un archivo inmutable de pares en \omterm{def:b3:database-storage:bptree}{orden} de clave. Las secuencias se organizan en niveles $0, 1, 2, \ldots$ de capacidad creciente, cada uno con una razón de tamaño $T$ mayor que el nivel superior; la compactación (volumen de segundo año), aquí, fusiona las secuencias de un nivel con el siguiente, gana el valor más reciente de una clave, y reescribe el resultado. Una consulta busca en la memtable y, después, en los niveles desde el más reciente; la \emph{amplificación de lectura}\index{amplificación de lectura} es el número de secuencias, o páginas, que lee una consulta.
+\end{definition}
+
+Patrick O'Neil, Edward Cheng, Dieter Gawlick y Elizabeth O'Neil publicaron la estructura en 1996. % ledger: b3:oneil-1996
+Su precio se paga dos veces. Una entrada se reescribe en cada compactación que toca su nivel: eso es \omterm{def:b3:file-systems:flash}{amplificación de escritura}, aquí contada en entradas. Y una consulta puede tener que mirar en todos los niveles: \omterm{def:b3:database-storage:lsm}{amplificación de lectura}. Un filtro de Bloom por secuencia reduce lo segundo, pues una secuencia que con certeza no tiene la clave no se lee.
+
+\omcode{code/bachelor-3/21-database-storage/listings/lsm.py}{39}{70}{Un árbol LSM por niveles: el nivel $i$ contiene como máximo $C T^{i+1}$ entradas y se fusiona hacia abajo cuando se desborda.}\label{lst:b3:database-storage:lsm}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, run/.style={draw, fill=omThm!12, minimum height=0.55cm, inner sep=2pt, anchor=west}]
+  \node[draw, fill=omDef!15, minimum width=2.0cm, minimum height=0.55cm, anchor=west] (m) at (0, 3.0) {memtable};
+  \node[anchor=west, font=\scriptsize] at (2.2, 3.0) {$C$ entradas};
+  \draw[dashed] (-0.5, 2.45) -- (11.2, 2.45);
+  \node[anchor=south east, font=\scriptsize] at (11.2, 2.45) {memoria};
+  \node[anchor=north east, font=\scriptsize] at (11.2, 2.45) {disco};
+  \node[run, minimum width=2.0cm] (l0) at (0, 1.8) {nivel 0};
+  \node[run, minimum width=4.5cm] (l1) at (0, 0.9) {nivel 1};
+  \node[run, minimum width=10.0cm] (l2) at (0, 0.0) {nivel 2};
+  \node[anchor=west, font=\scriptsize] at (2.2, 1.8) {como máximo $C T$};
+  \node[anchor=west, font=\scriptsize] at (4.7, 0.9) {como máximo $C T^2$};
+  \draw[->, omDef, thick] (-0.2, 3.0) to[bend right=40] node[left, pos=0.25, font=\scriptsize] {volcado} (-0.2, 1.8);
+  \draw[->, omDef, thick] (-0.2, 1.8) to[bend right=40] node[left, font=\scriptsize] {fusión} (-0.2, 0.9);
+  \draw[->, omDef, thick] (-0.2, 0.9) to[bend right=40] node[left, font=\scriptsize] {fusión} (-0.2, 0.0);
+\end{tikzpicture}
+\par\smallskip{\small Un árbol LSM por niveles: cada nivel es una \omterm{def:b3:database-storage:lsm}{secuencia ordenada}, $T$ veces mayor que el nivel superior; una consulta lee como máximo una secuencia por nivel, menos con filtros de Bloom.}
+\end{omfigure}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/lsm_demo.txt}{200\,000 escrituras aleatorias. Cada entrada se escribe unas diez veces en su camino hacia abajo; una consulta lee una secuencia cuando la clave está presente, y casi nunca ninguna cuando está ausente.}\label{out:b3:database-storage:lsm}
+
+Cada nivel contiene una única secuencia, que se reescribe cada vez que el nivel superior se derrama en ella, así que una entrada se escribe una vez por el volcado y, después, en cada nivel, unas $T/2$ veces más en promedio; \cref{exo:b3:database-storage:9} convierte esto en una cota. La razón menor reescribe menos por nivel pero necesita más niveles; con estos tamaños, los dos efectos se compensan en una \omterm{def:b3:file-systems:flash}{amplificación de escritura} de 9.0 para $T = 4$ y de 11.5 para $T = 10$. Las claves ausentes cuestan 0.014 y 0.024 secuencias leídas por consulta, las tasas de falso positivo de los filtros con 10 bits por clave sumadas sobre los niveles. Cada inserción en el \omterm{def:b3:database-storage:bptree}{árbol B+} de la sección anterior escribe al menos una página entera, 4\,096 bytes por una entrada de 16 bytes: un árbol LSM que escribe cada entrada diez veces en secuencias grandes y continuas escribe muchas menos páginas, y el \cref{exo:b3:database-storage:12} cuenta ambas.
+
+\section{Elegir un índice}\label{sec:b3:database-storage:choosing}
+
+\begin{definition}[Índice agrupado, índice secundario, índice cubriente]\label{def:b3:database-storage:index}
+Un índice (volumen de segundo año) está \emph{agrupado}\index{índice agrupado} cuando las propias filas de la tabla se almacenan en el \omterm{def:b3:database-storage:bptree}{orden} de su clave, en sus hojas o en páginas ordenadas del mismo modo; una tabla tiene como máximo uno. Un \emph{índice secundario}\index{índice secundario} guarda, para cada clave, los identificadores de las filas, que están almacenadas en otro lugar y en otro \omterm{def:b3:database-storage:bptree}{orden}; seguirlos cuesta aproximadamente una lectura de página por fila. Un índice es \emph{cubriente}\index{índice cubriente} para una consulta cuando contiene todas las columnas que la consulta necesita, así que la tabla no se lee en absoluto.
+\end{definition}
+
+SQLite almacena cada tabla ordinaria como un B-tree indexado por un entero de 64 bits, el rowid, con las filas en las hojas: la tabla está agrupada por su rowid, que nombra una columna \code{INTEGER PRIMARY KEY}. Cada índice es otro B-tree, que guarda claves y ningún otro dato. % ledger: b3:sqlite-btrees
+Su \code{EXPLAIN QUERY PLAN} indica cómo se ejecutará una consulta: \texttt{SCAN} lee toda la tabla, \texttt{SEARCH} solo una parte de ella, y \texttt{USING COVERING INDEX} significa que la tabla nunca se toca. El formato está pensado para las personas y puede cambiar entre versiones. % ledger: b3:sqlite-eqp
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/plan.txt}{Una consulta sobre los 400 préstamos de la ciudad, ejecutada en tres estados del esquema. La última consulta, sobre una columna sin índice, hace un recorrido completo.}\label{out:b3:database-storage:plan}
+
+Sin índice, encontrar los préstamos del socio 41 lee la tabla entera. Con un índice sobre \code{member_id}, SQLite busca en el índice y sigue cada identificador de fila hasta la tabla. Con un índice sobre (\code{member_id}, \code{out_date}), la fecha está en el propio índice y la tabla no se lee. El índice sobre un par responde a preguntas sobre su primera columna solamente, pero no sobre la segunda: una búsqueda por \code{out_date} recorre todo, como una guía telefónica ordenada por apellido y nombre no sirve para encontrar a todas las Ada.
+
+Todo índice tiene un precio: se escribe en cada inserción, una página o más, y ocupa espacio. Un índice compensa cuando la columna se busca a menudo y selecciona pocas filas; una consulta que devuelve la mayor parte de una tabla resulta más barata como recorrido completo, ya que un recorrido lee cada página una vez, mientras que un \omterm{def:b3:database-storage:index}{índice secundario} puede leer la misma página una vez por fila.
+
+\section{Ejercicios}\label{sec:b3:database-storage:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:database-storage:1}
+En la \omterm{def:b3:database-storage:page}{página con ranuras} de \cref{lst:b3:database-storage:slotted}, ¿cuánto espacio libre queda tras insertar 30 registros de 40 bytes cada uno? Tras borrar 10 de ellos, ¿cuánto hay libre antes y después de \code{compact}? ¿Cuántos registros más de 40 bytes caben?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:database-storage:2}
+Indíquese la altura mínima y la máxima de un \omterm{def:b3:database-storage:bptree}{árbol B+} de \omterm{def:b3:database-storage:bptree}{orden} 100 que contiene $10^7$ claves, con todos los nodos llenos en el primer caso y cada nodo no raíz en su mínimo en el segundo.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:database-storage:3}
+Un \omterm{def:b3:database-storage:buffer}{grupo de búferes} de 3 marcos, vacío, ejecuta el reloj de \code{bufferpool.py} sobre los accesos a páginas 1, 2, 3, 1, 4, 1, 5, 2, desfijando cada página tras su acceso. Indíquese para cada acceso si es un acierto o un fallo, y qué página se desaloja.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:database-storage:4}
+\code{exercises/ex4_plans.sql} crea el índice \code{loans_member} sobre los préstamos de la localidad y pide los planes de consulta de \texttt{SELECT count(*) FROM loans WHERE member\_id = 41}, \texttt{SELECT member\_id FROM loans WHERE member\_id > 100}, \texttt{SELECT book\_id FROM loans WHERE book\_id = 59} y \texttt{SELECT * FROM loans WHERE loan\_id = 7}. Prevéase cada línea del plan y, después, ejecútese.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:database-storage:5}
+\code{exercises/ex5_split.py} divide las hojas del mismo modo en que se dividen los nodos internos, subiendo la clave central. Insértense los números del 1 al 10 en su árbol de \omterm{def:b3:database-storage:bptree}{orden} 4: ¿qué claves ya no se encuentran y por qué exactamente esas? Corríjase.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:database-storage:6}
+Escríbase \code{delete(tree, key)} para \code{bptree.py}: un nodo que queda por debajo de su mínimo toma prestada una entrada de un hermano que pueda cederla o, si no, se fusiona con uno; una raíz con un único hijo se reemplaza por este. Se prueba contra un diccionario, comprobándose tras cada operación todos los invariantes de la \cref{def:b3:database-storage:bptree}, para órdenes de 3 a 7.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:database-storage:7}
+Demuéstrese que un \omterm{def:b3:database-storage:bptree}{árbol B+} de \omterm{def:b3:database-storage:bptree}{orden} $m$ con $n$ claves tiene al menos $1 + \lceil \log_m (n/(m-1)) \rceil$ niveles. Con la cota del \cref{thm:b3:database-storage:height}, ¿cuántas alturas son posibles para $n = 10^6$ y $m = 255$?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:database-storage:8}
+Cuéntense las lecturas de página de un recorrido por rango que devuelve $k$ claves de un árbol de altura $h$ cuyas hojas contienen $\ell$ claves cada una. Explíquense las 42 lecturas de la \cref{out:b3:database-storage:bptree} y qué dicen sobre las hojas de ese rango las 52 lecturas tras la inserción aleatoria.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:database-storage:9}
+Para \code{lsm.py} con tamaño de \omterm{def:b3:database-storage:lsm}{memtable} $C$ y razón $T$, muéstrese que el nivel 0 escribe $(T+2)/2$ entradas por cada entrada que recibe, y que cada nivel inferior escribe unas $(T+1)/2$. Dedúzcase que la \omterm{def:b3:file-systems:flash}{amplificación de escritura} de un árbol con $L$ niveles es a lo sumo de unos $L(T+2)/2$, y compárese con la \cref{out:b3:database-storage:lsm}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:database-storage:10}
+Demuéstrese que \code{bulk_load} construye un \omterm{def:b3:database-storage:bptree}{árbol B+} válido, con todo nodo que no sea la raíz en su mínimo o por encima de él, y con a lo sumo $2n/\lfloor m/2 \rfloor + 2$ escrituras de página para $n$ claves, $O(n/m)$.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:database-storage:11}
+Impleméntese el \omterm{def:b3:database-storage:hashing}{hashing lineal} como una clase \code{LinearHash} con \code{put} y \code{get}, $N$ cubetas iniciales, una capacidad por página primaria, y una división de la siguiente cubeta en turno rotatorio siempre que la carga supere un umbral. Se prueba contra un diccionario. ¿Por qué la cubeta que se divide no suele ser la que desbordó, y qué costo tiene?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:database-storage:12}
+Ejecútense 100\,000 operaciones sobre el \omterm{def:b3:database-storage:bptree}{árbol B+} de \omterm{def:b3:database-storage:bptree}{orden} 255 y sobre el árbol LSM con $C = 1000$ y $T = 10$, una vez con 90\,\% de lecturas y otra con 10\,\% de lecturas, contando las lecturas y escrituras de página (para el árbol LSM, una lectura de página por cada \omterm{def:b3:database-storage:lsm}{secuencia ordenada} consultada y una escritura de página por cada 254 entradas). ¿Cuál gana, por cuánto, y qué deja fuera el recuento?
+\end{exercise}
+
+\section{Problema de fin de semana}\label{sec:b3:database-storage:problem}
+
+\begin{problem}[{Problema de fin de semana --- ¿Qué altura tiene el índice del archivo de la localidad?}]\label{pb:b3:database-storage:1}
+El archivo de la localidad quiere un índice único sobre cada documento que llegue a guardar, indexado por un número de 8 bytes, en páginas de 4\,096 bytes. Este problema calcula qué altura necesita un \omterm{def:b3:database-storage:bptree}{árbol B+}, mide uno y pregunta qué aporta tener en caché los niveles superiores.
+
+\omcode{code/bachelor-3/21-database-storage/listings/archive.py}{9}{20}{El \omterm{def:b3:database-storage:bptree}{orden} a partir del formato de página, y la altura para $n$ claves con un \omterm{def:b3:database-storage:bptree}{factor de llenado} dado.}\label{lst:b3:database-storage:archive}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/archive.txt}{Alturas según la fórmula, los árboles medidos de un millón de claves, y el costo de una búsqueda con los niveles superiores en el \omterm{def:b3:database-storage:buffer}{grupo de búferes}.}\label{out:b3:database-storage:archive}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- Factor de ramificación.}
+\begin{enumerate}
+  \item Un nodo interno tiene una cabecera de 16 bytes, claves de 8 bytes y números de página de los hijos de 8 bytes. ¿Cuántos hijos caben en una página?
+  \item Compruébese que caben 255 hijos y que no caben 256, contando exactamente las claves y los punteros.
+  \item Una hoja almacena pares (clave, valor) de 16 bytes, su cabecera y un puntero de 8 bytes a la siguiente hoja. ¿Cuántos pares caben?
+  \item ¿Cuál sería el factor de ramificación con claves de 4 bytes y números de página de 4 bytes?
+  \item ¿Por qué un nodo más ancho hace el árbol más bajo, pero no hace más lenta en lecturas de página la búsqueda binaria dentro de él?
+  \item La cabecera de página de SQLite ocupa 8 o 12 bytes. ¿Por qué una base de datos real no puede alcanzar del todo el factor de ramificación de la pregunta~1?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- Alturas.}
+\begin{enumerate}[resume]
+  \item Calcúlese el número de hojas y de nodos en cada nivel para $10^9$ hojas y nodos llenos, y la altura.
+  \item Hágase lo mismo para $10^6$ claves.
+  \item Para $10^{12}$ claves, hállese la altura sin calcular todos los niveles.
+  \item Con un \omterm{def:b3:database-storage:bptree}{factor de llenado} del 69\,\%, ¿por qué mil millones de claves necesitan un nivel más?
+  \item ¿Cuál es el mayor número de claves que puede contener un árbol de altura 4?
+  \item Aplíquese el \cref{thm:b3:database-storage:height} para acotar la altura de $10^9$ claves en el peor caso. Compárese con la línea de nodos medio llenos de la \cref{out:b3:database-storage:archive}.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- Medidas.}
+\begin{enumerate}[resume]
+  \item Explíquense las 3\,955 páginas del árbol de un millón de claves construido por \omterm{def:b3:database-storage:bptree}{carga masiva}.
+  \item El árbol construido por inserción aleatoria tiene 5\,705 páginas y hojas llenas al 69\,\%. ¿De dónde salen los cuartos vacíos?
+  \item ¿Por qué ambos árboles cuestan 3 lecturas por búsqueda a pesar de sus tamaños distintos?
+  \item ¿Cuántas páginas desperdicia el árbol aleatorio, y cuánto espacio representa eso?
+  \item Al insertar las claves en \omterm{def:b3:database-storage:bptree}{orden} creciente en \code{BPlusTree}, las hojas quedan solo medio llenas. ¿Por qué, con esta división?
+  \item ¿Cómo podría una base de datos evitar ese árbol medio lleno cuando las claves llegan en \omterm{def:b3:database-storage:bptree}{orden}?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Caché.}
+\begin{enumerate}[resume]
+  \item Explíquense las cuatro líneas de caché de la \cref{out:b3:database-storage:archive}.
+  \item Para mil millones de claves en nodos llenos, ¿cuánta memoria mantiene los dos niveles superiores, y los tres superiores?
+  \item ¿Qué costo tiene una búsqueda en cada caso?
+  \item Supóngase que un disco sirve una lectura aleatoria de página en 5\,ms. ¿Cuántas búsquedas por segundo puede atender sin nada en caché, con dos niveles en caché y con tres?
+  \item ¿Por qué tener en caché los niveles superiores es casi gratuito, mientras que tener en caché las hojas no lo es?
+  \item Resúmase: ¿qué altura tiene el índice del archivo para mil millones de documentos, y qué costo tiene una búsqueda?
+\end{enumerate}
+\end{problem}

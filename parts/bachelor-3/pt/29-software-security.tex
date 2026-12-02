@@ -1,0 +1,301 @@
+\chapter{Segurança de software}\label{ch:b3:software-security}
+
+A criptografia protege os dados em seu trajeto entre programas. A maioria dos ataques não a quebra: eles a contornam, passando pelos próprios programas. Um balcão de login que copia um nome sem verificar seu comprimento, uma consulta montada colando texto em SQL, uma página que exibe um comentário como foi digitado, um serviço que faz o que lhe pedem com mais direitos do que quem pediu: cada um desses é um erro de programação que vira uma porta de entrada. Este capítulo usa os programas de brinquedo da própria biblioteca, um balcão de login em C e um pequeno aplicativo web em Python, encontra cada erro, mostra exatamente o que ele permite e o corrige. Cada ataque roda no código do próprio capítulo, na máquina do leitor, e contra nada além disso: entender um ataque é o caminho para escrever código que resiste a ele.
+
+\begin{recall}
+As variáveis locais de uma função vivem em seu quadro de pilha, abaixo do ponteiro de quadro salvo e do endereço de retorno. Uma escrita além do fim de um vetor é um estouro de buffer: comportamento indefinido, que o compilador pode supor que nunca acontece, e o AddressSanitizer relata em tempo de execução (volume do primeiro ano). Requisições HTTP carregam cookies, que um servidor define para reconhecer um navegador que retorna (volumes do ano~10 e do segundo ano). As consultas SQL vêm do volume do primeiro ano, a indexação com verificação do Rust vem do volume do segundo ano, e o \omterm{def:b3:public-key-cryptography:passwords}{hash de senhas}, do \cref{ch:b3:public-key-cryptography}.
+\end{recall}
+
+\section{Modelos de ameaça}\label{sec:b3:software-security:threat}
+
+\begin{definition}[Modelo de ameaça, ativo, adversário, fronteira de confiança, superfície de ataque]\label{def:b3:software-security:threat}
+Um \emph{modelo de ameaça}\index{modelo de ameaça} é uma descrição escrita do que um sistema deve proteger, de quem, e de que modo ele pode ser atacado. Um \emph{ativo}\index{ativo} é algo de valor que o sistema deve proteger: dados, um serviço, uma reputação. Um \emph{adversário}\index{adversário} é alguém que quer prejudicar um ativo, descrito por seus objetivos e pelo que pode fazer, seu \omterm{def:b3:symmetric-cryptography:security}{modelo de ataque} (veja a \cref{def:b3:symmetric-cryptography:security}). Uma \emph{fronteira de confiança}\index{fronteira de confiança} é uma linha no sistema pela qual dados ou comandos passam de uma parte menos confiável para uma mais confiável. A \emph{superfície de ataque}\index{superfície de ataque} é o conjunto de lugares pelos quais um adversário pode enviar dados ou comandos ao sistema.
+\end{definition}
+
+O aplicativo web da biblioteca permite que os leitores façam login, leiam e publiquem comentários e renovem seus empréstimos. Seus \omterm{def:b3:software-security:threat}{ativos} são as contas e suas senhas, os empréstimos, os comentários e os arquivos do aplicativo; seus \omterm{def:b3:software-security:threat}{adversários} são um estranho na rede e, com mais frequência, um leitor com conta que quer mais do que os direitos de leitor. Toda requisição vinda de um navegador cruza uma \omterm{def:b3:software-security:threat}{fronteira de confiança}; o mesmo vale para todo valor repassado ao banco de dados, ao shell do sistema operacional ou ao sistema de arquivos, que interpretam o que recebem. A lista de verificação STRIDE aponta seis tipos de ameaça a procurar em cada fronteira: falsificação de identidade, adulteração de dados, repúdio de uma ação, divulgação de informações, negação de serviço e elevação de privilégio. % ledger: b3:stride
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, node distance=0.6cm and 1.1cm, b/.style={draw, rounded corners=2pt, fill=omDef!8, minimum height=0.7cm, align=center}, st/.style={draw, fill=black!5, minimum height=0.7cm, align=center}, ar/.style={-{Stealth}, thick}]
+  \node[b] (ada) {Navegador da Ada};
+  \node[b, below=of ada, fill=omThm!12] (eve) {Navegador da Eve};
+  \node[b, right=2.1cm of $(ada)!0.5!(eve)$, minimum height=2.2cm, text width=2.4cm] (app) {aplicativo web\\ (processo Python)\\ sessões, rotas};
+  \node[st, right=2.6cm of app, yshift=1.1cm] (db) {SQLite\\ banco de dados};
+  \node[st, right=2.6cm of app] (fs) {arquivos públicos};
+  \node[st, right=2.6cm of app, yshift=-1.1cm] (sh) {shell};
+  \draw[ar] (ada) -- (app); \draw[ar] (eve) -- (app);
+  \draw[ar] (app) -- node[pos=0.7, above, sloped, font=\footnotesize] {SQL} (db.west);
+  \draw[ar] (app) -- node[pos=0.7, above, font=\footnotesize] {caminho} (fs);
+  \draw[ar] (app) -- node[pos=0.7, below, sloped, font=\footnotesize] {comando} (sh.west);
+  \draw[omThm, dashed, very thick] ($(app.west)+(-0.55,1.6)$) -- ($(app.west)+(-0.55,-1.6)$) node[below, font=\footnotesize] {rede};
+  \draw[omThm, dashed, very thick] ($(app.east)+(0.6,1.6)$) -- ($(app.east)+(0.6,-1.6)$) node[below, font=\footnotesize, align=center] {interpretadores};
+\end{tikzpicture}
+\par\smallskip{\small Os fluxos de dados do aplicativo de brinquedo e suas \omterm{def:b3:software-security:threat}{fronteiras de confiança}, tracejadas. Os dados vindos de um navegador cruzam a primeira fronteira; o texto que o aplicativo repassa ao banco de dados, ao sistema de arquivos ou ao shell cruza a segunda, onde outro programa o interpreta.}
+\end{omfigure}
+
+\section{Erros de segurança de memória e suas defesas}\label{sec:b3:software-security:memory}
+
+O balcão de login é um programa em C. Sua função \code{check} copia o nome digitado para um vetor de 16 bytes com \code{strcpy}, que copia até o byte zero terminador, por mais distante que ele esteja.
+
+\omcode{code/bachelor-3/29-software-security/listings/toy_login.c}{7}{13}{A verificação do balcão de login. A flag \code{is_admin} nunca recebe o valor 1 em nenhum ponto do programa.}\label{lst:b3:software-security:login}
+
+\begin{definition}[Estouro de pilha, vulnerabilidade de estouro de inteiro]\label{def:b3:software-security:memory}
+\emph{Estouro de pilha}\index{estouro de pilha} é um estouro de buffer em um quadro de pilha que sobrescreve outros dados do quadro: outra variável local, o ponteiro de quadro salvo ou o endereço de retorno. Uma \emph{vulnerabilidade de estouro de inteiro}\index{vulnerabilidade de estouro de inteiro} é um estouro aritmético em um cálculo de tamanho ou de índice, que faz uma verificação ou alocação posterior usar um valor errado, em geral pequeno demais.
+\end{definition}
+
+Para onde vão os bytes depende do quadro que o compilador montou. A desmontagem de \code{check} mostra isso.
+
+\omoutput{code/bachelor-3/29-software-security/outputs/frame.txt}{A compilação simples mantém \code{is_admin} em \texttt{-0x4(\%rbp)} e \code{name} em \texttt{-0x20(\%rbp)}. A compilação com o protetor de pilha move \code{is_admin} para baixo do vetor, para \code{-0x24}, e grava o canário em \code{-0x8}.}\label{out:b3:software-security:frame}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, x=1cm, y=0.13cm, cell/.style={draw, minimum width=2.9cm, anchor=south west, inner sep=0pt}]
+  \foreach \x/\t in {0/{compilação simples}, 6.9/{com o protetor de pilha}} \node[font=\small\bfseries] at (\x+1.45,50) {\t};
+  % plain: offsets from rbp, top is higher addresses
+  \draw[fill=black!8] (0,40) rectangle (2.9,48) node[midway] {endereço de retorno};
+  \draw[fill=black!8] (0,32) rectangle (2.9,40) node[midway] {rbp salvo};
+  \draw[fill=omThm!20] (0,28) rectangle (2.9,32) node[midway] {\code{is_admin}};
+  \draw[fill=white] (0,16) rectangle (2.9,28) node[midway] {preenchimento, 12 bytes};
+  \draw[fill=omDef!15] (0,0) rectangle (2.9,16) node[midway] {\code{name[16]}};
+  \foreach \y/\l in {32/{rbp}, 28/{$-4$}, 16/{$-16$}, 0/{$-32$}} \node[anchor=east] at (0,\y) {\l};
+  \draw[-{Stealth}, thick, omThm] (3.2,0) -- (3.2,30) node[midway, right, align=left] {strcpy escreve\\ para cima: o byte 28\\ é \code{is_admin}};
+  % canary
+  \begin{scope}[xshift=6.9cm]
+  \draw[fill=black!8] (0,40) rectangle (2.9,48) node[midway] {endereço de retorno};
+  \draw[fill=black!8] (0,32) rectangle (2.9,40) node[midway] {rbp salvo};
+  \draw[fill=omThm!35] (0,24) rectangle (2.9,32) node[midway] {canário};
+  \draw[fill=white] (0,16) rectangle (2.9,24) node[midway] {preenchimento, 8 bytes};
+  \draw[fill=omDef!15] (0,0) rectangle (2.9,16) node[midway] {\code{name[16]}};
+  \draw[fill=omThm!20] (0,-4) rectangle (2.9,0) node[midway] {\code{is_admin}};
+  \foreach \y/\l in {32/{rbp}, 24/{$-8$}, 0/{$-32$}, -4/{$-36$}} \node[anchor=east] at (0,\y) {\l};
+  \draw[-{Stealth}, thick, omThm] (3.2,0) -- (3.2,26) node[midway, right, align=left] {o byte 24 inicia\\ o canário};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small O quadro de \code{check} nas duas compilações, conforme a \cref{out:b3:software-security:frame}, com os deslocamentos a partir do ponteiro de quadro, em bytes. Na compilação simples, o 29º byte de um nome cai em \code{is_admin}; com o protetor, o vetor fica logo abaixo do canário, e a flag fica fora de alcance abaixo dele.}
+\end{omfigure}
+
+Assim, o 29º byte digitado cai no byte menos significativo de \code{is_admin}, e o zero terminador de um nome de 28 bytes cai ali também, sem causar dano. O programa é executado com cinco nomes; as execuções registradas, como todo programa compilado neste livro, têm a randomização de endereços desligada, o que este ataque não exige de qualquer modo.
+
+\omoutput{code/bachelor-3/29-software-security/outputs/toy_login.txt}{Nomes de 16, 17 e 28 bytes já escrevem além do vetor, sem efeito visível. O nome de 29 bytes abre o balcão de administrador.}\label{out:b3:software-security:login}
+
+Nada na saída avisa que os primeiros estouros aconteceram: o comportamento indefinido não precisa se manifestar. O AddressSanitizer, cuja memória de sombra marca os bytes ao redor de cada vetor, para no primeiro, o nome de 16 bytes, cujo zero terminador é o 17º byte.
+
+\omoutput[1-9,14-18]{code/bachelor-3/29-software-security/outputs/toy_login_asan.txt}{A mesma entrada sob o AddressSanitizer: uma escrita de 17 bytes no deslocamento 48 do quadro, logo após \code{name}, que ocupa os deslocamentos 32 a 47.}\label{out:b3:software-security:asan}
+
+O artigo de Elias Levy ``Smashing the Stack for Fun and Profit'', publicado em 1996 sob o nome Aleph One, descreveu como um estouro que atinge o endereço de retorno faz uma função retornar para código escolhido pelo atacante. % ledger: b3:aleph-one-1996
+Anos antes, em novembro de 1988, o verme Morris havia se espalhado em parte por um estouro de buffer em um serviço de rede, o daemon finger. % ledger: b3:morris-worm-1988
+Desde então, as defesas se acumularam, cada uma contra uma etapa desse tipo de ataque.
+
+\begin{definition}[Canário de pilha, randomização do layout do espaço de endereçamento, memória não executável, integridade do fluxo de controle]\label{def:b3:software-security:defences}
+Um \emph{canário de pilha}\index{canário de pilha} é um valor que o compilador armazena, na entrada de uma função, entre os vetores da função e seus registradores salvos, e verifica na saída, encerrando o programa se ele tiver mudado. \emph{Randomização do layout do espaço de endereçamento}\index{randomização do layout do espaço de endereçamento} (ASLR) carrega a pilha, o heap, as bibliotecas e o programa em endereços aleatórios a cada execução, de modo que um atacante não possa saber onde se encontram o código ou os dados. \emph{Memória não executável}\index{memória não executável} marca a pilha e o heap como não executáveis, de modo que os bytes ali escritos não possam ser executados como instruções. \emph{Integridade do fluxo de controle}\index{integridade do fluxo de controle} (CFI) verifica em tempo de execução que todo salto, chamada e retorno indireto vá para um alvo que o código do programa permite.
+\end{definition}
+
+O StackGuard introduziu o canário em 1997 e o publicou em 1998; o \code{-fstack-protector} do GCC protege as funções que têm vetores de 8 bytes ou mais, e \code{-fstack-protector-all} protege todas elas; um canário encontrado sobrescrito encerra o programa com uma mensagem. % ledger: b3:stackguard-1998, b3:gcc-stack-protector
+O projeto PaX publicou o primeiro ASLR, para Linux, em julho de 2001. % ledger: b3:pax-aslr-2001
+
+\omoutput{code/bachelor-3/29-software-security/outputs/toy_login_canary.txt}{Com um canário em cada função: o nome de 28 bytes sobrescreve o canário, e a verificação na saída da função encerra o programa com o sinal 6, um abort, antes que \code{check} retorne.}\label{out:b3:software-security:canary}
+
+Um canário detecta o estouro depois que ele aconteceu, na saída da função; ele não pode impedir um estouro que altere uma variável usada antes da saída. Aqui, o compilador também moveu a flag para baixo do vetor, e é isso que a salva. A correção é uma verificação do comprimento antes da cópia, ou uma função que receba o tamanho do destino.
+
+\omcode{code/bachelor-3/29-software-security/listings/toy_login_fixed.c}{7}{17}{O comprimento verificado antes da cópia: o nome e seu zero terminador devem caber no vetor.}\label{lst:b3:software-security:fixed}
+
+\omoutput{code/bachelor-3/29-software-security/outputs/toy_login_fixed.txt}{Os mesmos cinco nomes: todo nome de 16 bytes ou mais é recusado antes da cópia, e o balcão continua a atender apenas leitores.}\label{out:b3:software-security:fixed}
+
+Os tamanhos também podem estar errados antes de qualquer cópia. Um leitor de arquivos que calcula \code{count * sizeof(loan)} em 32 bits aloca 8 bytes para $2^{29} + 1$ registros, já que $(2^{29} + 1) \cdot 8 = 2^{32} + 8$ dá a volta e resulta em 8, e então escreve tantos registros quanto \code{count} indica.
+
+\omoutput[1-6,11-14]{code/bachelor-3/29-software-security/outputs/short_alloc.txt}{O estouro de inteiro, depois o estouro de heap que ele causa, no segundo registro: o AddressSanitizer relata uma escrita logo após uma região de 8 bytes.}\label{out:b3:software-security:shortalloc}
+
+O Rust elimina o erro em sua raiz: a indexação e o fatiamento são verificados, e uma cópia que não cabe interrompe o programa com um pânico, antes que um único byte seja escrito fora do vetor.
+
+\omcode{code/bachelor-3/29-software-security/listings/bounds.rs}{7}{13}{A mesma cópia em Rust: \code{name[..typed.len()]} entra em pânico se o nome tiver mais de 16 bytes.}\label{lst:b3:software-security:bounds}
+
+\omoutput{code/bachelor-3/29-software-security/outputs/bounds.txt}{O nome de 16 bytes cabe exatamente, já que as strings em Rust não precisam de zero terminador; o nome de 17 bytes entra em pânico. A mensagem de pânico é impressa por um hook que omite o número da thread.}\label{out:b3:software-security:bounds}
+
+Os controles custam poucas instruções, e o canário algumas mais; o AddressSanitizer, uma ferramenta de depuração, mais que dobra o tamanho de \code{main}, e sua documentação indica uma lentidão típica de 2 vezes. % ledger: b3:asan
+
+\omoutput[3-10]{code/bachelor-3/29-software-security/outputs/costs.txt}{Cada build com \code{-O2}: as instruções de \code{main}, nas quais \code{check} está embutida, e o tamanho do arquivo do programa.}\label{out:b3:software-security:costs}
+
+\section{Injeção e validação de entradas}\label{sec:b3:software-security:injection}
+
+\begin{definition}[Injeção de SQL, consulta parametrizada, injeção de comandos, travessia de diretórios]\label{def:b3:software-security:injection}
+Uma \emph{injeção de SQL}\index{injeção de SQL} ocorre quando um texto de um \omterm{def:b3:software-security:threat}{adversário} é colado no texto de uma instrução SQL, de modo que altera a instrução em vez de ser um valor dentro dela. Uma \emph{consulta parametrizada}\index{consulta parametrizada} envia a instrução com marcadores de posição, e os valores separadamente, de modo que o banco de dados analisa a instrução antes de ver qualquer valor. Uma \emph{injeção de comandos}\index{injeção de comandos} é o mesmo erro com uma linha de comando entregue a um shell. Uma \emph{travessia de diretórios}\index{travessia de diretórios} é um nome de arquivo de um \omterm{def:b3:software-security:threat}{adversário} que, unido a um diretório, nomeia um arquivo fora dele, por exemplo com \code{..}.
+\end{definition}
+
+\omcode{code/bachelor-3/29-software-security/listings/login_sql.py}{17}{27}{Dois logins: um monta o texto SQL com o nome digitado nele; o outro passa o nome e o hash como parâmetros. Para ser breve, o exemplo usa SHA-256 simples, e não o hash salgado e lento que um balcão real precisa.}\label{lst:b3:software-security:sql}
+
+\omoutput{code/bachelor-3/29-software-security/outputs/login_sql.txt}{O nome \code{admin' --} fecha a string, e \code{--} transforma o resto da instrução, a verificação da senha, em um comentário. A \omterm{def:b3:software-security:injection}{consulta parametrizada} procura um usuário com esse nome exato e não encontra nenhum.}\label{out:b3:software-security:sql}
+
+A documentação do \code{sqlite3} do Python recomenda sempre usar marcadores de posição em vez de formatação de strings para vincular valores; a documentação do \code{subprocess} traz o mesmo alerta para um comando executado com \code{shell=True}. % ledger: b3:web-defences
+
+\omoutput{code/bachelor-3/29-software-security/outputs/cmd_inject.txt}{Com \code{shell=True}, o ponto e vírgula no título inicia um segundo comando, aqui um \code{echo} inofensivo; com uma lista de argumentos, o título chega ao \code{echo} como um único argumento.}\label{out:b3:software-security:cmd}
+
+\begin{definition}[Validação de entradas, codificação de saídas]\label{def:b3:software-security:validation}
+A \emph{validação de entradas}\index{validação de entradas} verifica, no ponto em que os dados entram, se eles têm a forma esperada, de preferência comparando com uma lista do que é permitido, e rejeita o restante. A \emph{codificação de saídas}\index{codificação de saídas} reescreve os dados no ponto em que saem para um interpretador, de acordo com a sintaxe desse interpretador, de modo que cada caractere seja lido como dado: escape de HTML para uma página web, aspas para um shell, marcadores de posição para SQL.
+\end{definition}
+
+As duas são complementares: a validação rejeita o que não faz sentido para a aplicação, um empréstimo de $-3$ semanas ou um nome de 4\,000 caracteres, mas um nome válido ainda pode conter uma aspa, e só a codificação no ponto de uso, para a linguagem daquele lugar, o torna inofensivo.
+
+\section{Vulnerabilidades web e suas correções}\label{sec:b3:software-security:web}
+
+\begin{definition}[Cross-site scripting, falsificação de requisição entre sites, token de sessão]\label{def:b3:software-security:web}
+O \emph{cross-site scripting}\index{cross-site scripting} (XSS) ocorre quando uma página inclui um texto de um \omterm{def:b3:software-security:threat}{adversário} sem codificá-lo, de modo que um script no texto é executado no navegador de outros usuários com os direitos do site. A \emph{falsificação de requisição entre sites}\index{falsificação de requisição entre sites} (CSRF) ocorre quando uma página de outro site faz o navegador de um usuário enviar uma requisição ao site, a qual o navegador acompanha com os cookies do usuário, de modo que o site a executa como se fosse o usuário. Um \emph{token de sessão}\index{token de sessão} é o valor aleatório que um site entrega a um navegador após o login, geralmente em um cookie, e que identifica a sessão em cada requisição posterior.
+\end{definition}
+
+O aplicativo de exemplo serve suas páginas em \code{127.0.0.1}, porta 45291, com o \code{http.server} do Python. Seus tokens vêm de \code{secrets}. Com \code{safe=False}, ele mostra os comentários como foram digitados; com \code{safe=True}, ele os escapa com \code{html.escape}, que transforma \code{<}, \code{>}, \code{&} e aspas em entidades. % ledger: b3:web-defences
+
+\omcode{code/bachelor-3/29-software-security/listings/webapp.py}{23}{33}{A página: os comentários, escapados ou não, e um formulário que carrega o token CSRF da sessão.}\label{lst:b3:software-security:page}
+
+\omoutput{code/bachelor-3/29-software-security/outputs/xss_demo.txt}{O comentário de Eve chega à página de Ada como um script no aplicativo inseguro, e como texto no seguro. O aplicativo seguro também marca o cookie de sessão com \code{HttpOnly} e \code{SameSite=Strict}.}\label{out:b3:software-security:xss}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, node distance=0.5cm and 0.9cm, b/.style={draw, rounded corners=2pt, fill=omDef!8, align=center, minimum height=0.8cm}, ar/.style={-{Stealth}, thick}]
+  \node[b, fill=omThm!12] (eve) {Eve posta\\ \code{<script>...</script>}};
+  \node[b, right=of eve] (db) {o app armazena\\ o comentário};
+  \node[b, right=of db] (page) {o app monta\\ a página de Ada};
+  \node[b, right=of page] (ada) {o navegador de Ada\\ a renderiza};
+  \draw[ar] (eve) -- (db); \draw[ar] (db) -- (page); \draw[ar] (page) -- (ada);
+  \node[below=0.5cm of page, draw, omThm, very thick, rounded corners=2pt, align=center, font=\footnotesize] (esc) {escape aqui, para HTML:\\ \code{&lt;script&gt;}};
+  \draw[omThm, -{Stealth}] (esc) -- (page);
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b3:software-security:web}{Cross-site scripting} armazenado. O comentário é inofensivo no banco de dados; ele se torna código apenas quando é colado em HTML, por isso é ali que deve ser codificado, para aquele contexto.}
+\end{omfigure}
+
+Um cookie \code{HttpOnly} não pode ser lido por scripts, o que limita o que um script injetado pode roubar; uma política de segurança de conteúdo, enviada pelo servidor, informa ao navegador quais scripts uma página pode executar, e é uma defesa padrão contra essa injeção. Ambas reduzem o dano; nenhuma substitui a codificação. % ledger: b3:web-defences
+
+Para o CSRF, o aplicativo escreve um token aleatório, ligado à sessão, em cada um de seus formulários, e recusa qualquer requisição que altere estado cujo formulário não o carregue. Uma página de outro site pode fazer o navegador de Ada enviar a requisição, com o cookie dela, mas não consegue ler as páginas do aplicativo para descobrir o token.
+
+\omoutput{code/bachelor-3/29-software-security/outputs/csrf_demo.txt}{A renovação forjada é executada pelo aplicativo inseguro e recusada pelo seguro; a requisição da própria Ada, a partir do formulário do aplicativo, passa nos dois.}\label{out:b3:software-security:csrf}
+
+Um navegador também se recusa a enviar um cookie \code{SameSite=Strict} com uma requisição que vem de outro site; a verificação do token não depende da ajuda do navegador.
+
+\section{Autenticação e controle de acesso}\label{sec:b3:software-security:access}
+
+A autenticação estabelece quem envia uma requisição: uma senha, verificada contra seu hash salgado e lento, como em \cref{ch:b3:public-key-cryptography}, e em seguida um \omterm{def:b3:software-security:web}{token de sessão}, aleatório, longo, enviado somente por HTTPS e invalidado no logout. O controle de acesso então decide o que esse usuário pode fazer.
+
+\begin{definition}[Matriz de controle de acesso, lista de controle de acesso, capacidade, controle de acesso baseado em papéis]\label{def:b3:software-security:access}
+Uma \emph{matriz de controle de acesso}\index{matriz de controle de acesso} tem uma linha para cada sujeito (um usuário ou um processo), uma coluna para cada objeto (um arquivo, uma rota, um registro) e, em cada célula, os direitos do sujeito sobre o objeto. Uma \emph{lista de controle de acesso}\index{lista de controle de acesso} (ACL) é uma coluna da matriz, armazenada junto com seu objeto. Uma \emph{capacidade}\index{capacidade (segurança)} é uma referência não falsificável que nomeia um objeto e alguns direitos sobre ele; as capacidades que um sujeito detém formam a sua linha. O \emph{controle de acesso baseado em papéis}\index{controle de acesso baseado em papéis} atribui direitos a papéis, como leitor ou bibliotecário, e papéis a usuários.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=2.35cm, y=0.62cm]
+  \foreach \o [count=\j] in {loans.csv, fines.csv, ada-notes.txt, eve-notes.txt} \node[font=\footnotesize\ttfamily] at (\j,0) {\o};
+  \foreach \s [count=\i] in {ada, eve, export-service} \node[anchor=east, font=\footnotesize\ttfamily] at (0.45,-\i) {\s};
+  \foreach \i/\j/\r in {1/1/r, 1/3/rw, 2/1/r, 2/4/rw, 3/1/r, 3/2/rw, 3/3/w, 3/4/w} \node at (\j,-\i) {\r};
+  \foreach \i/\j in {1/2, 1/4, 2/2, 2/3} \node[black!40] at (\j,-\i) {--};
+  \draw[omThm, very thick, rounded corners=3pt] (1.55,0.45) rectangle (2.45,-3.45);
+  \draw[omDef, very thick, rounded corners=3pt] (0.5,-1.55) rectangle (4.5,-2.45);
+  \node[omThm, font=\footnotesize] at (2,-4.0) {ACL de fines.csv};
+  \node[omDef, font=\footnotesize, anchor=west] at (4.55,-2) {capacidades de eve};
+\end{tikzpicture}
+\par\smallskip{\small A \omterm{def:b3:software-security:access}{matriz de controle de acesso} do aplicativo de exemplo. Uma coluna é a \omterm{def:b3:software-security:access}{lista de controle de acesso} de um objeto; uma linha, as \omterm{def:b3:software-security:access}{capacidades} que seu sujeito detém.}
+\end{omfigure}
+
+\omcode{code/bachelor-3/29-software-security/listings/acl.py}{24}{39}{O serviço de exportação escreve um relatório em um arquivo cujo nome é dado por quem o chama. A versão confusa verifica os próprios direitos; a corrigida também verifica os do chamador.}\label{lst:b3:software-security:acl}
+
+\begin{definition}[Privilégio mínimo, separação de privilégios, delegado confuso]\label{def:b3:software-security:privilege}
+O \emph{privilégio mínimo}\index{privilégio mínimo} concede a cada sujeito apenas os direitos que sua finalidade legítima exige. A \emph{separação de privilégios}\index{separação de privilégios} divide um programa em partes com direitos diferentes, de modo que a parte exposta a \omterm{def:b3:software-security:threat}{adversários} tenha poucos. Um \emph{delegado confuso}\index{delegado confuso} é um programa que possui direitos próprios e, agindo em nome de um chamador menos privilegiado, os usa sobre um objeto escolhido por esse chamador, o que o chamador não poderia ter tocado diretamente.
+\end{definition}
+
+Saltzer e Schroeder enunciaram o \omterm{def:b3:software-security:privilege}{privilégio mínimo} entre seus princípios de projeto em 1975, e Hardy batizou o \omterm{def:b3:software-security:privilege}{delegado confuso} em 1988, a partir de um compilador que escrevia sua saída em um arquivo nomeado pelo usuário, inclusive um arquivo de cobrança. % ledger: b3:saltzer-schroeder-1975, b3:hardy-1988
+
+\omoutput{code/bachelor-3/29-software-security/outputs/acl.txt}{A matriz lida nos dois sentidos. Eve não pode escrever \code{fines.csv}, mas o serviço de exportação confuso o escreve para ela; o corrigido recusa.}\label{out:b3:software-security:acl}
+
+A verificação da ACL fez a pergunta errada: o serviço pode escrever o arquivo? A pergunta certa é se a requisição pode, e um sistema de \omterm{def:b3:software-security:access}{capacidades} responde a isso por construção, já que quem chama entrega ao delegado a \omterm{def:b3:software-security:access}{capacidade} do arquivo de saída, e não pode entregar uma que não possui.
+
+\begin{dated}{2026}
+O Top Ten da OWASP, uma lista dos riscos de segurança mais críticos em aplicações web, foi publicado pela primeira vez em 2003 e tem sido revisado regularmente desde então, a última edição em 2025. É uma lista de verificação útil para um \omterm{def:b3:software-security:threat}{modelo de ameaça}, e não um substituto para um. % ledger: b3:owasp-top10
+\end{dated}
+
+\section{Exercícios}\label{sec:b3:software-security:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:software-security:1}
+A prefeitura publica um formulário em que os moradores reservam uma sala; as reservas vão para um banco de dados, um atendente as aprova em uma página de retaguarda, e um script noturno envia por e-mail as confirmações. Liste os \omterm{def:b3:software-security:threat}{ativos}, dois \omterm{def:b3:software-security:threat}{adversários} e as \omterm{def:b3:software-security:threat}{fronteiras de confiança} que uma reserva atravessa.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:software-security:2}
+O nome de um leitor é exibido em uma página HTML, dentro de um atributo HTML, em uma query string de URL, em uma consulta SQL e em um comando de shell. Para cada lugar, diga o que deve ser feito com o nome e por que a validação apenas no login não basta.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:software-security:3}
+Ada quer permitir que o clube de leitura leia uma de suas anotações por uma semana, e revogar isso depois. Compare fazê-lo com uma \omterm{def:b3:software-security:access}{lista de controle de acesso} e com uma \omterm{def:b3:software-security:access}{capacidade}. Qual deles facilita saber quem pode ler a anotação? Qual facilita revogar?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:software-security:4}
+Preveja o que o aplicativo seguro imprime para o comentário \code{Tom & Jerry's <b>"best"</b>}, após \code{html.escape} com seus argumentos padrão.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:software-security:5}
+\code{serve_buggy} em \code{exercises/ex5_path.py} serve arquivos de uma pasta pública ao unir o nome pedido a ela. Mostre um nome que leia um arquivo fora da pasta e, em seguida, escreva \code{serve_fixed}, que resolve o caminho, segue os links simbólicos e recusa qualquer coisa fora da pasta.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:software-security:6}
+Escreva a verificação de CSRF do aplicativo de brinquedo: um token aleatório por sessão, uma função que compara o token de um formulário com o da sessão em tempo constante e um decorador \code{require_csrf} que recusa requisições que alteram estado sem ele. Por que a comparação deve ser feita em tempo constante?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:software-security:7}
+A partir da segunda metade da \cref{out:b3:software-security:frame}, calcule o menor nome que faz o build com canário abortar, e verifique. Algum nome, de qualquer comprimento, consegue fazer esse build abrir o balcão de administrador?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:software-security:8}
+Prove que uma \omterm{def:b3:software-security:injection}{consulta parametrizada} não consegue alterar a estrutura de sua instrução: modele a instrução como uma sequência de tokens produzida pelo tokenizador de SQL a partir do texto com marcadores, e mostre que os valores, ligados após a tokenização, aparecem na árvore de derivação apenas como literais. Por que esse argumento falha para formatação de strings?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:software-security:9}
+Explique como \code{count * sizeof(loan)} dá a volta em \code{short_alloc.c} e escreva \code{alloc_loans(count)}, que recusa qualquer count cujo tamanho não caiba em 32 bits. Quais counts são recusados?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:software-security:10}
+Modele o tokenizador de HTML no conteúdo de texto como uma máquina com um estado de dados, que emite caracteres como texto, e estados que \code{<} aciona (abertura de tag) e \code{&} aciona (referência de caractere). Prove que, após \code{html.escape}, toda entrada é emitida como texto, caractere por caractere, e que o texto renderizado é igual à entrada.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:software-security:11}
+Projete papéis de \omterm{def:b3:software-security:privilege}{privilégio mínimo} para o aplicativo de brinquedo entre visitante, leitor, bibliotecário e administrador, para as rotas ver página, publicar comentário, renovar empréstimo próprio, renovar qualquer empréstimo, excluir comentário, exportar empréstimos e gerenciar usuários. Escreva a matriz, uma função que toda rota chama e argumente por que o administrador não deve ter os direitos do bibliotecário.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:software-security:12}
+Execute \code{aslr.py}. Quais bits dos endereços mudam de execução para execução e quais não mudam? Explique por que o ASLR não impede a sobrescrita da flag do \cref{out:b3:software-security:login}, o que ele torna mais difícil e por que os canários ainda são necessários.
+\end{exercise}
+
+\section{Problema de fim de semana}\label{sec:b3:software-security:problem}
+
+\begin{problem}[{Problema de fim de semana --- o balcão de login da biblioteca}]\label{pb:b3:software-security:1}
+O balcão de login do \cref{lst:b3:software-security:login} funciona há anos. Um leitor relata que um nome longo certa vez abriu o balcão de administrador. O problema reconstrói o ataque a partir do programa compilado e, em seguida, aplica cada defesa em sequência.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- O layout do quadro.}
+\begin{enumerate}
+  \item Na primeira metade da \cref{out:b3:software-security:frame}, qual instrução armazena 0 em \code{is_admin} e em qual deslocamento?
+  \item Qual instrução passa o endereço de \code{name} para \code{strcpy} e em qual deslocamento está \code{name}?
+  \item O que contém \texttt{-0x28(\%rbp)}?
+  \item Quantos bytes há entre o início de \code{name} e o início de \code{is_admin}? Quantos deles pertencem a \code{name}?
+  \item Por que o compilador poderia deixar 12 bytes não utilizados entre eles?
+  \item O padrão C garante esse layout? O que isso significa para o ataque?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- A entrada mínima.}
+\begin{enumerate}[resume]
+  \item Qual byte do nome digitado cai no byte menos significativo de \code{is_admin}?
+  \item Por que o nome de 28 bytes não abre a mesa, embora escreva 29 bytes?
+  \item Informe o comprimento do menor nome que abre o balcão de administrador e verifique-o na \cref{out:b3:software-security:login}.
+  \item O nome \code{X} repetido 29 vezes funcionaria? E um nome cujo 29.º byte seja o byte zero?
+  \item Quais comprimentos de nome escrevem além de \code{name} sem alterar o resultado?
+  \item O inteiro tem 4 bytes e a máquina é little-endian. Qual valor \code{is_admin} contém após o nome de 29 bytes terminado em \code{X}?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- Cada defesa em sequência.}
+\begin{enumerate}[resume]
+  \item O que o build com canário faz com os mesmos cinco nomes e por que ele para no quarto?
+  \item Por que nenhum nome consegue alcançar \code{is_admin} no build com canário?
+  \item Em qual entrada o AddressSanitizer para e por que justamente nela?
+  \item O que a versão em C com verificação de limites imprime para os cinco nomes?
+  \item O que a versão em Rust faz e por que são os 17 bytes, e não os 16, que falham ali?
+  \item Qual dessas quatro você enviaria à produção e qual usaria apenas durante os testes?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- O que cada uma detecta e o que custa.}
+\begin{enumerate}[resume]
+  \item Da \cref{out:b3:software-security:costs}, quantas instruções o canário acrescenta a \code{main}? E a verificação de comprimento?
+  \item Quanto o AddressSanitizer acrescenta às instruções e ao arquivo do programa, e do que mais ele precisa em tempo de execução?
+  \item Quais defesas detectam o estouro e quais o impedem?
+  \item Qual delas detectaria um estouro que altera uma variável usada antes de a função retornar?
+  \item Quanto custa a verificação de comprimento em tempo de execução, por login?
+  \item Resumindo: quantos bytes o ataque precisa e por quê, o que o canário faz com ele e quanto custa a verificação de limites?
+\end{enumerate}
+\end{problem}

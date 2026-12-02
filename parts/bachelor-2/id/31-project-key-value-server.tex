@@ -1,0 +1,436 @@
+% Book 4, Year 2, chapter 31 -- project: a key-value server in Rust.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 31.
+\chapter{Proyek: Server Kunci-Nilai}\label{ch:b2:project-key-value-server}
+
+Server pada bab ini mendengarkan di \code{127.0.0.1:44310} dan menyimpan peta dari kunci string ke nilai string. Server itu
+memakai protokol teks berbasis baris: klien mengirim \code{SET k v}, \code{GET k}, \code{DEL k}, \code{COUNT}, atau
+\code{QUIT}, satu per baris, dan menerima satu baris untuk tiap perintah, yaitu \code{OK}, \code{VALUE v}, \code{NOTFOUND}, \code{COUNT n}, atau
+\code{ERR} diikuti alasan. Server melayani banyak klien sekaligus, bertahan setelah dimulai ulang dengan memutar ulang \omterm{def:b2:project-key-value-server:log}{log hanya-tambah},
+dan diukur di bawah \omterm{def:b2:project-key-value-server:load-test}{uji beban}. Server ditulis dalam Rust dengan pustaka standar saja, dalam enam tonggak, masing-masing dengan
+kodenya, keluarannya, dan uji-ujinya; volume Tahun 3 akan membuat server yang sama bertahan dari hilangnya sebuah mesin.
+
+\begin{recall}
+\omterm{def:b2:rust-ownership:ownership}{Kepemilikan}, \omterm{def:b2:rust-ownership:borrow}{peminjaman}, dan lifetime (\cref{ch:b2:rust-ownership}); \code{Result} dan operator \code{?}
+(\cref{ch:b2:rust-enums-and-errors}); \omterm{def:b2:rust-traits-and-generics:trait}{trait} dan \omterm{def:b2:rust-traits-and-generics:trait-object}{objek trait} (\cref{ch:b2:rust-traits-and-generics}). \omterm{def:b2:threads-and-synchronisation:thread}{Thread},
+mutex, kunci baca–tulis, dan aturan urutan kunci yang mencegah deadlock
+(\cref{prop:b2:threads-and-synchronisation:order}). \omterm{def:b2:transport-layer:tcp}{Koneksi TCP} membawa \omterm{def:b2:application-layer:streams}{stream} byte tanpa batas pesan,
+maka protokol harus membingkai pesannya (\cref{sec:b2:sockets:framing}, \cref{sec:b2:transport-layer:tcp}). CRC-32
+mendeteksi setiap \omterm{def:b2:link-layer:burst}{burst} kesalahan hingga 32 bit panjangnya (\cref{thm:b2:link-layer:crc-burst}). Volume Tahun 1: tabel hash,
+yang operasinya memakan waktu konstan yang diharapkan.
+\end{recall}
+
+\begin{definition}[Penyimpanan kunci–nilai]\label{def:b2:project-key-value-server:kv}
+Yang disebut \emph{penyimpanan kunci–nilai}\index{penyimpanan kunci–nilai} adalah layanan yang menyimpan peta hingga dari kunci ke nilai dan menawarkan
+tiga operasi padanya: mengatur nilai suatu kunci, mengambil nilai suatu kunci, dan menghapus suatu kunci. Layanan itu tidak menawarkan kueri atas
+nilai, tidak ada join, dan tidak ada skema: klien yang membutuhkannya membangunnya sendiri dari kunci.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[b/.style={draw, rounded corners=2pt, font=\small, align=center, minimum height=8mm},
+  >={Stealth[length=1.8mm]}]
+\foreach \i in {0, 1, 2} \node[b, minimum width=14mm] (c\i) at (0, -\i*1.05) {klien \the\numexpr\i+1\relax};
+\node[b, minimum width=22mm] (l) at (3.2, -1.05) {pendengar\\\scriptsize\code{:44310}};
+\node[b, minimum width=16mm] (q) at (6.4, -1.05) {antrean};
+\foreach \i in {0, 1, 2, 3} \node[b, minimum width=16mm, fill=omDef!8] (w\i) at (8.6, 0.3-\i*0.9) {pekerja \i};
+\foreach \i/\y in {0/0.3, 1/-0.6, 2/-1.5} \node[b, minimum width=12mm, fill=omProp!10, font=\scriptsize] (s\i)
+  at (11.2, \y) {fragment \i};
+\node[font=\small] at (11.2, -2.15) {$\vdots$};
+\node[b, minimum width=12mm, fill=omProp!10, font=\scriptsize] (s3) at (11.2, -2.9) {fragment 15};
+\node[b, minimum width=12mm, fill=omMeth!12] (log) at (11.2, -4.2) {journal};
+\foreach \i in {0, 1, 2} \draw[<->] (c\i.east) -- (l.west);
+\draw[->] (l) -- node[above=2pt, font=\scriptsize] {terima} (q);
+\foreach \i in {0, 1, 2, 3} \draw[->] (q.east) -- (w\i.west);
+\draw[->, omProp] (w0.east) -- (s0.west); \draw[->, omProp] (w1.east) -- (s2.west); \draw[->, omProp] (w3.east) -- (s3.west);
+\draw[->, omMeth] (s3.south) -- (log.north);
+\draw[->, omMeth] (s2.east) to[bend left=50] (log.east);
+\end{tikzpicture}
+\par\smallskip{\small Arsitektur server pada akhir tonggak 4. Pendengar menerima koneksi dan memasukkannya ke dalam
+antrean; sejumlah pekerja tetap mengambilnya, masing-masing satu, dan menjawab permintaannya. Sebuah permintaan mengunci satu-satunya \omterm{def:b2:project-key-value-server:shard}{shard} yang memuat
+kuncinya; sebuah perubahan ditambahkan ke log di bawah kunci \omterm{def:b2:project-key-value-server:shard}{shard} tersebut.}
+\end{omfigure}
+
+\section{Tonggak 1: protokol}\label{sec:b2:project-key-value-server:protocol}
+
+Sebuah permintaan adalah satu baris teks; parser mengubahnya menjadi nilai suatu enum, atau menjadi alasan mengapa ia bukan nilai enum itu. Kunci dan
+nilai adalah kata tanpa spasi, jadi argumennya adalah kata-kata pada baris tersebut.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/protocol.rs}{22}{43}{Parser: satu baris menjadi
+\code{Command}, atau alasannya dalam \code{Err}}\label{lst:b2:project-key-value-server:parse}
+
+Pencocokan pada pasangan (kata pertama, daftar argumen) mendaftarkan bentuk yang valid lebih dulu, lalu satu galat untuk setiap perintah dengan
+jumlah argumen yang keliru; cabang terakhir menangkap setiap kata yang tidak dikenal, termasuk yang huruf kecil. Enum \code{Command}
+dan \code{Reply} mengimplementasikan \code{Display}, sehingga balasan dicetak oleh \code{writeln!} apa adanya, dan sebuah perintah ditulis kembali
+sebagai baris asalnya: log tonggak 4 akan menyimpan perintah dengan cara itu. Unit test memeriksa setiap perintah dan
+sebelas baris yang salah bentuk yang mencakup setiap alasan galat, serta satu baris yang terlalu panjang, dan bahwa mencetak seribu perintah acak lalu mengurainya memberikan
+perintah yang sama.
+
+\section{Tonggak 2: satu klien dalam satu waktu}\label{sec:b2:project-key-value-server:single}
+
+Sebuah koneksi adalah \omterm{def:b2:application-layer:streams}{stream} byte. Server membacanya melalui buffer, sampai baris baru berikutnya, sehingga permintaan yang
+terpecah menjadi dua segmen TCP, maupun dua permintaan dalam satu segmen, sama-sama ditangani: pembingkainya adalah baris baru. Baris
+yang lebih panjang dari batas, atau \omterm{def:b2:application-layer:streams}{stream} yang berakhir di tengah baris, tidak bisa disinkronkan kembali, dan koneksinya
+ditutup setelah satu \code{ERR}.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{15}{46}{Satu koneksi: baca sebuah baris, urai,
+terapkan, jawab}\label{lst:b2:project-key-value-server:handle}
+
+Balasan melewati \code{BufWriter} dan dikosongkan ketika tidak ada permintaan yang menunggu di buffer pembaca: satu
+\code{write} untuk satu rentetan permintaan, dan tidak ada balasan yang tertinggal sementara klien menunggunya. Server paling sederhana memanggil
+\code{handle} untuk setiap koneksi yang diterima, satu per satu:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{48}{60}{Tonggak 2: satu koneksi dalam satu
+waktu}\label{lst:b2:project-key-value-server:one}
+
+\code{accepted} menjaga server tetap berjalan ketika satu \code{accept} gagal, seperti ketika klien mereset koneksinya sebelum server
+menerimanya, atau ketika tidak ada \omterm{def:b2:files-pipes-signals:descriptor}{deskriptor berkas} yang tersisa di bawah beban: menulis \code{stream?} sebagai gantinya akan mengakhiri
+seluruh server pada galat pertama semacam itu, dan dalam \omterm{def:b2:project-key-value-server:pool}{kolam thread} di bawah ini itu juga akan menutup antrean dan menyuruh pulang setiap pekerja.
+
+Klien dalam \code{client.rs} menghubungkan diri (mencoba lagi selama server dinyalakan), mengirim sebuah baris, dan membaca satu baris balasan. Program
+demonstrasi menyalakan server dari tonggak-tonggak berikutnya dalam \omterm{def:b2:threads-and-synchronisation:thread}{thread} tersendiri di proses miliknya, menjalankan sesi
+terskrip terhadapnya, lalu membaca kembali log-nya:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/demo.rs}{21}{29}{Demonstrasi: membuka log, membangun
+penyimpanan darinya, melayani pada port 44310}\label{lst:b2:project-key-value-server:demo}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/demo.txt}{Sesi terskrip, lalu log dibaca kembali:
+empat rekord, satu kunci.}\label{out:b2:project-key-value-server:demo}
+
+Dua \code{SET}, satu lagi yang mengganti nilai, dan satu \code{DEL} yang menghapus sebuah kunci: empat rekord, karena \code{DEL}
+pada kunci yang tidak ada tidak mengubah apa pun dan tidak dicatat. Pemutaran ulangnya menyisakan satu kunci. Dengan satu koneksi dalam satu waktu, seorang
+klien kedua menunggu sampai klien pertama mengirim \code{QUIT}: klien yang tersambung lalu diam menghentikan server bagi
+semua orang.
+
+\section{Tonggak 3: banyak klien}\label{sec:b2:project-key-value-server:concurrency}
+
+Solusi pertama memberi setiap koneksi \omterm{def:b2:threads-and-synchronisation:thread}{thread} tersendiri:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{62}{70}{Satu \omterm{def:b2:threads-and-synchronisation:thread}{thread} per
+koneksi}\label{lst:b2:project-key-value-server:per-connection}
+
+Kompilator memeriksa pembagian datanya: closure memindahkan \code{Arc<Shared>} ke dalam \omterm{def:b2:threads-and-synchronisation:thread}{thread}, dan \code{Shared} memegang
+\code{Box<dyn Store>} yang \omterm{def:b2:rust-traits-and-generics:trait}{traitnya} mensyaratkan \code{Send + Sync}, sehingga penyimpanan yang tidak aman dibagi \omterm{def:b2:threads-and-synchronisation:thread}{antar-thread}
+tidak akan lolos kompilasi. Satu \omterm{def:b2:threads-and-synchronisation:thread}{thread} per koneksi memakan sebuah stack dan satu pembuatan untuk setiap klien, dan tidak ada yang membatasi
+jumlah \omterm{def:b2:threads-and-synchronisation:thread}{thread}: sepuluh ribu klien menghasilkan sepuluh ribu \omterm{def:b2:threads-and-synchronisation:thread}{thread}.
+
+\begin{definition}[Kolam thread]\label{def:b2:project-key-value-server:pool}
+Sebuah \emph{kolam thread}\index{kolam thread} adalah himpunan tetap \omterm{def:b2:threads-and-synchronisation:thread}{thread}, yakni \emph{pekerja}, yang mengambil tugas dari antrean bersama
+lalu menjalankannya satu per satu. Mengirimkan sebuah tugas berarti memasukkannya ke antrean; tidak ada \omterm{def:b2:threads-and-synchronisation:thread}{thread} yang dibuat untuk setiap tugas.
+\end{definition}
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{72}{93}{Kolam pekerja yang diisi melalui
+satu kanal}\label{lst:b2:project-key-value-server:pool}
+
+Ujung penerima kanal dilindungi mutex, sebab hanya satu pekerja pada satu waktu boleh mengambil darinya; guard-nya adalah
+temporer dari pernyataan yang memanggil \code{recv}, sehingga kunci dilepas sebelum koneksi ditangani, bukan
+setelahnya. Di sini satu tugas adalah satu koneksi utuh, sehingga kolam dengan $w$ pekerja melayani $w$ klien sekaligus dan yang lain menunggu di
+antrean: kolam membatasi sumber daya, dengan harga masalah klien menganggur bagi klien ke-$(w + 1)$. Sebuah \omterm{def:b2:sockets:event-loop}{event loop}
+(\cref{def:b2:sockets:event-loop}) melayani berapa pun klien yang menganggur dengan satu \omterm{def:b2:threads-and-synchronisation:thread}{thread}; jilid tahun ke-3 kembali ke sana.
+
+Penyimpanan itu sendiri harus dibagi. Versi pertama menaruh seluruh peta di belakang satu \code{Mutex}; setiap permintaan dari
+setiap pekerja mengambil kunci tunggal itu.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/store.rs}{12}{44}{\omterm{def:b2:rust-traits-and-generics:trait}{Trait} penyimpanan, dan perubahan yang dibuat
+di bawah kunci yang dipegang pemanggil}\label{lst:b2:project-key-value-server:store}
+
+\begin{definition}[Sharding, lock striping]\label{def:b2:project-key-value-server:shard}
+\emph{Sharding}\index{sharding} membagi sebuah peta menjadi $N$ bagian, yaitu \emph{shard}, dan menaruh setiap kunci di shard yang bernomor
+sesuai hash kunci modulo $N$. Dengan satu kunci per shard, \emph{lock striping}\index{lock striping}, dua permintaan pada kunci
+dari shard yang berbeda berjalan secara paralel.
+\end{definition}
+
+\needspace{16\baselineskip}
+\omcode{code/bachelor-2/31-project-key-value-server/listings/store.rs}{109}{122}{Penyimpanan \omterm{def:b2:project-key-value-server:shard}{ber-shard}: kunci baca untuk
+\code{GET}, kunci tulis untuk \code{SET} dan \code{DEL}}\label{lst:b2:project-key-value-server:sharded}
+
+Setiap \omterm{def:b2:project-key-value-server:shard}{shard} dilindungi kunci reader--writer, sehingga banyak \code{GET} pada satu \omterm{def:b2:project-key-value-server:shard}{shard} juga dapat berjalan bersama. \code{COUNT}
+mengambil kunci baca \omterm{def:b2:project-key-value-server:shard}{shard} satu per satu; jawabannya adalah jumlah hitungan yang diambil pada saat-saat yang sedikit berbeda, yang
+bukan hitungan yang tepat pada satu saat pun jika ada penulisan di sela waktu itu (lihat \cref{exo:b2:project-key-value-server:5} yang meninjau
+apa yang dilihat klien tanpa kunci). Pemadatan, pada tonggak berikutnya, menahan setiap \omterm{def:b2:project-key-value-server:shard}{shard} lalu log: beberapa kunci
+sekaligus.
+
+\begin{proposition}[Urutan kunci]\label{prop:b2:project-key-value-server:lock-order}
+Beri nomor pada kuncinya: \omterm{def:b2:project-key-value-server:shard}{shard} $i$ adalah kunci $i$ untuk $0 \le i < N$, dan log adalah kunci $N$. Jika setiap operasi yang memegang beberapa kunci
+memperolehnya dalam urutan menaik, seperti \code{SET}, \code{DEL}, pemadatan, dan \code{MSET} dari
+\cref{exo:b2:project-key-value-server:10} melakukannya, server tidak dapat mengalami deadlock.
+\end{proposition}
+
+\begin{proof}
+\code{SET} atau \code{DEL} mengambil satu kunci \omterm{def:b2:project-key-value-server:shard}{shard}, lalu log: urutannya menaik. \code{COUNT} memegang satu kunci dalam satu waktu.
+Pemadatan mengambil \omterm{def:b2:project-key-value-server:shard}{shard} dalam urutan $0, 1, \dots, N-1$, lalu log. Menurut \cref{prop:b2:threads-and-synchronisation:order},
+himpunan \omterm{def:b2:threads-and-synchronisation:thread}{thread} yang saling menunggu akan membentuk lingkaran, tempat setiap \omterm{def:b2:threads-and-synchronisation:thread}{thread} memegang kunci bernomor lebih kecil daripada
+kunci yang ditunggunya; mengikuti lingkaran itu, nomornya akan naik secara ketat sepanjang jalan dan kembali ke
+yang pertama, hal yang mustahil.
+\end{proof}
+
+\Cref{exo:b2:project-key-value-server:6} menunjukkan deadlock yang dihasilkan dua \code{MSET} ketika masing-masing mengambil kunci dalam
+urutan kuncinya sendiri.
+
+\section{Tonggak 4: persistensi}\label{sec:b2:project-key-value-server:persistence}
+
+Peta di dalam memori hilang bersama proses. Server menulis setiap perubahan ke berkas sebelum menerapkannya, dan
+membangun ulang peta dari berkas itu saat ia dimulai.
+
+\begin{definition}[Log hanya-tambah, putar ulang, pemadatan]\label{def:b2:project-key-value-server:log}
+Sebuah \emph{log hanya-tambah}\index{log hanya-tambah} adalah berkas tempat record hanya pernah ditambahkan di ujungnya. Untuk
+\emph{putar ulang}\index{putar ulang} sebuah log perubahan berarti menerapkan record-nya secara berurutan pada keadaan kosong. Untuk
+\emph{memadatkan}\index{memadatkan} log berarti menggantinya dengan log yang lebih pendek yang putar ulangnya memberi keadaan yang sama.
+\end{definition}
+
+Record harus dapat ditemukan kembali meskipun berkas berakhir di tengah sebuah record, sehingga ia dibingkai oleh panjangnya, dan diperiksa
+dengan CRC-32-nya:
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=2.1em]{15}
+\bitheader{0,3,4,7,8,14} \\
+\bitbox{4}{\scriptsize panjang: 7, little-endian} & \bitbox{4}{\scriptsize CRC-32 dari 7 byte}
+& \bitbox{1}{\scriptsize\code{S}} & \bitbox{1}{\scriptsize\code{E}} & \bitbox{1}{\scriptsize\code{T}}
+& \bitbox{1}{\scriptsize\textvisiblespace} & \bitbox{1}{\scriptsize\code{a}} & \bitbox{1}{\scriptsize\textvisiblespace}
+& \bitbox{1}{\scriptsize\code{1}}
+\end{bytefield}
+\par\smallskip{\small Record dari \code{SET a 1}, byte per byte: empat byte panjang, empat byte CRC, lalu perintah seperti
+yang dicetak. Sebuah record 8 byte lebih panjang daripada perintahnya.}
+\end{omfigure}
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{44}{73}{\omterm{def:b2:project-key-value-server:log}{Putar ulang}: terapkan setiap record lengkap, berhenti
+pada record pertama yang pendek, rusak, atau bukan perubahan}\label{lst:b2:project-key-value-server:replay}
+
+CRC saja tidak akan cukup. Sistem berkas dapat meninggalkan nol di ujung berkas setelah crash, dan empat byte
+panjang 0 diikuti empat byte CRC 0 membentuk bingkai yang valid, karena CRC-32 dari nol byte adalah 0. Parser menangkapnya: sebuah
+baris kosong bukan perintah.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{81}{101}{Buka: \omterm{def:b2:project-key-value-server:log}{putar ulang}, potong ekor yang robek, tambahkan
+dari situ}\label{lst:b2:project-key-value-server:open}
+
+Memotong ekor itu penting: tanpa itu, record berikutnya akan ditambahkan setelah byte yang robek, dan
+\omterm{def:b2:project-key-value-server:log}{putar ulang} berikutnya akan berhenti di byte yang robek dan ikut kehilangan record baru itu. Kebijakan memutuskan kapan \code{OK} dikirim: setelah
+\code{sync_data}, record sudah berada di cakram keras; tanpa itu, record berada di memori sistem operasi dan hilang jika mesin
+kehilangan daya, namun tidak jika hanya server yang crash.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/crash_demo.rs}{30}{55}{Tiga log yang rusak, dibuat
+dengan tangan}\label{lst:b2:project-key-value-server:crash}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/crash_demo.txt}{Setiap restart mempertahankan awalan terpanjang dari
+record yang lengkap dan tidak rusak.}\label{out:b2:project-key-value-server:crash}
+
+\begin{omfigure}
+\begin{tikzpicture}[r/.style={draw, minimum height=6mm, font=\scriptsize\ttfamily, inner sep=1pt},
+  >={Stealth[length=1.6mm]}]
+\node[font=\small, anchor=east] at (-0.2, 0) {sebelum crash};
+\node[r, minimum width=17mm, fill=omDef!10] (a) at (0.85, 0) {SET a 1};
+\node[r, minimum width=17mm, fill=omDef!10] (b) at (2.55, 0) {SET b 2};
+\node[r, minimum width=17mm, fill=omDef!10] (c) at (4.25, 0) {SET a 3};
+\node[r, minimum width=12mm, fill=omThm!15, dashed] (t) at (5.7, 0) {SET c};
+\node[font=\scriptsize, text=omThm, anchor=west] at (6.4, 0) {11 dari 15 byte tertulis};
+\node[font=\small, anchor=east] at (-0.2, -1.3) {setelah restart};
+\node[r, minimum width=17mm, fill=omDef!10] at (0.85, -1.3) {SET a 1};
+\node[r, minimum width=17mm, fill=omDef!10] at (2.55, -1.3) {SET b 2};
+\node[r, minimum width=17mm, fill=omDef!10] (c2) at (4.25, -1.3) {SET a 3};
+\node[r, minimum width=17mm, fill=omMeth!15] at (5.95, -1.3) {SET c 5};
+\node[font=\scriptsize, anchor=west] at (6.9, -1.3) {ditambahkan setelah pemotongan};
+\draw[omThm, thick] (5.1, 0.55) -- (5.1, -1.85);
+\node[font=\scriptsize, text=omThm] at (5.1, 0.8) {pemotongan};
+\node[font=\small, anchor=west] at (0, -2.4) {putar ulang: $a = 3$, $b = 2$; lalu $c = 5$; klien tidak pernah menerima \code{OK} untuk
+\code{SET c 4}};
+\end{tikzpicture}
+\par\smallskip{\small Crash di tengah sebuah penambahan. Restart memutar ulang tiga record lengkap, memotong berkas
+setelahnya, dan perubahan berikutnya ditambahkan di sana.}
+\end{omfigure}
+
+\begin{proposition}[Putar ulang]\label{prop:b2:project-key-value-server:replay}
+Misalkan sebuah log memuat record $r_1, \dots, r_n$ diikuti sejumlah byte yang tidak diawali dengan record yang lengkap dan utuh.
+\omterm{def:b2:project-key-value-server:log}{Putar ulangnya} adalah peta yang diperoleh dengan menerapkan $r_1, \dots, r_n$ secara berurutan pada peta kosong, yaitu peta yang disimpan server
+setelah perubahan ke-$n$-nya.
+\end{proposition}
+
+\begin{proof}
+\Cref{exo:b2:project-key-value-server:8}, dengan induksi pada $n$.
+\end{proof}
+
+Proposisi ini mengandaikan bahwa kerusakannya ada di ujung. Bit yang terbalik di tengah log, seperti pada kasus ketiga dari
+\cref{out:b2:project-key-value-server:crash}, juga menghentikan \omterm{def:b2:project-key-value-server:log}{putar ulang}, dan record yang utuh setelahnya ikut dibuang:
+Crash tidak dapat menyebabkan hal itu, disk yang rusak dapat, dan perilaku yang jujur adalah melaporkannya. Crash hanya merusak ujung karena log hanya ditambahi: apa pun yang terputus oleh crash adalah
+record yang sedang ditambahkan, yaitu yang terakhir, karena record sebelumnya sudah lengkap sebelum penambahan itu dimulai. POSIX tidak
+menjamin bahwa \code{write} yang terpotong oleh sinyal itu semua atau tidak sama sekali, sehingga proses yang dimatikan paksa bisa meninggalkan record terakhir itu
+dalam keadaan terpotong, dan begitu pula mesin yang mati mendadak di antara memori sistem operasi dan disk; \omterm{def:b2:project-key-value-server:log}{putar ulang} berhenti di sana dan
+\code{open} memotongnya. Uji kill pada tonggak berikutnya memeriksa hal ini dengan menjalankan program sungguhan.
+
+Log tumbuh dengan setiap perubahan, meskipun peta tidak berubah: seribu \code{SET} untuk satu kunci meninggalkan seribu
+record untuk satu nilai. Pemadatan menulis ulang log itu:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{103}{123}{Pemadatan: berkas baru yang dibuat tahan lama,
+diganti namanya menimpa yang lama}\label{lst:b2:project-key-value-server:compact}
+
+\begin{proposition}[Pemadatan]\label{prop:b2:project-key-value-server:compaction}
+Jika tidak ada perubahan selama penulisan ulang, log yang dipadatkan diputar ulang menjadi peta yang sama dengan log yang digantikannya.
+\end{proposition}
+
+\begin{proof}
+Log yang dipadatkan memuat satu \code{SET k v} untuk setiap pasangan dalam peta $M$, secara terurut, dan tidak ada \code{DEL}. Memutar ulang log itu
+memasukkan setiap pasangan sekali ke peta kosong, dan tidak ada dua record yang memiliki kunci sama, sehingga urutannya tidak penting dan
+hasilnya adalah $M$. Menurut \cref{prop:b2:project-key-value-server:replay}, log lama diputar ulang menjadi peta yang disimpan setelah perubahan
+terakhirnya, yaitu $M$, karena tidak ada perubahan yang terjadi selama penulisan ulang: \code{compact} pada store menahan kunci setiap \omterm{def:b2:project-key-value-server:shard}{shard}
+sampai log baru terpasang.
+\end{proof}
+
+Penggantian nama itulah yang membuat pemadatan aman terhadap crash: \code{rename} menggantikan nama lama dengan berkas baru sekaligus,
+sehingga crash hanya menyisakan log lama atau log baru, tidak pernah setengah dari keduanya; menyinkronkan direktori membuat penggantian nama itu sendiri
+tahan lama.
+
+\section{Tonggak 5: uji beban}\label{sec:b2:project-key-value-server:load}
+
+\begin{definition}[Uji beban, persentil latensi]\label{def:b2:project-key-value-server:load-test}
+Yang disebut \emph{uji beban}\index{uji beban} menjalankan beban permintaan yang tetap dan dapat direproduksi terhadap suatu sistem serta mengukur
+\emph{throughput}, yaitu jumlah permintaan yang diselesaikan per detik, dan latensi setiap permintaan. Adapun \emph{persentil latensi
+ke-$p$}\index{persentil latensi} adalah latensi yang sebagian $p$ dari permintaannya berada di bawahnya: $p_{50}$ adalah
+median, $p_{99}$ adalah latensi yang dilampaui satu dari seratus permintaan.
+\end{definition}
+
+Beban kerja ini diberi seed: setiap klien mengambil permintaannya dari generator yang dimulai dari nomornya sendiri, sembilan \code{GET} untuk
+satu \code{SET} pada seribu kunci. Beban ini dijalankan dua kali, sekali langsung ke store dari \omterm{def:b2:threads-and-synchronisation:thread}{thread} dalam proses yang sama,
+untuk mengukur kunci saja, dan sekali melalui TCP:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/load.rs}{66}{88}{Satu kali jalan melalui TCP: setiap klien mengukur waktu setiap
+permintaan; persentil diambil dari waktu yang terurut}\label{lst:b2:project-key-value-server:load}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/load.txt}{Satu kali jalan di laptop penulis: dalam proses, melalui
+TCP, dan biaya sinkronisasi log.}\label{out:b2:project-key-value-server:load}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.62\linewidth, height=5cm, xlabel={thread}, ylabel={juta operasi per detik},
+  xtick={1,2,4,8}, xmode=log, log basis x=2, xticklabels={1,2,4,8}, ymin=0, legend pos=north west,
+  legend style={font=\small}]
+\addplot[mark=*, omThm] table[x=threads, y=one] {code/bachelor-2/31-project-key-value-server/figures/load.dat};
+\addplot[mark=square*, omDef] table[x=threads, y=sharded]
+  {code/bachelor-2/31-project-key-value-server/figures/load.dat};
+\legend{satu kunci, 16 shard}
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Bagian dalam proses dari \cref{out:b2:project-key-value-server:load}, diukur pada laptop. Dengan satu
+kunci, makin banyak \omterm{def:b2:threads-and-synchronisation:thread}{thread} justru makin sedikit kerja secara keseluruhan: mereka menghabiskan waktu untuk saling mengoper kunci. Dengan 16 \omterm{def:b2:project-key-value-server:shard}{shard},
+throughput naik seiring bertambahnya \omterm{def:b2:threads-and-synchronisation:thread}{thread}, meskipun tidak di setiap langkah.}
+\end{omfigure}
+
+Ada tiga hal yang menonjol. Dalam proses, satu kunci menjadi \emph{lebih lambat} ketika \omterm{def:b2:threads-and-synchronisation:thread}{thread} ditambahkan, dari sekitar 4.5 juta operasi
+per detik dengan satu \omterm{def:b2:threads-and-synchronisation:thread}{thread} menjadi sekitar 1 juta dengan delapan, sedangkan store yang memakai \omterm{def:b2:project-key-value-server:shard}{shard} mencapai sekitar 7 juta; dengan satu
+\omterm{def:b2:threads-and-synchronisation:thread}{thread}, \omterm{def:b2:project-key-value-server:shard}{shard} tetap memakan biaya: sebuah hash dan kunci reader–writer, alih-alih mutex biasa. Melalui TCP, kedua store sebagian besar berada dalam kisaran derau
+satu sama lain (baris untuk 4 klien menjadi pengecualian, dan satu kali jalan tidak menjelaskan alasannya): sebuah permintaan memakan sekitar 100 mikrodetik untuk system call dan loopback, dan kunci yang dipegang selama
+sepersekian mikrodetik bukanlah hambatan; throughput naik seiring bertambahnya klien karena masing-masing menunggu
+round trip-nya sendiri. Dan kebijakan log lebih menentukan daripada hal lain saat disinkronkan: sebuah \code{sync_data} per \code{SET} memakan
+milidetik, dan server menulis beberapa puluh kali lebih sedikit \code{SET} dibanding saat record diserahkan ke sistem
+operasi. Pengukuran pada mesin lain memberi angka yang berbeda; ketiga pola ini yang perlu diperhatikan.
+
+\begin{inpractice}
+Server yang harus melakukan sinkronisasi dapat mengelompokkan sinkronisasinya, suatu teknik yang disebut \emph{group \omterm{def:b2:database-design:transaction}{commit}}: perubahan yang datang dalam satu
+milidetik berbagi satu \code{sync}, dan setiap klien dalam kelompok itu menerima \code{OK} setelahnya. Latensi sebuah \code{SET} naik sedikit, dan
+throughput kembali pulih. Klien juga dapat mengirim beberapa permintaan sebelum membaca balasannya
+(l'\cref{exo:b2:project-key-value-server:12}).
+\end{inpractice}
+
+\omimg{book4/ai/b2-kv-server-rack.jpg}{0.55\linewidth}{Sebuah ruang mesin kecil. Server seperti pada bab ini berjalan pada salah satu
+mesin di rak; kabel jaringan membawa permintaan klien, dan disk menyimpan log-nya.}
+
+\section{Tonggak 6: suite uji, dan apa yang tersisa}\label{sec:b2:project-key-value-server:tests}
+
+Suite uji ini membentuk crate Cargo yang menyertakan modul-modul bab ini lewat path-nya, serta program kecil yang memulai
+server pada sebuah port dan log yang diberikan pada baris perintahnya.
+
+\begin{center}
+\small
+\begin{tabular}{p{0.3\linewidth}p{0.6\linewidth}}
+\hline
+uji & apa yang diperiksa \\
+\hline
+protokol & setiap perintah; sebelas baris rusak yang mencakup setiap alasan, dan satu yang terlalu panjang; mencetak lalu mengurai menghasilkan perintah semula \\
+store & kedua store sepakat dengan peta biasa pada 3\,000 permintaan acak; 8 \omterm{def:b2:threads-and-synchronisation:thread}{thread} masing-masing 1\,000 \code{SET}, tidak ada yang hilang \\
+\omterm{def:b2:project-key-value-server:log}{putar ulang} & log yang dipotong di setiap byte diputar ulang menjadi peta setelah record lengkap
+terakhirnya (\cref{prop:b2:project-key-value-server:replay}); byte yang rusak menghentikan \omterm{def:b2:project-key-value-server:log}{putar ulang} di record tempat byte itu berada \\
+ekor terpotong & \code{open} memotongnya dan menambahkan setelah record baik terakhir \\
+pemadatan & log yang dipadatkan diputar ulang menjadi peta yang sama, lebih pendek, dan menerima penambahan
+(la \cref{prop:b2:project-key-value-server:compaction}) \\
+\code{MSET} & \omterm{def:b2:threads-and-synchronisation:atomic}{atomik} dengan 4 penulis dan 4 pembaca (\cref{exo:b2:project-key-value-server:10}) \\
+ujung ke ujung & sesi pada port 44311, sebuah permintaan dalam dua penulisan, restart yang mempertahankan data \\
+kill & server dimatikan saat klien menulis: setiap \code{SET} yang dikonfirmasi diputar ulang \\
+\hline
+\end{tabular}
+\end{center}
+
+Uji kill sengaja membuat server mogok: ia menjalankan program server, membiarkan klien mengirim
+\code{SET} secepat sinkronisasi mengizinkan, dan mematikan server setelah 300 milidetik dengan sinyal yang tidak dapat
+ditangkap program mana pun. Setelah itu ia memutar ulang log dan memeriksa bahwa log memuat tepat \code{SET} yang dikonfirmasi, ditambah paling banyak satu yang
+sedang berlangsung, yaitu yang sudah ditulis tetapi \code{OK}-nya tidak pernah keluar.
+
+Yang tidak dilakukan server: ia berjalan pada satu mesin, sehingga disk yang rusak atau mesin yang mati menghilangkan data atau layanan; ia
+tidak memiliki autentikasi, yang hanya \omterm{def:b2:search-and-games:heuristic}{dapat diterima} karena ia mendengarkan pada \omterm{def:b2:sockets:loopback}{alamat loopback}; ia tidak mendukung kedaluwarsa kunci
+(\cref{exo:b2:project-key-value-server:7}) atau membuat snapshot (\cref{exo:b2:project-key-value-server:9}); dan
+\code{COUNT} bukan snapshot dari peta. Mereplikasi log ke mesin lain, dan menyepakati urutannya ketika salah satu
+dari mereka gagal, adalah proyek jilid tahun ke-3.
+
+\section{Latihan}\label{sec:b2:project-key-value-server:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:1}
+Prediksi balasan server untuk setiap baris sesi di \code{exo_session.rs}: \code{SET a 1}, \code{SET b 2},
+\code{SET a 3}, \code{GET a}, \code{DEL b}, \code{DEL b}, \code{GET b}, \code{COUNT}, \code{SET c 4 5}, \code{SET c 4}
+yang ditulis dengan dua spasi sebelum dan sesudah kunci, \code{GET c}, \code{DEL}, \code{COUNT}. Lalu jalankan.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:2}
+Server dalam \code{exo_one_read.rs} memperlakukan byte yang dikembalikan oleh satu \code{read} sebagai satu permintaan. Jalankan, lalu jelaskan setiap
+baris yang dicetaknya, dan apa yang dilakukan \cref{lst:b2:project-key-value-server:handle} sebagai gantinya.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:3}
+Penghitung kunjungan dinaikkan dengan \code{GET} lalu \code{SET} dengan nilai ditambah satu. Jelaskan hasil bagian pertama
+dari \code{exo_incr.rs}, lalu tulis \code{INCR k} yang \omterm{def:b2:threads-and-synchronisation:atomic}{atomik}, dan periksa dengan delapan klien.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:4}
+Kunci memiliki 4 karakter dan nilai 6 karakter. Berikan ukuran log setelah $n$ \code{SET} yang tersebar merata pada $k$ kunci, sebelum
+dan setelah pemadatan, sebagai rumus dalam $n$ dan $k$; periksa dengan \code{exo_log_size.rs}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:5}
+Dua klien berjalan tanpa kunci apa pun: masing-masing membaca $x$ lalu menulis nilai yang dibacanya ditambah satu, mulai dari $x = 0$. Daftarkan
+\omterm{def:b2:threads-and-synchronisation:interleaving}{interleaving} dari keempat langkah, berikan $x$ akhir untuk masing-masing, dan periksa dengan \code{exo_interleave.rs}. Hasil yang mana
+adalah \omterm{def:b2:database-design:anomalies}{lost update} pada bab sebelumnya?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:6}
+Perintah \code{MSET a x b y} harus mengubah dua kunci di \omterm{def:b2:project-key-value-server:shard}{shard} yang berbeda sekaligus. Versi pertama mengunci \omterm{def:b2:project-key-value-server:shard}{shard} milik
+kunci pertamanya, lalu \omterm{def:b2:project-key-value-server:shard}{shard} milik kunci keduanya. Jalankan \code{exo_mset_deadlock.rs}, jelaskan dua baris pertama dengan graf wait-for,
+dan perbaiki urutannya.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:7}
+Tambahkan \code{SETEX k s v}, yang menetapkan kunci yang menghilang $s$ detik kemudian. Jalankan \code{exo_setex.rs}, yang membuat kunci
+kedaluwarsa saat dibaca dan menyapu kunci lain. Apa yang harus dicatat log agar restart tidak memunculkan kembali kunci yang sudah kedaluwarsa?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:8}
+Buktikan \cref{prop:b2:project-key-value-server:replay}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:9}
+Alih-alih \omterm{def:b2:project-key-value-server:log}{memadatkan}, server dapat menulis sebuah \emph{snapshot}, yaitu seluruh peta sebagai berkas, dan memulai log baru yang kosong.
+Jalankan \code{exo_snapshot.rs}. Dalam urutan apa snapshot dan log baru harus dibuat tahan lama, dan apa yang dilakukan pemulihan
+jika server mogok saat menulis snapshot?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:10}
+Tulis \code{MSET} dan \code{MGET} yang \omterm{def:b2:threads-and-synchronisation:atomic}{atomik} untuk penyimpanan \omterm{def:b2:project-key-value-server:shard}{ber-shard}, dengan mengambil kunci \omterm{def:b2:project-key-value-server:shard}{shard} dalam urutan menaik, dan uji
+mereka di bawah beban: empat penulis mengatur dua kunci ke nilai yang sama, separuhnya menyebut kunci dalam urutan sebaliknya, dan empat
+pembaca memeriksa bahwa mereka tidak pernah melihat dua nilai yang berbeda. Gunakan \code{exo_mset.rs} dan modulnya \code{mset.rs}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:11}
+Modelkan server sebagai berikut: sebuah permintaan memakan waktu $s$ mikrodetik seluruhnya, dan $h$ di antaranya dihabiskan untuk memegang
+kunci \omterm{def:b2:project-key-value-server:shard}{shard-nya}; penyimpanan memiliki $N$ \omterm{def:b2:project-key-value-server:shard}{shard} dan menerima permintaan dari $c$ klien yang masing-masing menunggu balasan sebelum
+mengirim berikutnya. Berikan throughput saat kunci bukan hambatan, dan throughput yang dibatasi oleh satu kunci, lalu
+bandingkan dengan \cref{out:b2:project-key-value-server:load}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:12}
+Pipelining: klien mengirim sebuah batch berisi $b$ permintaan dalam satu penulisan, lalu membaca $b$ balasan. Ukur throughput untuk
+$b = 1, 10, 100, 1000$ dengan \code{exo_pipeline.rs}, dan jelaskan hasilnya. Mengapa \cref{lst:b2:project-key-value-server:handle}
+tidak perlu apa pun yang baru untuk mendukungnya?
+\end{exercise}

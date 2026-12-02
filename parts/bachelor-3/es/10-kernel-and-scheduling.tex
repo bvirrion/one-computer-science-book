@@ -1,0 +1,316 @@
+\chapter{El núcleo y la planificación del procesador}\label{ch:b3:kernel-and-scheduling}
+
+Una computadora portátil ejecuta muchos más procesos que \omterm{def:b3:kernel-and-scheduling:kernel}{núcleos} de procesador tiene, y cada proceso se comporta como si dispusiera de un procesador propio. El volumen del segundo año usó esa ilusión desde fuera, mediante llamadas al sistema. Este capítulo la construye desde dentro: cómo entra el control en el \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo} y cómo sale de él, cómo el \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo} detiene un programa y reanuda otro exactamente donde se había quedado, y cómo decide cuál se ejecuta a continuación. El \omterm{def:b3:kernel-and-scheduling:switch}{cambio de contexto} se escribe en ensamblador RISC-V y se cuenta con \code{rv}; la decisión se estudia con un simulador, se comparan las políticas clásicas y algunas se demuestran óptimas o justas.
+
+\begin{recall}
+En el volumen del segundo año, un proceso es un programa en ejecución con memoria propia; pide un servicio al sistema operativo mediante una llamada al sistema, y el procesador ejecuta el código del sistema operativo en modo \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo}, donde se permiten las instrucciones privilegiadas, y luego vuelve al modo usuario.
+\end{recall}
+
+\section{El núcleo}\label{sec:b3:kernel-and-scheduling:kernel}
+
+\begin{definition}[Núcleo, núcleo monolítico, micronúcleo]\label{def:b3:kernel-and-scheduling:kernel}
+El \emph{núcleo}\index{núcleo} es la parte del sistema operativo que se ejecuta en modo núcleo: es la única que accede a los dispositivos, al mapa de memoria y al estado privilegiado del procesador, y cada proceso llega a ellos a través de él. Un \emph{núcleo monolítico}\index{núcleo monolítico} ejecuta todos sus servicios (sistemas de archivos, controladores de dispositivos, pila de red, planificador) en modo núcleo, en un único espacio de direcciones. Un \emph{micronúcleo}\index{micronúcleo} mantiene en modo núcleo solo lo que necesita el privilegio, los espacios de direcciones, los hilos y los mensajes entre ellos, y ejecuta los demás servicios como procesos ordinarios que intercambian mensajes.
+\end{definition}
+
+El compromiso es velocidad frente a aislamiento. En un \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo monolítico}, una llamada desde el sistema de archivos a un controlador de disco es una llamada a función; en un \omterm{def:b3:kernel-and-scheduling:kernel}{micronúcleo} son dos mensajes, cada uno de los cuales cruza hacia el \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo} y de vuelta. A cambio, un controlador defectuoso en un \omterm{def:b3:kernel-and-scheduling:kernel}{micronúcleo} hace caer un solo proceso, que puede reiniciarse, mientras que en un \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo monolítico} puede corromper cualquier cosa. La interfaz de llamadas al sistema es la misma en ambos: una tabla, indexada por el número que el programa coloca en un registro, con las funciones del \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo}. \code{rv} tiene una tabla de este tipo (\code{Machine.ecalls}), con print, read, \code{sbrk} y exit.
+
+\section{Interrupciones y trampas}\label{sec:b3:kernel-and-scheduling:traps}
+
+\begin{definition}[Interrupción, trampa, excepción hardware, vector de interrupciones, interrupción de temporizador]\label{def:b3:kernel-and-scheduling:interrupt}
+Una \emph{trampa}\index{trampa} es una transferencia de control desde el programa en ejecución hacia el \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo}, realizada por el propio procesador en medio de un flujo de instrucciones. La origina, bien la instrucción que se ejecuta, una \emph{excepción hardware}\index{excepción hardware} (una instrucción ilegal, una carga desde una dirección que provoca un fallo, una llamada al sistema), bien un evento ajeno al programa, una \emph{interrupción}\index{interrupción} (un dispositivo tiene datos, ha expirado un temporizador). El \emph{vector de interrupciones}\index{vector de interrupciones} es la dirección, o tabla de direcciones, a la que salta el procesador ante una trampa. Una \emph{interrupción de temporizador}\index{interrupción de temporizador} es una interrupción que se produce cuando un reloj alcanza un valor que fijó el \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo}.
+\end{definition}
+
+En RISC-V, una \omterm{def:b3:kernel-and-scheduling:interrupt}{trampa} al modo máquina escribe la dirección de la instrucción interrumpida, o la de la que causó la excepción, en el registro \code{mepc}, y un código de la causa en \code{mcause}, cuyo bit más significativo indica si fue una \omterm{def:b3:kernel-and-scheduling:interrupt}{interrupción}; a continuación el procesador salta a la dirección configurada en \code{mtvec}. La instrucción \code{mret} vuelve a la dirección que está en \code{mepc}. % ledger: b3:rv-mepc, b3:rv-mcause, b3:rv-mtvec
+La \omterm{def:b3:kernel-and-scheduling:interrupt}{interrupción de temporizador} de la máquina queda pendiente cuando el contador de funcionamiento libre \code{mtime} alcanza el valor de \code{mtimecmp}, que el \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo} escribe para elegir el siguiente tic. % ledger: b3:rv-mtimecmp
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, x=10mm, y=10mm,
+  b/.style={draw, rounded corners=2pt, align=center, inner sep=3pt, minimum height=8mm}]
+  \draw[densely dashed, black!50] (-0.5, 0.9) -- (12.5, 0.9);
+  \node[anchor=west, font=\scriptsize, black!60] at (-0.5, 1.15) {modo usuario};
+  \node[anchor=west, font=\scriptsize, black!60] at (-0.5, 0.6) {modo núcleo};
+  \node[b, fill=omDef!10] (p) at (0.8, 2) {programa\\en ejecución};
+  \node[b, fill=omThm!12, font=\scriptsize] (hw) at (4.1, 2) {procesador:\\\code{mepc} = pc\\\code{mcause} = causa\\pc = \code{mtvec}};
+  \node[b, fill=black!6] (save) at (3.8, -0.4) {guardar los\\registros};
+  \node[b, fill=black!6] (h) at (7, -0.4) {atender:\\llamada al sistema, fallo,\\dispositivo, temporizador};
+  \node[b, fill=black!6] (rest) at (10.3, -0.4) {restaurar los\\registros};
+  \node[b, fill=omDef!10, font=\scriptsize] (back) at (10.3, 2) {\code{mret}: pc = \code{mepc}\\(+4 tras un \code{ecall})};
+  \draw[->] (p) -- node[above, font=\scriptsize] {trampa} (hw);
+  \draw[->] (hw) -- (save);
+  \draw[->] (save) -- (h);
+  \draw[->] (h) -- (rest);
+  \draw[->] (rest) -- (back);
+  \draw[->] (back.east) -- ++(1.2, 0) node[right, font=\scriptsize, align=left] {el mismo programa,\\o otro};
+\end{tikzpicture}
+\par\smallskip{\small Una \omterm{def:b3:kernel-and-scheduling:interrupt}{trampa}. El procesador hace tres cosas por sí mismo, todas en un solo paso: registra dónde estaba el programa y por qué se detuvo, y salta al punto de entrada del \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo}. El \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo} guarda los registros que usará el manejador, atiende el evento, restaura registros (quizá los de otro proceso) y retorna. En una llamada al sistema, el \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo} suma 4 a la dirección guardada, de modo que el programa se reanude después de su \code{ecall}.}
+\end{omfigure}
+
+\begin{definition}[Expropiación, cambio de contexto, bloque de control de proceso]\label{def:b3:kernel-and-scheduling:switch}
+La \emph{expropiación}\index{expropiación} es que el \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo} quite el procesador a un proceso en ejecución que no pidió cederlo. Un \emph{cambio de contexto}\index{cambio de contexto} guarda el estado del proceso en ejecución (sus registros y su contador de programa) y carga el estado guardado de otro, que entonces se reanuda donde se había detenido. El \emph{bloque de control de proceso}\index{bloque de control de proceso} es el registro que mantiene el \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo} de un proceso: su estado guardado, su mapa de memoria, sus archivos abiertos, su información de planificación.
+\end{definition}
+
+Sin el temporizador, un programa que nunca hace una llamada al sistema ni provoca un fallo conserva el procesador para siempre. Con él, el \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo} recupera el control en cada tic, haga lo que haga el programa. \code{rv} no tiene temporizador, pero un \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo} escrito en Python sobre él puede contar las instrucciones y tomar el control cada 50 instrucciones (en el \cref{lst:b3:kernel-and-scheduling:timer}). Los dos programas que ejecuta por turnos son bucles que nunca ceden el procesador (\code{two_loops.S}).
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/timer.py}{1}{40}{Un \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo} expropiativo en Python sobre \code{rv}: un \omterm{def:b3:kernel-and-scheduling:switch}{bloque de control de proceso} por programa, un temporizador cada 50 instrucciones, y un \omterm{def:b3:kernel-and-scheduling:switch}{cambio de contexto} que guarda y restaura los 32 registros y el contador de programa.}\label{lst:b3:kernel-and-scheduling:timer}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/timer.txt}{Dos bucles que imprimen cada uno su letra 12 veces, intercalados por el temporizador: ninguno de los dos programas contiene una sola instrucción que ceda el control al otro.}\label{out:b3:kernel-and-scheduling:timer}
+
+\section{El cambio de contexto}\label{sec:b3:kernel-and-scheduling:switch}
+
+El \omterm{def:b3:kernel-and-scheduling:switch}{cambio de contexto} del \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo}, tal como lo hace el \cref{lst:b3:kernel-and-scheduling:timer}, guarda todos los registros, porque el programa fue detenido entre dos instrucciones cualesquiera. Un \omterm{def:b3:kernel-and-scheduling:switch}{cambio de contexto} que el programa solicita, al llamar a una función, necesita menos: según la convención de llamada, el invocante ya ha guardado lo que necesite entre los registros que una llamada puede modificar. Solo deben conservarse los registros que el invocado debe preservar, \code{s0}--\code{s11}, junto con \code{ra} y \code{sp}. % ledger: b3:rv-preserved
+Ese es el \omterm{def:b3:kernel-and-scheduling:switch}{cambio de contexto} en el corazón de la mayoría de los \omterm{def:b3:kernel-and-scheduling:kernel}{núcleos}, invocado por el propio código del \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo}: la entrada de la \omterm{def:b3:kernel-and-scheduling:interrupt}{trampa} guarda los registros del programa interrumpido en la pila del \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo} de ese proceso, y el cambio solo tiene entonces que pasar de una pila del \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo} a otra.
+
+\begin{recall}
+En la convención de llamada de RISC-V del volumen del segundo año, \code{a0}--\code{a7} llevan argumentos y resultados, \code{ra} la dirección de retorno y \code{sp} el puntero de pila; una función puede modificar \code{t0}--\code{t6} y \code{a0}--\code{a7}, y debe dejar \code{s0}--\code{s11} y \code{sp} como los encontró.
+\end{recall}
+
+En el \cref{lst:b3:kernel-and-scheduling:coroutines} se ejecutan dos corrutinas, cada una en su propia pila y cada una contando en \code{s1}; el \cref{lst:b3:kernel-and-scheduling:switch} es el \omterm{def:b3:kernel-and-scheduling:switch}{cambio de contexto}, con 28 almacenamientos y cargas y un \code{ret}. El \code{ret} vuelve a la dirección que está en el \code{ra} \emph{cargado}: a la otra corrutina, justo después de la llamada con la que cedió el procesador.
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/switch.S}{30}{50}{Dos corrutinas que se pasan el procesador una a otra; cada una cuenta en \code{s1}.}\label{lst:b3:kernel-and-scheduling:coroutines}
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/switch.S}{62}{91}{El \omterm{def:b3:kernel-and-scheduling:switch}{cambio de contexto}: guarda los registros guardados por el invocado, \code{ra} y \code{sp} de un contexto, carga los del otro y vuelve a él.}\label{lst:b3:kernel-and-scheduling:switch}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=5mm, >=Stealth,
+  w/.style={draw, minimum width=22mm, minimum height=5mm, inner sep=0pt}]
+  \foreach \ctx/\x/\ra/\sp/\sone in {ctx\_a/0/en \texttt{loop\_a}/stack\_a/1, ctx\_b/4.6/\texttt{task\_b}/stack\_b/0} {
+    \node[font=\small] at (\x + 1.1, 1.2) {\texttt{\ctx}};
+    \node[w, anchor=west] at (\x, 0) {\ra};
+    \node[w, anchor=west] at (\x, -1) {\sp};
+    \node[w, anchor=west] at (\x, -2) {s0: 0};
+    \node[w, anchor=west] at (\x, -3) {s1: \sone};
+    \node[w, anchor=west] at (\x, -4) {s2 \dots s11};
+  }
+  \foreach \y/\f in {0/ra, -1/sp, -2/s0, -3/s1, -4/s2\dots} \node[anchor=east] at (-0.1, \y) {\f};
+  \draw[->, thick, omThm] (3.3, -1.5) -- node[above, font=\scriptsize] {guardar} (2.3, -1.5);
+  \draw[->, thick, omMeth] (3.5, -1.5) -- node[above, font=\scriptsize] {cargar} (4.5, -1.5);
+  \node[draw, rounded corners, fill=omThm!8, align=center] at (3.4, -5.8) {\code{switch(ctx_a, ctx_b)}\\mientras A está en ejecución};
+\end{tikzpicture}
+\par\smallskip{\small El primer cambio de A a B en el \cref{lst:b3:kernel-and-scheduling:coroutines}. Los registros de A van a \code{ctx_a}: su \code{ra} es la instrucción que sigue a su llamada a \code{switch}, su \code{s1} vale 1. El contexto de B lo preparó \code{main}: \code{ra} = \code{task_b}, \code{sp} = la cima de la pila de B, lo demás 0. Por tanto, el \code{ret} al final del cambio pone en marcha a B.}
+\end{omfigure}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/switch_count.txt}{Las corrutinas se turnan. Cada uno de los 8 cambios ejecuta 29 instrucciones, 14 almacenamientos y 14 cargas: todas las 112 cargas de la ejecución están en el cambio.}\label{out:b3:kernel-and-scheduling:switchcount}
+
+De las 371 instrucciones de la ejecución, 232 están en los 8 cambios. El cambio de un \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo} real también modifica el mapa de memoria cuando los dos procesos son distintos, lo que tiene un costo indirecto muy superior al de sus instrucciones, ya que las cachés y las traducciones de direcciones del proceso antiguo no sirven de nada al nuevo: el capítulo~\ref{ch:b3:virtual-memory} vuelve sobre ello. La biblioteca de C ofrece el mismo mecanismo a los programas como \code{ucontext}: \code{getcontext} captura el contexto actual, \code{makecontext} prepara uno que ejecutará una función sobre una pila dada, y \code{swapcontext} guarda uno y reanuda el otro (en el \cref{lst:b3:kernel-and-scheduling:ucontext}). POSIX marcó estas funciones como obsoletas en 2004 y después las retiró, recomendando en su lugar los hilos; la biblioteca C de GNU todavía las proporciona. % ledger: b3:ucontext-obsolescent, b3:ucontext-removed
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/ucontext_switch.c}{9}{41}{El mismo ping-pong con \code{ucontext}. Cuando \code{task_a} retorna, se reanuda el contexto en \code{uc_link}, el de \code{main}.}\label{lst:b3:kernel-and-scheduling:ucontext}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/ucontext_switch.txt}{El ping-pong en C.}\label{out:b3:kernel-and-scheduling:ucontext}
+
+\section{Políticas de planificación}\label{sec:b3:kernel-and-scheduling:policies}
+
+\begin{definition}[Tiempo de retorno, tiempo de espera y tiempo de respuesta]\label{def:b3:kernel-and-scheduling:metrics}
+Para un trabajo que llega en el instante $a$, necesita $b$ unidades de tiempo de procesador (su \emph{ráfaga}), se ejecuta por primera vez en el instante $f$ y termina en el instante $c$: su \emph{tiempo de retorno}\index{tiempo de retorno} es $c - a$, su \emph{tiempo de espera}\index{tiempo de espera} $c - a - b$, el tiempo que pasó listo pero no en ejecución, y su \emph{tiempo de respuesta}\index{tiempo de respuesta} $f - a$.
+\end{definition}
+
+\begin{definition}[Políticas de planificación]\label{def:b3:kernel-and-scheduling:policies}
+Una \emph{política de planificación}\index{política de planificación} elige qué trabajo listo se ejecuta a continuación, y durante cuánto tiempo. \emph{Primero en llegar, primero en servirse}\index{primero en llegar, primero en servirse} ejecuta los trabajos hasta completarlos en su orden de llegada. \emph{El trabajo más corto primero}\index{el trabajo más corto primero} ejecuta hasta completarlo el trabajo listo con la ráfaga más pequeña. \emph{El tiempo restante más corto primero}\index{el tiempo restante más corto primero} es su forma expropiativa: cada vez que llega un trabajo, se ejecuta el que menos trabajo pendiente tiene. \emph{Turno rotatorio} ejecuta por turnos los trabajos listos, cada uno durante como máximo un \emph{cuanto de tiempo}\index{cuanto de tiempo} $q$, el \emph{quantum}, y luego lo pone al final de la cola.
+\end{definition}
+
+\code{sched.py} las simula (en el \cref{lst:b3:kernel-and-scheduling:sim}): el tiempo avanza de una decisión a la siguiente, un trabajo que llega durante un turno entra en la cola delante del trabajo que estaba en ejecución, y un cambio de trabajo puede costar \code{switch} unidades de tiempo.
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/sched.py}{38}{75}{El simulador. La política es la función \code{pick}, además de un quantum y de si las llegadas expropian.}\label{lst:b3:kernel-and-scheduling:sim}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/fcfs_sjf.txt}{Cinco trabajos, de A a E, que llegan en los instantes 0, 1, 2, 3, 6 con ráfagas 8, 4, 9, 5, 2, bajo cuatro políticas: los promedios y, después, cada línea de tiempo como \code{job[start,end)}.}\label{out:b3:kernel-and-scheduling:policies}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=4.2mm, y=6mm]
+  \tikzset{seg/.style={draw, minimum height=5mm, inner sep=0pt, anchor=south west}}
+  \newcommand{\row}[3]{% y, label, list of start/end/name
+    \node[anchor=east] at (-0.4, #1 + 0.4) {#2};
+    \foreach \s/\e/\n in {#3} {
+      \pgfmathsetmacro{\w}{(\e - \s) * 4.2}
+      \node[seg, minimum width=\w mm, fill=black!6] at (\s, #1) {\n};
+    }}
+  \row{3}{FCFS}{0/8/A, 8/12/B, 12/21/C, 21/26/D, 26/28/E}
+  \row{2}{SJF}{0/8/A, 8/10/E, 10/14/B, 14/19/D, 19/28/C}
+  \row{1}{SRTF}{0/1/A, 1/5/B, 5/6/D, 6/8/E, 8/12/D, 12/19/A, 19/28/C}
+  \row{0}{RR $q = 3$}{0/3/A, 3/6/B, 6/9/C, 9/12/D, 12/15/A, 15/17/E, 17/18/B, 18/21/C, 21/23/D, 23/25/A, 25/28/C}
+  \foreach \t in {0, 4, ..., 28} {
+    \draw (\t, -0.2) -- (\t, -0.35);
+    \node[below] at (\t, -0.3) {\t};
+  }
+\end{tikzpicture}
+\par\smallskip{\small Las líneas de tiempo de la \cref{out:b3:kernel-and-scheduling:policies}. \omterm{def:b3:kernel-and-scheduling:policies}{El trabajo más corto primero} adelanta a E, el más corto, antes que a B, D y C; \omterm{def:b3:kernel-and-scheduling:policies}{el tiempo restante más corto primero} también interrumpe a A, en 1, y a D, en 6. El turno rotatorio da a cada trabajo el procesador dentro de 9 unidades desde su llegada, a costa de terminar A, B y C más tarde que con \omterm{def:b3:kernel-and-scheduling:policies}{primero en llegar, primero en servirse}.}
+\end{omfigure}
+
+\omterm{def:b3:kernel-and-scheduling:policies}{El tiempo restante más corto primero} tiene los mejores promedios, y el turno rotatorio el peor \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de retorno}, pero un \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de respuesta} cercano al mejor. Una política es una elección de qué optimizar. Para el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de espera}, con todos los trabajos presentes a la vez, \omterm{def:b3:kernel-and-scheduling:policies}{el trabajo más corto primero} es el mejor orden posible.
+
+\begin{recall}
+El libro del primer año demostró que los algoritmos voraces son óptimos por intercambio: se toma una solución óptima que difiere de la voraz, se intercambian dos elementos para acercarla a la voraz y se muestra que el intercambio no la empeora.
+\end{recall}
+
+\begin{theorem}[El trabajo más corto primero es óptimo]\label{thm:b3:kernel-and-scheduling:sjf}
+Para trabajos presentes todos en el instante 0, ejecutarlos hasta completarlos en orden creciente de ráfaga minimiza el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de espera} promedio entre todos los órdenes posibles.
+\end{theorem}
+
+\begin{proof}
+En el orden $b_1, b_2, \dots, b_n$, el $k$-ésimo trabajo espera $b_1 + \dots + b_{k-1}$, así que el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de espera} total es $\sum_{k} (n - k)\, b_k$: el trabajo en la posición $k$ retrasa a los $n - k$ trabajos posteriores a él. Se toma un orden en el que dos trabajos vecinos están desordenados, $b_k > b_{k+1}$. Intercambiarlos cambia el total en $(n - k) b_{k+1} + (n - k - 1) b_k - (n - k) b_k - (n - k - 1) b_{k+1} = b_{k+1} - b_k < 0$. Así, un orden óptimo no tiene ningún par de ese tipo: está ordenado. Repartir el procesador entre trabajos tampoco puede ayudar, pues solo retrasa el trabajo que habría terminado primero.
+\end{proof}
+
+\code{test_sched.py} comprueba el teorema frente a todos los órdenes en 200 conjuntos aleatorios de trabajos. Con llegadas en instantes distintos, \omterm{def:b3:kernel-and-scheduling:policies}{el tiempo restante más corto primero} es su contrapartida expropiativa, y la \cref{out:b3:kernel-and-scheduling:policies} lo muestra por delante. Ambos necesitan las ráfagas de antemano, algo que un \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo} no conoce; solo puede estimar la siguiente ráfaga de cada proceso a partir de las anteriores, por ejemplo mediante un promedio exponencial. Y ambos pueden someter a inanición a un trabajo largo mientras sigan llegando trabajos cortos (el ejercicio~\ref{exo:b3:kernel-and-scheduling:12}). El turno rotatorio no somete a inanición a nadie y acota el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de respuesta}.
+
+\begin{theorem}[Tiempo de respuesta del turno rotatorio]\label{thm:b3:kernel-and-scheduling:rr}
+Con $n$ trabajos listos en el instante 0, quantum $q$ y sin costo de cambio, cada trabajo se ejecuta por primera vez a más tardar en el instante $(n - 1)q$.
+\end{theorem}
+
+La demostración es el ejercicio~\ref{exo:b3:kernel-and-scheduling:8}. El quantum negocia entre respuesta y rendimiento: cada cambio cuesta tiempo, y el problema de fin de semana mide cuánto.
+
+\begin{definition}[Cola multinivel con realimentación]\label{def:b3:kernel-and-scheduling:mlfq}
+Una \emph{cola multinivel con realimentación}\index{cola multinivel con realimentación} mantiene varias colas de turno rotatorio de prioridad decreciente, con quanta más largos en los niveles inferiores. Un trabajo nuevo entra en la cola superior; un trabajo que agota todo su quantum baja un nivel; un trabajo que cede el procesador antes, para esperar entrada, conserva su nivel. Se ejecuta la cola no vacía más alta, y un trabajo que llega a una cola superior expropia a uno de una inferior.
+\end{definition}
+
+La política aprende lo que no se le puede decir: un trabajo que sigue calculando se revela como uno largo y desciende, y un trabajo interactivo, que calcula brevemente entre entradas, permanece arriba y responde al instante (la \cref{out:b3:kernel-and-scheduling:mlfq}). Dos debilidades se cuentan, no se simulan: muchos trabajos interactivos pueden someter a inanición la cola inferior, y el remedio es devolver de vez en cuando todos los trabajos a la cola superior; y un trabajo que cede el procesador justo antes de que termine su quantum se queda arriba para siempre, a menos que el planificador cuente el tiempo de procesador usado en un nivel en lugar de por turno.
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/mlfq.py}{13}{42}{Tres niveles, quanta 2, 4 y 8, simulados una unidad de tiempo a la vez.}\label{lst:b3:kernel-and-scheduling:mlfq}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/mlfq.txt}{Un cálculo largo, \code{render}, y un editor, \code{edit}, que necesita una unidad después de cada pulsación de tecla. \code{render} desciende al nivel inferior en dos turnos; \code{edit} permanece arriba y, tras la primera pulsación, se ejecuta de inmediato.}\label{out:b3:kernel-and-scheduling:mlfq}
+
+\begin{definition}[Planificación de reparto equitativo: por lotería y por zancada]\label{def:b3:kernel-and-scheduling:share}
+\emph{Planificación de reparto equitativo}\index{planificación de reparto equitativo} asigna a cada cliente una parte del procesador proporcional al número de boletos que posee. \emph{Planificación por lotería}\index{planificación por lotería} saca al azar un boleto en cada quantum, y su titular se ejecuta. \emph{Planificación por zancada}\index{planificación por zancada} asigna a cada cliente una \emph{zancada}, una constante grande dividida entre sus boletos, y un \emph{pase}, inicialmente igual a su zancada; en cada quantum se ejecuta el cliente con el pase más pequeño, y su pase crece en su zancada.
+\end{definition}
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/stride.py}{11}{27}{Un planificador por lotería y uno por zancada para los mismos tres clientes.}\label{lst:b3:kernel-and-scheduling:stride}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/stride.txt}{Quanta recibidos por A, B y C, que poseen 100, 50 y 250 boletos. La lotería acierta en promedio; la zancada está dentro de un quantum en cada punto de control.}\label{out:b3:kernel-and-scheduling:stride}
+
+\begin{theorem}[La planificación por zancada es casi exacta]\label{thm:b3:kernel-and-scheduling:stride}
+Sean $k$ clientes que poseen $t_1, \dots, t_k$ boletos, $T = \sum_i t_i$, con zancadas exactas $s_i = L/t_i$ y pases iniciales $s_i$. Tras $N$ quanta, el cliente $i$ ha recibido $n_i$ quanta con
+\[ -1 < n_i - N\frac{t_i}{T} \le (k - 1)\frac{t_i}{T}. \]
+En particular, el error es menor que un quantum para dos clientes, y menor que $k - 1$ para cualquier número de clientes.
+\end{theorem}
+
+La demostración es el ejercicio~\ref{exo:b3:kernel-and-scheduling:10}. El error de la lotería tras $t$ quanta crece como $\sqrt{t}$: su mayor error en 1\,000 quanta fue de 27.6 quanta, el del planificador por zancada, 0.88.
+
+\begin{definition}[Planificación en tiempo real, plazo límite, planificación monótona por frecuencia, el plazo más próximo primero]\label{def:b3:kernel-and-scheduling:realtime}
+\emph{Planificación en tiempo real}\index{planificación en tiempo real} debe terminar cada trabajo antes de su \emph{plazo límite}\index{plazo límite}, un instante fijado de antemano. Una tarea periódica $i$ libera un trabajo cada $T_i$ unidades, necesita $C_i$ unidades y vence antes de la siguiente liberación. \emph{Planificación monótona por frecuencia}\index{planificación monótona por frecuencia} asigna a cada tarea una prioridad fija, mayor cuanto menor sea su periodo. \emph{El plazo más próximo primero}\index{el plazo más próximo primero} ejecuta en cada momento el trabajo listo cuyo plazo límite está más cercano.
+\end{definition}
+
+Aquí se enuncian dos resultados de Liu y Layland, con la utilización $U = \sum_i C_i / T_i$, la fracción del procesador que necesitan las tareas. La \omterm{def:b3:kernel-and-scheduling:realtime}{planificación monótona por frecuencia} cumple todos los plazos si $U \le n(2^{1/n} - 1)$ para $n$ tareas, una cota que decrece hacia $\ln 2 \approx 0.69$; \omterm{def:b3:kernel-and-scheduling:realtime}{el plazo más próximo primero} cumple todos los plazos siempre que $U \le 1$, lo que ninguna política puede mejorar. % ledger: b3:liu-layland-1973
+El ejercicio~\ref{exo:b3:kernel-and-scheduling:11} demuestra la primera cota para dos tareas.
+
+\begin{history}[Planificadores]
+Fernando Corbató, Marjorie Merwin-Daggett y Robert Daley describieron un sistema experimental de tiempo compartido en mayo de 1962. % ledger: b3:corbato-1962
+C.~L.~Liu y James Layland publicaron sus algoritmos de planificación para multiprogramación de tiempo real estricto en enero de 1973. % ledger: b3:liu-layland-1973
+Carl Waldspurger y William Weihl presentaron la \omterm{def:b3:kernel-and-scheduling:share}{planificación por lotería} en 1994. % ledger: b3:waldspurger-weihl-1994
+\end{history}
+
+\section{Ejercicios}\label{sec:b3:kernel-and-scheduling:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:1}
+Dibújese la línea de tiempo del turno rotatorio con $q = 2$ para P (llega en 0, ráfaga 5), Q (1, 3) y R (2, 1). ¿En qué instante termina cada trabajo?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:2}
+Cuatro trabajos presentes en el instante 0 tienen ráfagas 6, 2, 8 y 3. Calcúlese el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de espera} promedio con \omterm{def:b3:kernel-and-scheduling:policies}{primero en llegar, primero en servirse}, en ese orden, y con \omterm{def:b3:kernel-and-scheduling:policies}{el trabajo más corto primero}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:3}
+¿Cuáles de estos transfieren el control al \omterm{def:b3:kernel-and-scheduling:kernel}{núcleo} RISC-V mediante una \omterm{def:b3:kernel-and-scheduling:interrupt}{trampa}, y de qué tipo: un \code{ecall}; una división de enteros por cero; una carga desde la dirección 0; que el temporizador alcance \code{mtimecmp}; una tecla pulsada; una instrucción ilegal; un \code{ret}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:4}
+En \code{switch.S}, \code{main} cambia a \code{ctx_b} en lugar de \code{ctx_a}. Predígase la salida.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:5}
+\code{switch_bug.S} es \code{switch.S} con un \omterm{def:b3:kernel-and-scheduling:switch}{cambio de contexto} que ni guarda ni carga \code{s1}. Imprime solo dos líneas. Explíquense estas líneas y por qué el programa termina entonces normalmente.
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/switch_bug.txt}{El \omterm{def:b3:kernel-and-scheduling:switch}{cambio de contexto} sin \code{s1}.}\label{out:b3:kernel-and-scheduling:switchbug}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:6}
+Escríbase una planificación por prioridad sin \omterm{def:b3:kernel-and-scheduling:switch}{expropiación} con envejecimiento: un número menor se ejecuta primero, y la prioridad de un trabajo mejora en 1 por cada \code{age} unidades que haya esperado. Pruébese con un trabajo de prioridad baja de 3 unidades en el instante 0 y diez trabajos de prioridad alta de 3 unidades que llegan cada 3 unidades: sin envejecimiento, ¿cuándo termina el de prioridad baja?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:7}
+Muéstrese que la razón entre el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de espera} promedio con \omterm{def:b3:kernel-and-scheduling:policies}{primero en llegar, primero en servirse} y el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de espera} promedio con \omterm{def:b3:kernel-and-scheduling:policies}{el trabajo más corto primero}, para trabajos presentes todos en el instante 0, puede ser tan grande como se quiera.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:8}
+Demuéstrese el \cref{thm:b3:kernel-and-scheduling:rr}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:9}
+A partir del \cref{lst:b3:kernel-and-scheduling:switch}, cuéntense las instrucciones que ejecuta un \omterm{def:b3:kernel-and-scheduling:switch}{cambio de contexto}, incluidas las que preparan y hacen la llamada, y compárese el total con la \cref{out:b3:kernel-and-scheduling:switchcount}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:kernel-and-scheduling:10}
+Demuéstrese el \cref{thm:b3:kernel-and-scheduling:stride}. (Muéstrese primero que los pases siempre están a una distancia no mayor que una zancada del pase mínimo.) Compárese la cota con la \cref{out:b3:kernel-and-scheduling:stride}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:kernel-and-scheduling:11}
+Dos tareas periódicas con periodos $T_1 < T_2$ se ejecutan con \omterm{def:b3:kernel-and-scheduling:realtime}{planificación monótona por frecuencia}. Demuéstrese que se cumplen todos los \omterm{def:b3:kernel-and-scheduling:realtime}{plazos límite} cuando $C_1/T_1 + C_2/T_2 \le 2(\sqrt{2} - 1) \approx 0.828$.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:kernel-and-scheduling:12}
+Constrúyase una carga de trabajo en la que \omterm{def:b3:kernel-and-scheduling:policies}{el tiempo restante más corto primero} haga esperar a un trabajo de 20 unidades todo lo que se quiera, y luego corríjase con envejecimiento: la clave pasa a ser el trabajo restante menos el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de espera} dividido entre \code{age}. ¿Cuánto tarda el trabajo largo con 100 trabajos cortos de 2 unidades, con y sin envejecimiento, $\mathit{age} = 2$?
+\end{exercise}
+
+\section{Problema de fin de semana}\label{sec:b3:kernel-and-scheduling:problem}
+
+\begin{problem}[{Problema de fin de semana --- La cola de la imprenta}]\label{pb:b3:kernel-and-scheduling:1}
+La imprenta del pueblo tiene una máquina y una cola. Llegan sesenta trabajos al azar, en promedio uno cada 45 unidades de tiempo; cuatro de cada cinco son pequeños (de 2 a 12 unidades), y uno de cada cinco, largos (de 40 a 120). Cambiar de un trabajo a otro cuesta $s = 1$ unidad. La \cref{out:b3:kernel-and-scheduling:pb} recoge las simulaciones de \omterm{def:b3:kernel-and-scheduling:policies}{primero en llegar, primero en servirse}, \omterm{def:b3:kernel-and-scheduling:policies}{el trabajo más corto primero} y el turno rotatorio para cada cuanto de 1 a 20; la figura siguiente representa los promedios.
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/rr_quantum.py}{1}{29}{La carga de trabajo de la imprenta y el barrido sobre el cuanto.}\label{lst:b3:kernel-and-scheduling:pb}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/rr_quantum.txt}{Promedios para cada política; para el turno rotatorio, el número de cambios, la fracción del tiempo ocupado de la máquina dedicada a cambiar, el modelo $s/(q + s)$ y la carga una vez pagados los cambios.}\label{out:b3:kernel-and-scheduling:pb}
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.8\linewidth, height=5.6cm, ymode=log, xmin=0.5, xmax=20.5,
+      xlabel={cuanto $q$}, ylabel={unidades de tiempo}, legend pos=north east, legend cell align=left,
+      ytick={5, 10, 20, 50, 100, 200, 400}, yticklabels={5, 10, 20, 50, 100, 200, 400}]
+    \addplot[omThm, thick, mark=*, mark size=1.2pt] table[x=q, y=turnaround]
+      {code/bachelor-3/10-kernel-and-scheduling/figures/quantum.dat};
+    \addlegendentry{Turno rotatorio, tiempo de retorno}
+    \addplot[omDef, thick, mark=square*, mark size=1.2pt] table[x=q, y=response]
+      {code/bachelor-3/10-kernel-and-scheduling/figures/quantum.dat};
+    \addlegendentry{Turno rotatorio, tiempo de respuesta}
+    \addplot[black!60, dashed, domain=0.5:20.5] {51.6};
+    \addlegendentry{Primero en llegar, tiempo de retorno}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Turno rotatorio con los trabajos de la imprenta, en escala logarítmica. Por debajo de $q = 3$ los cambios consumen un cuarto de la máquina o más y el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de retorno} se dispara; desde $q = 9$ hasta 20 es plano, por debajo del de \omterm{def:b3:kernel-and-scheduling:policies}{primero en llegar, primero en servirse}; el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de respuesta} es mínimo cerca de $q = 5$ y crece, de forma irregular, a partir de ahí.}
+\end{omfigure}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- Sin expropiación.}
+\begin{enumerate}
+\item ¿Cuál es la carga, es decir, la fracción del tiempo en que la máquina estaría ocupada sin cambios? ¿Por qué debe quedar por debajo de 1?
+\item \omterm{def:b3:kernel-and-scheduling:policies}{Primero en llegar, primero en servirse} da un \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de retorno} promedio de 51.6 unidades. ¿Por qué el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de respuesta} promedio, 20.7, es tan grande cuando la mayoría de los trabajos son pequeños?
+\item ¿Por qué \omterm{def:b3:kernel-and-scheduling:policies}{el trabajo más corto primero} mejora ambos promedios, y en cuánto?
+\item ¿Por qué \omterm{def:b3:kernel-and-scheduling:policies}{el trabajo más corto primero} no es justo con los trabajos largos? Indíquese la situación en la que un trabajo largo espera más.
+\item Con \omterm{def:b3:kernel-and-scheduling:policies}{primero en llegar, primero en servirse}, ¿cuántos cambios hay como máximo? ¿Qué fracción del tiempo ocupado cuestan?
+\item ¿Qué le importa a un cliente con un trabajo de 3 unidades: el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de retorno} o el de respuesta? ¿Y a la imprenta?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- Turno rotatorio con costo de cambio.}
+\begin{enumerate}[resume]
+\item Si cada turno usa un cuanto completo, muéstrese que la fracción del tiempo ocupado dedicada a cambiar es $s/(q + s)$.
+\item ¿Por qué la sobrecarga medida está por debajo de $s/(q + s)$ para todo $q \ge 2$?
+\item Con carga $\rho$ y cada turno usando un cuanto completo, muéstrese que la carga de la máquina una vez pagados los cambios es $\rho (q + s)/q$. ¿Para qué $q$ queda por debajo de 1 aquí?
+\item Explíquese el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de retorno} de 402.7 con $q = 1$ a partir de la última columna.
+\item ¿Por qué crece con $q$ el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de respuesta} del turno rotatorio? ¿Hacia qué tiende cuando $q$ crece?
+\item ¿En qué se convierte el turno rotatorio cuando $q$ supera todas las ráfagas?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- Medido.}
+\begin{enumerate}[resume]
+\item Léase el cuanto $q^*$ con menor \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de retorno} promedio, y su valor. ¿En cuánto supera a \omterm{def:b3:kernel-and-scheduling:policies}{primero en llegar, primero en servirse}, y al trabajo más corto primero?
+\item ¿En qué \omterm{def:b3:lexical-analysis:scanner}{intervalo} de $q$ el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de retorno} está dentro del 3~\% de su mínimo?
+\item Compárese la sobrecarga con $q = 2$ con el modelo, y explíquese la coincidencia.
+\item Con $q = 5$, la sobrecarga es del 8.2~\%, aproximadamente la mitad del 16.7~\% del modelo. ¿Cuántos cambios necesitarían cuantos completos, frente a los 166 medidos, y por qué hay menos?
+\item ¿Por qué el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de respuesta} con $q = 1$ (11.9) es mayor que con $q = 5$ (3.4), si un cuanto más corto debería dar un primer turno más rápido?
+\item Cuéntense los cambios con $q = 20$: ¿por qué están cerca del número de turnos que necesitaría \omterm{def:b3:kernel-and-scheduling:policies}{primero en llegar, primero en servirse}?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Elección del cuanto.}
+\begin{enumerate}[resume]
+\item Una regla práctica fija el cuanto de forma que la mayoría de los trabajos terminen dentro de uno. ¿Qué $q$ sugiere aquí, y qué tal lo hace?
+\item Si el costo de cambio se duplicara hasta $s = 2$, ¿qué cuantos sobrecargarían la máquina?
+\item ¿Qué cambiaría si los trabajos pequeños fueran interactivos y necesitaran una primera respuesta rápida?
+\item ¿Por qué encajaría en esta imprenta una \omterm{def:b3:kernel-and-scheduling:mlfq}{cola multinivel con realimentación}?
+\item Llega un trabajo largo de 120 unidades a una imprenta vacía con $q = 17$. ¿Cuántos cambios provoca si no llega nada más?
+\item Resúmase: ¿qué cuanto se elige, cuánto cuesta en cambios y qué gana frente a \omterm{def:b3:kernel-and-scheduling:policies}{primero en llegar, primero en servirse}?
+\end{enumerate}
+\end{problem}

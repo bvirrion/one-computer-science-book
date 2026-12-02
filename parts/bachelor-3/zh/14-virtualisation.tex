@@ -1,0 +1,265 @@
+\chapter{虚拟机与容器}\label{ch:b3:virtualisation}
+
+数据中心出租的是并不存在的机器：一台物理服务器同时运行数十个操作系统，每个操作系统都以为自己独占处理器、内存和设备。第~2~册中的内核已让进程拥有这种错觉；本章则把这种错觉交给整个内核。一个用 Python 编写的监视器在 \code{rv} 机器上运行一个小型客户内核，截获客户内核不能自行执行的每一条指令，并模拟它的设备；我们统计每次截获的代价，并陈述这一技巧何时奏效的定理。随后介绍硬件提供的帮助、两次地址转换，最后介绍\omterm{def:b3:virtualisation:container}{容器}：它隔离进程而无需第二个内核，以及每种隔离方式的代价。
+
+\begin{recall}
+\Cref{ch:b3:kernel-and-scheduling}介绍了陷阱如何将处理器从用户模式转入内核的固定入口、保存被\omterm{def:b3:kernel-and-scheduling:interrupt}{中断}的程序计数器，以及内核如何返回。\Cref{ch:b3:virtual-memory}通过\omterm{def:b3:virtual-memory:paging}{多级页表}转换\omterm{def:b3:virtual-memory:space}{虚拟地址}，每级\omterm{def:b3:virtual-memory:paging}{页表}需一次内存访问，并将结果缓存于 \omterm{def:b3:virtual-memory:tlb}{TLB} 中。第~2~册中，程序通过系统调用向内核请求服务，在 RISC-V 上由指令 \code{ecall} 完成。
+\end{recall}
+
+\section{什么是虚拟机}\label{sec:b3:virtualisation:vm}
+
+\begin{definition}[系统虚拟机、虚拟机监视器、1 型和 2 型虚拟机监视器、客户机、主机]\label{def:b3:virtualisation:vm}
+称\emph{系统虚拟机}\index{系统虚拟机}为真实机器的一个高效、隔离的副本，其上可运行未经修改的操作系统。创建它的软件称为\emph{虚拟机监视器}\index{虚拟机监视器}。\emph{1 型虚拟机监视器}\index{1 型虚拟机监视器}直接运行在裸硬件上；\emph{2 型虚拟机监视器}\index{2 型虚拟机监视器}作为普通操作系统的一个应用程序运行，该操作系统称为\emph{主机}\index{主机}。运行在虚拟机内部的操作系统称为\emph{客户机}\index{客户机}。
+\end{definition}
+
+“高效”是定义的一部分。罗伯特·戈德堡的定义（约翰·斯科特·罗宾和辛西娅·欧文曾引用它）要求，虚拟处理器的指令中，统计上占主导地位的一个子集应直接在\omterm{def:b3:virtualisation:vm}{主机}处理器上运行；像 \code{rv} 机器那样解释每条指令的程序，是模拟器，而非虚拟机。% ledger: b3:goldberg-vm
+同一区别也划分了两种类型：\omterm{def:b3:virtualisation:vm}{1 型虚拟机监视器}本身就是具备虚拟化能力的操作系统，而 2 型监视器则依赖\omterm{def:b3:virtualisation:vm}{主机}完成其余的一切。% ledger: b3:vmm-types
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, b/.style={draw, minimum width=46mm, minimum height=7mm, fill=#1}, b/.default=black!4]
+  \node[b=omDef!12, minimum width=23mm] at (-1.15, 2.1) {客户操作系统 1};
+  \node[b=omDef!12, minimum width=23mm] at (1.15, 2.1) {客户操作系统 2};
+  \node[b=omThm!20] at (0, 1.4) {虚拟机监视器};
+  \node[b] at (0, 0.7) {硬件};
+  \node at (0, -0.1) {1 型};
+  \node[b=omDef!12] at (6.2, 2.8) {客户操作系统};
+  \node[b=omThm!20] at (6.2, 2.1) {虚拟机监视器（应用程序）};
+  \node[b=black!10] at (6.2, 1.4) {主机操作系统};
+  \node[b] at (6.2, 0.7) {硬件};
+  \node at (6.2, -0.1) {2 型};
+\end{tikzpicture}
+\par\smallskip{\small 两类\omterm{def:b3:virtualisation:vm}{虚拟机监视器}的软件栈示意。每一层都把其下方的一层视为自己的机器。}
+\end{omfigure}
+
+\section{陷入并模拟}\label{sec:b3:virtualisation:trap}
+
+客户内核以为自己运行在内核模式中。\omterm{def:b3:virtualisation:vm}{虚拟机监视器}则让它以用户模式运行，使只有内核才能执行的指令离开\omterm{def:b3:virtualisation:vm}{客户机}、转交给\omterm{def:b3:virtualisation:vm}{虚拟机监视器}。
+
+\begin{definition}[敏感指令、特权指令、陷入并模拟]\label{def:b3:virtualisation:sensitive}
+\emph{敏感指令}\index{敏感指令}是指其效果依赖于、或会改变\omterm{def:b3:virtualisation:vm}{虚拟机监视器}必须为自身保留的机器状态（特权模式、地址转换、设备、时钟）的指令。\emph{特权指令}\index{特权指令}在最高特权模式之外执行时会陷入。\emph{陷入并模拟}\index{陷入并模拟}让\omterm{def:b3:virtualisation:vm}{客户机}直接在处理器上以较低的特权模式运行，使每条特权指令都陷入\omterm{def:b3:virtualisation:vm}{虚拟机监视器}，由后者对\omterm{def:b3:virtualisation:vm}{客户机}的虚拟状态施加其效果，然后让\omterm{def:b3:virtualisation:vm}{客户机}从该指令之后继续运行。
+\end{definition}
+
+\begin{theorem}[波佩克–戈德堡定理]\label{thm:b3:virtualisation:popek-goldberg}\index{波佩克–戈德堡定理}
+若机器的每条\omterm{def:b3:virtualisation:sensitive}{敏感指令}都是\omterm{def:b3:virtualisation:sensitive}{特权指令}，则可以用\omterm{def:b3:virtualisation:sensitive}{陷入并模拟}的方法为该机器构造\omterm{def:b3:virtualisation:vm}{虚拟机监视器}：除\omterm{def:b3:virtualisation:sensitive}{敏感指令}外，\omterm{def:b3:virtualisation:vm}{客户机}直接运行，每条\omterm{def:b3:virtualisation:sensitive}{敏感指令}都陷入并被模拟。% ledger: b3:sensitive-def
+\end{theorem}
+
+\begin{proof}[证明思路]
+以用户模式运行\omterm{def:b3:virtualisation:vm}{客户机}，并为它保留一份虚拟副本，记录\omterm{def:b3:virtualisation:sensitive}{敏感指令}读写的每个寄存器和设备。非\omterm{def:b3:virtualisation:sensitive}{敏感指令}的行为与这些状态无关，因此直接执行它得到的结果，与真实机器处于\omterm{def:b3:virtualisation:vm}{客户机}状态时的结果相同。\omterm{def:b3:virtualisation:sensitive}{敏感指令}都是\omterm{def:b3:virtualisation:sensitive}{特权指令}，因而会陷入；\omterm{def:b3:virtualisation:vm}{虚拟机监视器}把它的效果施加到虚拟副本上，这正是真实机器会做的，然后让\omterm{def:b3:virtualisation:vm}{客户机}继续运行。对执行步数归纳可得，\omterm{def:b3:virtualisation:vm}{客户机}的状态始终与一台属于它自己的真实机器上的状态一致。杰拉尔德·波佩克和罗伯特·戈德堡于 1974 年用机器及其状态的形式化模型将此精确化（练习~\ref{exo:b3:virtualisation:10} 对一个小模型给出了证明）。% ledger: b3:popek-goldberg-1974
+\end{proof}
+
+RISC-V 对其控制与状态寄存器（即 CSR）遵循这一规则：CSR 编号的第 9 位和第 8 位给出可访问它的最低特权级别，特权不足的访问会引发非法指令异常。% ledger: b3:csr-privilege
+\cref{lst:b3:virtualisation:guest}中的客户内核通过编号从 \code{0x5c0} 起的 CSR 驱动三个设备并读取时钟，这些编号位于规约为自定义内核级寄存器保留的范围内。% ledger: b3:csr-custom
+\code{rv} 机器根本没有 CSR 指令，因此客户内核以原始机器字的形式写入它们：对 \code{rv} 而言，与在用户模式下一样，它们都是非法的。
+
+\omcode{code/bachelor-3/14-virtualisation/listings/guest.S}{1}{24}{客户内核：向控制台输出一条消息，做一些工作，读取时钟，然后关机。}\label{lst:b3:virtualisation:guest}
+
+\omoutput{code/bachelor-3/14-virtualisation/outputs/guest.txt}{在裸机上，客户内核第一次访问设备就会停止运行。}\label{out:b3:virtualisation:guest}
+
+\cref{lst:b3:virtualisation:monitor}中的监视器用 \code{rv} 的 \code{on_trap} 钩子截获这些陷入，调用钩子时程序计数器仍指向引发陷入的指令。它从客户内核的内存中译码出 CSR 指令，在虚拟设备上模拟它，然后跳过该指令。
+
+\omcode{code/bachelor-3/14-virtualisation/listings/monitor.py}{9}{47}{监视器。虚拟时钟统计客户内核执行的指令数；控制台收集客户内核打印的内容。}\label{lst:b3:virtualisation:monitor}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, box/.style={draw, rounded corners, minimum height=7mm, align=center}]
+  \node[box, fill=omDef!12] (g) at (0, 0) {客户内核：\texttt{.word 0x5c051073}\\(\texttt{csrw 0x5c0, a0})};
+  \node[box, fill=omThm!20] (t) at (7, 0) {\code{trap(m, "illegal")}\\译码：CSR \texttt{0x5c0}，\texttt{rs1 = a0}};
+  \node[box, fill=omThm!20] (e) at (7, -1.8) {模拟：将 \texttt{chr(a0)} 追加到控制台};
+  \node[box, fill=omDef!12] (r) at (0, -1.8) {客户内核在 \texttt{pc + 4} 处继续执行};
+  \draw[->] (g) -- node[below, font=\scriptsize] {陷入} (t);
+  \draw[->] (t) -- (e);
+  \draw[->] (e) -- node[above, font=\scriptsize] {\texttt{m.pc += 4}} (r);
+\end{tikzpicture}
+\par\smallskip{\small 一次陷入。客户内核始终不知道控制台其实是一个 Python 列表。}
+\end{omfigure}
+
+\omcode{code/bachelor-3/14-virtualisation/listings/run_guest.py}{1}{11}{监视器之下运行的客户内核。}\label{lst:b3:virtualisation:run}
+
+\omoutput{code/bachelor-3/14-virtualisation/outputs/run_guest.txt}{客户内核打印信息，计算出 5\,050，在时钟上读到 413，然后关机：其 416 条指令中有 25 条发生了陷入。}\label{out:b3:virtualisation:run}
+
+陷入的代价有多大？\Cref{lst:b3:virtualisation:cost}对它进行了计数，计时依据是机器与监视器所执行的 Python 行数。与忙碌笔记本电脑上的时间不同，这一时钟不会\omterm{def:b3:virtual-memory:working-set}{抖动}。
+
+\omcode{code/bachelor-3/14-virtualisation/listings/trap_cost.py}{11}{42}{同一循环，每 $B$ 条指令执行一次会陷入的时钟读取，或一条普通的 \code{addi}。}\label{lst:b3:virtualisation:cost}
+
+\omoutput{code/bachelor-3/14-virtualisation/outputs/trap_cost.txt}{这里一次陷入的代价与一条普通指令大致相当，减速倍数符合 $1 + f(T - 1)$，误差约为千分之一。}\label{out:b3:virtualisation:cost}
+
+一次陷入以一条代价为 $T$ 的操作取代一条普通指令，因此占比为 $f$ 的陷入会使时间乘以 $1 + f(T - 1)$。这里 $T$ 仅略大于 1，因为 \code{rv} 本来就解释执行每条指令：模拟器处处付出高昂代价，陷入对它只增加一点开销。在真实硬件上的\omterm{def:b3:virtualisation:vm}{虚拟机监视器}则恰恰相反：其\omterm{def:b3:virtualisation:vm}{客户机}以处理器自身的速度运行，只有陷入才会让它离开，经由硬件的异常入口、监视器的译码与模拟，再返回。此时 $T$ 是大量指令，占比 $f$ 决定一切（周末问题要求计算它）。
+
+\section{硬件支持}\label{sec:b3:virtualisation:hardware}
+
+该定理的条件并非自动满足。罗宾和欧文于 2000 年检查了 Intel Pentium 处理器的每一条指令，发现其中有十七条是敏感但非特权的指令，包括 \code{SGDT}、\code{SIDT}、\code{SLDT} 和 \code{SMSW}，它们读取描述处理器自身保护表的寄存器：在用户模式下运行时，它们不会陷入，而是把\omterm{def:b3:virtualisation:vm}{主机}的值返回给\omterm{def:b3:virtualisation:vm}{客户机}。按照该定理的标准，这款处理器不可虚拟化。% ledger: b3:pentium-17
+% ledger: b3:robin-irvine-2000
+随后出现了三种解决办法。
+
+\begin{definition}[二进制翻译、半虚拟化、嵌套分页]\label{def:b3:virtualisation:techniques}
+\emph{二进制翻译}\index{二进制翻译}在\omterm{def:b3:virtualisation:vm}{客户机}代码运行之前对其改写，把每条\omterm{def:b3:virtualisation:sensitive}{敏感指令}替换为对\omterm{def:b3:virtualisation:vm}{虚拟机监视器}的调用，其余指令则直接运行。\emph{半虚拟化}\index{半虚拟化}修改\omterm{def:b3:virtualisation:vm}{客户机}的源代码，使其通过超级调用显式地调用\omterm{def:b3:virtualisation:vm}{虚拟机监视器}，而不再执行\omterm{def:b3:virtualisation:sensitive}{敏感指令}。硬件虚拟化为\omterm{def:b3:virtualisation:vm}{客户机}增加了一种处理器模式，在其中\omterm{def:b3:virtualisation:sensitive}{敏感指令}会陷入；\emph{嵌套分页}\index{嵌套分页}则增加第二级硬件地址转换，即从\omterm{def:b3:virtualisation:vm}{客户机}的\omterm{def:b3:virtual-memory:space}{物理地址}映射到\omterm{def:b3:virtualisation:vm}{主机}的地址。
+\end{definition}
+
+RISC-V 的\omterm{def:b3:virtualisation:vm}{虚拟机监视器}扩展属于第三种：它承载在 1 型或 \omterm{def:b3:virtualisation:vm}{2 型虚拟机监视器}之下运行的客户操作系统，% ledger: b3:rv-hypervisor
+地址转换分两个阶段进行：\omterm{def:b3:virtualisation:vm}{客户机}自己的\omterm{def:b3:virtual-memory:paging}{页表}将\omterm{def:b3:virtual-memory:space}{虚拟地址}映射为\omterm{def:b3:virtualisation:vm}{客户机}\omterm{def:b3:virtual-memory:space}{物理地址}，\omterm{def:b3:virtualisation:vm}{虚拟机监视器}的\omterm{def:b3:virtual-memory:paging}{页表}再把该地址映射为真实地址。每一个\omterm{def:b3:virtualisation:vm}{客户机}\omterm{def:b3:virtual-memory:space}{物理地址}都要经过第二阶段，包括\omterm{def:b3:virtualisation:vm}{客户机}\omterm{def:b3:virtual-memory:paging}{页表项}自身的地址。% ledger: b3:rv-two-stage
+因此，一次\omterm{def:b3:virtual-memory:paging}{页表}遍历嵌套在另一次之中（见\cref{lst:b3:virtualisation:walk}）。
+
+\omcode{code/bachelor-3/14-virtualisation/listings/nested_walk.py}{8}{16}{两阶段遍历的内存访问：在每一级\omterm{def:b3:virtualisation:vm}{客户机}\omterm{def:b3:virtual-memory:paging}{页表}之前，都要完整地做一次\omterm{def:b3:virtualisation:vm}{主机}遍历。}\label{lst:b3:virtualisation:walk}
+
+\omoutput{code/bachelor-3/14-virtualisation/outputs/nested_walk.txt}{读取数据之前的内存访问。两侧各四级时需 24 次访问，而单阶段仅需 4 次。}\label{out:b3:virtualisation:walk}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, >=Stealth, c/.style={draw, minimum width=12mm, minimum height=6mm}]
+  \foreach \r/\y/\l in {0/0/{guest L0 entry}, 1/-1.1/{guest L1 entry}, 2/-2.2/{data}} {
+    \node[anchor=east] at (-0.5, \y) {\l};
+    \node[c, fill=omThm!20] (a\r) at (0.3, \y) {主机 L0};
+    \node[c, fill=omThm!20] (b\r) at (2.0, \y) {主机 L1};
+    \node[c, fill=omDef!20] (d\r) at (3.7, \y) {读取};
+    \draw[->] (a\r) -- (b\r);
+    \draw[->] (b\r) -- (d\r);
+  }
+  \draw[->, black!60] (d0.south) -- (a1.north east);
+  \draw[->, black!60] (d1.south) -- (a2.north east);
+  \node[anchor=west, align=left] at (4.6, -1.1) {每行：一个客户机物理地址，\\经主机两级页表转换，\\然后读取：$2 \times 3 + 2 = 8$ 次访问，\\之后才得到数据};
+\end{tikzpicture}
+\par\smallskip{\small 两阶段遍历，两侧各两级，如\cref{out:b3:virtualisation:walk}最后一行所示。若两侧各有 $k$ 级，则需 $(k + 1)^2 - 1$ 次访问。}
+\end{omfigure}
+
+具有 $k$ 级\omterm{def:b3:virtualisation:vm}{客户机}\omterm{def:b3:virtual-memory:paging}{页表}和 $h$ 级\omterm{def:b3:virtualisation:vm}{主机}\omterm{def:b3:virtual-memory:paging}{页表}时，$k$ 个\omterm{def:b3:virtualisation:vm}{客户机}表项中的每一个都需要一次\omterm{def:b3:virtualisation:vm}{主机}遍历（$h$ 次访问）加上它自身的一次读取，数据地址还需再一次\omterm{def:b3:virtualisation:vm}{主机}遍历：$k(h + 1) + h = kh + k + h$，其值为 $(k + 1)^2 - 1$（当 $h = k$ 时）。\omterm{def:b3:virtual-memory:tlb}{TLB} 命中时可跳过全部开销，因此虚拟化下的缺失远比非虚拟化时昂贵。
+
+\section{容器}\label{sec:b3:virtualisation:containers}
+
+虚拟机为每个\omterm{def:b3:virtualisation:vm}{客户机}运行一个完整的内核。但多数情况下，\omterm{def:b3:virtualisation:vm}{客户机}本来就运行相同的内核，它们真正需要的只是彼此隔开。
+
+\begin{definition}[容器、内核命名空间、控制组、资源限制]\label{def:b3:virtualisation:container}
+\emph{内核命名空间}\index{内核命名空间}包装内核的一种全局资源，使其中的进程看到该资源自己独立的实例。\emph{控制组}\index{控制组}是按层级组织的一组进程，内核在为该组设定的限制内，在其中分配内存和处理器时间等资源。\emph{资源限制}\index{资源限制}规定一个进程最多可以使用某项资源的多少。\emph{容器}\index{容器}是共享宿\omterm{def:b3:virtualisation:vm}{主机}内核的一组进程，它们被置于各自的命名空间和控制组中，从而看到属于自己的机器，并只使用其中有限的一部分。
+\end{definition}
+
+Linux 有八种命名空间，每种隔离一类东西：挂载点、进程号、网络设备和端口、用户号和组号、\omterm{def:b3:virtualisation:vm}{主机}名、进程间通信对象、\omterm{def:b3:virtualisation:container}{控制组}的根，以及引导时钟和单调时钟。其手册页把\omterm{def:b3:virtualisation:container}{容器}列为它们的一种用途。% ledger: b3:namespace-types
+% ledger: b3:namespace-def
+\omterm{def:b3:virtualisation:container}{控制组}的 \code{memory.max} 是对其内存的硬性限制：当其用量达到该限制且无法再减少时，内核的内存不足杀手即在该组内动手。% ledger: b3:cgroup-def
+进程也可以自我限制：POSIX 的 \code{RLIMIT_AS} 限制进程的内存总量，超出后 \code{malloc} 和 \code{mmap} 失败并返回 \code{ENOMEM}（见\cref{lst:b3:virtualisation:rlimit}）。% ledger: b3:rlimit-as
+
+\omcode{code/bachelor-3/14-virtualisation/listings/rlimit.c}{12}{35}{一个把自身\omterm{def:b3:virtual-memory:space}{地址空间}限制为 64~MiB 的子进程。}\label{lst:b3:virtualisation:rlimit}
+
+\omoutput{code/bachelor-3/14-virtualisation/outputs/rlimit.txt}{三个 16~MiB 的块能够分配，第四个不行：程序的代码、库和栈已占用了部分 64~MiB。子进程看到的拒绝表现为 \code{NULL}，其他进程不受影响。}\label{out:b3:virtualisation:rlimit}
+
+古老的 \code{chroot} 调用会改变进程所看到的 \code{/} 所指的目录，有时被称为一种\omterm{def:b3:virtualisation:container}{容器}。但其手册页说明并非如此：它只改变路径解析中的一步，此外别无作用，且不用于任何安全目的。% ledger: b3:chroot-not-security
+
+\section{各自隔离什么}\label{sec:b3:virtualisation:isolation}
+
+\begin{definition}[隔离边界]\label{def:b3:virtualisation:isolation}
+\emph{隔离边界}\index{隔离边界}是被隔离的代码能够触及外部事物的接口；处于其内的攻击者必须在该接口背后的代码中找到缺陷，才能跨越它。
+\end{definition}
+
+\begin{table}[ht]
+\centering\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{24mm}>{\raggedright\arraybackslash}p{40mm}>{\raggedright\arraybackslash}p{34mm}>{\raggedright\arraybackslash}p{34mm}@{}}
+\hline
+隔离方式 & 边界 & 与邻居共享的部分 & 代价 \\
+\hline
+进程 & 系统调用、\omterm{def:b3:virtual-memory:paging}{页表} & 内核、文件系统 & 几乎没有 \\
+\omterm{def:b3:virtualisation:container}{容器} & 经命名空间和限制过滤的系统调用 & 内核 & 几乎没有；所有\omterm{def:b3:virtualisation:container}{容器}共用同一内核 \\
+虚拟机 & 陷入的指令和虚拟设备 & \omterm{def:b3:virtualisation:vm}{虚拟机监视器}、硬件 & 每个\omterm{def:b3:virtualisation:vm}{客户机}一个内核，有陷入，有两阶段遍历 \\
+语言沙箱 & 该语言的操作及其库 & 解释器所在的进程 & 每次操作都要检查 \\
+\hline
+\end{tabular}
+\caption{四种\omterm{def:b3:virtualisation:isolation}{隔离边界}。边界背后的接口越窄，攻击者能攻击的代码就越少：\omterm{def:b3:virtualisation:vm}{虚拟机监视器}的接口只有少数几条指令和设备，而内核则有数百个系统调用。}\label{tab:b3:virtualisation:isolation}
+\end{table}
+
+\omterm{def:b3:virtualisation:container}{容器}的边界是共享内核的整个系统调用接口，因此内核中的一处缺陷就是所有\omterm{def:b3:virtualisation:container}{容器}共同的缺陷；虚拟机的边界则窄得多。若宿\omterm{def:b3:virtualisation:vm}{主机}必须并排运行陌生人的代码，它便有理由选择较窄的边界，或者通过过滤\omterm{def:b3:virtualisation:container}{容器}可以发出的系统调用来收窄\omterm{def:b3:virtualisation:container}{容器}的边界。该表并不对它们排序：每种边界都是按其所隔离的对象及其代价来选择的。
+
+\begin{history}[虚拟化]
+Popek 与 Goldberg 的 \emph{Formal requirements for virtualizable third generation architectures} 于 1974 年 7 月发表于 Communications of the ACM，% ledger: b3:popek-goldberg-1974
+Robin 与 Irvine 对 Pentium 的分析于 2000 年 8 月在 USENIX Security Symposium 上发表。% ledger: b3:robin-irvine-2000
+\end{history}
+
+\section{练习}\label{sec:b3:virtualisation:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtualisation:1}
+按 CSR 编号规则，当\omterm{def:b3:virtualisation:vm}{客户机}内核在用户模式下运行时，下列 RISC-V 指令哪些会陷入：对 \code{satp}（CSR \code{0x180}）的写入、对 \code{time}（\code{0xC01}）的读取、对 \code{sstatus}（\code{0x100}）的写入、\code{add}、从\omterm{def:b3:virtualisation:vm}{客户机}自身内存中的加载？其中哪些是\omterm{def:b3:virtualisation:sensitive}{敏感指令}？是否存在敏感但不是特权的指令？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtualisation:2}
+判断下列各为哪一类\omterm{def:b3:virtualisation:vm}{虚拟机监视器}：(a)~开发者在笔记本电脑常用的操作系统上启动的一个程序，用来在窗口中试用另一套系统；(b)~服务器上位于所有\omterm{def:b3:virtualisation:vm}{客户机}之下的唯一软件，负责调度它们并驱动硬件。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtualisation:3}
+当两侧都使用两级\omterm{def:b3:virtual-memory:paging}{页表}时，两阶段遍历在取得数据之前需要进行多少次内存访问？若\omterm{def:b3:virtualisation:vm}{客户机}为两级\omterm{def:b3:virtual-memory:paging}{页表}而\omterm{def:b3:virtualisation:vm}{主机}为四级\omterm{def:b3:virtual-memory:paging}{页表}，又需要多少次？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtualisation:4}
+在不运行程序的情况下，预测\cref{out:b3:virtualisation:run}中的陷入次数，所依据的是\cref{lst:b3:virtualisation:guest}。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtualisation:5}
+\code{exercises/ex5_stuck.py} 对每条指令都做了模拟，但没有更新\omterm{def:b3:virtualisation:vm}{客户机}的 \code{pc}，使其停留在原处。\omterm{def:b3:virtualisation:vm}{客户机}会怎样运行？控制台中会有什么内容？运行将如何结束？请修正它。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtualisation:6}
+为监视器编写一个虚拟定时器：\omterm{def:b3:virtualisation:vm}{客户机}将处理程序的地址写入 CSR \code{0x5c5}，将时间写入 CSR \code{0x5c4}；当虚拟时钟到达该时间时，监视器将\omterm{def:b3:virtualisation:vm}{客户机}的 \code{pc} 保存到 CSR \code{0x5c6} 中，并跳转到处理程序，且只跳转一次。测试时运行一个循环计数的\omterm{def:b3:virtualisation:vm}{客户机}，直到定时器将其停止。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtualisation:7}
+证明：当\omterm{def:b3:virtualisation:vm}{客户机}有 $k$ 级、\omterm{def:b3:virtualisation:vm}{主机}有 $h$ 级时，两阶段遍历在取得数据之前需要 $kh + k + h$ 次访问；并证明其值为 $(k + 1)^2 - 1$，此时 $h = k$。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtualisation:8}
+在某台假想的服务器上，一次陷入的代价为 $T = 2\,000$ 个指令时间。每隔 10\,000 条指令陷入一次的\omterm{def:b3:virtualisation:vm}{客户机}，其速度会下降多少？陷入比例为多少时，速度下降可保持在 5~\%以内？\cref{lst:b3:virtualisation:guest}中的\omterm{def:b3:virtualisation:vm}{客户机}每 16.6 条指令陷入一次，它会受到怎样的影响？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtualisation:9}
+在阅读\cref{out:b3:virtualisation:rlimit}之前，先预测\cref{lst:b3:virtualisation:rlimit}会打印什么：在 64~MiB 的限制下，子进程能否获得四个 16~MiB 的块？若 \code{RLIMIT_AS} 改为 1~GiB，结果会有什么不同？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:virtualisation:10}
+某机器有一个模式位 $s$（管理员或用户）、寄存器和内存。\omterm{def:b3:virtualisation:sensitive}{特权指令}在用户模式下执行一步时会陷入：它保存 pc，并以管理员模式跳转到\omterm{def:b3:virtualisation:vm}{虚拟机监视器}。将\omterm{def:b3:virtualisation:vm}{客户机}状态建模为一个二元组（虚拟模式位，寄存器与内存），并假设每条\omterm{def:b3:virtualisation:sensitive}{敏感指令}都是\omterm{def:b3:virtualisation:sensitive}{特权指令}。证明：让\omterm{def:b3:virtualisation:vm}{客户机}在用户模式下运行，由\omterm{def:b3:virtualisation:vm}{虚拟机监视器}依据虚拟模式位模拟每条被陷入的指令，则每一步之后得到的状态，与一台处于该\omterm{def:b3:virtualisation:vm}{客户机}状态的真实机器所产生的状态相同。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:virtualisation:11}
+\code{exercises/ex11_detect.py} 给出一个监视器，它每次陷入都把自己的工作量（\code{charge} 条指令）加到\omterm{def:b3:virtualisation:vm}{客户机}的时钟上。其\omterm{def:b3:virtualisation:vm}{客户机}连续两次读取时钟。对于每个 charge 取值，它会打印什么？一个不收取任何代价的监视器，能否仍被\omterm{def:b3:virtualisation:vm}{客户机}检测到？请讨论\omterm{def:b3:virtualisation:vm}{客户机}能够测量什么。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:virtualisation:12}
+监视器直接运行\omterm{def:b3:virtualisation:vm}{客户机}，因此\omterm{def:b3:virtualisation:vm}{客户机}可以在机器内存的任何位置加载和存储。编写 \code{checked_step(m, lo, hi)}：在\omterm{def:b3:virtualisation:vm}{客户机}每次加载或存储之前，计算其地址，若该地址落在 $[\mathit{lo}, \mathit{hi})$ 之外，则停止\omterm{def:b3:virtualisation:vm}{客户机}。测试越界的存储会在发生之前被阻止。这种检查的代价是多少？硬件则是怎样做的？
+\end{exercise}
+
+\section{周末问题}\label{sec:b3:virtualisation:problem}
+
+\begin{problem}[{周末问题——陷入的代价}]\label{pb:b3:virtualisation:1}
+\omterm{def:b3:virtualisation:vm}{虚拟机监视器}的开销来自两处：\omterm{def:b3:virtualisation:vm}{客户机}中发生陷入的指令，以及被两次转换的地址。本问题分别建立这两种开销的模型：前者与\cref{out:b3:virtualisation:cost}中的计数相核对，后者与\cref{out:b3:virtualisation:walk}相核对。
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——\omterm{def:b3:virtualisation:vm}{客户机}的指令组成。}
+\begin{enumerate}
+\item 在\cref{out:b3:virtualisation:run}中，\omterm{def:b3:virtualisation:vm}{客户机}有多大比例 $f$ 的指令发生了陷入？它们是哪些指令？
+\item \omterm{def:b3:virtualisation:vm}{客户机}要打印一条 1\,000 个字符的消息，需要陷入多少次？此时 $f$ 会变为多少？
+\item 若控制台一次接收整个缓冲区，其地址与长度分别由两个 CSR 给出，再通过第三次写入启动，则同样的 1\,000 个字符需要陷入多少次？
+\item 在\omterm{def:b3:virtualisation:vm}{客户机}中，求和 $1 + 2 + \dots + 100$ 需要多少条指令？它为什么从不陷入？
+\item 哪些程序的 $f$ 较小，哪些较大？
+\item 为什么\omterm{def:b3:virtualisation:vm}{客户机}内核比运行在其上的程序更频繁地陷入？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——开销的模型。}
+\begin{enumerate}[resume]
+\item 一个程序运行 $N$ 条指令，其中占比 $f$ 的指令发生陷入，每次陷入耗费的时间相当于 $T$ 条普通指令的时间。证明其减速比为 $1 + f(T - 1)$。
+\item 当 $f \to 0$ 时，减速比趋于何值？当 $T \to 1$ 时呢？
+\item 取 $T = 1\,000$，计算 $f = 10^{-4}, 10^{-3}, 10^{-2}$ 和 $10^{-1}$ 时的减速比。
+\item 取 $T = 1\,000$，要使减速比低于 10~\%，$f$ 应取何值？
+\item 第 3 题中的缓冲控制台会如何改变 1\,000 个字符的消息的减速比？
+\item 一个模拟器逐条解释指令，每条指令需要 $E$ 条\omterm{def:b3:virtualisation:vm}{主机}指令。将其减速比与\omterm{def:b3:virtualisation:sensitive}{陷入并模拟}的减速比相比较。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——计数。}
+\begin{enumerate}[resume]
+\item 在\cref{lst:b3:virtualisation:cost}中，若循环中每三条指令有一条发生陷入，$T$ 应如何由该循环求得？
+\item 对照公式检验表格的第一行：计数得到的减速比与 $1 + f(T - 1)$ 之间的相对差为多少？
+\item 该公式假设每条普通指令的代价都相同。循环中哪些指令的代价并不相同？这种偏差会使计数得到的减速比向哪个方向移动？
+\item 为什么对这个监视器而言 $T$ 约为 1，尽管它每次陷入所做的工作比机器每条指令所做的工作还多？
+\item 一条普通指令的代价相当于 64.7 行 Python 代码。若一行 Python 代码与一条原生指令耗时相同，则 \code{rv} 机器的 $E$ 为多少？将其与\cref{out:b3:virtualisation:run}中的\omterm{def:b3:virtualisation:vm}{客户机}在 $T = 1\,000$ 时采用\omterm{def:b3:virtualisation:sensitive}{陷入并模拟}的情形相比较。
+\item 为什么要统计代码行数，而不直接测量秒数？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——两次地址转换。}
+\begin{enumerate}[resume]
+\item 证明两阶段遍历在访问数据之前共进行 $kh + k + h$ 次访存，并计算 $k = h = 4$ 时的次数。
+\item 不使用虚拟化时，四级遍历需要多少次访存？嵌套使 \omterm{def:b3:virtual-memory:tlb}{TLB} 缺失的代价放大了多少倍？
+\item 若比例为 $m$ 的访问发生 \omterm{def:b3:virtual-memory:tlb}{TLB} 缺失，则在 $k = h = 4$ 时，有嵌套与无嵌套两种情形下每次访问的平均访存次数各为多少？取 $m = 0.01$ 进行计算。
+\item \omterm{def:b3:virtualisation:vm}{主机}用大页映射\omterm{def:b3:virtualisation:vm}{客户机}的内存，使用两级而非四级。此时一次遍历的代价是多少？
+\item \omterm{def:b3:virtualisation:vm}{虚拟机监视器}可以不采用嵌套，而是自行维护一张表，将\omterm{def:b3:virtualisation:vm}{客户机}的\omterm{def:b3:virtual-memory:space}{虚拟地址}直接映射到\omterm{def:b3:virtual-memory:space}{物理地址}。每当\omterm{def:b3:virtualisation:vm}{客户机}修改它的某个\omterm{def:b3:virtual-memory:paging}{页表}时，它必须做什么？
+\item 总结：什么使虚拟化变得廉价，什么使其变得昂贵？
+\end{enumerate}
+\end{problem}

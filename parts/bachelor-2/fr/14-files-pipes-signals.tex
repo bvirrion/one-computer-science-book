@@ -1,0 +1,506 @@
+% Book 4, Year 2, chapter 14 -- Files, pipes and signals.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 14.
+\chapter{Fichiers, tubes et signaux}\label{ch:b2:files-pipes-signals}
+
+Quels mots le panneau d'affichage de la bibliothèque emploie-t-il le plus~? Une seule ligne de shell répond~:
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/hook.txt}{Six programmes, cinq \omterm{def:b2:files-pipes-signals:pipe}{tubes}~: les six mots les plus fréquents
+d'un court texte.}\label{out:b2:files-pipes-signals:hook}
+
+La première \code{tr} transforme chaque suite de caractères non alphabétiques en retour à la ligne, la seconde met les lettres en minuscules, \code{sort} rassemble
+les mots identiques, \code{uniq -c} compte chaque groupe, \code{sort -rn} place en tête les plus grands compteurs, et \code{head}
+conserve six lignes. Six processus tournent en même temps, chacun lisant ce que lui écrit le précédent. Aucun des six programmes
+ne contient un mot sur les \omterm{def:b2:files-pipes-signals:pipe}{tubes}~: chacun lit son entrée standard et écrit sa sortie standard, et le shell a organisé,
+avant de les lancer, que celles-ci soient les extrémités de \omterm{def:b2:files-pipes-signals:pipe}{tubes}. Ce chapitre examine les fichiers, les descripteurs et les \omterm{def:b2:files-pipes-signals:pipe}{tubes} qui se trouvent dessous,
+construit le même pipeline en C, et se termine par les signaux, la façon dont le noyau interrompt un processus.
+
+\begin{recall}
+Livre~1~: un fichier porte un nom et se trouve dans un dossier~; un chemin désigne un fichier à travers ses dossiers. Livre~3, chapitre~6~: le langage C lit et
+écrit des fichiers par des flux \code{FILE *}, avec \code{stdin}, \code{stdout} et \code{stderr} ouverts dès le départ.
+Livre~3, chapitre~8~: les redirections du shell \code{<} et \code{>}, ses pipelines \code{|}, les bits de permission de
+\code{ls -l}, les liens physiques et les liens symboliques. Au \cref{ch:b2:processes-and-system-calls}~: \code{fork}, \code{exec},
+\code{waitpid}, l'appel système et son coût.
+\end{recall}
+
+\section{Descripteurs de fichiers}\label{sec:b2:files-pipes-signals:descriptors}
+
+\begin{definition}[Descripteur de fichier, description de fichier ouvert, position courante]\label{def:b2:files-pipes-signals:descriptor}
+Un \emph{descripteur de fichier}\index{descripteur de fichier} est un petit entier positif ou nul qu'un processus utilise pour désigner un fichier
+qu'il a ouvert~; il indexe la \emph{table des descripteurs}\index{table des descripteurs} du processus, tenue par le noyau. Chaque entrée
+pointe vers une \emph{description de fichier ouvert}\index{description de fichier ouvert}, un objet du noyau créé à chaque
+\code{open} réussi, qui enregistre le fichier, le mode d'accès et la \emph{position courante}\index{position courante}~: la position
+où commence le prochain \code{read} ou \code{write}. Par convention, les descripteurs 0, 1 et 2 désignent l'entrée standard,
+la sortie standard et la sortie d'erreur.
+\end{definition}
+
+Quatre appels système effectuent l'essentiel du travail~: \code{open(path, flags, mode)} renvoie le plus petit descripteur libre~;
+\code{read(fd, buf, n)} copie au plus $n$ octets du fichier vers \code{buf}, fait avancer la \omterm{def:b2:files-pipes-signals:descriptor}{position courante}, et renvoie le
+nombre d'octets copiés, 0 en fin de fichier~; \code{write(fd, buf, n)} fait l'inverse~; \code{close(fd)} libère le descripteur.
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/fd_basics.c}{7}{24}{Écriture d'un fichier, puis lecture de 8 octets
+à la fois}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/fd_basics.txt}{Le descripteur vaut 3 dans les deux cas~; les lectures
+renvoient 8, 8, 1, puis 0.}\label{out:b2:files-pipes-signals:fd}
+
+Un \code{read} peut renvoyer moins d'octets que demandé~: ici, la dernière ne trouve plus qu'un seul octet. Tout programme qui lit
+doit boucler jusqu'à ce que \code{read} renvoie 0, et utiliser le nombre qu'il renvoie, jamais la taille demandée.
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/offsets.c}{14}{28}{Deux ouvertures, et un
+\code{dup}}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/offsets.txt}{Qui partage une \omterm{def:b2:files-pipes-signals:descriptor}{position courante} avec
+qui.}\label{out:b2:files-pipes-signals:offsets}
+
+\code{a} et \code{b} viennent de deux \code{open}~: deux descriptions, deux \omterm{def:b2:files-pipes-signals:descriptor}{positions courantes}, donc \code{b} repart au même point que
+\code{a}. \code{c = dup(a)} est un second descripteur pour la description de \code{a}~: lire par \code{c} déplace
+la \omterm{def:b2:files-pipes-signals:descriptor}{position courante} de \code{a}, et la dernière lecture par \code{a} reçoit \code{d}. Un \code{fork} copie la \omterm{def:b2:files-pipes-signals:descriptor}{table des descripteurs}, non
+les descriptions, si bien que le parent et l'enfant partagent aussi leurs \omterm{def:b2:files-pipes-signals:descriptor}{positions courantes}~:
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/shared_offset.txt}{Le parent écrit après la ligne de l'enfant,
+sans l'écraser.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, c/.style={draw, minimum width=8mm, minimum height=5mm, inner sep=1pt},
+  od/.style={draw, rounded corners=2pt, fill=omDef!10, align=left, inner sep=3pt, font=\scriptsize},
+  w/.style={-{Stealth[length=2mm]}}]
+\node[font=\scriptsize\bfseries] at (0,2.3) {table des descripteurs};
+\foreach \i/\y in {0/1.8, 1/1.3, 2/0.8, 3/0.3, 4/-0.2, 5/-0.7} \node[c] (d\i) at (0,\y) {\i};
+\node[font=\scriptsize\bfseries] at (4.0,2.3) {descriptions de fichier ouvert};
+\node[od] (oa) at (4.0,0.9) {\code{abc.txt}, lecture seule\\ position courante 4};
+\node[od] (ob) at (4.0,-0.6) {\code{abc.txt}, lecture seule\\ position courante 1};
+\node[font=\scriptsize\bfseries] at (8.0,2.3) {le fichier};
+\node[draw, fill=omThm!10, align=center, font=\scriptsize, inner sep=4pt] (in) at (8.0,0.15) {inode~:\\ taille 6,
+mode, propriétaire,\\ où se trouvent les octets};
+\node[font=\scriptsize, anchor=east] at (-0.6,0.3) {\code{a}}; \node[font=\scriptsize, anchor=east] at (-0.6,-0.2)
+{\code{b}}; \node[font=\scriptsize, anchor=east] at (-0.6,-0.7) {\code{c}};
+\draw[w] (d3.east) -- (oa.west); \draw[w] (d5.east) -- (oa.south west); \draw[w] (d4.east) -- (ob.west);
+\draw[w] (oa.east) -- (in.west); \draw[w] (ob.east) -- (in.west);
+\node[font=\scriptsize, align=center] at (0,-1.25) {0, 1, 2~: les flux standard};
+\end{tikzpicture}
+\par\smallskip{\small Les trois niveaux après \code{offsets.c}~: les descripteurs 3 et 5 partagent une même description, et donc une même
+\omterm{def:b2:files-pipes-signals:descriptor}{position courante}~; le descripteur 4 a la sienne. Les deux descriptions mènent au même fichier.}
+\end{omfigure}
+
+\section{Tamponnage}\label{sec:b2:files-pipes-signals:buffering}
+
+Chaque \code{read} et chaque \code{write} est un appel système, dont le coût est mesuré au
+\cref{ch:b2:processes-and-system-calls}. Copier un fichier octet par octet fait deux appels système par octet.
+
+\begin{definition}[Entrées-sorties tamponnées, vidage]\label{def:b2:files-pipes-signals:buffering}
+\emph{Entrées-sorties tamponnées}\index{entrées-sorties tamponnées} regroupent de nombreuses petites lectures ou écritures d'un programme en
+quelques appels système, à travers un bloc de mémoire, le tampon, conservé dans le processus~: c'est ce que font les flux \code{FILE} de la bibliothèque C.
+Pour \emph{vider}\index{vider} un tampon, on en écrit le contenu par un appel système. Un flux de sortie est
+\emph{entièrement tamponné} (vidé quand il est plein, ou à la fin du programme), \emph{tamponné par ligne} (aussi à chaque retour à la ligne~; par \omterm{def:b2:caches:cache}{défaut} pour un
+terminal) ou non tamponné (\code{stderr}).
+\end{definition}
+
+\code{copy.c} copie un fichier avec \code{read} et \code{write} et un tampon de $b$ octets, donné sur sa ligne de commande.
+\code{strace -P} ne trace que les appels qui touchent un fichier donné, il compte donc exactement les lectures de l'entrée~:
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/copy.c}{21}{28}{La boucle de copie}
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/reads.sh}{2}{5}{Comptage des lectures pour sept
+tailles de tampon}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/count_calls.txt}{Un fichier de 100\,000 octets, copié avec
+sept tailles de tampon.}\label{out:b2:files-pipes-signals:counts}
+
+\begin{proposition}[Lectures d'une copie]\label{prop:b2:files-pipes-signals:calls}
+Copier un fichier de $n$ octets avec un tampon de $b$ octets, au moyen d'une boucle qui lit jusqu'à ce que \code{read} renvoie 0, fait
+$\lceil n / b \rceil + 1$ lectures, à condition que chaque lecture renvoie $\min(b, r)$ octets lorsque $r$ octets restent, comme le font
+les lectures d'un fichier ordinaire.
+\end{proposition}
+
+\begin{proof}
+Écrivons $n = qb + r$ avec $0 \le r < b$. Les $q$ premières lectures renvoient chacune $b$ octets. Si $r > 0$, une lecture de plus renvoie
+les $r$ derniers octets. Puis une lecture renvoie 0, et la boucle s'arrête. Cela fait $q + 1 + 1$ lectures si $r > 0$ et $q + 1$ si
+$r = 0$, soit $\lceil n/b \rceil + 1$ dans les deux cas.
+\end{proof}
+
+Avec $n = 100\,000$~: $100\,001$ lectures pour $b = 1$, $\lceil 100\,000 / 4096 \rceil + 1 = 26$ pour $b = 4096$, et
+$2 + 1 = 3$ pour $b = 65\,536$, comme on le compte. Le temps suit le nombre d'appels. Copions 4~Mio avec des tampons de 1~octet à 64~Kio~:
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/buffered_vs_raw.c}{29}{48}{La boucle chronométrée, et la même copie
+par \code{putc}}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/buffered_vs_raw.txt}{Une exécution sur l'ordinateur de l'auteur~: 4~Mio
+copiés avec neuf tailles de tampon, puis écrits au moyen de \code{putc}.}\label{out:b2:files-pipes-signals:times}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[omrecord, width=0.85\linewidth, height=5.6cm, xmode=log, ymode=log, log basis x=2,
+    xlabel={taille du tampon $b$ (octets)}, ylabel={temps de copie de 4 Mio (ms)},
+    xtick={1,16,256,4096,65536}, xticklabels={1,16,256,4\,096,65\,536},
+    ytick={1,10,100,1000}, yticklabels={1,10,100,1\,000}]
+  \addplot[omDef, thick, mark=*, mark size=1.3pt] table[x=b, y=ms]
+    {code/bachelor-2/14-files-pipes-signals/figures/copy_times.dat};
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Les temps de la \cref{out:b2:files-pipes-signals:times}. Jusqu'à environ 1 Kio, la courbe descend avec
+une pente de $-1$~: le temps est le nombre d'appels système. Au-delà, le coût du \omterm{def:b2:rust-ownership:move}{déplacement} des octets eux-mêmes domine, et un
+tampon plus grand gagne peu.}
+\end{omfigure}
+
+Chaque multiplication de $b$ par quatre divise le temps par environ quatre, tant que les appels système dominent~; au-delà de quelques Kio, la courbe
+s'aplatit. \code{putc} écrit lui aussi un octet à la fois, mais dans le tampon de la bibliothèque, qui atteint le noyau par
+blocs de 4096 octets~: environ deux cents fois plus vite qu'un \code{write} par octet. Il reste plus lent que
+\code{write} avec $b = 4096$, à cause du coût de quatre millions d'appels à \code{putc} eux-mêmes.
+
+Le tampon vit dans le processus, et \code{fork} copie le processus. Une ligne qui attend dans un tampon au moment d'un
+\omterm{def:b2:processes-and-system-calls:fork}{fork} se trouve alors dans deux tampons, et les deux sont vidés~:
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/fork_buffer.c}{6}{13}{Une ligne affichée
+une seule fois}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/fork_buffer.txt}{Elle apparaît deux fois, car la sortie n'est pas
+un terminal.}\label{out:b2:files-pipes-signals:twice}
+
+Sur un terminal, la ligne serait vidée à son saut de ligne, avant le \omterm{def:b2:processes-and-system-calls:fork}{fork}, et apparaîtrait une seule fois. Le remède est un
+\code{fflush(stdout)} avant chaque \code{fork}, comme l'a fait \code{minish}.
+
+\section{Noms, inodes et liens}\label{sec:b2:files-pipes-signals:inodes}
+
+\begin{definition}[Inode, nombre de liens]\label{def:b2:files-pipes-signals:inode}
+Un \emph{inode}\index{inode} est l'enregistrement que tient un système de fichiers pour un fichier~: son type, sa taille, son \omterm{def:b2:rust-ownership:ownership}{propriétaire}, ses bits de permission,
+ses dates, et l'endroit où sont stockés ses octets, mais pas son nom. Son \emph{nombre de liens}\index{nombre de liens} est le nombre
+d'\omterm{def:b2:files-pipes-signals:dirent}{entrées de répertoire} qui le désignent. \code{stat(path, &st)} copie les champs d'un inode dans une \code{struct stat}.
+\end{definition}
+
+\begin{definition}[Entrée de répertoire]\label{def:b2:files-pipes-signals:dirent}
+Un répertoire est un fichier dont le contenu est une table d'\emph{entrées de répertoire}\index{entrée de répertoire}, chacune formée d'un couple
+d'un nom et d'un numéro d'\omterm{def:b2:files-pipes-signals:inode}{inode}. Un lien physique est une seconde entrée pour un \omterm{def:b2:files-pipes-signals:inode}{inode} existant~; un lien symbolique est un petit fichier dont
+le contenu est un chemin.
+\end{definition}
+
+Un fichier n'a donc pas de nom propre~: les noms appartiennent aux répertoires. Supprimer un nom (\code{unlink}, que \code{rm} appelle)
+retire une entrée et diminue le \omterm{def:b2:files-pipes-signals:inode}{nombre de liens}~; le fichier disparaît lorsque ce nombre atteint 0 et qu'aucun processus ne l'a
+ouvert.
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/links.txt}{Deux noms pour un même fichier, et un lien symbolique qui
+se brise.}\label{out:b2:files-pipes-signals:links}
+
+La deuxième colonne de \code{ls -l} est le \omterm{def:b2:files-pipes-signals:inode}{nombre de liens}~: 2 pour \code{hours.txt} et \code{opening.txt}, un seul \omterm{def:b2:files-pipes-signals:inode}{inode} sous
+deux noms. Après \code{rm hours.txt}, \code{opening.txt} lit toujours le texte, tandis que \code{shortcut.txt}, qui
+stocke le chemin \code{hours.txt}, ne mène nulle part. Même chose en C, avec \code{stat} qui compare les numéros d'\omterm{def:b2:files-pipes-signals:inode}{inode} (que le
+programme n'affiche jamais)~:
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/same_inode.c}{12}{24}{Deux noms, un seul \omterm{def:b2:files-pipes-signals:inode}{inode}}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/same_inode.txt}{Le \omterm{def:b2:files-pipes-signals:inode}{nombre de liens} passe de 2 à 1.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, c/.style={draw, minimum height=5.5mm, inner sep=2pt},
+  w/.style={-{Stealth[length=2mm]}}]
+\node[font=\scriptsize\bfseries] at (1.4,1.55) {répertoire};
+\node[c, minimum width=2.6cm, anchor=west] (n1) at (0,1.0) {\code{hours.txt}};
+\node[c, minimum width=2.6cm, anchor=west] (n2) at (0,0.45) {\code{opening.txt}};
+\node[c, minimum width=2.6cm, anchor=west] (n3) at (0,-0.1) {\code{shortcut.txt}};
+\node[draw, fill=omThm!10, align=center, font=\scriptsize, inner sep=4pt] (i1) at (5.2,0.75) {inode A~: fichier
+ordinaire\\ nombre de liens 2, taille 14};
+\node[draw, fill=omThm!10, align=center, font=\scriptsize, inner sep=4pt] (i2) at (5.2,-0.45) {inode B~: lien
+symbolique\\ contenu~: \code{hours.txt}};
+\node[draw, fill=omDef!8, font=\scriptsize, inner sep=3pt] (b1) at (9.0,0.75) {\code{opens at nine}};
+\draw[w] (n1.east) -- (i1.west); \draw[w] (n2.east) -- (i1.west); \draw[w] (n3.east) -- (i2.west);
+\draw[w] (i1.east) -- (b1.west);
+\end{tikzpicture}
+\par\smallskip{\small Un répertoire vu comme une table de noms. Deux entrées mènent à l'\omterm{def:b2:files-pipes-signals:inode}{inode} A~; l'\omterm{def:b2:files-pipes-signals:inode}{inode} B du lien symbolique
+contient le chemin \code{hours.txt}, recherché par son nom à chaque usage, si bien que la suppression du nom \code{hours.txt} le brise sans toucher à
+\code{opening.txt}.}
+\end{omfigure}
+
+\section{Redirections et tubes}\label{sec:b2:files-pipes-signals:pipes}
+
+\begin{definition}[Duplication d'un descripteur]\label{def:b2:files-pipes-signals:dup}
+\emph{Duplication d'un descripteur}\index{duplication d'un descripteur} fait pointer un second descripteur vers la même
+\omterm{def:b2:files-pipes-signals:descriptor}{description de fichier ouvert}~: \code{dup(fd)} utilise le plus petit numéro libre, et \code{dup2(fd, target)} utilise \code{target}, en fermant
+d'abord ce qu'il désignait.
+\end{definition}
+
+Voilà toute la mécanique d'une redirection. Pour \code{echo hello > out.txt}, le shell fait un \omterm{def:b2:processes-and-system-calls:fork}{fork}~; le fils ouvre
+\code{out.txt}, fait pointer le descripteur 1 vers lui au moyen de \code{dup2}, ferme le descripteur en trop et fait un \omterm{def:b2:processes-and-system-calls:exec}{exec} de \code{echo},
+qui écrit sur le descripteur 1 comme à son habitude. Comme un \omterm{def:b2:processes-and-system-calls:exec}{exec} conserve la \omterm{def:b2:files-pipes-signals:descriptor}{table des descripteurs}, \code{echo} ne s'en aperçoit jamais.
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/redirect.c}{10}{17}{La partie du fils pour
+\code{> out.txt}}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/redirect.txt}{Ce qu'a écrit \code{echo}.}
+
+% ledger: b2:pipe-capacity, b2:pipe-buf, b2:pipe-eof-sigpipe
+\begin{definition}[Tube]\label{def:b2:files-pipes-signals:pipe}
+Un \emph{tube}\index{tube} est un tampon du noyau à deux extrémités, créé par \code{pipe(fd)}~: les octets écrits à l'extrémité
+d'écriture \code{fd[1]} sont lus, dans le même ordre, à l'extrémité de lecture \code{fd[0]}. Une lecture sur un tube vide attend~; une écriture
+sur un tube plein attend~; sous Linux, un tube contient 65\,536 octets, et une écriture d'au plus 4096 octets n'est jamais mélangée
+à celle d'un autre écrivain. Une lecture renvoie 0, fin de fichier, lorsque le tube est vide et qu'aucune extrémité d'écriture n'est ouverte nulle part.
+\end{definition}
+
+\begin{proposition}[Fin de fichier sur un tube]\label{prop:b2:files-pipes-signals:eof}
+Un processus qui lit un \omterm{def:b2:files-pipes-signals:pipe}{tube} vide voit la fin de fichier exactement lorsque chaque descripteur désignant l'extrémité d'écriture
+du \omterm{def:b2:files-pipes-signals:pipe}{tube}, dans chaque processus, a été fermé. Tant qu'un seul reste ouvert, même dans le lecteur lui-même, la lecture attend.
+\end{proposition}
+
+La preuve fait l'objet de l'\cref{exo:b2:files-pipes-signals:8}. La conséquence est une règle~: après un \omterm{def:b2:processes-and-system-calls:fork}{fork}, chaque processus doit fermer
+chaque extrémité de \omterm{def:b2:files-pipes-signals:pipe}{tube} qu'il n'utilise pas. Un parent qui oublie sa copie de l'extrémité d'écriture laisse le lecteur attendre indéfiniment~:
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/forgot_close.c}{18}{25}{Le parent garde l'extrémité
+d'écriture}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/forgot_close.txt}{\code{wc} n'affiche jamais rien~; l'outil de \omterm{def:b2:cpp-standard-library:lambda}{capture}
+a arrêté le programme au bout de 3 secondes.}
+
+\begin{method}[Construire un pipeline]\label{met:b2:files-pipes-signals:pipeline}
+Pour exécuter $k$ commandes reliées par $k - 1$ \omterm{def:b2:files-pipes-signals:pipe}{tubes}, pour $i = 1, \dots, k$ dans l'ordre~:
+\begin{enumerate}
+\item si $i < k$, créer le \omterm{def:b2:files-pipes-signals:pipe}{tube} $i$~;
+\item \omterm{def:b2:processes-and-system-calls:fork}{fork}~; dans le fils, si $i > 1$, \code{dup2} l'extrémité de lecture du \omterm{def:b2:files-pipes-signals:pipe}{tube} $i - 1$ sur 0~; si $i < k$, \code{dup2} l'extrémité
+d'écriture du \omterm{def:b2:files-pipes-signals:pipe}{tube} $i$ sur 1~; fermer chaque descripteur de \omterm{def:b2:files-pipes-signals:pipe}{tube} qu'il détient encore~; faire un \omterm{def:b2:processes-and-system-calls:exec}{exec} de la commande $i$~;
+\item dans le parent, fermer l'extrémité de lecture du \omterm{def:b2:files-pipes-signals:pipe}{tube} $i - 1$ et l'extrémité d'écriture du \omterm{def:b2:files-pipes-signals:pipe}{tube} $i$, en ne gardant que
+l'extrémité de lecture du \omterm{def:b2:files-pipes-signals:pipe}{tube} $i$ pour le fils suivant.
+\end{enumerate}
+Puis attendre les $k$ fils~; l'état du pipeline est celui de la dernière commande.
+\end{method}
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/pipeline_lib.c}{8}{44}{La méthode en C~: le parent garde
+au plus une extrémité de \omterm{def:b2:files-pipes-signals:pipe}{tube} entre deux \omterm{def:b2:processes-and-system-calls:fork}{fork}}\label{lst:b2:files-pipes-signals:pipeline}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/pipeline.txt}{Les six étapes du crochet, reliées par
+\code{pipeline.c}.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, p/.style={draw, rounded corners=2pt, fill=omDef!10, minimum width=2.2cm,
+  minimum height=12mm, align=center}, w/.style={-{Stealth[length=2mm]}}]
+\node[font=\scriptsize\bfseries] at (2.6,2.0) {après \code{pipe} et \code{fork}};
+\node[p] (a) at (0,0.6) {parent};
+\node[p] (b) at (5.2,0.6) {enfant};
+\node[draw, fill=omThm!12, minimum width=1.6cm, minimum height=5mm] (pp) at (2.6,-0.7) {tube};
+\draw[w] (a.south) -- node[fill=white, inner sep=1pt, font=\scriptsize] {\code{fd[1]}} (pp.west);
+\draw[w] (pp.west) -- ++(-1.4,-0.5) -| node[pos=0.25, below=1pt, font=\scriptsize] {\code{fd[0]}} (a.south west);
+\draw[w] (b.south) -- node[fill=white, inner sep=1pt, font=\scriptsize] {\code{fd[1]}} (pp.east);
+\draw[w] (pp.east) -- ++(1.4,-0.5) -| node[pos=0.25, below=1pt, font=\scriptsize] {\code{fd[0]}} (b.south east);
+\begin{scope}[xshift=8.4cm]
+\node[font=\scriptsize\bfseries] at (2.6,2.0) {après \code{dup2} et \code{close}};
+\node[p] (a2) at (0,0.6) {\code{tr}\\ \scriptsize écrit sur 1};
+\node[p] (b2) at (5.2,0.6) {\code{sort}\\ \scriptsize lit depuis 0};
+\node[draw, fill=omThm!12, minimum width=1.6cm, minimum height=5mm] (pp2) at (2.6,-0.7) {tube};
+\draw[w] (a2.south) |- node[pos=0.25, left, font=\scriptsize] {1} (pp2.west);
+\draw[w] (pp2.east) -| node[pos=0.75, right, font=\scriptsize] {0} (b2.south);
+\end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Un \omterm{def:b2:files-pipes-signals:pipe}{tube} avant et après le câblage. Juste après le \omterm{def:b2:processes-and-system-calls:fork}{fork}, les deux processus détiennent les deux extrémités. Chacun
+en garde ensuite une~: le descripteur 1 de l'écrivain et le descripteur 0 du lecteur deviennent les extrémités, et toute autre copie est
+fermée, de sorte que le lecteur voie la fin de fichier lorsque l'écrivain a terminé.}
+\end{omfigure}
+
+\section{Signaux}\label{sec:b2:files-pipes-signals:signals}
+
+% ledger: b2:signal-numbers, b2:sigkill-sigstop
+\begin{definition}[Signal, gestionnaire, traitement]\label{def:b2:files-pipes-signals:signal}
+Un \emph{signal}\index{signal} est une petite notification numérotée que le noyau délivre à un processus, en l'interrompant
+dans ce qu'il faisait~: sur une touche (\code{SIGINT}, 2, pour Ctrl-C), sur un événement (\code{SIGCHLD}, 17, un fils s'est terminé~;
+\code{SIGPIPE}, 13, une écriture dans un \omterm{def:b2:files-pipes-signals:pipe}{tube} sans lecteur), ou parce qu'un autre processus a appelé \code{kill(pid, sig)}
+(\code{SIGTERM}, 15, «~terminer proprement~»~; \code{SIGKILL}, 9, «~terminer immédiatement~»). Le \emph{traitement}\index{traitement}
+d'un signal dans un processus indique ce que fait sa délivrance~: l'action par \omterm{def:b2:caches:cache}{défaut} (pour la plupart des signaux, terminer le
+processus~; pour \code{SIGCHLD}, rien), l'ignorer, ou appeler une fonction du processus, un \emph{gestionnaire
+de signal}\index{gestionnaire de signal}, installé avec \code{sigaction}. \code{SIGKILL} et \code{SIGSTOP} ne peuvent être ni interceptés
+ni ignorés. Les numéros sont ceux de Linux sur x86-64.
+\end{definition}
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/sigint_self.c}{10}{14}{Un gestionnaire fixe un indicateur, et rien
+de plus}
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/sigint_self.c}{28}{33}{Son installation}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/sigint_self.txt}{L'action par \omterm{def:b2:caches:cache}{défaut}, puis le
+gestionnaire.}
+
+Un gestionnaire s'exécute au milieu du programme, entre deux instructions de ce que faisait \code{main}, peut-être
+au sein de \code{printf} alors que le tampon est à moitié mis à jour. Si le gestionnaire appelait lui aussi \code{printf}, les deux usages
+du même tampon se mêleraient.
+
+% ledger: b2:async-signal-safe
+\begin{definition}[Fonction sûre pour les signaux]\label{def:b2:files-pipes-signals:async-safe}
+Une fonction est \emph{sûre pour les signaux}\index{sûre pour les signaux} lorsqu'elle peut être appelée sans risque au sein
+d'un \omterm{def:b2:files-pipes-signals:signal}{gestionnaire de signal}. POSIX les liste~: \code{write}, \code{_exit}, \code{waitpid} et la plupart des appels système simples le sont~;
+\code{printf}, \code{malloc} et tout ce qui prend un verrou ou touche un tampon partagé ne le sont pas.
+\end{definition}
+
+Le schéma sûr est celui vu plus haut~: le gestionnaire affecte une variable de type \code{volatile sig_atomic_t}, et le
+programme principal la consulte. Le gestionnaire le plus courant récolte les fils, de sorte qu'un programme qui en lance beaucoup n'accumule pas
+de \omterm{def:b2:processes-and-system-calls:zombie}{zombies}~:
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/sigchld_reap.c}{11}{18}{Récolte dans le gestionnaire~: chaque fils terminé,
+sans attendre}
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/sigchld_reap.c}{28}{39}{Attendre les signaux sans en manquer
+aucun}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/sigchld_reap.txt}{Cinq fils, cinq récoltés.}
+
+Deux détails comptent. Les signaux d'un même type ne se mettent pas en file d'attente~: cinq fils qui se terminent en même temps peuvent ne produire qu'un seul \code{SIGCHLD}, donc le gestionnaire
+boucle sur \code{waitpid(-1, NULL, WNOHANG)}, qui récolte un fils terminé à chaque appel et
+renvoie 0 lorsqu'il n'en reste aucun. Et entre le test \code{reaped < 5} et la mise en sommeil, le dernier \omterm{def:b2:files-pipes-signals:signal}{signal} pourrait arriver
+et être manqué~: bloquer \code{SIGCHLD} puis dormir avec \code{sigsuspend}, qui débloque et s'endort en une seule étape,
+ferme cette fenêtre.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, w/.style={-{Stealth[length=2mm]}}]
+\draw[w] (0,0) -- (11.6,0) node[right] {temps};
+\fill[omDef!30] (0,0.15) rectangle (3.0,0.55); \node at (1.5,0.35) {\code{main} s'exécute};
+\fill[omThm!35] (4.2,0.15) rectangle (6.4,0.55); \node at (5.3,0.35) {le gestionnaire s'exécute};
+\fill[omDef!30] (6.4,0.15) rectangle (11.2,0.55); \node at (8.8,0.35) {\code{main} reprend là où il en était};
+\fill[omProp!25] (3.0,0.15) rectangle (4.2,0.55); \node at (3.6,0.35) {en attente};
+\draw[w, omThm] (3.0,1.2) node[above left=-1pt, align=right] {\code{kill} ou un événement~:\\ le signal est envoyé} -- (3.0,0.6);
+\draw[w] (4.2,1.2) node[above right=-1pt, align=left] {livré au prochain\\ retour en mode utilisateur} -- (4.2,0.6);
+\draw[w] (6.4,-0.6) node[below] {le gestionnaire rend la main} -- (6.4,0.1);
+\end{tikzpicture}
+\par\smallskip{\small Livraison d'un \omterm{def:b2:files-pipes-signals:signal}{signal}. Envoyé, il est \emph{en attente} jusqu'au prochain retour du noyau au processus en
+\omterm{def:b2:processes-and-system-calls:modes}{mode utilisateur}~; le gestionnaire s'exécute alors sur la pile du processus, et, quand il rend la main, le programme
+poursuit comme si de rien n'était, sauf ce que le gestionnaire a modifié.}
+\end{omfigure}
+
+Le dernier \omterm{def:b2:files-pipes-signals:signal}{signal} du chapitre met fin plus tôt aux pipelines. Lorsque \code{head} a affiché ses lignes et se termine, les étapes
+qui le précèdent écrivent encore dans un \omterm{def:b2:files-pipes-signals:pipe}{tube} que personne ne lit~:
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/sigpipe.c}{10}{21}{Écriture dans un \omterm{def:b2:files-pipes-signals:pipe}{tube} dont l'extrémité de lecture
+est fermée}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/sigpipe.txt}{Par \omterm{def:b2:caches:cache}{défaut}, \code{SIGPIPE} tue l'écrivain~;
+ignoré, il se transforme en erreur.}\label{out:b2:files-pipes-signals:sigpipe}
+
+C'est pourquoi \code{yes | head -3} se termine~: \code{yes} écrirait indéfiniment, mais dès sa première écriture après
+que \code{head} est sorti, \code{SIGPIPE} le tue, sans bruit.
+
+\begin{inpractice}[Descripteurs dans les serveurs]
+Tout programme qui tourne longtemps porte en germe les bogues de ce chapitre. Un serveur qui oublie de fermer des descripteurs
+en manque après quelques milliers de connexions (un processus ne peut en détenir qu'un nombre limité)~; un serveur qui lance des fils sans les récolter
+remplit la table des processus de \omterm{def:b2:processes-and-system-calls:zombie}{zombies}~; un serveur qui écrit à un client parti meurt de \code{SIGPIPE}
+à moins d'ignorer le \omterm{def:b2:files-pipes-signals:signal}{signal} et de vérifier chaque \code{write}. La pratique courante~: ignorer \code{SIGPIPE} dans les serveurs,
+vérifier le résultat de chaque appel, fermer chaque descripteur sur chaque chemin d'exécution, et récolter chaque fils.
+\end{inpractice}
+
+\section{Exercices}\label{sec:b2:files-pipes-signals:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:files-pipes-signals:1}
+Un fichier contient les 26 lettres \code{a} à \code{z}. Un programme le lit avec \code{read(fd, buf, 10)} jusqu'à la fin du fichier.
+Que renvoie chaque appel, et que contient \code{buf} après le dernier appel qui a renvoyé des octets~? Qu'est-ce qui change si le programme
+appelle d'abord \code{lseek(fd, 20, SEEK_SET)}~?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:files-pipes-signals:2}
+Dans \code{forgot_close.c}, le parent ne ferme jamais \code{fd[1]}. Dire quels processus détiennent un descripteur de l'extrémité
+d'écriture lorsque \code{wc} lit, et où ajouter le \code{close} manquant. Fermer ce descripteur après \code{waitpid} fonctionnerait-il~?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:files-pipes-signals:3}
+Écrire \code{mycp src dst [b]}, qui copie avec un tampon de $b$ octets (4096 par \omterm{def:b2:caches:cache}{défaut}), donne à la copie
+les mêmes bits de permission que la source, n'écrase jamais un fichier existant, et gère un \code{write}
+qui écrit moins d'octets que demandé.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:files-pipes-signals:4}
+Combien d'appels \code{write} fait \code{copy.c} pour $n$ octets et un tampon de $b$~? Combien d'appels système au total, en comptant les \code{open} et les \code{close}~?
+Pour $n = 10^6$, quel $b$ permet de descendre sous 300~?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:files-pipes-signals:5}
+Qu'affiche ce programme lorsque sa sortie est un fichier~? Lorsqu'elle est un terminal~? Expliquer.
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/exo_nonewline.c}{6}{14}{Un \code{printf} sans
+saut de ligne}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:files-pipes-signals:6}
+Cette redirection inverse les arguments de \code{dup2}. Expliquer la sortie, et ce que \code{dup2(1, fd)} a fait.
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/exo_swapped.c}{11}{21}{Le côté du fils, puis la vérification
+du parent}
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/exo_swapped.txt}{Le texte est allé au mauvais endroit.}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:files-pipes-signals:7}
+Écrire \code{tee [-a] file...}, qui copie son entrée standard vers sa sortie standard et vers chaque fichier nommé,
+en les tronquant, ou en ajoutant à la fin avec \code{-a}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:files-pipes-signals:8}
+Démontrer la \cref{prop:b2:files-pipes-signals:eof} à partir de la définition d'un \omterm{def:b2:files-pipes-signals:pipe}{tube}. En déduire que, dans
+la \cref{met:b2:files-pipes-signals:pipeline}, si chaque commande lit son entrée jusqu'à la fin avant de se terminer, la dernière
+commande ne voit la fin de fichier qu'après que toutes les autres se sont terminées.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:files-pipes-signals:9}
+Écrire \code{capture(argv, input, &status)}, qui exécute une commande avec la chaîne \code{input} comme entrée standard
+et renvoie, sous la forme d'une nouvelle chaîne, tout ce qu'elle a affiché. Pourquoi une version qui écrit d'abord toute
+l'entrée puis lit la sortie se bloque-t-elle lorsque l'entrée fait 300\,000 octets et que la commande est \code{cat}~?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:files-pipes-signals:10}
+Ajouter \code{<}, \code{>} et \code{|} au shell vu au \cref{ch:b2:processes-and-system-calls}, comme mots séparés~:
+\code{sort < in.txt > out.txt}, \code{echo 3 1 2 | wc -w}. Dans quel ordre le fils doit-il appliquer les \omterm{def:b2:files-pipes-signals:pipe}{tubes} et les
+redirections, pour que \code{a > f | b} envoie la sortie de \code{a} vers \code{f}~?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:files-pipes-signals:11}
+Ajuster le modèle $t = a \lceil n/b \rceil + c\,n$ aux mesures de la \cref{out:b2:files-pipes-signals:times},
+où $a$ est le coût d'une lecture et de son écriture et $c$ le coût du \omterm{def:b2:rust-ownership:move}{déplacement} d'un octet. Comparer $a$ avec le coût
+d'un appel système mesuré au \cref{ch:b2:processes-and-system-calls}, et trouver le $b$ au-delà duquel les appels système coûtent
+moins cher que les octets.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:files-pipes-signals:12}
+Ajouter des travaux en arrière-plan au shell de l'\cref{exo:b2:files-pipes-signals:10}~: une ligne se terminant par le mot \code{&} n'est
+pas attendue, un gestionnaire \code{SIGCHLD} récolte les processus qui se terminent, et l'invite suivante indique combien se sont terminés.
+Comment empêcher le gestionnaire de récolter un processus de premier plan avant le \code{waitpid} du shell~?
+\end{exercise}
+
+\section{Problème~: le pipeline de fréquence des mots en C}\label{sec:b2:files-pipes-signals:problem}
+
+\begin{problem}[{Problème du week-end --- Le pipeline de fréquence des mots en C}]\label{pb:b2:files-pipes-signals:1}
+Le problème suit le pipeline de l'accroche à travers le noyau~: ses descripteurs, ses processus et ses \omterm{def:b2:files-pipes-signals:pipe}{tubes}, ses
+tampons et sa fin.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie I --- Descripteurs.}\par\nopagebreak
+\begin{enumerate}
+\item Dans \code{pipeline.c}, quel descripteur renvoie \code{open("words.txt", ...)}, et pourquoi celui-là~?
+\item Après \code{dup2(in, 0)} et \code{close(in)}, à quoi correspond le descripteur 0~? Quel processus va le lire~?
+\item Dans la \cref{out:b2:files-pipes-signals:fd}, pourquoi le second \code{open} renvoie-t-il de nouveau 3~?
+\item En s'appuyant sur la \cref{out:b2:files-pipes-signals:offsets}, expliquer pourquoi la ligne du parent se retrouve après celle de l'enfant dans
+\code{shared_offset.c}.
+\item Que produirait \code{shared_offset.c} si l'enfant ouvrait lui-même \code{log.txt}, après le \omterm{def:b2:processes-and-system-calls:fork}{fork}~?
+\item Quels champs de l'\omterm{def:b2:files-pipes-signals:inode}{inode} affiche \code{ls -l} dans la \cref{out:b2:files-pipes-signals:links}~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie II --- Six processus et cinq tubes.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Lister, pour chacun des six enfants de \code{pipeline.c}, ses descripteurs 0 et 1 juste avant son \omterm{def:b2:processes-and-system-calls:exec}{exec}.
+\item Combien de descripteurs de \omterm{def:b2:files-pipes-signals:pipe}{tube} le parent détient-il, au plus, à un instant donné~? Le démontrer à partir du code.
+\item Quel enfant voit la fin de fichier en premier, et à quel moment~? Utiliser la \cref{prop:b2:files-pipes-signals:eof}.
+\item Pourquoi \code{sort} ne peut-il rien afficher avant d'avoir lu toute son entrée, alors que \code{tr} affiche au fur et à mesure qu'il lit~?
+\item Supposer que le parent garde toutes les extrémités de lecture jusqu'à la fin. Quelle étape ne se terminerait alors jamais, le cas échéant~?
+\item Le statut du pipeline est celui de \code{head}. Donner un pipeline dont le statut masque une défaillance, et dire comment un shell pourrait
+le signaler.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie III --- Tamponnage mesuré.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Énoncer la \cref{prop:b2:files-pipes-signals:calls} et la vérifier sur chaque
+ligne de la \cref{out:b2:files-pipes-signals:counts}.
+\item Combien de lectures donneraient $b = 3$ et $b = 99\,999$~? $b = 100\,000$~? $b = 100\,001$~?
+\item Dans la \cref{out:b2:files-pipes-signals:times}, comparer le rapport des durées pour $b = 1$ et $b = 4$ avec le
+rapport des nombres de lectures.
+\item Pourquoi la durée cesse-t-elle de diminuer au-delà de quelques Kio~?
+\item \code{tr} lit son entrée avec un tampon de la bibliothèque. Estimer son nombre de lectures sur \code{words.txt}, 440
+octets, si le tampon fait 4096 octets.
+\item Pourquoi \code{putc}, un octet à la fois, est-il beaucoup plus rapide que \code{write} avec $b = 1$~? Pourquoi reste-t-il encore plus lent
+que pour $b = 4096$~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie IV --- Une fin anticipée.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item \code{head -6} se termine après six lignes. Que devient l'écriture suivante de \code{sort -rn}, s'il a encore des données à écrire~?
+\item Utiliser la \cref{out:b2:files-pipes-signals:sigpipe} pour dire comment \code{sort} se termine dans ce cas, et quel statut il a.
+\item Pourquoi le shell n'affiche-t-il pas de message d'erreur pour cette mort~?
+\item Un programme ignore \code{SIGPIPE} et ne vérifie pas ce que renvoie \code{write}. Que fait-il après
+que \code{head} s'est terminé~?
+\item Ici, avec un texte de 440 octets, \code{sort -rn} reçoit-il réellement \code{SIGPIPE}~? Utiliser la capacité du \omterm{def:b2:files-pipes-signals:pipe}{tube}.
+\item Énoncer la loi de la taille du tampon, avec les nombres de lectures qu'elle prédit de $b = 1$ à $b = 65\,536$.
+\end{enumerate}
+\end{problem}

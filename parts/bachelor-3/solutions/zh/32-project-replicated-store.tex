@@ -1,0 +1,72 @@
+\section*{第 \ref{ch:b3:project-replicated-store} 章——项目：复制的键值存储}
+
+\begin{solution}{exo:b3:project-replicated-store:1}
+客户端发送 \code{SET ferry 8h15} 后接一个换行符：$3 + 1 + 5 + 1 + 4 + 1 = 15$ 字节。回复如下：\code{SET a=b 1} 得到 \code{ERR a key may not contain =}；\code{SET a b=c} 得到 \code{OK}，因为只有键受限制（\code{DUMP} 打印 \code{a=b=c}，而在第一个 \code{=} 处切分的读取方能取回这一对）；\code{GET a b} 得到 \code{ERR GET takes one key}；\code{DEL}（\code{a} 前有两个空格）即为 \code{DEL a}，因为解析器丢弃空词，它在此处得到 \code{OK}，因为 \code{a} 刚被设置；\code{status} 得到 \code{ERR unknown command status}，因为命令区分大小写。三个字节 \code{GET} 在服务器的缓冲区中等待：在换行符或流的结尾到达之前，\code{read_line} 无法知道这一行是否还有后续内容。客户端关闭连接时，\code{read_line} 返回这个不完整的行，它被解析后以 \code{ERR GET takes one key} 应答，写入一个无人读取的连接。测试 \code{exercise_1_lines} 检查每一种情况。
+\end{solution}
+
+\begin{solution}{exo:b3:project-replicated-store:2}
+各记录长 21、29、40 和 42 字节，结束于偏移 21、50、90 和 132 处。在 100 字节处，前三条记录是完整的：投票记录、\code{NOOP} 和 \code{SET bridge open}；第四条记录只有其 8 字节的头部和 34 字节载荷中的 2 字节。由\cref{prop:b3:project-replicated-store:replay}可知，重放返回这三条记录，\code{Wal::open} 将文件截断为 90 字节。客户端读到 \code{VALUE open}。\code{SET bridge open} 的客户端可能已收到 \code{OK}：其记录在下一条记录写入之前已强制落盘，而回复紧随其后发出；崩溃前它是否已发出，取决于时序。\code{SET bridge closed} 的客户端不可能收到 \code{OK}，因为它只在 \code{sync_all} 对整条记录返回之后才会发出。测试 \code{exercise_2_a_crash_after_100_bytes} 检查大小与重放。
+\end{solution}
+
+\begin{solution}{exo:b3:project-replicated-store:3}
+投票者比较二元组（最后一条条目的\omterm{def:b3:replication-and-consensus:raft}{任期}，长度）：S1 为 $(2, 3)$，S2 为 $(3, 3)$，S3 为 $(1, 2)$。候选人需要两票，即自己的一票加上另一票。S1 得到 S3 的票（因为 $(2, 3) \geq (1, 2)$），而未得到 S2 的票：它可以获胜。S2 两票都得到：它可以获胜。S3 两票都得不到：它不能获胜。若 S1 在\omterm{def:b3:replication-and-consensus:raft}{任期} 4 中获胜，它对 S2 的第一次追加请求携带其\omterm{def:b3:replication-and-consensus:raft}{任期}为 2 的第三条条目；S2 在该索引处发现\omterm{def:b3:replication-and-consensus:raft}{任期}为 3 的条目，将其删除并采用 S1 的条目。这条\omterm{def:b3:replication-and-consensus:raft}{任期}为 3 的条目只由 S2 持有，三个副本中仅一个，因此它从未被提交，也没有客户端因它收到 \code{OK}。测试 \code{exercise_3_who_can_lead} 重放六个投票请求，并找出获胜者 S1 和 S2。
+\end{solution}
+
+\begin{solution}{exo:b3:project-replicated-store:4}
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/ex4_session.txt}{练习的会话记录。}\label{out:b3:project-replicated-store:ex4}
+副本 2 宕机后，副本 1 和 3 仍构成多数，因此 \code{SET y 2} 被重定向并提交。副本 3 也宕机后，副本 1 孤身一人。它从未听到更大的\omterm{def:b3:replication-and-consensus:raft}{任期}，因而仍认为自己是领导者：它追加 \code{SET z 3} 并将其强制落盘，但没有其他副本应答，该条目永远不会被提交。客户端在 2 秒的读超时后放弃，并打印 \code{no answer}；这次写入保持待定，客户端无法知道它是否将来会生效。读请求仍从映射中得到应答，\code{STATUS} 仍显示 \code{leader}：副本无法从它收到的内容判断自己是否孤立，只能从它没有收到的内容判断。
+\end{solution}
+
+\begin{solution}{exo:b3:project-replicated-store:5}
+文件中有两条记录，长度分别为 $8 + 17 + 15 = 40$ 和 $8 + 17 + 17 = 42$ 字节，共 82 字节；在 77 处截断时，第二条记录有其头部，头部的长度写着 34，但只有 29 字节的载荷。不做检查的版本把这 29 字节当作载荷，于是命令取其最后 $29 - 17 = 12$ 字节，即 \code{SET bridge c}：副本重放了一个从未有客户端发出的写入，\code{GET bridge} 返回 \code{c}。修复见\cref{lst:b3:project-replicated-store:decode}：仅当 \code{len} 个字节全部存在时才取载荷，且仅当校验和匹配时才接受它。测试 \code{ex5_torn_test.rs} 用不做检查的版本展示凭空编造的值，然后在文件的 83 个位置中的每一处截断，并检查修正后的译码器返回的是记录的前缀，以及它们的编码长度；最后一条命令中有一位被翻转，这是长度检查看不出的，它会使重放在该记录处停止。
+\end{solution}
+
+\begin{solution}{exo:b3:project-replicated-store:6}
+执行时机。收到请求时，领导者的映射中尚未包含日志中位于 \code{CAS} 之前、但尚未提交的写入，比较就会针对错误的状态进行；而只能看到日志的跟随者，必须由日志得出同样的结果。因此 \code{CAS} 与 \code{SET} 一样被提议，其结果由 \code{apply} 计算，所依据的是恰好在该条目之前的映射，并按日志顺序进行：
+\begin{itemize}
+\item 值等于 \code{old}：设为 \code{new}，回复 \code{OK}；
+\item 另一个值 $v$：回复 \code{VALUE v}；
+\item 无值：回复 \code{NOTFOUND}。
+\end{itemize}
+提议该条目的副本，像对待任何写入一样，把该回复发给客户端。测试 \code{ex6_cas_test.rs} 在三个副本上应用日志 \code{SET seat free}、\code{CAS seat free ada}、\code{CAS seat free bob}、\code{CAS desk free ada}，三个副本都依次回复 \code{OK}、\code{OK}、\code{VALUE ada}、\code{NOTFOUND}，最终 \code{seat} 的值为 \code{ada}；带两个词的 \code{CAS} 会被解析器拒绝。
+\end{solution}
+
+\begin{solution}{exo:b3:project-replicated-store:7}
+\emph{被隔离的领导者。}副本 1 在\omterm{def:b3:replication-and-consensus:raft}{任期} 1 中担任领导者，\code{a} 的值为 1。网络将副本 1 隔离；副本 2 和 3 在\omterm{def:b3:replication-and-consensus:raft}{任期} 2 中选出副本 2 作为领导者，它提交 \code{SET a 2} 并回复 \code{OK}。随后客户端向副本 1 发送 \code{GET a}，副本 1 没有听说更大的\omterm{def:b3:replication-and-consensus:raft}{任期}，在它自己看来仍是领导者，于是回复 \code{VALUE 1}。这次读取开始于写入 2 已返回之后，因此每个线性化都把它排在该写入之后，它应返回 2：这段历史不\omterm{def:b3:concurrency:linearisability}{可线性化}。测试 \code{a_deposed_leader_reads_stale} 构造了这次运行。
+
+\emph{刚当选的领导者。}副本 1 与副本 2 一起提交 \code{SET a 2}，回复 \code{OK}，然后在其下一次追加请求告知副本 2 该条目已提交之前崩溃。副本 2 当选（其日志不比副本 3 的旧），但它的\omterm{def:b3:replication-and-consensus:raft}{提交索引}仍低于该条目，因此其映射中仍是旧值，立即应答的 \code{GET a} 就会返回这一旧值。
+
+\emph{读索引。}收到 \code{GET} 时，领导者等待，直到其当前\omterm{def:b3:replication-and-consensus:raft}{任期}中的一个条目（即它的 \code{NOOP}）被提交，然后将其\omterm{def:b3:replication-and-consensus:raft}{提交索引} $c$ 记为该读请求的索引。它向每个跟随者发送追加请求，并等待多数派在其当前\omterm{def:b3:replication-and-consensus:raft}{任期}内应答，这说明读请求到达时并无其他领导者当选。随后它等待直至已应用到索引 $c$，再从其映射中作答。读请求到达之前被确认的每个写入都已提交，因此其索引至多为 $c$，而答案包含它。第一次运行中，副本 1 的追加请求无人收到，\code{GET} 得不到应答；客户端改向别处重试，并联系到副本 2。第二次运行中，副本 2 要等到它的 \code{NOOP} 提交之后才应答，该提交会连同 \code{SET a 2} 一并提交，于是返回 2。这正是 \omterm{def:b3:replication-and-consensus:raft}{Raft} 论文中的检查方法。
+\end{solution}
+
+\begin{solution}{exo:b3:project-replicated-store:8}
+领导者强制落盘该条目，并向每个跟随者各发送一条追加消息：共 2 条消息。每个跟随者强制落盘并应答：又 2 条。第一个应答已构成多数派（领导者加一个跟随者），因此领导者提交并应用该条目：共 4 条消息，其中领导者在提交前用了 3 条。跟随者从领导者下一条追加消息所携带的\omterm{def:b3:replication-and-consensus:raft}{提交索引}中得知该条目已提交，这个索引随心跳或下一次写入一同到达，因此这不另外耗费消息。测试 \code{messages_per_write} 统计消息数，并发现领导者的\omterm{def:b3:replication-and-consensus:raft}{提交索引}为 2，而跟随者的仍为 1。若有 $N$ 个副本：$N - 1$ 条追加消息与 $N - 1$ 条应答，共 $2(N - 1)$ 条消息，领导者在收到 $\lfloor N/2 \rfloor$ 条应答后即提交。再加上客户端的请求和回复：又 2 条。
+\end{solution}
+
+\begin{solution}{exo:b3:project-replicated-store:9}
+将记录重放为它们所描述的状态，即\omterm{def:b3:replication-and-consensus:raft}{任期}、投票与日志，然后把这一状态写回：先写一条投票记录，再为日志中的每个条目写一条条目记录，索引为 $1, 2, \ldots$。重放结果得到相同的\omterm{def:b3:replication-and-consensus:raft}{任期}与投票（唯一的投票记录），以及相同的日志（每条条目记录使日志增加一项）。在测试的日志中，空条目占据索引 1，最后一个\omterm{def:b3:replication-and-consensus:raft}{任期}写入索引 40 至 44，而索引 2 至 39 处的条目是该处最后写入的，因此日志共有 44 个条目，压缩后的文件为 45 条记录，而原文件为 121 条，字节数不足一半。测试 \code{ex9_compact_test.rs} 检查两者重放得到相同的状态。在副本中，压缩后的文件必须一步替换旧文件，使得无论在哪一刻崩溃，留下的总是两个文件之一且完整，绝不会是二者的混合。
+\end{solution}
+
+\begin{solution}{exo:b3:project-replicated-store:10}
+用到的事实：\cref{def:b3:concurrency:linearisability}；没有应答的操作没有结束时刻，因此在实时顺序中没有操作排在它之后。称对剩余操作的集合 $R$、从值 $v$ 出发的一个\emph{解}为：$R$ 的某个子集的一个次序，它包含 $R$ 中每个有应答的操作，保持实时顺序，并且是从 $v$ 开始的正确的寄存器历史。搜索以全部操作和空寄存器调用，并且当且仅当解存在时返回真。（没有应答的读操作先前已被删去：它们不改变任何内容，且其结果未知。）
+
+\emph{第一个操作。}若 $o$ 排在某个解的最前，则 $\mathrm{start}(o) \leq \mathrm{end}(p)$ 对所有有应答的 $p \in R$ 成立：否则 $p$ 在 $o$ 开始之前已结束，因而必须排在它之前，而它有应答，故属于该解。反之，若 $o$ 满足此条件，则将 $o$ 置于最前不会破坏与 $R$ 中任何操作的实时约束。因此搜索所尝试的操作（即未被跳过者）恰好就是所有可能的首个操作。
+
+\emph{不使用记忆时}，对 $|R|$ 作归纳。若 $R$ 中所有操作都没有应答，则空次序是一个解，搜索返回真。否则每个解都非空。若搜索返回真，则它选取了某个可能的首个 $o$，使其从 $v$ 出发的 \code{step} 成功，得到 $v'$，并找到了 $R \setminus \{o\}$ 从 $v'$ 出发的一个解；将 $o$ 置于前面，即得到 $R$ 从 $v$ 出发的一个解。若解存在，设 $o$ 为其首个操作：它是可能的首个操作，\code{step} 在其上成功，其余部分是 $R \setminus \{o\}$ 从 $v'$ 出发的一个解，因此由归纳假设，对 $o$ 的调用返回真，搜索也返回真。
+
+\emph{记忆。}一次调用的结果只依赖于二元组（剩余集合，值），因为操作是固定的。每次调用删去一个操作，因此一个二元组不可能在它自己的调用之内再次出现。当某个二元组第二次被遇到时，它的第一次调用已经返回：若那次返回的是真，则整个搜索早已立即返回真，第二次遇到便不会发生；故它返回的是假，再次返回假也是正确的。
+\end{solution}
+
+\begin{solution}{exo:b3:project-replicated-store:11}
+\emph{丢失的投票记录。}投票记录同时保存\omterm{def:b3:replication-and-consensus:raft}{任期}和投票对象，因此重启的节点回到\omterm{def:b3:replication-and-consensus:raft}{任期} 0，且没有投票。它可以在已经投过票的\omterm{def:b3:replication-and-consensus:raft}{任期}中再投一次票，于是两名候选人可以在同一\omterm{def:b3:replication-and-consensus:raft}{任期}内各自获得多数票。一个简短的运行：节点 1 在\omterm{def:b3:replication-and-consensus:raft}{任期} 1 中担任领导者并写入条目；三个节点全部崩溃，重启时都没有投票记录；下一次选举中无论谁获胜，都会再次在\omterm{def:b3:replication-and-consensus:raft}{任期} 1 中担任领导者，其日志可能与第一任领导者在相同索引处的日志不同，于是日志匹配性的基础（同一索引与同一\omterm{def:b3:replication-and-consensus:raft}{任期}只对应一个条目）就不复存在了。选举安全性是检查器最先看到被破坏的性质，它在 107 次运行中的 106 次里最先被破坏。此类重启之后的每一次选举都会复用已用过的\omterm{def:b3:replication-and-consensus:raft}{任期}编号，检查器在第一位当选的领导者出现时便会发现；其他性质则需要更晚、更特定的事件序列才会暴露。
+
+\emph{发送后丢失的记录。}跟随者追加一个条目，发回成功应答，然后在该记录写入磁盘之前崩溃。领导者计入这一应答，提交并应用该条目，然后崩溃。跟随者重启后没有该条目，它与从未收到该条目的第三个节点组成多数派：二者中的一个借助另一个的票当选，而新领导者缺少一个已应用的条目。这是领导者完整性被破坏，它在 18 次运行中的 17 次里最先被破坏；随后，当新领导者自己的条目被应用到同一索引时，状态机安全性也被破坏。跟随者几乎每一步都写一条条目记录，而投票记录只在选举时写入，因此丢失的几乎总是条目记录。存储的主循环通过在第一条消息发出之前强制执行 \code{out.persist} 来排除这一故障（见\cref{lst:b3:project-replicated-store:apply}）。测试 \code{faults_are_caught} 检查各故障的计数，以及每种故障的第一个种子，分别为 21 和 25，并检查正确的代码在相同的 2\,000 次运行中未破坏任何性质。
+\end{solution}
+
+\begin{solution}{exo:b3:project-replicated-store:12}
+只有一个副本且不做批处理时，每次写入都等待自己的一次刷新，主循环一次只处理一个。此时一次刷新的时间约为 $1/257$ s，因此 $f \approx 3.9$ ms；其余工作（解析和回环消息）与之相比很小。
+
+\emph{模型。}若循环每次取事件时发现有 $b$ 个写入在等待，则每次刷新确认 $b$ 个写入，约每秒 $b/f$ 次。开启批处理时，每秒 1\,661 次写入给出 $b \approx 1661 \times 0.0039 \approx 6.5$。增益受客户端数量限制：每个客户端至多有一个未完成的写入，因此 $b \leq 16$，吞吐率至多为每秒 $16/f \approx 4\,100$ 次写入。实际值远低于此，因为客户端在回复返回、下一个请求送达的过程中并不在队列中等待。同样的数字也可由利特尔法则得出：有 16 个客户端、每秒 1\,661 次写入时，一次写入从客户端发出请求到收到回复，耗时 $16/1661 \approx 9.6$ ms，约为 $2.5f$。
+
+\emph{三个副本。}每次写入需要串行进行两次刷新：领导者一次，然后是跟随者一次，此外还有两跳消息。若不做批处理，模型预测每秒至少 $1/(2f) \approx 128$ 次写入。实测的 154 次高于此值，因为领导者在跟随者强制落盘前一条条目的同时，就已强制落盘下一条条目。开启批处理时，一次写入耗时 $16/408 \approx 39$ ms，约为单副本时的四倍，而两次串行刷新只能解释两倍。其余部分来自实验环境：三个进程共用一块磁盘，因此跟随者的刷新与领导者的刷新会相互等待。若在三台机器上运行，每次刷新都会有各自的磁盘。基准测试并未记录每个进程的刷新时间，因此这一解释在此并未得到测量。
+\end{solution}

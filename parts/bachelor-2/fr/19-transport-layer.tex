@@ -1,0 +1,496 @@
+% Book 4, Year 2, chapter 19 -- The transport layer: UDP and TCP.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 19.
+\chapter{La couche transport~: UDP et TCP}\label{ch:b2:transport-layer}
+
+La table des habitants de la ville est envoyée en paquets de 100~octets sur une \omterm{def:b2:link-layer:frame}{liaison} qui perd un cinquième d'entre eux, en duplique certains et
+en livre d'autres dans le désordre~:
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/file_copy.txt}{Un fichier transmis sur une mauvaise \omterm{def:b2:link-layer:frame}{liaison} (une
+simulation à germe fixe).}\label{out:b2:transport-layer:hook}
+
+Douze paquets ont été perdus en chemin, et pourtant la copie est exacte. La couche réseau du \cref{ch:b2:network-layer}
+ne promet rien~: les paquets peuvent être perdus, dupliqués ou réordonnés. La \emph{couche transport} construit au-dessus d'elle ce que
+les programmes attendent~: une conversation entre deux programmes (et non pas seulement entre deux machines), et, pour TCP, un flux d'octets qui
+arrive complet et dans l'ordre, comme le supposaient les \omterm{def:b2:sockets:socket}{sockets} du \cref{ch:b2:sockets}. Ce chapitre établit les protocoles
+qui y parviennent, mesure ce qu'ils coûtent, et se termine sur la manière dont TCP partage le réseau avec tous les autres.
+
+\begin{recall}
+Dans le livre~2~: un émetteur numérote ses messages, le récepteur les acquitte, et l'émetteur répète un message dont
+l'accusé de réception n'arrive pas à temps~; un seul bit de numérotation suffit lorsqu'un seul message est en transit (le
+protocole du bit alterné). Le \cref{ch:b2:sockets}~: un \omterm{def:b2:sockets:port}{numéro de port} désigne un programme sur une machine~; les \omterm{def:b2:sockets:socket}{sockets} TCP transportent
+un flux d'octets, les \omterm{def:b2:sockets:socket}{sockets} UDP des datagrammes. Le \cref{ch:b2:network-layer}~: IP achemine des paquets entre machines, au mieux.
+\end{recall}
+
+\section{Ports et UDP}\label{sec:b2:transport-layer:udp}
+
+% ledger: b2:udp-header
+% ledger: b2:port-ranges
+IP amène un paquet jusqu'à une machine~; la couche transport l'amène jusqu'à un programme.
+
+\begin{definition}[Multiplexage et démultiplexage]\label{def:b2:transport-layer:demux}
+Un protocole de transport \emph{multiplexe}\index{multiplexe} les messages de nombreux programmes dans les paquets
+d'une seule machine, en étiquetant chacun avec un \emph{\omterm{def:b2:sockets:port}{numéro de port}} source et de destination, et \emph{démultiplexe} les paquets
+qu'il reçoit, en remettant chacun au programme qui possède son port de destination. Une conversation est désignée par quatre nombres~:
+les deux adresses et les deux ports.
+\end{definition}
+
+ Les ports 0 à 1023 sont les \emph{ports système} des
+services bien connus, les ports 1024 à 49151 sont enregistrés pour les applications, et les ports 49152 à 65535 restent libres pour les
+ports temporaires qu'utilisent les clients (la plage recommandée par le registre~; Linux utilise la sienne, de 32\,768 à 60\,999, comme
+on l'a indiqué au \cref{ch:b2:sockets}). UDP n'ajoute rien d'autre~: son en-tête fait 8~octets, les deux ports, une longueur qui compte l'en-tête
+et les données, et une \omterm{def:b2:link-layer:edc}{somme de contrôle}.
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/udp_header.txt}{L'en-tête UDP d'une requête de 5~octets.}
+
+Un datagramme UDP peut être perdu, dupliqué ou réordonné, exactement comme le paquet qui le porte. Les programmes qui préfèrent
+la vitesse à l'exhaustivité (un appel vocal, un jeu, une recherche de nom qu'on peut simplement reposer) l'utilisent tel quel~; les autres
+ont besoin d'un transfert fiable.
+
+\section{Transfert fiable}\label{sec:b2:transport-layer:reliable}
+
+\begin{definition}[Transfert fiable de données]\label{def:b2:transport-layer:rdt}
+Un protocole assure un \emph{transfert fiable de données}\index{transfert fiable de données} sur un canal qui peut perdre,
+dupliquer ou réordonner des paquets si le récepteur remet à son programme chaque élément que l'émetteur a reçu, chacun exactement une fois,
+dans l'ordre donné. \emph{Envoyer et attendre}\index{envoyer et attendre} est le protocole dans lequel l'émetteur a au plus
+un paquet sans accusé de réception.
+\end{definition}
+
+Les protocoles de cette section s'exécutent dans un petit simulateur~: une \omterm{def:b2:link-layer:frame}{liaison} avec un délai unidirectionnel de 50~ms, 1~ms pour placer un paquet
+sur le fil, et des pertes, des duplications et des réordonnancements tirés à germe fixe.
+
+\subsection{Envoyer et attendre}
+
+\begin{definition}[Numéro de séquence, accusé de réception, délai d'expiration]\label{def:b2:transport-layer:seq}
+Un \emph{numéro de séquence}\index{numéro de séquence} est un nombre que l'émetteur place dans chaque paquet afin que le récepteur puisse
+distinguer les nouveaux paquets des paquets répétés et les remettre dans l'ordre. Un \emph{accusé de réception} est un paquet du récepteur
+qui désigne un numéro de séquence qu'il a reçu~; il est \emph{cumulatif}\index{cumulatif} lorsqu'il
+confirme chaque paquet jusqu'à ce numéro. Le \emph{temps aller-retour} (RTT) est le temps écoulé entre l'envoi d'un paquet et
+la réception de son accusé de réception, et le \emph{délai de retransmission} est la durée pendant laquelle l'émetteur attend un
+accusé de réception avant de renvoyer le paquet.
+\end{definition}
+
+\omterm{def:b2:transport-layer:rdt}{Envoyer et attendre} envoie un paquet puis attend son accusé de réception~; si rien n'arrive avant le délai d'expiration, il envoie le
+paquet à nouveau. Un \omterm{def:b2:transport-layer:seq}{numéro de séquence} sur 1~bit suffit à distinguer un nouveau paquet d'un paquet répété.
+
+\omcode{code/bachelor-2/19-transport-layer/listings/stop_and_wait.py}{5}{24}{L'émetteur d'\omterm{def:b2:transport-layer:rdt}{envoyer et attendre}}
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/stop_and_wait.txt}{200 paquets, dont 5~\% sont dupliqués, à
+trois taux de perte.}\label{out:b2:transport-layer:sw}
+
+Le protocole est correct, mais lent~: 200 paquets prennent 20~secondes même sans perte, car la \omterm{def:b2:link-layer:frame}{liaison} ne porte un paquet que pendant 1~ms
+puis reste inactive pendant le temps aller-retour de 100~ms.
+
+\begin{proposition}[Utilisation]\label{prop:b2:transport-layer:utilisation}
+Soit un paquet de $L$ bits qui met $L/R$ à être envoyé au \omterm{def:b2:processor-and-pipelining:throughput}{débit} $R$, et soit RTT le temps aller-retour. Sans perte, la
+fraction de temps pendant laquelle un émetteur d'\omterm{def:b2:transport-layer:rdt}{envoyer et attendre} maintient la \omterm{def:b2:link-layer:frame}{liaison} occupée vaut
+\[
+U = \frac{L/R}{\mathrm{RTT} + L/R} ,
+\]
+et un émetteur autorisé à avoir $W$ paquets en transit atteint $\min\bigl(1, W U\bigr)$.
+\end{proposition}
+
+\begin{proof}
+Un cycle commence lorsqu'un paquet commence à être envoyé. Il occupe la \omterm{def:b2:link-layer:frame}{liaison} pendant $L/R$~; son accusé de réception revient RTT après que le
+paquet a été entièrement envoyé, et le paquet suivant commence alors, de sorte qu'un cycle dure $\mathrm{RTT} + L/R$ et que la \omterm{def:b2:link-layer:frame}{liaison} est occupée pendant $L/R$ de ce temps.
+Avec une \omterm{def:b2:transport-layer:window}{fenêtre} de $W$, l'émetteur envoie $W$ paquets à la suite à chaque cycle, sauf si la
+\omterm{def:b2:link-layer:frame}{liaison} est saturée avant le retour du premier accusé de réception, ce qui se produit lorsque $W L/R \ge \mathrm{RTT} + L/R$.
+\end{proof}
+
+Ici $U = 1/101$~: environ 1~\%. Le remède consiste à garder plusieurs paquets en transit.
+
+\subsection{Fenêtres glissantes}
+
+\begin{definition}[Fenêtre, numéros de séquence]\label{def:b2:transport-layer:window}
+Dans un protocole\index{fenêtre glissante} à \emph{fenêtre glissante}, l'émetteur peut avoir jusqu'à $W$ paquets envoyés mais pas encore
+acquittés, c'est la \emph{fenêtre}. Les paquets portent des \omterm{def:b2:transport-layer:seq}{numéros de séquence} sur $k$ bits, de sorte que les numéros se comptent modulo $2^k$. Lorsque
+le plus ancien paquet de la fenêtre est acquitté, la fenêtre avance. Dans le \emph{retour arrière de N}\index{retour arrière de N}, le récepteur n'accepte les paquets que
+dans l'ordre et les acquitte de façon cumulative, et un délai d'expiration amène l'émetteur à renvoyer toute sa fenêtre~; dans
+la \emph{répétition sélective}\index{répétition sélective}, le récepteur conserve aussi les paquets qui arrivent en avance, acquitte
+chaque paquet séparément, et l'émetteur ne renvoie que les paquets dont le propre délai expire.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, c/.style={draw, minimum width=6mm, minimum height=6mm, inner sep=0pt}]
+\foreach \i/\f in {0/omDef!45,1/omDef!45,2/omDef!45,3/omThm!25,4/omThm!25,5/omThm!25,6/white,7/white,8/white,
+  9/white,10/white,11/white} {\node[c, fill=\f] at (0.6*\i,0) {};}
+\foreach \i in {0,...,11} {\pgfmathtruncatemacro{\s}{mod(\i,8)} \node at (0.6*\i,0) {\s};}
+\draw[very thick, omThm] (1.5,-0.42) rectangle (5.7,0.42);
+\node[above, text=omThm] at (3.6,0.45) {fenêtre de $W = 7$};
+\node[below, align=center] at (0.6,-0.4) {acquittés};
+\node[below, align=center] at (2.7,-0.4) {envoyés, en attente\\ de leur accusé de réception};
+\node[below, align=center] at (4.8,-0.4) {peuvent être envoyés\\ maintenant};
+\node[below, align=center] at (6.3,-0.4) {pas encore};
+\end{tikzpicture}
+\par\smallskip{\small Vue de l'émetteur sur l'espace des \omterm{def:b2:transport-layer:seq}{numéros de séquence}, avec $k = 3$~: les numéros se répètent après 8. Quand l'accusé de
+réception du paquet 3 arrive, la \omterm{def:b2:transport-layer:window}{fenêtre} glisse d'une place vers la droite et un paquet de plus peut partir.}
+\end{omfigure}
+
+Les deux façons de répéter ce qui est perdu diffèrent par ce qu'elles conservent. Le récepteur du \omterm{def:b2:transport-layer:window}{retour arrière de N} accuse réception du dernier
+paquet qu'il a accepté dans l'ordre~; l'émetteur conserve un seul minuteur, pour son paquet le plus ancien.
+
+\omcode{code/bachelor-2/19-transport-layer/listings/go_back_n.py}{13}{37}{L'émetteur du \omterm{def:b2:transport-layer:window}{retour arrière de N}~: remplir la \omterm{def:b2:transport-layer:window}{fenêtre}, revenir en
+arrière sur expiration du délai, faire glisser la \omterm{def:b2:transport-layer:window}{fenêtre} à la réception d'un accusé}\label{lst:b2:transport-layer:gbn}
+
+\omcode{code/bachelor-2/19-transport-layer/listings/go_back_n.py}{45}{51}{Le récepteur du \omterm{def:b2:transport-layer:window}{retour arrière de N}}
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/go_back_n.txt}{Utilisation par rapport à la \omterm{def:b2:transport-layer:window}{fenêtre}, puis sur un
+lien avec perte.}\label{out:b2:transport-layer:gbn}
+
+Sans perte, l'utilisation mesurée suit la \cref{prop:b2:transport-layer:utilisation}. Avec 5~\% de pertes, le \omterm{def:b2:transport-layer:window}{retour arrière de N}
+envoie 13\,408 paquets pour 5\,000~: chaque perte entraîne le rejet de toute la \omterm{def:b2:transport-layer:window}{fenêtre} qui la suit. La \omterm{def:b2:transport-layer:window}{répétition sélective} conserve ces paquets
+à la place~: son récepteur accepte tout paquet situé dans sa propre \omterm{def:b2:transport-layer:window}{fenêtre} de $W$ et le place dans un tampon, et son émetteur conserve un minuteur
+par paquet (l'\cref{exo:b2:transport-layer:7}).
+
+\omcode{code/bachelor-2/19-transport-layer/listings/selective_repeat.py}{41}{52}{Le récepteur de la \omterm{def:b2:transport-layer:window}{répétition sélective}~: mettre en tampon, livrer dans
+l'ordre, accuser réception de chaque paquet}\label{lst:b2:transport-layer:sr}
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/selective_repeat.txt}{Le même lien~: 531 paquets supplémentaires au lieu de
+8\,408.}
+
+Quelle peut être la taille de la \omterm{def:b2:transport-layer:window}{fenêtre}, pour $k$ bits de \omterm{def:b2:transport-layer:seq}{numéro de séquence}~? Le récepteur ne doit jamais accepter un ancien paquet, renvoyé,
+pour un nouveau portant le même numéro.
+
+\begin{proposition}[Fenêtre du retour arrière de N]\label{prop:b2:transport-layer:gbn-window}
+Sur un canal qui peut perdre et dupliquer des paquets mais ne les réordonne pas, le \omterm{def:b2:transport-layer:window}{retour arrière de N} avec des \omterm{def:b2:transport-layer:seq}{numéros de séquence} sur $k$ bits
+est correct si et seulement si $W \le 2^k - 1$.
+\end{proposition}
+
+La démonstration est l'\cref{exo:b2:transport-layer:8}. Pour la \omterm{def:b2:transport-layer:window}{répétition sélective}, la \omterm{def:b2:transport-layer:window}{fenêtre} du récepteur avance elle aussi, et la borne est
+divisée par deux.
+
+\begin{theorem}[Fenêtre de la répétition sélective]\label{thm:b2:transport-layer:sr-window}
+Sur un tel canal, la \omterm{def:b2:transport-layer:window}{répétition sélective} avec des \omterm{def:b2:transport-layer:seq}{numéros de séquence} sur $k$ bits et des \omterm{def:b2:transport-layer:window}{fenêtres} de $W$ aux deux extrémités est correcte si et
+seulement si $W \le 2^{k-1}$.
+\end{theorem}
+
+\begin{proof}
+Supposons que le récepteur attende le paquet $b$ (tous ceux qui précèdent ont été livrés). L'émetteur a reçu des accusés de réception pour chaque
+paquet antérieur à $b - W$, car il n'aurait pas pu envoyer le paquet $b - 1$ sinon~; tout paquet qu'il peut encore envoyer, nouveau
+ou répété, est numéroté de $b - W$ à $b + W - 1$. Ces $2W$ numéros sont distincts modulo $2^k$ lorsque $2W \le 2^k$,
+si bien que le récepteur distingue les paquets de sa \omterm{def:b2:transport-layer:window}{fenêtre}, de $b$ à $b + W - 1$, des anciens, de $b - W$ à $b - 1$, et
+il se contente de les acquitter à nouveau. Cela prouve que la condition est suffisante. Réciproquement, si $W \ge 2^{k-1} + 1$, supposons que l'émetteur envoie les paquets
+$0$ à $W - 1$, tous reçus, et tous les accusés de réception perdus. Le récepteur attend maintenant les numéros de $W$ à $2W - 1$, et $2W - 1 \ge
+2^k$, donc sa \omterm{def:b2:transport-layer:window}{fenêtre} contient le numéro $2^k \equiv 0$. L'émetteur, sur expiration de son délai, réémet le paquet 0, que le récepteur
+range comme le paquet $2^k$~: des données erronées sont livrées.
+\end{proof}
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/sr_too_wide.txt}{La seconde moitié de la démonstration, mise en scène avec $k =
+2$ et $W = 3$.}\label{out:b2:transport-layer:too-wide}
+
+Sur un canal qui réordonne les paquets, un ancien paquet peut arriver très en retard, et aucune \omterm{def:b2:transport-layer:window}{fenêtre} n'est sûre sauf si l'espace
+des \omterm{def:b2:transport-layer:seq}{numéros de séquence} est bien plus grand que ce qui peut être en transit. TCP numérote les octets sur 32 bits pour cette raison.
+
+\section{TCP}\label{sec:b2:transport-layer:tcp}
+
+% ledger: b2:tcp-header
+TCP est un protocole à \omterm{def:b2:transport-layer:window}{fenêtre glissante} sur un flux d'octets. Chaque \emph{segment} porte un \omterm{def:b2:transport-layer:seq}{numéro de séquence} sur 32 bits, la
+position de son premier octet dans le flux, et un numéro d'accusé de réception sur 32 bits, l'octet suivant attendu~: les accusés de réception
+sont \omterm{def:b2:transport-layer:seq}{cumulatifs}, comme dans le \omterm{def:b2:transport-layer:window}{retour arrière de N}, mais le récepteur conserve les segments qui arrivent en avance, comme dans la \omterm{def:b2:transport-layer:window}{répétition sélective}.
+L'en-tête, d'au moins 20 octets, contient aussi les deux \omterm{def:b2:sockets:port}{numéros de port}, une taille de \omterm{def:b2:transport-layer:window}{fenêtre}, une \omterm{def:b2:link-layer:edc}{somme de contrôle} et des indicateurs tels que SYN, ACK et FIN.
+
+\subsection{Connexions}
+
+% ledger: b2:tcp-states
+\begin{definition}[Connexion TCP]\label{def:b2:transport-layer:tcp}
+Une \emph{connexion TCP}\index{connexion TCP} est l'état que deux extrémités conservent sur un flux d'octets dans chaque sens~:
+les \omterm{def:b2:transport-layer:seq}{numéros de séquence} envoyés et acquittés, les \omterm{def:b2:transport-layer:window}{fenêtres}, et un \emph{état de la connexion} tel que ESTABLISHED. Elle est
+ouverte par une \emph{poignée de main en trois temps}\index{poignée de main en trois temps}~: le client envoie SYN avec son \omterm{def:b2:transport-layer:seq}{numéro de séquence} initial
+numéro, le serveur répond par SYN+ACK avec le sien, et le client l'acquitte. Chaque extrémité ferme ensuite
+son sens séparément avec FIN.
+\end{definition}
+
+Les états d'une connexion forment un automate fini~:
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/tcp_states.txt}{La poignée de main et une fermeture, sous forme de transitions de
+l'automate à états de TCP.}\label{out:b2:transport-layer:states}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, w/.style={-{Stealth[length=1.8mm]}, thick}]
+\node[font=\small\bfseries] at (0,0.3) {client}; \node[font=\small\bfseries] at (6,0.3) {serveur};
+\draw[gray] (0,0) -- (0,-6.2); \draw[gray] (6,0) -- (6,-6.2);
+\draw[w, omDef] (0,-0.4) -- node[above, sloped] {SYN, seq $x$} (6,-1.0);
+\draw[w, omDef] (6,-1.2) -- node[above, sloped] {SYN+ACK, seq $y$, ack $x + 1$} (0,-1.8);
+\draw[w, omDef] (0,-2.0) -- node[above, sloped] {ACK, ack $y + 1$} (6,-2.6);
+\node[anchor=west] at (6.1,-0.4) {LISTEN}; \node[anchor=east] at (-0.1,-0.4) {SYN-SENT};
+\node[anchor=west] at (6.1,-1.1) {SYN-RECEIVED}; \node[anchor=east] at (-0.1,-1.9) {ESTABLISHED};
+\node[anchor=west] at (6.1,-2.6) {ESTABLISHED};
+\node at (3,-3.0) {\dots\ données dans les deux sens \dots};
+\draw[w, omThm] (0,-3.4) -- node[above, sloped] {FIN} (6,-4.0);
+\draw[w, omThm] (6,-4.1) -- node[above, sloped] {ACK} (0,-4.7);
+\draw[w, omThm] (6,-4.9) -- node[above, sloped] {FIN} (0,-5.5);
+\draw[w, omThm] (0,-5.6) -- node[above, sloped] {ACK} (6,-6.2);
+\node[anchor=east] at (-0.1,-3.4) {FIN-WAIT-1}; \node[anchor=west] at (6.1,-4.0) {CLOSE-WAIT};
+\node[anchor=east] at (-0.1,-4.7) {FIN-WAIT-2}; \node[anchor=west] at (6.1,-4.9) {LAST-ACK};
+\node[anchor=east, align=right] at (-0.1,-5.6) {TIME-WAIT,\\ puis CLOSED}; \node[anchor=west] at (6.1,-6.2)
+{CLOSED};
+\end{tikzpicture}
+\par\smallskip{\small La poignée de main et une fermeture initiée par le client, avec l'état que chaque extrémité atteint (le temps
+s'écoule vers le bas). Le côté qui ferme le premier attend dans TIME-WAIT avant d'oublier la connexion.}
+\end{omfigure}
+
+% ledger: b2:tcp-time-wait
+Le côté qui ferme le premier reste dans TIME-WAIT pendant deux fois la \omterm{def:b2:network-layer:ttl}{durée de vie} maximale d'un segment (4~minutes dans la norme,
+beaucoup moins en pratique), afin qu'un segment tardif de cette connexion ne soit pas pris pour une partie d'une nouvelle connexion entre les
+mêmes ports~; c'est l'état qui a rendu \code{SO_REUSEADDR} nécessaire, comme on l'a vu au \cref{ch:b2:sockets}.
+
+\subsection{Le délai de retransmission}
+
+Une minuterie réglée trop courte envoie des copies inutiles~; réglée trop longue, elle laisse le lien inactif après une perte. TCP la règle à partir des
+temps aller-retour qu'il mesure, en lissant à la fois leur moyenne et leur variation.
+
+\begin{method}[Délai de retransmission]\label{met:b2:transport-layer:rto}
+% ledger: b2:rto-rules
+Pour le premier échantillon $R$ de temps aller-retour, on pose $\mathrm{SRTT} = R$ et $\mathrm{RTTVAR} = R/2$. Pour chaque échantillon suivant, on pose
+$\mathrm{RTTVAR} \leftarrow \frac34 \mathrm{RTTVAR} + \frac14 |\mathrm{SRTT} - R|$, puis $\mathrm{SRTT} \leftarrow
+\frac78 \mathrm{SRTT} + \frac18 R$. Le délai est $\mathrm{RTO} = \mathrm{SRTT} + 4\,\mathrm{RTTVAR}$, au moins égal à 1
+seconde, et il est doublé à chaque expiration.
+\end{method}
+
+\omcode{code/bachelor-2/19-transport-layer/listings/rto.py}{5}{14}{L'estimateur}
+
+\omoutput[1-9]{code/bachelor-2/19-transport-layer/outputs/rto.txt}{Un échantillon de 400~ms parmi des échantillons voisins de 100
+ms.}\label{out:b2:transport-layer:rto}
+
+Le pic fait monter la variation aussitôt et la moyenne lentement, si bien que le délai saute puis décroît. Sur un réseau rapide,
+le plancher de 1 seconde domine.
+
+\subsection{Contrôle de flux}
+
+Le programme récepteur peut lire plus lentement que le réseau ne livre les données.
+
+\begin{definition}[Contrôle de flux]\label{def:b2:transport-layer:flow-control}
+Chaque accusé de réception TCP porte l'espace libre qui reste dans le tampon du récepteur, la \emph{fenêtre
+de réception}\index{fenêtre de réception}, et l'émetteur n'a jamais plus d'octets non acquittés en vol que cette valeur. C'est le
+\emph{contrôle de flux}\index{contrôle de flux}~: il protège le récepteur, comme le contrôle de \omterm{def:b2:transport-layer:congestion}{congestion} protège le réseau.
+\end{definition}
+
+ Un petit
+tampon de réception limite donc le \omterm{def:b2:processor-and-pipelining:throughput}{débit}, même sur une connexion en boucle locale~:
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/bulk_transfer.txt}{256~Mio sur TCP via 127.0.0.1, sur la machine laptop,
+avec le tampon du récepteur réglé de trois manières.}\label{out:b2:transport-layer:bulk}
+
+\section{Contrôle de congestion}\label{sec:b2:transport-layer:congestion}
+
+Une \omterm{def:b2:transport-layer:window}{fenêtre} assez grande pour remplir le lien de l'émetteur peut encore être trop grande pour un lien plus lent plus loin, partagé avec
+d'autres connexions. Les paquets font alors la file dans un \omterm{def:b2:network-layer:routing}{routeur} jusqu'à ce que son tampon déborde et qu'ils soient jetés. TCP interprète une perte
+comme un signe de \omterm{def:b2:transport-layer:congestion}{congestion} et ralentit.
+
+\begin{definition}[Congestion, fenêtre de congestion]\label{def:b2:transport-layer:congestion}
+Un réseau est \emph{congestionné}\index{congestion} lorsque les paquets arrivent à un \omterm{def:b2:network-layer:routing}{routeur} plus vite qu'il ne peut les réexpédier,
+si bien que sa file s'allonge et que des paquets sont jetés. Un émetteur TCP limite son propre \omterm{def:b2:processor-and-pipelining:throughput}{débit} par une \emph{fenêtre de
+congestion}\index{fenêtre de congestion}, un nombre d'octets qu'il peut avoir en vol, qu'il augmente tant que les accusés de réception
+arrivent et qu'il diminue lorsqu'une perte signale une congestion. L'augmenter d'une constante à chaque aller-retour et la multiplier par une
+constante inférieure à 1 à chaque perte, c'est l'
+\emph{augmentation additive, diminution multiplicative}\index{augmentation additive, diminution multiplicative} (AIMD).
+\end{definition}
+
+\begin{method}[Contrôle de congestion de TCP]\label{met:b2:transport-layer:cc}
+% ledger: b2:congestion-control
+L'émetteur tient une \emph{\omterm{def:b2:transport-layer:congestion}{fenêtre de congestion}} cwnd et envoie au plus $\min(\text{cwnd}, \text{fenêtre de réception})$.
+\emph{Démarrage lent}~: cwnd part de quelques segments (un seul dans la forme la plus simple, celle qu'utilise le simulateur de ce chapitre) et croît d'un segment à chaque accusé de réception, doublant à chaque aller-retour
+jusqu'à un seuil ssthresh. \emph{Évitement de \omterm{def:b2:transport-layer:congestion}{congestion}}~: au-delà, cwnd croît d'environ un segment par
+aller-retour. Sur trois accusés de réception en double (\emph{retransmission rapide}), l'émetteur renvoie aussitôt le segment manquant
+et divise cwnd par deux (\emph{reprise rapide})~; sur un délai expiré, il fixe ssthresh à la moitié des données en vol et cwnd à un segment,
+puis repart en démarrage lent.
+\end{method}
+
+Croître d'un segment par aller-retour et diviser par deux à chaque perte, c'est l'AIMD. Sa \omterm{def:b2:transport-layer:window}{fenêtre} dessine une dent de scie~:
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[omrecord, width=0.72\linewidth, height=4.6cm, xlabel={aller-retour}, ylabel={fenêtre (segments)},
+    ymin=0, xmin=0, xmax=120]
+  \addplot[const plot, omDef, thick] table[x=round, y=w] {code/bachelor-2/19-transport-layer/figures/sawtooth.dat};
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small La \omterm{def:b2:transport-layer:congestion}{fenêtre de congestion} de \code{aimd.py} avec un paquet perdu sur 500~: le démarrage lent double la
+\omterm{def:b2:transport-layer:window}{fenêtre} jusqu'au seuil 64, l'évitement de \omterm{def:b2:transport-layer:congestion}{congestion} ajoute un segment par aller-retour jusqu'à ce que la première perte
+la divise par deux à 70, et la dent de scie de l'augmentation additive et de la division par deux suit.}
+\end{omfigure}
+
+La dent de scie donne le \omterm{def:b2:processor-and-pipelining:throughput}{débit} de TCP en fonction du taux de perte.
+
+\begin{proposition}[Loi du débit]\label{prop:b2:transport-layer:mathis}
+% ledger: b2:mathis-1997
+Si un paquet sur $1/p$ est perdu, périodiquement, et que la \omterm{def:b2:transport-layer:window}{fenêtre} croît d'un segment par aller-retour et se divise par deux à chaque
+perte, le \omterm{def:b2:processor-and-pipelining:throughput}{débit} moyen vaut
+\[
+\frac{\mathrm{MSS}}{\mathrm{RTT}} \sqrt{\frac{3}{2p}}
+\]
+où MSS est la taille d'un segment.
+\end{proposition}
+
+La démonstration, à partir de l'aire sous une dent, fait l'objet de l'\cref{exo:b2:transport-layer:10}. Le simulateur la vérifie~:
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/aimd.txt}{Paquets par aller-retour, simulés sur 200\,000
+allers-retours, comparés à la loi.}\label{out:b2:transport-layer:law}
+
+Avec des pertes périodiques, la simulation tombe à moins de 3~\% de la loi dès que $p \le 0.001$~; avec $p = 0.01$, la \omterm{def:b2:transport-layer:window}{fenêtre}
+ne vaut qu'environ 16 segments et les segments entiers comptent. Avec des pertes aléatoires, le \omterm{def:b2:processor-and-pipelining:throughput}{débit} est de quelques pour cent plus élevé~: les
+pertes sont irrégulières et la \omterm{def:b2:transport-layer:window}{fenêtre} s'allonge parfois davantage.
+
+\section{Équité}\label{sec:b2:transport-layer:fairness}
+
+Lorsque plusieurs connexions partagent un lien, l'AIMD le répartit aussi de manière \omterm{def:b2:transport-layer:fairness}{équitable}.
+
+\begin{definition}[Équité, indice de Jain]\label{def:b2:transport-layer:fairness}
+% ledger: b2:jain-index
+Une allocation d'un lien entre $n$ flots est \emph{équitable}\index{équitable} lorsque les flots qui veulent plus qu'une part égale
+reçoivent tous la même part. L'\emph{indice de Jain}\index{indice de Jain} des parts $x_1, \dots, x_n$ vaut
+\[
+J = \frac{(\sum_i x_i)^2}{n \sum_i x_i^2} ,
+\]
+ce qui vaut 1 pour des parts égales et $1/n$ lorsqu'un flot a tout.
+\end{definition}
+
+\begin{theorem}[L'AIMD est équitable]\label{thm:b2:transport-layer:aimd-fair}
+Deux flots partagent un lien de capacité $C$. À chaque tour, si $x_1 + x_2 \le C$, les deux ajoutent $a > 0$, et sinon les deux
+multiplient par $b \in (0, 1)$. Alors $x_1 - x_2 \to 0$~: les parts deviennent égales.
+\end{theorem}
+
+\begin{proof}
+Une augmentation laisse $x_1 - x_2$ inchangé, et une diminution le multiplie par $b$. Les diminutions se produisent une infinité de fois~: après
+au plus $\lceil C / (2a) \rceil + 1$ augmentations successives, $x_1 + x_2$ dépasse $C$. Donc $|x_1 - x_2|$ est multiplié par
+$b$ une infinité de fois et ne croît jamais~: il tend vers 0.
+\end{proof}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[omrecord, width=0.5\linewidth, height=0.5\linewidth, xlabel={$x_1$}, ylabel={$x_2$}, xmin=0, xmax=52,
+    ymin=0, ymax=52, legend style={font=\scriptsize}, legend pos=north east]
+  \addplot[omDef, thin, mark=*, mark size=0.8pt] table[x=x1, y=x2]
+    {code/bachelor-2/19-transport-layer/figures/phase.dat};
+  \addlegendentry{AIMD}
+  \addplot[gray, dashed, domain=0:52] {x}; \addlegendentry{équitable~: $x_1 = x_2$}
+  \addplot[omThm, domain=0:50] {50 - x}; \addlegendentry{plein~: $x_1 + x_2 = C$}
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Deux flots AIMD partant de 4 et 40 avec $C = 50$. Les augmentations se déplacent parallèlement à la droite d'équité~;
+chaque diminution rapproche de l'origine, en divisant par deux la distance à celle-ci.}
+\end{omfigure}
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/fairness.txt}{Les parts et l'\omterm{def:b2:transport-layer:fairness}{indice de Jain} toutes les 25
+tours.}\label{out:b2:transport-layer:fair}
+
+L'\omterm{def:b2:transport-layer:fairness}{indice de Jain} mesure à quel point les parts sont égales. L'équité ne vaut qu'entre des flots qui voient le
+même temps aller-retour~; un flot dont le temps aller-retour est plus long envoie son segment moins souvent, et obtient moins (\cref{exo:b2:transport-layer:11}).
+Multiplier à l'augmentation au lieu d'ajouter conserverait à jamais le rapport des parts (\cref{exo:b2:transport-layer:12}).
+
+\begin{dated}{2026}
+% ledger: b2:quic
+TCP n'est plus le seul transport fiable. QUIC, normalisé en mai 2021, fonctionne au-dessus d'UDP et fournit plusieurs
+flux indépendants dans une seule connexion chiffrée, avec une mise en place de connexion plus rapide et la possibilité de garder une
+connexion lorsqu'un téléphone change de réseau~; il transporte une grande part du trafic web. Sa récupération des pertes et son
+contrôle de \omterm{def:b2:transport-layer:congestion}{congestion} suivent les principes de ce chapitre.
+\end{dated}
+
+\section{Exercices}\label{sec:b2:transport-layer:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:transport-layer:1}
+Appliquer \omterm{def:b2:transport-layer:window}{Retour arrière de N} avec $W = 4$ pour envoyer les paquets 0 à 9. Le paquet 2 est perdu une fois, et l'accusé de réception du paquet 5 est perdu. Énumérer les paquets
+envoyés, dans l'ordre, jusqu'à ce que tous soient acquittés, en supposant que le délai n'expire que lorsque c'est nécessaire.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:transport-layer:2}
+Dans \cref{out:b2:transport-layer:too-wide}, quels paquets le récepteur remet-il, ce qui est faux, et quelle \omterm{def:b2:transport-layer:window}{fenêtre}
+l'aurait empêché avec $k = 2$~?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:transport-layer:3}
+Écrire le récepteur d'\omterm{def:b2:transport-layer:rdt}{envoyer et attendre} pour l'émetteur de \cref{out:b2:transport-layer:sw}~: il doit remettre chaque élément
+une fois et acquitter chaque paquet, doublons compris. Pourquoi doit-il acquitter les doublons~?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:transport-layer:4}
+Un lien de 1 Gbit/s relie deux villes distantes de 3000 km (un temps aller-retour de 30 ms). Les paquets font 1500 octets. Calculer le
+taux d'utilisation d'\omterm{def:b2:transport-layer:rdt}{envoyer et attendre}, et la \omterm{def:b2:transport-layer:window}{fenêtre} qui remplit le lien.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:transport-layer:5}
+Calculer SRTT, RTTVAR et le délai pour les mesures 800, 800, 1600 et 800 ms, et les vérifier avec
+\code{rto.py}, dont la seconde série est constituée de ces mesures. Pourquoi le délai de la troisième mesure dépasse-t-il 1600~?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:transport-layer:6}
+Ce récepteur acquitte chaque paquet qu'il reçoit, dans l'ordre ou non. Expliquer la sortie.
+\omcode{code/bachelor-2/19-transport-layer/listings/exo_gbn_ack.py}{5}{12}{Un accusé de réception erroné}
+\omoutput{code/bachelor-2/19-transport-layer/outputs/exo_gbn_ack.txt}{Avec 5~\% de pertes.}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:transport-layer:7}
+Écrire l'émetteur de \omterm{def:b2:transport-layer:window}{répétition sélective}, avec un délai par paquet, pour le récepteur du \cref{lst:b2:transport-layer:sr}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:transport-layer:8}
+Démontrer la \cref{prop:b2:transport-layer:gbn-window}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:transport-layer:9}
+Ajouter la retransmission rapide à l'émetteur de \omterm{def:b2:transport-layer:window}{retour arrière de N}~: au troisième accusé de réception en double, revenir immédiatement en arrière au lieu
+d'attendre le délai. Mesurer l'effet avec 2~\% de pertes.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:transport-layer:10}
+Démontrer la \cref{prop:b2:transport-layer:mathis}~: en régime permanent, la \omterm{def:b2:transport-layer:window}{fenêtre} passe de $W/2$ à $W$ entre deux
+pertes~; compter les paquets envoyés pendant une dent et poser $1/p$.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:transport-layer:11}
+Simuler deux flots AIMD partageant un lien, dont les temps aller-retour sont de 1 et 2 unités de temps, avec des pertes qui touchent les deux. Mesurer
+leurs parts du lien et l'\omterm{def:b2:transport-layer:fairness}{indice de Jain}, et expliquer le rapport.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:transport-layer:12}
+Montrer qu'avec une augmentation multiplicative et une diminution multiplicative ($x_i \leftarrow c\,x_i$ avec $c > 1$, et $x_i
+\leftarrow b\,x_i$), le rapport $x_1/x_2$ ne change jamais, donc deux flots ne convergent jamais vers l'équité. Qu'en est-il d'une
+augmentation additive et d'une diminution additive~?
+\end{exercise}
+
+\section{Problème~: envoyer l'archive de la ville à travers un mauvais lien}\label{sec:b2:transport-layer:problem}
+
+\begin{problem}[{Problème du week-end --- Envoyer l'archive de la ville à travers un mauvais lien}]\label{pb:b2:transport-layer:1}
+La ville envoie son archive, 10\,000 paquets de 1000 octets, au phare par un lien de 8 Mbit/s avec un temps aller-retour
+de 100 ms qui perd 1 paquet sur 100.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie I --- Envoyer et attendre.}\par\nopagebreak
+\begin{enumerate}
+\item Combien de temps prend l'envoi d'un paquet, et quel est le taux d'utilisation d'\omterm{def:b2:transport-layer:rdt}{envoyer et attendre}~?
+\item Estimer le temps que met l'archive avec \omterm{def:b2:transport-layer:rdt}{envoyer et attendre} et sans perte.
+\item Avec 1~\% de pertes et un délai de 300 ms, de combien le temps espéré augmente-t-il~?
+\item Pourquoi \omterm{def:b2:transport-layer:rdt}{envoyer et attendre} a-t-il besoin d'un \omterm{def:b2:transport-layer:seq}{numéro de séquence}, et pourquoi un seul bit suffit-il~?
+\item Que se passe-t-il si le canal peut réordonner les paquets~?
+\item Pourquoi le délai est-il choisi plus long que le temps aller-retour~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie III --- Fenêtres.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Quelle \omterm{def:b2:transport-layer:window}{fenêtre} remplit le lien~?
+\item Avec des \omterm{def:b2:transport-layer:seq}{numéros de séquence} sur 4 bits, quelle est la plus grande \omterm{def:b2:transport-layer:window}{fenêtre} pour \omterm{def:b2:transport-layer:window}{retour arrière de N}, et pour \omterm{def:b2:transport-layer:window}{répétition sélective}~?
+\item Avec chaque protocole et cette \omterm{def:b2:transport-layer:window}{fenêtre}, estimer le nombre de paquets envoyés par perte.
+\item En utilisant \cref{out:b2:transport-layer:gbn}, comparer les deux protocoles avec 5~\% de pertes.
+\item Pourquoi TCP numérote-t-il les octets sur 32 bits plutôt que les paquets sur 4~?
+\item Le programme du phare lit lentement. Quel mécanisme le protège, et comment~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie III --- Congestion.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item En partant d'un seul segment, combien d'allers-retours la phase de démarrage lent met-elle pour atteindre la \omterm{def:b2:transport-layer:window}{fenêtre} de la question~7~?
+\item En évitement de \omterm{def:b2:transport-layer:congestion}{congestion} avec 1~\% de pertes, quel \omterm{def:b2:processor-and-pipelining:throughput}{débit} moyen la loi prédit-elle, en Mbit/s~?
+\item Le transfert de l'archive est-il limité par le lien ou par les pertes~?
+\item Quel taux de pertes permettrait à TCP de remplir le lien~?
+\item Pourquoi TCP divise-t-il sa \omterm{def:b2:transport-layer:window}{fenêtre} par deux après une perte plutôt que de la réduire d'un seul segment~?
+\item Lire dans \cref{out:b2:transport-layer:law} à quel point la loi est proche pour $p = 0.01$, et pourquoi.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie IV --- Deux transferts partageant le lien.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Un second transfert démarre sur le même lien. En utilisant le \cref{thm:b2:transport-layer:aimd-fair}, vers quelles parts convergent-ils~?
+vers lesquelles ils convergent~?
+\item Dans \cref{out:b2:transport-layer:fair}, au bout de combien de tours l'\omterm{def:b2:transport-layer:fairness}{indice de Jain} dépasse-t-il 0.99~?
+\item Pourquoi les parts continuent-elles d'osciller alors que l'indice atteint 1~?
+\item Si le temps aller-retour du second transfert était deux fois plus long, quelle part obtiendrait-il~?
+\item Pourquoi un programme qui ouvre dix connexions à la fois obtiendrait-il plus que sa part~?
+\item Énoncer le résultat~: la loi en $\sqrt{3/(2p)}$, vérifiée par simulation à quelques pour cent près.
+\end{enumerate}
+\end{problem}

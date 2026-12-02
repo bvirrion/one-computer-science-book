@@ -1,0 +1,329 @@
+\chapter{并发控制与恢复}\label{ch:b3:transactions-and-recovery}
+
+数据库向每个事务承诺两件它自己无法看见却必定会得到保证的事：其一，同时运行的其他事务不会干扰它；其二，无论何时发生崩溃，已提交的内容都不会丢失，未提交的内容都不会被保留。本章将建立这两项承诺。交错读写的调度通过图来判断；\omterm{def:b3:transactions-and-recovery:2pl}{两阶段封锁}确保每个调度都能通过检验，代价是等待与\omterm{def:b3:concurrency:deadlock}{死锁}；\omterm{def:b3:transactions-and-recovery:mvcc}{多版本并发控制}则避免了大部分等待，但放过了一种异常，Brenmoor 诊所的两位医生在本章末尾遇到了它。随后，我们将看到 SQLite 使用两个连接完成上述全部工作，并让一个带\omterm{def:b3:transactions-and-recovery:wal}{预写式日志}的迷你数据库在每次写入磁盘之后都发生崩溃，且每次都加以恢复。
+
+\begin{recall}
+事务是数据库作为一个单元执行的一系列读写操作：它以提交结束，使其更改永久生效；或以回滚结束，取消其更改。ACID 指其四项保证：原子性、一致性、隔离性和持久性。调度将若干事务的操作交错排列。交错执行可能显现的异常有：脏读、不可重复读、幻读、丢失更新和写偏斜；隔离级别指明数据库排除了哪些异常（第~2~册）。一组线程处于\omterm{def:b3:concurrency:deadlock}{死锁}状态，是指其中每个线程都在等待只有该组中另一线程才能提供的东西（\cref{def:b3:concurrency:deadlock}）。有向图具有拓扑序（即列出每条边的尾结点先于其头结点的顺序），当且仅当它没有环（第~1~册）。
+\end{recall}
+
+\section{调度与可串行化}\label{sec:b3:transactions-and-recovery:schedules}
+
+调度写成操作的列表：$R_1(A)$ 表示数据项 $A$ 上事务 $T_1$ 的读取，$W_2(A)$ 表示 $T_2$ 对其的写入。当各事务依次执行、彼此不交错时，调度是串行的。按定义，\omterm{def:b3:transactions-and-recovery:schedule}{串行调度}是正确的，因为每个事务单独执行都能保持数据库一致；问题在于哪些交错调度与某个\omterm{def:b3:transactions-and-recovery:schedule}{串行调度}同样好。
+
+\begin{definition}[冲突操作、冲突可串行化、优先图、视图可串行化、串行调度]\label{def:b3:transactions-and-recovery:schedule}
+当一个调度中每个事务的操作都是连续的时，该调度称为\emph{串行调度}\index{串行调度}。若两个操作属于不同事务、作用于同一数据项，且其中至少有一个是写操作，则称二者为\emph{冲突操作}\index{冲突操作}。若两个由相同操作构成的调度中，每一对冲突操作的先后次序都相同，则称二者为冲突等价的。若一个调度与某个串行调度冲突等价，则称该调度具有\emph{冲突可串行化}\index{冲突可串行化}。其\emph{优先图}\index{优先图}以每个事务为一个结点；图中有边 $T_i \to T_j$，只要 $T_i$ 的某个操作与 $T_j$ 之后的某个操作冲突。\emph{视图可串行化}\index{视图可串行化}是较弱的性质：它与某个串行调度视图等价，即每次读都读到两个调度中由同一次写所写入的值，且每个数据项的最后一次写相同。
+\end{definition}
+
+交换两个相邻且不冲突的操作，不会改变任何事务能观察到的东西：两个读无论以何种次序进行，所见的值都相同；作用于不同数据项的操作彼此独立。冲突等价的调度恰好是能够通过这类交换互相转换的调度，这正是它们使数据库处于同一状态的原因。
+
+\begin{theorem}[优先图判别法]\label{thm:b3:transactions-and-recovery:precedence}
+一个调度具有\omterm{def:b3:transactions-and-recovery:schedule}{冲突可串行化}性质，当且仅当其\omterm{def:b3:transactions-and-recovery:schedule}{优先图}没有环。当\omterm{def:b3:transactions-and-recovery:schedule}{优先图}没有环时，图的每一个拓扑序都是某个与之冲突等价的\omterm{def:b3:transactions-and-recovery:schedule}{串行调度}的次序。
+\end{theorem}
+
+\begin{proof}
+设调度 $S$ 与\omterm{def:b3:transactions-and-recovery:schedule}{串行调度} $S'$ 冲突等价。边 $T_i \to T_j$ 来自\omterm{def:b3:transactions-and-recovery:schedule}{冲突操作}：$p$ 为 $T_i$ 的操作，$q$ 为 $T_j$ 的操作，且 $p$ 先于 $q$ 出现在 $S$ 中，因而也在 $S'$ 中，此时 $T_i$ 的全部操作都先于 $T_j$ 的全部操作。于是每条边都与 $S'$ 的次序一致；若存在环 $T_{i_1} \to \cdots \to T_{i_1}$，则 $T_{i_1}$ 将先于它自身。
+
+反之，设图没有环，取其一个拓扑序；令 $S'$ 按该序串行执行各事务，每个事务内的操作保持其在 $S$ 中的次序。两个调度包含相同的操作。设 $p$ 为 $T_i$ 的操作，$q$ 为 $T_j$ 的操作，二者冲突，且 $p$ 先于 $q$ 出现在 $S$ 中。于是 $T_i \to T_j$ 为一条边，$T_i$ 在拓扑序中先于 $T_j$，从而 $p$ 先于 $q$ 出现在 $S'$ 中。由此每一对\omterm{def:b3:transactions-and-recovery:schedule}{冲突操作}的次序都相同，$S'$ 与 $S$ 冲突等价。
+\end{proof}
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/schedules.py}{16}{42}{冲突测试、\omterm{def:b3:transactions-and-recovery:schedule}{优先图}，以及通过反复删除一个没有前驱的事务而求得的一个串行次序。}\label{lst:b3:transactions-and-recovery:schedules}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/schedules.txt}{借助\omterm{def:b3:transactions-and-recovery:schedule}{优先图}判断的六个调度，以及两个事务各自先对 $A$ 读写、再对 $B$ 读写的 70 种交错执行：只有 12 个通过。}\label{out:b3:transactions-and-recovery:schedules}
+
+\emph{交错调度}通过：$T_2$ 接触 $A$ 只在 $T_1$ 用完它之后，$B$ 亦然。\emph{丢失更新}不通过：两者都在任一方写入之前读取了 $A$，于是每次写入都抹去了对方的工作，图中同时出现两条边。\emph{三事务}调度不通过，其环穿过全部三个事务，如下图所示，而其中任意两个事务单独看都不成环。
+
+\begin{omfigure}
+ \begin{tikzpicture}[font=\small, node distance=2.6cm, tx/.style={draw, circle, minimum size=0.9cm, fill=omDef!12}]
+  \node[tx] (t1) at (90:1.6) {$T_1$};
+  \node[tx] (t2) at (330:1.6) {$T_2$};
+  \node[tx] (t3) at (210:1.6) {$T_3$};
+  \draw[-{Stealth}, thick] (t1) to[bend left=18] node[right, align=left] {$R_1(A)$ 然后 $W_2(A)$} (t2);
+  \draw[-{Stealth}, thick] (t2) to[bend left=18] node[below=3pt] {$R_2(B)$ 然后 $W_3(B)$} (t3);
+  \draw[-{Stealth}, thick] (t3) to[bend left=18] node[left, align=right] {$R_3(C)$ 然后 $W_1(C)$} (t1);
+\end{tikzpicture}
+\par\smallskip{\small 调度 $R_1(A)\,W_2(A)\,R_2(B)\,W_3(B)\,R_3(C)\,W_1(C)$ 的\omterm{def:b3:transactions-and-recovery:schedule}{优先图}。每条边上都标明了产生它的冲突。该环表明不存在具有相同冲突的串行次序：$T_1$ 须先于 $T_2$，$T_2$ 须先于 $T_3$，而 $T_3$ 须先于 $T_1$。}
+\end{omfigure}
+
+最后一个调度，即\emph{盲写}调度，同样不能通过该判别法，但它是\omterm{def:b3:transactions-and-recovery:schedule}{视图可串行化}的：没有事务读取数据，且 $T_3$ 最后写入两个数据项，与串行次序 $T_1, T_2, T_3$ 一致。\omterm{def:b3:transactions-and-recovery:schedule}{视图可串行化}接受的调度更多，此调度也在其中；本章只是指出这一点，练习~\ref{exo:b3:transactions-and-recovery:7} 对该例子进行了演算。
+
+\section{两阶段封锁}\label{sec:b3:transactions-and-recovery:2pl}
+
+调度程序必须只产生可串行化的调度，而事先并不知道每个事务将做什么。锁为它提供了手段：读操作对其数据项获取共享锁，其他读者可以与之共享；写操作获取独占锁，他人不得持有；请求的锁与已持有的锁冲突的事务则等待。
+
+\begin{definition}[两阶段封锁、严格两阶段封锁、级联中止、可恢复调度]\label{def:b3:transactions-and-recovery:2pl}
+事务遵循\emph{两阶段封锁}\index{两阶段封锁}，是指它在释放任何锁之前已获取了全部所需的锁：先是增长阶段，然后是缩减阶段。其最后一次获取锁的时刻称为其\emph{加锁点}。在\emph{严格两阶段封锁}\index{严格两阶段封锁}下，它还将独占锁保持到提交或中止为止；本章的调度程序则将其所有锁保持到那时。\emph{级联中止}\index{级联中止}是指：某事务因读取了另一事务写入的值，而该事务随后中止，从而被迫中止。若每个事务只有在其所读取过写入值的所有事务都已提交之后才提交，则称该调度为\emph{可恢复调度}\index{可恢复调度}。
+\end{definition}
+
+这一规则源于埃斯瓦兰、格雷、洛里和特赖格尔于 1976 年发表的论文：该文定义了事务和调度，并证明一致性要求事务在释放某个锁之后不再请求新锁。 % ledger: b3:eswaran-1976, b3:eswaran-2pl
+
+\begin{theorem}[两阶段封锁可保证冲突可串行化]\label{thm:b3:transactions-and-recovery:2pl}
+若每个事务都遵循\omterm{def:b3:transactions-and-recovery:2pl}{两阶段封锁}，则已提交事务的调度是\omterm{def:b3:transactions-and-recovery:schedule}{冲突可串行化}的，且它们加锁点的次序是一个与之冲突等价的串行次序。
+\end{theorem}
+
+\begin{proof}
+设 $T_i \to T_j$ 为\omterm{def:b3:transactions-and-recovery:schedule}{优先图}中的一条边：$p$ 为 $T_i$ 对数据项 $x$ 的操作，$q$ 为 $T_j$ 之后对 $x$ 的操作，二者中至少有一个是写操作，因此 $x$ 上的两把锁不相容，且 $T_j$ 只有在 $T_i$ 释放其自身的锁之后才获得其锁（共享锁升级为独占锁也计为一次获取）。记 $\ell_i$ 和 $\ell_j$ 为加锁点。由\omterm{def:b3:transactions-and-recovery:2pl}{两阶段封锁}，$T_i$ 在 $\ell_i$ 之前未释放任何锁，因此 $\ell_i \le$ $T_i$ 释放其在 $x$ 上的锁的时刻 $<$ $T_j$ 获取其锁的时刻，$x \le \ell_j$。于是每条边都由较早的加锁点指向严格较晚的加锁点，故图中没有环，且按加锁点列出各事务即为一个拓扑序。由\cref{thm:b3:transactions-and-recovery:precedence}即得结论。
+\end{proof}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=0.55cm, y=0.45cm]
+  \draw[-{Stealth}] (0,0) -- (11,0) node[below left] {时间};
+  \draw[-{Stealth}] (0,0) -- (0,5.2) node[above] {持有的锁数};
+  \node[above] at (5.5,6.0) {两阶段封锁};
+  \begin{scope}[xshift=7.15cm]
+    \draw[-{Stealth}] (0,0) -- (11,0) node[below left] {时间};
+    \draw[-{Stealth}] (0,0) -- (0,5.2) node[above] {持有的锁数};
+    \node[above] at (5.5,6.0) {严格两阶段封锁};
+  \end{scope}
+  \draw[omDef, very thick] (0,0) -- (1,0) -- (1,1) -- (2.5,1) -- (2.5,2) -- (4,2) -- (4,3) -- (5,3) -- (5,4) -- (6,4) -- (6,3) -- (7.2,3) -- (7.2,2) -- (8.3,2) -- (8.3,1) -- (9.2,1) -- (9.2,0) -- (10,0);
+  \draw[dashed] (6,0) -- (6,4.6) node[above, font=\scriptsize] {加锁点};
+  \node[font=\scriptsize] at (3,4.4) {增长};
+  \node[font=\scriptsize] at (8.6,3.4) {缩减};
+  \begin{scope}[xshift=7.15cm]
+    \draw[omThm, very thick] (0,0) -- (1,0) -- (1,1) -- (2.5,1) -- (2.5,2) -- (4,2) -- (4,3) -- (5,3) -- (5,4) -- (9.2,4) -- (9.2,0) -- (10,0);
+    \draw[dashed] (9.2,0) -- (9.2,4.6) node[above, font=\scriptsize] {提交};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small 一个事务随时间持有的锁。在\omterm{def:b3:transactions-and-recovery:2pl}{两阶段封锁}下，锁的数目只在加锁点之前增加，此后只减少。\omterm{def:b3:transactions-and-recovery:2pl}{严格两阶段封锁}将每把锁保持到提交时才一并释放，因此其他事务永远不会读到可能仍会被回滚的值。}
+\end{omfigure}
+
+如左图所示，提前释放锁会使另一个事务在 $T_i$ 提交之前就读到 $T_i$ 的写入；若 $T_i$ 随后中止，读者也必须中止，即一次\omterm{def:b3:transactions-and-recovery:2pl}{级联中止}；而若读者已经提交，则该调度甚至不可恢复。\omterm{def:b3:transactions-and-recovery:2pl}{严格两阶段封锁}可排除这两种情形（练习~\ref{exo:b3:transactions-and-recovery:9}），这正是数据库采用它的原因。下面的调度程序运行以程序形式书写的事务，按逐步给出的次序执行，并打印每个加锁请求产生的结果。
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/twopl.py}{20}{52}{锁管理器的两个决策：由谁阻塞一个请求，以及一个步骤做什么。提交时一次性释放全部锁，即\omterm{def:b3:transactions-and-recovery:2pl}{严格两阶段封锁}。}\label{lst:b3:transactions-and-recovery:twopl}
+
+等待会带来\cref{ch:b3:concurrency}中提到的危险：两个事务各自持有对方所需的锁。
+
+\begin{definition}[等待图、伤害-等待、等待-死亡]\label{def:b3:transactions-and-recovery:deadlock}
+\emph{等待图}\index{等待图}为每个活动事务设一个结点；边 $T_i \to T_j$ 表示 $T_i$ 正在等待 $T_j$ 所持有的锁。若每个请求只涉及一把锁，则事务处于\omterm{def:b3:concurrency:deadlock}{死锁}，当且仅当该图有环。另有两种方案，通过在事务开始时赋予其一个时间戳来防止环的出现：时间戳越小则事务越老，且在重启时保持不变。在\emph{等待-死亡}\index{等待-死亡}下，较老的事务请求较年轻事务所持有的锁时等待，而较年轻的事务请求较老事务所持有的锁时则中止（死亡）。在\emph{伤害-等待}\index{伤害-等待}下，较老的事务请求较年轻事务所持有的锁时，中止该年轻事务（伤害它），而较年轻的事务请求时则等待。
+\end{definition}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/twopl.txt}{三次运行。若无共享数据项，则无人等待；当 $T_2$ 想要 $A$ 时，它等待 $T_1$ 提交；当每个事务都持有对方所需的东西时，环被找到，并中止较年轻的事务。}\label{out:b3:transactions-and-recovery:twopl}
+
+每当事务开始等待时，调度程序便沿着从它出发的边查找环，并中止环上最年轻的事务；实际系统则会将其重新启动。超时是另一种处理方式：它无需图，但也会误中止那些只是运行较慢的事务。
+
+\section{多版本并发控制}\label{sec:b3:transactions-and-recovery:mvcc}
+
+在加锁机制下，读者等待写者，写者也等待读者。若数据库在写入新值时保留旧值，则读者可以读取旧值，从而无人需要等待。
+
+\begin{definition}[多版本并发控制、快照隔离、可串行化快照隔离]\label{def:b3:transactions-and-recovery:mvcc}
+在\emph{多版本并发控制}\index{多版本并发控制}下，每个数据项保留若干版本，各版本都标有写入它的事务的提交时间戳。在\emph{快照隔离}\index{快照隔离}下，事务对每个数据项读取其在自己开始之前已提交的最新版本，并读取其自身的写入；两个事务并发，是指它们各自都在对方提交之前开始；对于两个并发且写同一数据项的事务，后提交者中止（先提交者获胜）。\emph{可串行化快照隔离}\index{可串行化快照隔离}在提交时增加一项检查，中止处于危险结构中的事务：即该事务读取了某个并发事务所写的数据项，且写入了某个并发事务所读取的数据项。
+\end{definition}
+
+由 $T_i$ 读取的、比某个并发事务 $T_j$ 所写版本更旧的版本，构成一种\emph{读写反依赖} $T_i \to T_j$：在任何等价的串行次序中，$T_i$ 必须排在前面，因为它没有看到 $T_j$ 的写入。\omterm{def:b3:transactions-and-recovery:mvcc}{快照隔离}最早由贝伦森及其合作者于 1995 年描述，并由 Oracle 和 Microsoft SQL Server 实现。 % ledger: b3:fekete-si-first, b3:berenson-1995
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/mvcc.py}{46}{61}{\omterm{def:b3:transactions-and-recovery:mvcc}{快照隔离}下的提交：先提交者获胜；若使用 \code{ssi}，则进行危险结构检查，最后写入新版本。}\label{lst:b3:transactions-and-recovery:mvcc}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/mvcc.txt}{两个事务各自借走一本书的副本：第二个提交被中止。两位医生各因看到对方在值班而下班：两者都提交，于是无人值班。\omterm{def:b3:transactions-and-recovery:mvcc}{可串行化快照隔离}中止了其中一个。}\label{out:b3:transactions-and-recovery:mvcc}
+
+两位医生的例子是一种写偏斜。每个事务读取两行，写入其中不同的一行，然后提交；没有数据项被两者同时写入，所以先提交者获胜不会触发，而且没有任何事务看到了另一事务尚未提交的值。其结果是任何串行次序都不会得到的：在某个串行次序中，第二位医生会看到第一位已经下班。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1cm, y=1cm]
+  \draw[thick] (0,1.6) node[left] {$T_1$（爱丽丝）} -- (9.4,1.6);
+  \draw[thick] (0,0) node[left] {$T_2$（鲍勃）} -- (9.4,0);
+  \foreach \y in {0,1.6} \fill[omDef] (0.3,\y) circle (2.5pt);
+  \node[above, font=\scriptsize] at (0.3,1.7) {快照};
+  \node[below, font=\scriptsize] at (0.3,-0.1) {快照};
+  \node[above, align=center, font=\scriptsize] at (2.2,1.7) {读取 $A$、$B$：\\ 两人都在值班};
+  \node[below, align=center, font=\scriptsize] at (3.2,-0.1) {读取 $A$、$B$：\\ 两人都在值班};
+  \node[above, font=\scriptsize] at (4.8,1.7) {写入 $A$ = 下班};
+  \node[below, font=\scriptsize] at (5.8,-0.1) {写入 $B$ = 下班};
+  \fill[omThm] (6.8,1.6) circle (2.5pt) node[above, font=\scriptsize] {提交};
+  \fill[omThm] (8.3,0) circle (2.5pt) node[below, font=\scriptsize] {提交};
+  \draw[-{Stealth}, dashed, omThm] (2.4,1.45) -- (5.7,0.15);
+  \draw[-{Stealth}, dashed, omThm] (3.2,0.15) -- (4.8,1.45);
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b3:transactions-and-recovery:mvcc}{快照隔离}下的写偏斜。每个事务读取其开始时取得的快照，因此都看不到对方的写入；所写的数据项不同，因此两者都提交。图中的虚线箭头是两条读写反依赖：从 $T_1$ 对 $B$ 的读取指向 $T_2$ 对它的写入，以及从 $T_2$ 对 $A$ 的读取指向 $T_1$ 的写入；两者方向相反，共同构成\omterm{def:b3:transactions-and-recovery:mvcc}{可串行化快照隔离}所要寻找的环。}
+\end{omfigure}
+
+\omterm{def:b3:transactions-and-recovery:mvcc}{快照隔离}排除了丢失更新，但允许写偏斜（见练习~\ref{exo:b3:transactions-and-recovery:12}）。费克特及其合作者于 2005 年提出了一套理论，说明程序何时可以在\omterm{def:b3:transactions-and-recovery:mvcc}{快照隔离}下以非可串行化的方式运行，以及如何修改程序使其不能这样运行；卡希尔、勒姆与费克特于 2008 年证明，通过检测并中止并发事务中的危险三元组，可以防止写偏斜，他们的方法后来成为 PostgreSQL~9.1 的 Serializable 级别。 % ledger: b3:fekete-2005, b3:fekete-theory, b3:cahill-2008, b3:cahill-dangerous, b3:ssi-postgres
+\code{mvcc.py} 中的检查是这一思想最简单的形式：在某个事务自己提交时，若它与并发事务之间既有入向又有出向的反依赖，则将其中止。这样中止的次数多于必要，它能阻止写偏斜，但并不完备，因为每个事务只在提交时被检查一次。费克特的只读异常能通过这一检查。$T_2$ 读取两个账户，$X = 0$ 和 $Y = 0$；$T_1$ 向 $Y$ 存入 20 并提交；$T_3$ 开始；$T_2$ 没有看到这笔存款，从 $X$ 中取出 10，另加 1 的罚金后提交，因为此时还没有人读取过 $X$；$T_3$ 读到 $X = 0$ 和 $Y = 20$ 并提交。环 $T_2 \to T_1 \to T_3 \to T_2$ 含有一条写读边，而 $T_2$ 作为其中的枢轴，在其入向反依赖出现之前就已提交；任何串行次序都无法给出 $T_3$ 所见的结果。卡希尔的方法保留已提交事务的标志，并在此处中止 $T_3$。本章的一项测试让该调度在 \code{mvcc.py} 上运行，结果三个事务都已提交。
+
+\section{实践中的隔离级别}\label{sec:b3:transactions-and-recovery:isolation}
+
+隔离级别规定了数据库排除哪些异常（第~2~册）。这些级别对应本章的各种机制。对于 read uncommitted，完全不加读锁。对于 read committed，只在每次读取期间持有读锁，或读取每条语句开始时取得的快照。对于 repeatable read，在整个事务期间保持读锁和写锁，但不锁定范围，因此重复执行的查询可能遇到中间插入的幻影行。 % ledger: b3:repeatable-read-phantom
+对于 serializable，还需要更多：对条件可能覆盖的每一行加锁，包括尚不存在的行。
+
+\begin{definition}[谓词锁]\label{def:b3:transactions-and-recovery:isolation}
+称\emph{谓词锁}\index{谓词锁}为锁定满足某一条件（如 \code{member_id = 41}）的行集合，而不是按行名加锁：任何插入或更新若产生了满足该条件的行，都会与此锁冲突。对覆盖该条件的索引进行键范围加锁，是谓词锁的一种代价更低、粒度更粗的形式。
+\end{definition}
+
+贝伦森及其合作者以\omterm{def:b3:transactions-and-recovery:mvcc}{快照隔离}为例，批评了 1992 年 SQL 标准的定义：\omterm{def:b3:transactions-and-recovery:mvcc}{快照隔离}不出现该标准所禁止的任何异常，却并非可串行化的。 % ledger: b3:berenson-si
+因此，由一份被禁异常清单定义的级别，其强度可能比它的名称所暗示的要弱。
+
+SQLite 以可串行化的方式运行每个事务：一个连接所作的修改，在其提交之前对其他连接不可见。 % ledger: b3:sqlite-serializable
+在默认的回滚日志模式下，它锁定整个文件。读者持有 SHARED 锁，可以同时有任意多个；准备写入的事务持有唯一的 RESERVED 锁，并在内存中准备其修改；为了在提交时写入文件，它需要 EXCLUSIVE 锁，并在 PENDING 状态下等待读者结束。 % ledger: b3:sqlite-locks
+普通的 \code{BEGIN} 在第一次访问之前不做任何事，而 \code{BEGIN IMMEDIATE} 立即开始一个写事务；若另一个事务仍处于活动状态，则以 \code{SQLITE_BUSY} 失败。 % ledger: b3:sqlite-begin
+在 WAL 模式下，读者看到的是其读取开始时数据库的快照；读者不阻塞写者，写者也不阻塞读者，但同一时刻只能有一个写者。 % ledger: b3:sqlite-wal-snapshot
+下面的脚本在同一个 Python 程序中逐步驱动同一文件上的两个连接，忙超时设为零，使会等待的步骤立即失败，因此每次运行的结果都相同。
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/sqlite_isolation.py}{30}{44}{两种日志模式下的相同步骤：A 更新，B 尝试写入后读取，A 在 B 读取时提交。}\label{lst:b3:transactions-and-recovery:sqlite}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/sqlite_isolation.txt}{在回滚日志模式下，B 持有其 SHARED 锁时 A 无法提交，要等 B 结束后才能提交。在 WAL 模式下，A 立即提交，而 B 在结束前仍从其快照中读到 3。}\label{out:b3:transactions-and-recovery:sqlite}
+
+有些不变式跨越多行：图书馆规定每位会员同时外借的图书至多五本。每个借书程序都可以检查这一点，但把检查放在数据库中更安全，因为没有任何程序会忘记它。
+
+\begin{definition}[触发器]\label{def:b3:transactions-and-recovery:trigger}
+称\emph{触发器}\index{触发器}为存储在数据库中的语句，它在给定表上每次插入、更新或删除之前或之后自动运行，对每个受影响的行各运行一次；它可以通过 \code{NEW} 和 \code{OLD} 读取该行，并中止触发它的语句。
+\end{definition}
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/trigger.sql}{4}{9}{拒绝同一会员第六次借书的\omterm{def:b3:transactions-and-recovery:trigger}{触发器}。}\label{lst:b3:transactions-and-recovery:trigger}
+
+\omoutput[1,18-40]{code/bachelor-3/23-transactions-and-recovery/outputs/trigger.txt}{会员 41 先借阅四本书，再借阅第五本；第六本被拒绝，计数保持为五。}\label{out:b3:transactions-and-recovery:trigger}
+
+\code{RAISE(ABORT, ...)} 使该语句以错误结束，第六行不会被插入。 % ledger: b3:sqlite-raise
+\omterm{def:b3:transactions-and-recovery:trigger}{触发器}之所以能在并发借书时保持其不变式，只是因为 SQLite 是可串行化的；在\omterm{def:b3:transactions-and-recovery:mvcc}{快照隔离}下，两次依据同一快照统计的借书都可能通过检查，这同样是一种写偏斜。
+
+\section{预写式日志与恢复}\label{sec:b3:transactions-and-recovery:recovery}
+
+\cref{ch:b3:database-storage}中的\omterm{def:b3:database-storage:buffer}{缓冲池}在需要帧时写出页面，而不是在事务结束时写出。因此，页面可能携带尚未提交事务的修改写入磁盘（\emph{窃取}），而已提交事务的页面却可能仍只在内存中（\emph{不强制}）。崩溃之后，磁盘上是两者的混合，因此日志必须说明如何修复它。
+
+\begin{definition}[预写式日志、撤销记录、重做记录、日志序列号、检查点]\label{def:b3:transactions-and-recovery:wal}
+\emph{预写式日志}\index{预写式日志}是只追加的记录文件，记录每一次修改，其中的记录先于它们所描述的页面写入磁盘。每条记录都有一个\emph{日志序列号}\index{日志序列号}（LSN），沿日志递增；每个页面都带有最后一条作用于它的记录的 LSN，称为其页面 LSN。更新记录包含一个\emph{重做记录}\index{重做记录}部分，即新值，用于重复该修改；另包含一个\emph{撤销记录}\index{撤销记录}部分，即旧值，用于取消该修改；补偿\omterm{def:b3:file-systems:consistency}{日志记录}（CLR）记录一次已经完成的撤销。\emph{检查点}\index{检查点}是对活动事务及其最后 LSN 的记录，以及对\omterm{def:b3:database-storage:buffer}{脏页}的记录，其中每个\omterm{def:b3:database-storage:buffer}{脏页}都附有其第一次尚未写入磁盘的修改的 LSN（即 recLSN），恢复可以从这里开始读取。
+\end{definition}
+
+两条规则使日志足够用。WAL 规则：页面只有在描述它的所有\omterm{def:b3:file-systems:consistency}{日志记录}都已写入之后，才能写入磁盘。提交规则：事务的提交记录一旦写入磁盘，该事务即已提交，因此在提交返回之前，日志须刷写到该记录为止。随后，恢复遵循 ARIES 的三个阶段；ARIES 是莫汉、哈德勒、林赛、皮拉赫什和施瓦茨于 1992 年发表的算法，专为窃取与不强制而设计，并被 IBM Db2 和 Microsoft SQL Server 使用。 % ledger: b3:mohan-1992, b3:aries-principles
+
+\begin{definition}[ARIES 恢复]\label{def:b3:transactions-and-recovery:aries}
+\emph{分析}阶段从最后一个\omterm{def:b3:transactions-and-recovery:wal}{检查点}开始读取日志，重建崩溃时仍活动的事务表，即\emph{失败事务}，以及脏\omterm{def:b3:virtual-memory:paging}{页表}。\emph{重做}阶段重演历史：从最小的 recLSN 开始，重新应用每一条页面 LSN 表明尚未作用于其页面的更新记录和 CLR，也包括失败事务的记录在内。\emph{撤销}阶段回滚失败事务，从最新的记录开始，每撤销一条更新就写入一条 CLR；CLR 的 \code{undo_next} 指向下一条待撤销的记录，因此之后遇到的 CLR 不会被撤销两次。
+\end{definition}
+
+\code{minidb.py} 中的迷你数据库在四个页面上共有八个数据项，包括一个会窃取且不强制的\omterm{def:b3:database-storage:buffer}{缓冲池}、一个按 WAL 规则及提交时刷写的日志、带 CLR 的回滚，以及\omterm{def:b3:transactions-and-recovery:wal}{检查点}。对其模拟磁盘的每一次写入（无论是\omterm{def:b3:file-systems:consistency}{日志记录}还是页面），都是一个事件，事件之后磁盘被复制一份：在该事件之后崩溃，留下的恰是这一副本。
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/minidb.py}{132}{166}{撤销：失败事务的记录按从新到旧的顺序撤销，每条更新撤销后都记为一条 CLR；在某条 CLR 之前注入一次恢复期间的崩溃。}\label{lst:b3:transactions-and-recovery:undo}
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/crash_all.py}{10}{33}{工作负载：五个事务、两个被窃取的页面、一个\omterm{def:b3:transactions-and-recovery:wal}{检查点}、一次回滚、两次提交；$T_4$ 和 $T_5$ 从不提交。}\label{lst:b3:transactions-and-recovery:workload}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/crash_all.txt}{在磁盘的 23 次写入之后各模拟一次崩溃，每次都能恢复：结果总是只包含已提交事务的写入，而不含其他写入。恢复之前，只有最早的两个磁盘状态是正确的。在撤销期间再次崩溃（59 个位置中的每一个）同样能够恢复。}\label{out:b3:transactions-and-recovery:crash}
+
+\begin{theorem}[恢复是正确的]\label{thm:b3:transactions-and-recovery:recovery}
+设事务的独占锁一直持有到结束，如\omterm{def:b3:transactions-and-recovery:2pl}{严格两阶段封锁}下那样，并设 WAL 规则与提交规则成立。在任一时刻崩溃之后，分析、重做与撤销使每个数据项都取得最后一次对其写入的值，该写入来自提交记录已在磁盘上的事务；若不存在这样的写入，则取其初始值。
+\end{theorem}
+
+\begin{proof}
+\emph{重做之后，每个页面都包含按日志顺序排列的每一个持久更新和 CLR 的效果。}磁盘上的页面包含的是 LSN 不超过其页面 LSN 的那些记录的效果，依 WAL 规则，这些记录都是持久的。某条持久记录 $r$ 属于页面 $P$，若它不在磁盘上，则 $\mathit{lsn}(r)$ 大于 $P$ 的页面 LSN，因此 $P$ 自 $r$ 起即为\omterm{def:b3:database-storage:buffer}{脏页}：要么 $P$ 在\omterm{def:b3:transactions-and-recovery:wal}{检查点}的脏\omterm{def:b3:virtual-memory:paging}{页表}中，且其 recLSN 不大于 $\mathit{lsn}(r)$；要么它在\omterm{def:b3:transactions-and-recovery:wal}{检查点}时是干净的，而 $r$ 在其后，分析会将 $P$ 加入，且其 recLSN 不大于 $\mathit{lsn}(r)$。重做从最小的 recLSN 开始读取，遇到 $r$ 并应用它，因为 $P$ 的页面 LSN 低于 $\mathit{lsn}(r)$；页面上已有的记录则由同一测试跳过。崩溃时不在磁盘上的记录，依 WAL 规则也未到达任何页面。
+
+\emph{失败事务恰好是那些有持久更新、却没有持久提交记录或结束记录的事务。}这正是分析阶段从\omterm{def:b3:transactions-and-recovery:wal}{检查点}的表及其之后的记录中计算出的结果。
+
+\emph{撤销之后，每个数据项都具有正确的值。}取一个数据项 $x$。由于独占锁一直持有到事务结束，对 $x$ 的写入按批次出现，每批只属于一个事务，每批都在该事务提交时结束，或在其经 CLR 完整回滚时结束，之后其他事务才会写入 $x$。重做之后，$x$ 持有对它的最后一次持久写入。若该写入属于已提交的事务，或属于已经完成的回滚，则 $x$ 是正确的：已完成的回滚会把值恢复到其批次之前的状态。否则，最后一批属于某个失败事务 $L$，它可能已被部分回滚。撤销沿 $L$ 的链从其最后一条记录向前追溯；CLR 的 \code{undo_next} 会跳过已撤销的更新，$x$ 余下的每个更新都按 LSN 递减的顺序被撤销，最终得到 $L$ 第一次写入 $x$ 之前的值，即前一批留下的值，依同样的论证，它是正确的。按记录从新到旧的顺序撤销多个失败事务，不会出现错误的交错，因为它们在活动期间所写的数据项互不相交。
+\end{proof}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/recovery_trace.txt}{崩溃 22 时的持久日志（页面 3 写入之后）、磁盘上的四个页面，以及三个阶段。重做重新应用那唯一一条不在磁盘上的记录，即 $T_2$ 对 $d$ 的已提交写入；撤销取消 $T_4$ 和 $T_5$。}\label{out:b3:transactions-and-recovery:trace}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=0.78cm, y=1cm, rec/.style={draw, minimum width=0.7cm, minimum height=0.55cm, inner sep=0pt}]
+  \foreach \i/\k in {1/u1,2/u2,3/u1,4/c1,5/e1,6/u3,7/u2,8/ck,9/u4,10/u3,11/clr,12/clr,13/e3,14/c2,15/e2,16/u5,17/u4} {
+    \node[rec] (r\i) at (\i,0) {\i};
+    \node[below=1pt of r\i] {\k};
+  }
+  \node[rec, fill=omDef!25] at (8,0) {8};
+  \draw[very thick, omThm] (17.55,-0.6) -- (17.55,0.6) node[above] {崩溃};
+  \draw[-{Stealth}, thick] (8,0.45) -- node[above] {分析} (17,0.45);
+  \draw[-{Stealth}, thick, omDef] (1,1.3) -- node[above] {从最小的 recLSN 即 1 开始重做：只重新应用记录 7} (17,1.3);
+  \draw[omDef] (1,1.3) -- (1,0.3);
+  \draw[-{Stealth}, thick, omThm] (17,-0.75) to[bend left=40] (16,-0.75);
+  \draw[-{Stealth}, thick, omThm] (16,-0.75) to[bend left=12] node[below] {撤销：记录 17（$T_4$）、16（$T_5$）、9（$T_4$）} (9,-0.75);
+\end{tikzpicture}
+\par\smallskip{\small 恢复追踪的日志，逐条记录：$u_i$ 表示 $T_i$ 的一次更新，$c_i$ 表示一次提交，$e_i$ 表示一次结束，\textit{ck} 为\omterm{def:b3:transactions-and-recovery:wal}{检查点}（阴影显示），\textit{clr} 为 $T_3$ 回滚的补偿记录。分析从\omterm{def:b3:transactions-and-recovery:wal}{检查点}开始读取，重做从 LSN 1 开始，撤销沿失败事务的更新 17、16 和 9 向前回溯。}
+\end{omfigure}
+
+这条追踪也说明了为什么重做要重复失败事务的历史。记录 9（$T_4$ 对 $g$ 的写入）已经在磁盘上，记录 16 也是；若其中任一条缺失，重做就会重新应用它，这样撤销（写回 $T_4$ 和 $T_5$ 所记录的旧值）才能从日志所描述的状态开始。这里若跳过它们的重做，也没有问题，但 \cref{exo:b3:transactions-and-recovery:5} 找到了唯一一次崩溃，在那里跳过失败事务的 CLR 会留下错误的值。
+
+\section{练习}\label{sec:b3:transactions-and-recovery:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:1}
+画出每个调度的\omterm{def:b3:transactions-and-recovery:schedule}{优先图}，并判断其是否为\omterm{def:b3:transactions-and-recovery:schedule}{冲突可串行化}的；若是，则给出一个等价的串行顺序。\newline (a)~$R_1(A)\,R_2(B)\,W_1(B)\,W_2(A)$。\newline (b)~$R_1(A)\,W_1(A)\,R_2(A)\,R_1(B)\,W_1(B)\,W_2(B)$。\newline (c)~$R_2(A)\,R_1(B)\,W_2(A)\,R_3(A)\,W_1(B)\,W_3(B)\,R_2(B)$。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:2}
+下列哪些调度可以由 \cref{lst:b3:transactions-and-recovery:twopl} 中的\omterm{def:b3:transactions-and-recovery:2pl}{严格两阶段封锁}调度程序按原样运行？其中 $C_i$ 为 $T_i$ 的提交。(a)~$R_1(A)\,R_2(A)\,W_1(B)\,W_2(C)\,C_1\,C_2$。(b)~$R_1(A)\,W_2(A)\,C_1\,C_2$。(c)~$W_1(A)\,C_1\,R_2(A)\,W_2(A)\,C_2$。(d)~\cref{out:b3:transactions-and-recovery:schedules} 中的\emph{交错}调度，其后接 $C_1\,C_2$。(d) 说明了\omterm{def:b3:transactions-and-recovery:2pl}{两阶段封锁}定理的什么内容？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:3}
+说出每条追踪所显示的异常，初始时 $x$ 与 $y$ 均为 10。(a)~$T_1$ 写入 $x = 20$；$T_2$ 读取 $x = 20$；$T_1$ 回滚。(b)~$T_1$ 读取 $x = 10$；$T_2$ 写入 $x = 20$ 并提交；$T_1$ 读取 $x = 20$。(c)~$T_1$ 统计满足 \code{copies > 0} 的行数：3；$T_2$ 插入一行这样的记录并提交；$T_1$ 再次统计：4。(d)~$T_1$ 和 $T_2$ 各自读取 $x + y = 20$，而该和须至少保持为 10，且二者各把一个不同的数据项减少 10；两者均提交。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:4}
+不看 \cref{out:b3:transactions-and-recovery:sqlite}，预测在每种日志模式下 \cref{lst:b3:transactions-and-recovery:sqlite} 中的哪些步骤会失败，以及 B 的三次读取各返回什么。用 SQLite 的锁解释每次失败，并解释 A 的提交为什么只在一种模式下才会被重试。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:5}
+\code{ex5_redo.py} 用一遍只重新应用已提交事务记录的重做过程进行恢复，因为其余事务反正都会被撤销。在 \cref{lst:b3:transactions-and-recovery:workload} 中的每个崩溃点上运行它。它在哪一次崩溃时出错？哪个数据项错了，为什么？如果页从未被窃取，这一捷径为什么是正确的？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:6}
+编写 \code{WaitDie}，它是 \cref{lst:b3:transactions-and-recovery:twopl} 中调度程序的子类，其 \code{on_wait} 采用等待–死亡策略，且事务的编号即为其时间戳。在随机程序上测试：它允许的每一次等待，都是较老的事务等待较年轻的事务；并统计医生问题中会使其中止某个事务的交错执行数量。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:7}
+证明 \cref{out:b3:transactions-and-recovery:schedules} 中的\emph{盲写}调度是\omterm{def:b3:transactions-and-recovery:schedule}{视图可串行化}的，但不是\omterm{def:b3:transactions-and-recovery:schedule}{冲突可串行化}的。然后证明每个\omterm{def:b3:transactions-and-recovery:schedule}{冲突可串行化}的调度都是\omterm{def:b3:transactions-and-recovery:schedule}{视图可串行化}的。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:8}
+两个事务各自按此顺序先读后写数据项 $x_1, \ldots, x_k$。对 $k = 1$，手工数出它们可串行化的交错执行数。证明：一个交错执行是\omterm{def:b3:transactions-and-recovery:schedule}{冲突可串行化}的，当且仅当在每个数据项上，一个事务的两个操作都先于另一个事务的操作，并且在每个数据项上先出现的都是同一个事务。借助程序对 $k \le 4$ 计数。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:9}
+每个由\omterm{def:b3:transactions-and-recovery:2pl}{严格两阶段封锁}产生的调度都是\omterm{def:b3:transactions-and-recovery:2pl}{可恢复调度}，且不会出现\omterm{def:b3:transactions-and-recovery:2pl}{级联中止}。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:transactions-and-recovery:10}
+证明等待–死亡永远不会形成\omterm{def:b3:concurrency:deadlock}{死锁}，并且，若被中止的事务以其原始时间戳重新开始，则在假设每个事务一旦持有其全部锁便能在有限时间内结束的前提下，每个事务最终都会提交。对伤害–等待，同样的结论是否成立？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:transactions-and-recovery:11}
+证明恢复过程在恢复期间发生崩溃时仍是\omterm{def:b3:file-systems:consistency}{幂等}的：若恢复本身在写入若干 CLR 后崩溃，则从扩展后的日志重新恢复所得的结果，与一次未被打断的恢复相同。\code{crash_all.py} 在 59 个点上检验了这一点。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:transactions-and-recovery:12}
+证明\omterm{def:b3:transactions-and-recovery:mvcc}{快照隔离}永远不会允许丢失更新：两个并发事务若都读取并写入同一数据项，则二者不可能都提交。借助医生问题中的调度说明它允许写偏斜。然后证明\omterm{def:b3:transactions-and-recovery:mvcc}{可串行化快照隔离}背后的条件：若\omterm{def:b3:transactions-and-recovery:mvcc}{快照隔离}下的一次执行不可串行化，则存在某个事务，它既有一条入的读–写反依赖，又有一条出的读–写反依赖，且这两条依赖涉及的都是并发事务。
+\end{exercise}
+
+\section{周末问题}\label{sec:b3:transactions-and-recovery:problem}
+
+\begin{problem}[{周末问题——Brenmoor 诊所的两名值班医生}]\label{pb:b3:transactions-and-recovery:1}
+Brenmoor 诊所的规定是：夜间两名医生爱丽丝和鲍勃中至少有一人在值班。值班表是一张表，每位医生占一行；医生下班时运行一个由四步组成的事务：读取爱丽丝的行，读取鲍勃的行，若两人都在值班，则把自己那一行设为下班，然后提交。某个晚上，两位医生同时申请下班。本题在几种协议下运行二人两个事务的每一种交错执行，并统计违反规定的夜晚数。
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/doctors.py}{18}{37}{\omterm{def:b3:transactions-and-recovery:mvcc}{快照隔离}下的一种交错执行；使用 \code{materialise} 时，两个事务还会写入同一共享行。}\label{lst:b3:transactions-and-recovery:doctors}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/doctors.txt}{四种协议下两个事务的每一种交错执行：无人值班的情形出现了多少次，以及事务被中止的次数。}\label{out:b3:transactions-and-recovery:doctors}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——不变式。}
+\begin{enumerate}
+  \item 将两个事务写成由读写操作构成的调度，其中 $T_1$ 对应爱丽丝，$T_2$ 对应鲍勃，写操作是有条件的。
+  \item 证明每个事务单独执行时都能保持该规定。
+  \item 证明两种串行顺序都能保持该规定，并说明每位医生在各种顺序下各看到什么。
+  \item 两个事务的交错执行共有多少种？这里将其视为八个步骤的排列。
+  \item 其中有多少种是串行的？
+  \item 画出交错执行 $R_1(A)\,R_2(A)\,R_1(B)\,R_2(B)\,W_1(A)\,W_2(B)$ 的\omterm{def:b3:transactions-and-recovery:schedule}{优先图}。它是否可串行化？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——每一种交错执行。}
+\begin{enumerate}[resume]
+  \item 在\omterm{def:b3:transactions-and-recovery:mvcc}{快照隔离}下，哪些交错执行使每位医生都看到两人都在值班？
+  \item 为什么“先提交者胜”规则在这里从不触发？
+  \item 根据\cref{out:b3:transactions-and-recovery:doctors}，\omterm{def:b3:transactions-and-recovery:mvcc}{快照隔离}下有多少种交错执行违反了该规定？请解释这个数字。
+  \item 在\omterm{def:b3:transactions-and-recovery:2pl}{严格两阶段封锁}下，为什么没有任何交错执行违反该规定？
+  \item 哪些交错执行会发生\omterm{def:b3:concurrency:deadlock}{死锁}？共有多少种？
+  \item 为什么其余的交错执行不会出现\omterm{def:b3:concurrency:deadlock}{死锁}就能运行？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——异常。}
+\begin{enumerate}[resume]
+  \item 说出这一异常，并给出一个违规夜晚中的两条读–写反依赖。
+  \item 为什么某一隔离级别的脏读、不可重复读和幻读检查都无法发现它？
+  \item 在 WAL 模式下的 SQLite 是否会允许这种情况发生，其中每个事务都以普通的 \code{BEGIN} 开始？若改用 \code{BEGIN IMMEDIATE} 呢？
+  \item 在\omterm{def:b3:transactions-and-recovery:mvcc}{快照隔离}下，像 \cref{lst:b3:transactions-and-recovery:trigger} 那样的\omterm{def:b3:transactions-and-recovery:trigger}{触发器}能否应对这一异常？
+  \item 假设该规定由查询 \code{count(*) WHERE on_call} 检查，并且可以插入第三位医生。那么，对两个已有行加的锁会漏掉哪种异常？
+  \item 哪种锁可以阻止它？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——修复方案。}
+\begin{enumerate}[resume]
+  \item 将冲突物化：两个事务还写入值班表中的同一共享行。为什么\omterm{def:b3:transactions-and-recovery:mvcc}{快照隔离}此时会中止 68 种交错执行，却不违反任何规定？
+  \item \omterm{def:b3:transactions-and-recovery:mvcc}{可串行化快照隔离}在没有额外行时，同样中止相同的 68 种交错执行。\code{mvcc.py} 中止的是哪一个事务，原因是什么？
+  \item 与\omterm{def:b3:transactions-and-recovery:2pl}{两阶段封锁}比较：它中止 48 次。为什么更少？
+  \item 在等待–死亡下，\cref{exo:b3:transactions-and-recovery:6} 统计出 52 次。为什么多于 48？
+  \item 对于该诊所（每晚运行两次此事务），你会选择哪种修复方案？
+  \item 总结：在 70 种交错执行中，\omterm{def:b3:transactions-and-recovery:mvcc}{快照隔离}违反了多少种，各修复方案分别违反多少种，它们的代价体现在多少次中止上？
+\end{enumerate}
+\end{problem}

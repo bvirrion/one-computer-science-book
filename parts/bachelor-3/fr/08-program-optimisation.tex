@@ -1,0 +1,402 @@
+\chapter{Analyse et optimisation de programmes}\label{ch:b3:program-optimisation}
+
+Le compilateur du \cref{ch:b3:code-generation} est correct et lent~: chaque temporaire réside en mémoire, chaque copie est exécutée, et une constante calculée à la compilation par un lecteur est recalculée à l'exécution par la machine. Ce chapitre le rend plus rapide sans le rendre faux. Chaque optimisation repose sur un fait sur le programme qui vaut pour toutes ses exécutions, comme «~ce temporaire n'est jamais relu~» ou «~ce temporaire vaut toujours 42~». Ces faits sont calculés par une seule méthode~: un système d'équations sur le graphe de flot de contrôle, résolu comme un \omterm{def:b3:program-optimisation:lfp}{point fixe}. Grâce à eux, le chapitre supprime le travail inutile dans le \omterm{def:b3:code-generation:tac}{code à trois adresses}, attribue ensuite des registres aux temporaires par coloriage d'un graphe, et évalue, à l'aide de \code{rv}, ce que chaque étape fait gagner.
+
+\section{Analyse de flot de données comme point fixe}\label{sec:b3:program-optimisation:dataflow}
+
+Posons la question~: «~quels temporaires peuvent encore être lus plus tard~?~» en chaque point d'une fonction. Un temporaire est nécessaire avant une instruction si cette instruction le lit, ou s'il est nécessaire après l'instruction et que celle-ci ne l'écrase pas. Après un bloc, il est nécessaire s'il l'est au début d'un successeur. Ce sont des équations, une paire par bloc, et une boucle les rend circulaires~: ce qui est nécessaire à la fin du corps de la boucle dépend de ce qui l'est en son sommet, qui dépend du corps. On résout les équations en partant de «~rien n'est nécessaire~» et en les appliquant jusqu'à ce que plus rien ne change. Pourquoi cela se termine, et pourquoi on obtient la bonne réponse, est un théorème sur les ensembles ordonnés.
+
+\begin{recall}
+Un ordre partiel $\sqsubseteq$ sur un ensemble est réflexif, antisymétrique et transitif. Un majorant de deux éléments est au-dessus des deux~; leur borne supérieure la plus petite, lorsqu'elle existe, est en dessous de tout autre majorant.
+\end{recall}
+
+\begin{definition}[Treillis de flot de données, hauteur]\label{def:b3:program-optimisation:lattice}
+Un \emph{treillis de flot de données}\index{treillis de flot de données} est un ensemble de faits $L$ muni d'un ordre partiel $\sqsubseteq$, lu «~est au plus aussi informatif qu'une affirmation de~», dans lequel deux faits quelconques $x, y$ ont une borne supérieure la plus petite $x \sqcup y$, leur \emph{jointure}, et qui possède un plus petit élément $\bot$. Sa \emph{hauteur} est le plus grand nombre de pas stricts dans une chaîne $x_0 \sqsubset x_1 \sqsubset \dots \sqsubset x_h$.
+\end{definition}
+
+Pour la \omterm{def:b3:program-optimisation:liveness}{vivacité}, les faits sont des ensembles de temporaires, ordonnés par inclusion~; la jointure est l'union et $\bot$ est l'ensemble vide~; avec $m$ temporaires, la hauteur vaut $m$. Pour les constantes, le fait sur un temporaire est «~pas encore vu~» ($\bot$), «~toujours la constante $k$~», ou «~pas une constante~» ($\top$), un treillis de hauteur 2 quel que soit le nombre de constantes (la figure ci-dessous)~; pour $m$ temporaires, on prend un tel fait par temporaire, de hauteur $2m$.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, x=10mm, y=11mm,
+  v/.style={font=\small, inner sep=2pt}]
+  \node[v] (top) at (0, 2) {$\top$ (pas une constante)};
+  \foreach \k/\j in {-2/1, -1/2, 0/3, 1/4, 2/5}
+    \node[v] (c\j) at ({1.2*\k}, 1) {$\k$};
+  \node[v] at (-3.3, 1) {$\cdots$};
+  \node[v] at (3.3, 1) {$\cdots$};
+  \node[v] (bot) at (0, 0) {$\bot$ (pas encore vu)};
+  \foreach \j in {1, ..., 5} {
+    \draw (c\j) -- (top.south);
+    \draw (c\j) -- (bot.north);
+  }
+  \begin{scope}[xshift=75mm]
+    \node[v] (abc) at (0, 3) {$\{n, s, i\}$};
+    \node[v] (ns) at (-1.4, 2) {$\{n, s\}$};
+    \node[v] (ni) at (0, 2) {$\{n, i\}$};
+    \node[v] (si) at (1.4, 2) {$\{s, i\}$};
+    \node[v] (n) at (-1.4, 1) {$\{n\}$};
+    \node[v] (s) at (0, 1) {$\{s\}$};
+    \node[v] (i) at (1.4, 1) {$\{i\}$};
+    \node[v] (e) at (0, 0) {$\emptyset$};
+    \draw (abc) -- (ns) (abc) -- (ni) (abc) -- (si);
+    \draw (ns) -- (n) (ns) -- (s) (ni) -- (n) (ni) -- (i) (si) -- (s) (si) -- (i);
+    \draw (n) -- (e) (s) -- (e) (i) -- (e);
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Deux \omterm{def:b3:program-optimisation:lattice}{treillis de flot de données}, les éléments plus petits en dessous. À gauche~: la valeur d'un temporaire pour la \omterm{def:b3:program-optimisation:constprop}{propagation des constantes}~; deux constantes différentes se joignent en $\top$, donc la hauteur vaut 2. À droite~: les ensembles de trois temporaires ordonnés par inclusion, le treillis de la \omterm{def:b3:program-optimisation:liveness}{vivacité}~; sa hauteur vaut 3.}
+\end{omfigure}
+
+\begin{definition}[Fonction de transfert, cadre monotone]\label{def:b3:program-optimisation:framework}
+Une \emph{fonction de transfert}\index{fonction de transfert} $f_B : L \to L$ donne le fait à une extrémité d'un bloc $B$ à partir du fait à l'autre extrémité~: à la sortie à partir de l'entrée pour une analyse \emph{directe}, à l'entrée à partir de la sortie pour une analyse \emph{arrière}. Elle est \emph{monotone} si $x \sqsubseteq y$ implique $f_B(x) \sqsubseteq f_B(y)$. Un \emph{cadre monotone}\index{cadre monotone} est un \omterm{def:b3:program-optimisation:lattice}{treillis de flot de données}, une direction, une fonction de transfert monotone par bloc, et un fait à la frontière (l'entrée, ou les sorties). Ses équations sont $\mathit{in}(B) = \bigsqcup_{P} \mathit{out}(P) \sqcup \mathit{boundary}$, sur les blocs $P$ dont proviennent les faits, et $\mathit{out}(B) = f_B(\mathit{in}(B))$.
+\end{definition}
+
+Rassemblons les faits de tous les blocs dans un seul vecteur $X \in L^n$, ordonné composante par composante. Les équations s'écrivent $X = F(X)$ pour une fonction $F : L^n \to L^n$, monotone parce que les jointures et les $f_B$ le sont. Une solution est un \omterm{def:b3:program-optimisation:lfp}{point fixe} de $F$, et celui qui est utile est le plus petit.
+
+\begin{definition}[Plus petit point fixe]\label{def:b3:program-optimisation:lfp}
+Un \emph{point fixe}\index{point fixe} de $F$ est un $X$ tel que $F(X) = X$. Le \emph{plus petit point fixe}\index{plus petit point fixe} est un point fixe qui est en dessous de tous les autres.
+\end{definition}
+
+\begin{theorem}[Points fixes par itération]\label{thm:b3:program-optimisation:kleene}
+Soit $F$ monotone sur un treillis de hauteur finie $h$ de plus petit élément $\bot$. La suite $\bot, F(\bot), F(F(\bot)), \dots$ est croissante, devient constante après au plus $h$ pas stricts, et sa valeur finale est le \omterm{def:b3:program-optimisation:lfp}{plus petit point fixe} de $F$.
+\end{theorem}
+
+\begin{proof}
+$\bot \sqsubseteq F(\bot)$ puisque $\bot$ est le plus petit, et si $F^{k-1}(\bot) \sqsubseteq F^{k}(\bot)$, alors la monotonie donne $F^{k}(\bot) \sqsubseteq F^{k+1}(\bot)$~: la suite croît. Une chaîne strictement croissante a au plus $h$ pas, donc après au plus $h$ pas stricts deux termes consécutifs sont égaux, $F(X) = X$, et la suite y reste. Pour la minimalité, soit $Y$ un \omterm{def:b3:program-optimisation:lfp}{point fixe} quelconque. $\bot \sqsubseteq Y$, et si $F^k(\bot) \sqsubseteq Y$, alors $F^{k+1}(\bot) \sqsubseteq F(Y) = Y$~; donc $X \sqsubseteq Y$.
+\end{proof}
+
+Itérer $F$ sur tout le vecteur recalcule chaque bloc dès qu'un seul a changé. L'\emph{algorithme à liste de travail}\index{algorithme à liste de travail} ne recalcule que les blocs dont les entrées ont changé~: il tient une file de blocs, démarre avec tous, et lorsque la sortie d'un bloc change, il met en file les blocs vers lesquels ses faits circulent (\cref{lst:b3:program-optimisation:solve}). Il calcule le même \omterm{def:b3:program-optimisation:lfp}{plus petit point fixe}, puisque chaque recalcul est une composante de $F$ appliquée à un vecteur inférieur au \omterm{def:b3:program-optimisation:lfp}{point fixe}, et que les valeurs ne font que croître~; l'\cref{exo:b3:program-optimisation:7} borne son travail. Le \Cref{lst:b3:program-optimisation:trait} est l'interface qu'implémente une analyse.
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/dataflow.rs}{13}{21}{Un \omterm{def:b3:program-optimisation:framework}{cadre monotone} en trait Rust~: le treillis (son plus petit élément et sa jointure), la direction, la frontière et la \omterm{def:b3:program-optimisation:framework}{fonction de transfert}.}\label{lst:b3:program-optimisation:trait}
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/dataflow.rs}{40}{75}{L'\omterm{thm:b3:program-optimisation:kleene}{algorithme à liste de travail}, pour les deux directions. Un bloc n'est remis en file que lorsqu'un fait qu'il lit a changé.}\label{lst:b3:program-optimisation:solve}
+
+\subsection{Vivacité et définitions atteignantes}
+
+\begin{definition}[Temporaire vivant]\label{def:b3:program-optimisation:liveness}
+Un temporaire est \emph{vivant}\index{vivacité}\index{temporaire vivant} en un point si un chemin depuis ce point le lit avant de l'écrire. La \emph{vivacité} est l'analyse arrière dont les faits sont des ensembles de temporaires, joints par union, avec l'ensemble vide aux sorties, et $\mathit{live}_{\mathrm{before}}(i) = \mathit{uses}(i) \cup (\mathit{live}_{\mathrm{after}}(i) \setminus \mathit{def}(i))$ pour chaque instruction $i$.
+\end{definition}
+
+La \omterm{def:b3:program-optimisation:framework}{fonction de transfert} d'un bloc applique cette règle à ses instructions de la dernière à la première (\cref{lst:b3:program-optimisation:liveness}). Elle est monotone, car un ensemble plus grand après donne un ensemble plus grand avant. La \Cref{out:b3:program-optimisation:live} l'exécute sur la fonction \code{sumsq} de \code{loop.moor}, une somme de carrés~; la solution a demandé 12 visites pour 6 blocs, soit deux passages sur une boucle.
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/liveness.rs}{34}{59}{\omterm{def:b3:program-optimisation:liveness}{Vivacité}~: une instruction, puis un bloc, lus à rebours.}\label{lst:b3:program-optimisation:liveness}
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/live_demo.txt}{Les \omterm{def:b3:program-optimisation:liveness}{temporaires vivants} au début et à la fin de chaque bloc de \code{sumsq}. \code{n}, \code{s} et \code{i} restent \omterm{def:b3:program-optimisation:liveness}{vivants} autour de la boucle~; dans le corps, \code{t3}, \code{sq}, \code{t5} et \code{t6} vivent chacun pendant une instruction.}\label{out:b3:program-optimisation:live}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\ttfamily\scriptsize, >=Stealth,
+  b/.style={draw, fill=omDef!6, rounded corners=1pt, align=left, inner sep=3pt},
+  lv/.style={font=\scriptsize, text=omThm},
+  lab/.style={font=\sffamily\scriptsize\bfseries, text=omThm}]
+  \node[b] (b0) at (0, 0) {s = 0\\i = 0};
+  \node[b] (b1) at (0, -1.7) {L1:\\if i < n goto L2};
+  \node[b] (b3) at (3.6, -3.4) {L2:\\t3 = i * i\\sq = t3\\t5 = s + sq\\s = t5\\t6 = i + 1\\i = t6\\goto L1};
+  \node[b] (b2) at (-2.4, -3.1) {goto L3};
+  \node[b] (b4) at (-2.4, -4.6) {L3:\\return s};
+  \foreach \n/\k in {b0/B0, b1/B1, b2/B2, b4/B4}
+    \node[lab, anchor=south east] at (\n.north west) {\k};
+  \node[lab, anchor=north west] at (b3.north east) {B3};
+  \draw[->] (b0) -- (b1);
+  \draw[->] (b1) -- (b2);
+  \draw[->] (b1) -- (b3);
+  \draw[->] (b2) -- (b4);
+  \draw[->] (b3.north) |- (b1.east);
+  \node[lv, anchor=south west] at (b0.north east) {$\{n\}$};
+  \node[lv, anchor=north west] at (b0.south east) {$\{n, s, i\}$};
+  \node[lv, anchor=north, yshift=-1pt] at (b1.south) {$\{n, s, i\}$};
+  \node[lv, anchor=north] at (b3.south) {$\{n, s, i\}$};
+  \node[lv, anchor=north west] at (b2.south east) {$\{s\}$};
+  \node[lv, anchor=north west] at (b4.south east) {$\emptyset$};
+\end{tikzpicture}
+\par\smallskip{\small Le graphe de flot de contrôle de \code{sumsq} avec les ensembles \omterm{def:b3:program-optimisation:liveness}{vivants} de la \cref{out:b3:program-optimisation:live} en rouge, au début de la fonction et après chaque bloc. Le \code{return} final, inatteignable, n'est pas dessiné.}
+\end{omfigure}
+
+\begin{definition}[Définition atteignante]\label{def:b3:program-optimisation:reaching}
+Une \emph{définition}\index{définition atteignante} est une instruction qui écrit un temporaire. Elle \emph{atteint} un point si un chemin qui part d'elle jusqu'à ce point n'écrit nulle part ailleurs le même temporaire. Les définitions atteignantes forment une analyse en avant sur des ensembles d'instructions, dont la jointure est l'union~: une instruction qui écrit $t$ s'ajoute elle-même et retire les autres définitions de $t$.
+\end{definition}
+
+\code{reaching.rs} l'implémente en vingt lignes avec le même trait. En haut de la boucle de \code{sumsq}, les \omterm{def:b3:program-optimisation:reaching}{définitions} qui atteignent sont $s = 0$ et $i = 0$ venant de l'entrée, et les six du corps de boucle, qui reviennent par l'arc arrière (test \code{reaching_definitions_of_the_loop}). Deux \omterm{def:b3:program-optimisation:reaching}{définitions} de \code{i} atteignent le test \code{i < n}~: celle de l'entrée et celle du corps. La section suivante donne à chacune son propre nom.
+
+\section{Affectation unique statique}\label{sec:b3:program-optimisation:ssa}
+
+La plupart des temporaires du chapitre~\ref{ch:b3:code-generation} sont écrits une seule fois, par construction. Les exceptions sont les variables, que chaque affectation réécrit. Une analyse portant sur une variable doit alors demander de quelle affectation on parle en chaque point, ce à quoi répondent les \omterm{def:b3:program-optimisation:reaching}{définitions atteignantes}, au prix d'un ensemble par point. Une forme où chaque temporaire n'a qu'une seule \omterm{def:b3:program-optimisation:reaching}{définition} fait disparaître la question~: le nom désigne la \omterm{def:b3:program-optimisation:reaching}{définition}.
+
+\begin{definition}[Affectation unique statique, fonction phi]\label{def:b3:program-optimisation:ssa}
+Une fonction est en \emph{forme SSA}\index{forme SSA} si chaque temporaire a exactement une \omterm{def:b3:program-optimisation:reaching}{définition} dans son texte. Là où des \omterm{def:b3:program-optimisation:reaching}{définitions} d'une même variable venant de chemins différents se rencontrent, au début d'un bloc, une \emph{fonction $\phi$}\index{fonction phi@fonction $\phi$} $x_3 = \phi(B_1{:}\,x_1, B_2{:}\,x_2)$ définit un nouveau nom dont la valeur est $x_1$ si le contrôle vient de $B_1$ et $x_2$ s'il vient de $B_2$.
+\end{definition}
+
+La question est de savoir où placer les fonctions $\phi$. Partout où deux chemins se rejoignent conviendrait, et en mettrait bien trop. Les bons endroits sont donnés par la dominance.
+
+\begin{definition}[Dominateur, frontière de dominance]\label{def:b3:program-optimisation:dominator}
+Un bloc $d$ \emph{domine}\index{dominateur} un bloc $b$ si tout chemin de l'entrée jusqu'à $b$ passe par $d$~; tout bloc se domine lui-même, et $d$ \emph{domine strictement} $b$ si de plus $d \ne b$. Le \emph{dominateur immédiat} de $b \ne$ entrée est le dominateur strict de $b$ que tout autre dominateur strict de $b$ domine. La \emph{frontière de dominance}\index{frontière de dominance} $\mathrm{DF}(x)$ est l'ensemble des blocs $y$ tels que $x$ domine un prédécesseur de $y$ mais ne domine pas strictement $y$. Pour un ensemble $S$, $\mathrm{DF}^{+}(S)$ est la limite de $S_1 = \mathrm{DF}(S)$, $S_{k+1} = \mathrm{DF}(S \cup S_k)$, la frontière \emph{itérée}.
+\end{definition}
+
+Les \omterm{def:b3:program-optimisation:dominator}{dominateurs} de $b$ sont son propre ensemble plus ceux communs à tous ses prédécesseurs~: $\mathrm{Dom}(b) = \{b\} \cup \bigcap_{p} \mathrm{Dom}(p)$, avec $\mathrm{Dom}(\mathrm{entry}) = \{\mathrm{entry}\}$. C'est encore un \omterm{def:b3:program-optimisation:lfp}{point fixe}, une analyse en avant dont la jointure est l'intersection, initialisée à «~tous les blocs~» (\cref{lst:b3:program-optimisation:dom}). Les \omterm{def:b3:program-optimisation:dominator}{dominateurs} d'un bloc forment une chaîne, chacun dominant le suivant, de sorte qu'ils forment un chemin dans un arbre, l'\emph{arbre de dominance}, dans lequel le parent de chaque bloc est son \omterm{def:b3:program-optimisation:dominator}{dominateur} immédiat. Les frontières se calculent en remontant cet arbre depuis chaque prédécesseur d'un point de jonction (\cref{lst:b3:program-optimisation:df}).
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/ssa.rs}{21}{56}{\omterm{def:b3:program-optimisation:dominator}{Dominateurs} par itération. Les blocs inaccessibles sont omis~: aucun chemin ne les atteint, donc rien ne les \omterm{def:b3:program-optimisation:dominator}{domine}.}\label{lst:b3:program-optimisation:dom}
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/ssa.rs}{71}{102}{\omterm{def:b3:program-optimisation:dominator}{Frontières de dominance}, et frontière itérée d'un ensemble de blocs, où vont les fonctions $\phi$.}\label{lst:b3:program-optimisation:df}
+
+\begin{lemma}[Sortie de la dominance]\label{lem:b3:program-optimisation:leave}
+Soit $x = u_0, u_1, \dots, u_k = y$ un chemin. Si $x$ ne \omterm{def:b3:program-optimisation:dominator}{domine} pas strictement $y$, un certain $u_i$ avec $i \ge 1$ est dans $\mathrm{DF}(x)$.
+\end{lemma}
+
+\begin{proof}
+Soit $i \ge 1$ le plus petit indice tel que $x$ ne \omterm{def:b3:program-optimisation:dominator}{domine} pas strictement $u_i$~; il existe puisque $u_k = y$ convient. Alors $x$ \omterm{def:b3:program-optimisation:dominator}{domine} $u_{i-1}$~: soit $i - 1 = 0$ et $u_0 = x$, soit $x$ \omterm{def:b3:program-optimisation:dominator}{domine} strictement $u_{i-1}$ par le choix de $i$. Donc $x$ \omterm{def:b3:program-optimisation:dominator}{domine} un prédécesseur de $u_i$ et ne \omterm{def:b3:program-optimisation:dominator}{domine} pas strictement $u_i$~: $u_i \in \mathrm{DF}(x)$.
+\end{proof}
+
+\begin{theorem}[Placement des fonctions phi]\label{thm:b3:program-optimisation:phi}
+Soit $S$ l'ensemble des blocs qui définissent une variable $v$, l'entrée comprise si $v$ est un paramètre, et placer une fonction $\phi$ pour $v$ au début de chaque bloc de $\mathrm{DF}^{+}(S)$. Alors (a) en chaque utilisation de $v$, la dernière \omterm{def:b3:program-optimisation:reaching}{définition} de $v$ (une \omterm{def:b3:program-optimisation:reaching}{définition} d'origine ou une fonction $\phi$) est la même sur tout chemin depuis l'entrée, et son bloc \omterm{def:b3:program-optimisation:dominator}{domine} l'utilisation. (b) Toute fonction $\phi$ placée ainsi se trouve dans un bloc où deux chemins issus de \omterm{def:b3:program-optimisation:reaching}{définitions} différentes de $v$ se rejoignent pour la première fois~: aucune n'est placée là où une seule \omterm{def:b3:program-optimisation:reaching}{définition} peut arriver. Certaines peuvent quand même être placées là où $v$ est morte, et celles-ci peuvent être omises sans perdre (a)~; la \omterm{def:b3:program-optimisation:ssa}{forme SSA} élaguée les omet (\cref{exo:b3:program-optimisation:9}).
+\end{theorem}
+
+\begin{proof}
+On prouve (a)~; (b) est admis. Soit $D = S \cup \mathrm{DF}^{+}(S)$, l'ensemble des blocs où $v$ est définie une fois les fonctions $\phi$ placées. $D$ est clos par frontières~: $\mathrm{DF}(D) \subseteq D$, par la construction de la limite. Prenons une utilisation de $v$ dans le bloc $y$, après une \omterm{def:b3:program-optimisation:reaching}{définition} quelconque de $v$ dans $y$ (sinon, on traite le début de $y$ de la même façon), et un chemin $\pi$ de l'entrée jusqu'à $y$. Soit $x$ le dernier bloc de $D$ sur $\pi$, $y$ compris~; il existe, puisque $v$ est définie avant d'être utilisée. Si $x \ne y$ et que $x$ ne \omterm{def:b3:program-optimisation:dominator}{domine} pas strictement $y$, le \cref{lem:b3:program-optimisation:leave} appliqué à la partie de $\pi$ allant de $x$ à $y$ donnerait un bloc ultérieur de $\mathrm{DF}(x) \subseteq D$ sur $\pi$, ce qui contredit le choix de $x$. Donc $x$ \omterm{def:b3:program-optimisation:dominator}{domine} $y$.
+
+Soit $x'$ le dernier bloc de $D$ sur un autre chemin $\pi'$. Les deux dominent $y$, donc l'un \omterm{def:b3:program-optimisation:dominator}{domine} l'autre~; supposons que $x$ \omterm{def:b3:program-optimisation:dominator}{domine} strictement $x'$. Comme $x'$ ne \omterm{def:b3:program-optimisation:dominator}{domine} pas $x$, un chemin de l'entrée jusqu'à $x$ évite $x'$. Suivons-le, puis suivons la partie de $\pi$ après sa dernière visite à $x$~: cette partie ne contient aucun bloc de $D$ hormis $x$, donc elle évite $x'$ aussi, et le tout est un chemin de l'entrée à $y$ qui évite $x'$, ce qui contredit le fait que $x'$ \omterm{def:b3:program-optimisation:dominator}{domine} $y$. Donc $x = x'$~: tout chemin atteint l'utilisation par la même dernière \omterm{def:b3:program-optimisation:reaching}{définition}.
+\end{proof}
+
+Le renommage parcourt ensuite l'arbre de dominance depuis l'entrée, avec une pile de noms courants par variable~: une \omterm{def:b3:program-optimisation:reaching}{définition} empile un nom neuf, une utilisation prend le nom au sommet, et en sortant d'un bloc les piles sont dépilées. Avant de quitter un bloc, le parcours remplit les arguments des fonctions $\phi$ de ses successeurs avec les noms courants à sa fin. La \Cref{out:b3:program-optimisation:ssa} montre le résultat pour \code{sumsq}~: \code{s} et \code{i} sont chacune affectées deux fois, donc chacune reçoit une fonction $\phi$ à l'en-tête de la boucle, B1, qui est la frontière du corps B3. Les temporaires écrits une seule fois gardent leurs noms.
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/ssa_demo.txt}{\omterm{def:b3:program-optimisation:dominator}{Dominateurs}, \omterm{def:b3:program-optimisation:dominator}{dominateurs} immédiats et frontières de \code{sumsq}, puis sa \omterm{def:b3:program-optimisation:ssa}{forme SSA}. Les noms sont numérotés à partir de 0 pour chaque variable.}\label{out:b3:program-optimisation:ssa}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, x=13mm, y=10mm,
+  n/.style={draw, circle, fill=omDef!8, minimum size=7mm, inner sep=0pt, font=\sffamily\small}]
+  \node[n] (b0) at (0, 0) {B0};
+  \node[n] (b1) at (0, -1.2) {B1};
+  \node[n] (b2) at (-1, -2.4) {B2};
+  \node[n] (b3) at (1, -2.4) {B3};
+  \node[n] (b4) at (-1, -3.6) {B4};
+  \draw[->, thick] (b0) -- (b1);
+  \draw[->, thick] (b1) -- (b2);
+  \draw[->, thick] (b1) -- (b3);
+  \draw[->, thick] (b2) -- (b4);
+  \draw[->, densely dashed, omThm] (b3) to[bend right=40] node[right, font=\scriptsize] {DF(B3)} (b1);
+  \draw[->, densely dashed, omThm] (b1) to[loop left, min distance=9mm] node[left, font=\scriptsize] {DF(B1)} (b1);
+  \node[font=\scriptsize, align=left, anchor=west] at (1.8, -1.2) {$\phi$ pour \texttt{s} et \texttt{i} en B1~:\\$\mathrm{DF}^{+}(\{\mathrm{B0}, \mathrm{B3}\}) = \{\mathrm{B1}\}$};
+\end{tikzpicture}
+\par\smallskip{\small L'arbre de dominance de \code{sumsq} (en trait plein), chaque bloc sous son \omterm{def:b3:program-optimisation:dominator}{dominateur} immédiat, et les deux frontières non vides (en pointillés). \code{s} et \code{i} sont définies en B0 et B3~; la frontière itérée de ces blocs est B1, l'en-tête de la boucle.}
+\end{omfigure}
+
+La \omterm{def:b3:program-optimisation:ssa}{forme SSA} est celle que les compilateurs optimisants gardent d'un programme entre leurs passes~: une analyse portant sur un nom est une analyse portant sur une seule \omterm{def:b3:program-optimisation:reaching}{définition}, et beaucoup des analyses de la section suivante se réduisent à une seule passe. Le programme de ce chapitre reste en \omterm{def:b3:code-generation:tac}{code à trois adresses} et utilise les équations de flot de données~; la \omterm{def:b3:program-optimisation:ssa}{forme SSA} est calculée et affichée, et les exercices l'utilisent.
+
+\section{Les optimisations classiques}\label{sec:b3:program-optimisation:optimisations}
+
+Une optimisation est une transformation du code qui conserve sa signification, au sens du chapitre~\ref{ch:b3:code-generation}~: sur chaque entrée pour laquelle le programme d'origine termine normalement, le programme transformé affiche la même chose et se termine avec le même code de sortie. Chacune ci-dessous est justifiée par un fait calculé par une analyse de flot de données, et ce fait est ce dont la preuve a besoin.
+
+\begin{definition}[Propagation des constantes]\label{def:b3:program-optimisation:constprop}
+La \emph{propagation des constantes}\index{propagation des constantes} est l'analyse en avant dont le fait en chaque point associe à chaque temporaire $\bot$, une constante $k$ ou $\top$, la jointure étant prise point par point dans le treillis de la figure ci-dessus~; les paramètres valent $\top$ à l'entrée. Sa transformation remplace une utilisation d'un temporaire par $k$ là où le fait indique $k$, calcule à la compilation une opération dont les opérandes sont des constantes (\emph{repliement des constantes}\index{repliement des constantes}), et remplace un branchement dont l'issue est alors connue par un saut, ou le supprime.
+\end{definition}
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/opt.rs}{15}{29}{Le treillis d'un temporaire, et sa jointure, appelée \code{meet} par tradition.}\label{lst:b3:program-optimisation:lattice}
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/opt.rs}{140}{172}{Transformation de la \omterm{def:b3:program-optimisation:constprop}{propagation des constantes}~: les faits sont recalculés instruction par instruction depuis le début de chaque bloc.}\label{lst:b3:program-optimisation:constprop}
+
+\begin{theorem}[La propagation des constantes est correcte]\label{thm:b3:program-optimisation:cpsound}
+Si le \omterm{def:b3:program-optimisation:lfp}{plus petit point fixe} associe à $t$ la constante $k$ en un point, alors sur toute exécution qui atteint ce point, $t$ vaut $k$ là.
+\end{theorem}
+
+\begin{proof}
+Disons qu'un état concret, c'est-à-dire une valeur pour chaque temporaire, \emph{s'accorde avec} un fait si chaque temporaire auquel le fait associe une constante vaut cette constante. Par récurrence sur le nombre d'instructions exécutées, l'état en chaque point s'accorde avec le fait que donne la solution en ce point. À l'entrée, le fait n'associe que des paramètres à $\top$, et tout état s'accorde avec lui. Pour une instruction~: si l'état avant s'accorde avec le fait avant, l'état après s'accorde avec l'image de ce fait par la \omterm{def:b3:program-optimisation:framework}{fonction de transfert}, car cette fonction calcule la même opération sur les mêmes constantes et donne $\top$ dès qu'un opérande n'est pas connu~; le repliement utilise l'arithmétique sur 32 bits de Moor, celle de l'interpréteur. Le long d'une arête, le fait à la cible est la jointure des faits de ses prédécesseurs, donc il est au-dessus du fait de l'arête empruntée, et un état qui s'accorde avec un fait s'accorde avec tout fait qui lui est au-dessus. Un temporaire associé à $\bot$ en un point accessible n'a été écrit sur aucun chemin qui y mène, et la \omterm{def:b3:lexical-analysis:phases}{partie avant} ne permet pas de le lire.
+\end{proof}
+
+Remplacer une utilisation par sa constante ne change aucune valeur, donc aucune sortie. Un branchement sur deux constantes a toujours la même issue, si bien que le remplacer par un saut ou le supprimer ne modifie aucun chemin parcouru à l'exécution.
+
+\begin{definition}[Propagation des copies, numérotation des valeurs, code mort]\label{def:b3:program-optimisation:others}
+La \emph{propagation des copies}\index{propagation des copies} remplace une utilisation de $x$ par $y$ là où la copie $x = y$ est \emph{disponible}~: sur tout chemin menant au point, elle a été exécutée et ni $x$ ni $y$ n'a été écrit depuis. \emph{Numérotation des valeurs}\index{numérotation des valeurs} donne à chaque valeur calculée un numéro, de sorte que deux opérations de même opérateur appliquées à des opérandes de mêmes numéros reçoivent le même numéro~; un calcul dont la valeur a déjà un temporaire est remplacé par une copie de celui-ci. Une instruction est \emph{code mort}\index{code mort} si elle ne peut jamais s'exécuter, ou si elle n'a d'effet que d'écrire un temporaire qui n'est pas \omterm{def:b3:program-optimisation:liveness}{vivant} après elle~; l'\emph{élimination du code mort} la supprime.
+\end{definition}
+
+Les copies disponibles forment une analyse en avant comme les autres, à une différence près~: une copie doit être vraie sur \emph{tout} chemin, si bien que la jointure est l'intersection, et l'élément minimal est «~toutes les copies~». \code{opt.rs} numérote les valeurs à l'intérieur de chaque bloc seulement, ce qui suffit à repérer \code{a * b} calculé deux fois dans une même expression. Le \Cref{lst:b3:program-optimisation:dce} élimine le \omterm{def:b3:program-optimisation:others}{code mort}, avec la \omterm{def:b3:program-optimisation:liveness}{vivacité} de la section précédente. Chacune est prouvée correcte à la manière de la \omterm{def:b3:program-optimisation:constprop}{propagation des constantes}~: le fait vaut sur toute exécution, et sous ce fait la transformation ne modifie aucune valeur qui soit jamais lue.
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/opt.rs}{284}{310}{Élimination du \omterm{def:b3:program-optimisation:others}{code mort}. Une écriture en mémoire, un appel ou un saut ne sont jamais supprimés au seul motif qu'ils seraient morts, puisque leur effet n'est pas un temporaire.}\label{lst:b3:program-optimisation:dce}
+
+Les passes se nourrissent mutuellement. Le repliement de \code{a * 7}, avec \code{a} connu égal à 6, donne 42~; la propagation de cette valeur peut décider d'un branchement~; le branchement supprimé rend un bloc inaccessible~; le bloc supprimé rend morts certains temporaires~; leurs \omterm{def:b3:program-optimisation:reaching}{définitions} supprimées rendent morts d'autres temporaires. \code{optimise} exécute donc les quatre passes à tour de rôle jusqu'à ce qu'un tour ne change rien, ce qui arrive puisque chaque passe ne fait que supprimer des instructions ou remplacer des opérandes par des constantes. L'exercice~\ref{exo:b3:program-optimisation:4} prédit le résultat sur un programme qui se replie entièrement.
+
+\begin{remark}
+Le \omterm{def:b3:program-optimisation:lfp}{point fixe} que calcule la \omterm{def:b3:program-optimisation:constprop}{propagation des constantes} n'est pas le meilleur fait possible. Dans \code{if c > 0 { a = 2; b = 3; } else { a = 3; b = 2; } x = a + b;}, $x$ vaut 5 sur les deux chemins, pourtant la jointure en fin de \code{if} rend \code{a} et \code{b} tous deux $\top$ avant l'addition, et $x$ est évalué à $\top$. L'exercice~\ref{exo:b3:program-optimisation:10} montre que cela tient à ce que les \omterm{def:b3:program-optimisation:framework}{fonctions de transfert} de la \omterm{def:b3:program-optimisation:constprop}{propagation des constantes} ne distribuent pas sur les jointures.
+\end{remark}
+
+Une transformation supplémentaire est énoncée et laissée en exercice~\ref{exo:b3:program-optimisation:12}. Dans \code{while i < 100 { s = s + a * b + i; i = i + 1; }}, le produit \code{a * b} est le même à chaque itération, puisque rien dans la boucle n'écrit \code{a} ni \code{b}. Le \emph{déplacement de code invariant de boucle} le calcule une fois, avant la boucle. Les \omterm{def:b3:program-optimisation:dominator}{dominateurs} donnent les boucles~: une arête $b \to h$ telle que $h$ \omterm{def:b3:program-optimisation:dominator}{domine} $b$ est un \emph{arc arrière}, et les blocs qui peuvent atteindre $b$ sans passer par $h$ forment, avec $h$, la boucle qu'il ferme.
+
+\section{Allocation de registres par coloriage de graphe}\label{sec:b3:program-optimisation:regalloc}
+
+\begin{definition}[Allocation de registres, graphe d'interférence]\label{def:b3:program-optimisation:regalloc}
+Une \emph{allocation de registres}\index{allocation de registres} décide, pour chaque temporaire, s'il vit dans un registre, et lequel, ou en mémoire. Deux temporaires \emph{interfèrent} si l'un est écrit en un point où l'autre est \omterm{def:b3:program-optimisation:liveness}{vivant} et peut contenir une valeur différente~; le \emph{graphe d'interférence}\index{graphe d'interférence} a pour sommets les temporaires et une arête entre chaque paire qui interfère.
+\end{definition}
+
+Deux temporaires qui n'interfèrent pas peuvent partager un registre~: là où l'un d'eux contient une valeur qui sera lue, l'autre ne contient rien qui le sera. L'exception de la \omterm{def:b3:program-optimisation:reaching}{définition} de l'interférence concerne les copies~: après \code{x = y}, les deux contiennent la même valeur, et partager un registre est sans danger, voire utile (cela fait disparaître la copie). Le \Cref{lst:b3:program-optimisation:interference} construit le graphe à partir des ensembles de \omterm{def:b3:program-optimisation:liveness}{vivacité} après chaque instruction. Les paramètres arrivent ensemble, dans \code{a0}, \code{a1}, \dots, si bien qu'ils interfèrent entre eux et avec tout ce qui est \omterm{def:b3:program-optimisation:liveness}{vivant} à l'entrée.
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/regalloc.rs}{31}{59}{Le \omterm{def:b3:program-optimisation:regalloc}{graphe d'interférence}~: chaque \omterm{def:b3:program-optimisation:reaching}{définition} face aux \omterm{def:b3:program-optimisation:liveness}{temporaires vivants} après elle, sauf la source d'une copie.}\label{lst:b3:program-optimisation:interference}
+
+\begin{recall}
+Le volume de première année a coloré des graphes~: un coloriage à $k$ couleurs attribue à chaque sommet l'une de $k$ couleurs de sorte que les deux extrémités de chaque arête diffèrent. Il a traduit la question «~existe-t-il un coloriage à $k$ couleurs~?~» en problème de satisfiabilité.
+\end{recall}
+
+Un $k$-coloriage du \omterm{def:b3:program-optimisation:regalloc}{graphe d'interférence} est une allocation à $k$ registres. Décider si un graphe en admet un est NP-complet pour tout $k \ge 3$ fixé, comme le démontre le chapitre~\ref{ch:b3:np-completeness} pour $k = 3$~; le plus petit nombre de couleurs suffisant, le nombre chromatique du graphe, est tout aussi difficile à calculer. Un compilateur utilise donc une heuristique, fondée sur un fait simple.
+
+\begin{proposition}[Simplifier]\label{prop:b3:program-optimisation:simplify}
+Si un sommet $v$ de $G$ a moins de $k$ voisins, alors $G$ est $k$-coloriable si et seulement si $G - v$ l'est.
+\end{proposition}
+
+\begin{proof}
+Un coloriage de $G$ se restreint à un coloriage de $G - v$. Réciproquement, colorions $G - v$~; les voisins de $v$ utilisent au plus $k - 1$ couleurs, donc l'une des $k$ est libre pour $v$.
+\end{proof}
+
+\begin{definition}[Déversement]\label{def:b3:program-optimisation:spill}
+Un temporaire \emph{déversé}\index{déversé} vit dans un emplacement du \omterm{def:b3:code-generation:frame}{cadre d'appel} au lieu d'un registre, et il est chargé avant chaque utilisation et enregistré après chaque \omterm{def:b3:program-optimisation:reaching}{définition}. Son \emph{coût de déversement} estime les accès mémoire que cela ajoute~: ici, chaque utilisation ou \omterm{def:b3:program-optimisation:reaching}{définition} compte pour $10^{d}$, où $d$ est la profondeur des boucles qui l'entourent.
+\end{definition}
+
+L'allocateur (\cref{lst:b3:program-optimisation:colour}) reprend la proposition~: tant qu'un sommet a moins de $k$ voisins, il le retire et l'empile sur une pile (\emph{simplifier}). Lorsqu'aucun n'en a, il retire le sommet de plus faible \omterm{def:b3:program-optimisation:spill}{coût de déversement} par voisin et le marque \omterm{def:b3:program-optimisation:spill}{déversé} (\emph{déverser}). Puis il dépile et attribue à chaque sommet la plus petite couleur que ses voisins déjà colorés n'utilisent pas (\emph{sélectionner})~; par la proposition, il en reste toujours une de libre. Les registres sont \code{s0}--\code{s11}, que l'appelé doit préserver, de sorte qu'une valeur placée dans l'un d'eux survit aux appels~; chaque fonction sauvegarde ceux qu'elle utilise. % ledger: b3:rv-preserved
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/regalloc.rs}{104}{137}{Simplifier, déverser et sélectionner. Un temporaire \omterm{def:b3:program-optimisation:spill}{déversé} n'est pas coloré~; il conserve un emplacement de pile.}\label{lst:b3:program-optimisation:colour}
+
+La \Cref{out:b3:program-optimisation:colour} optimise \code{sumsq}, construit son \omterm{def:b3:program-optimisation:regalloc}{graphe d'interférence} et le colorie. \code{n}, \code{s}, \code{i} et \code{t3} sont tous \omterm{def:b3:program-optimisation:liveness}{vivants} après \code{t3 = i * i}~; ils forment donc une clique et demandent quatre registres~; avec trois, l'un d'eux est \omterm{def:b3:program-optimisation:spill}{déversé}, et le moins coûteux par voisin est \code{n}, lu une fois par itération et ayant cinq voisins.
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/color_demo.txt}{\code{sumsq} optimisé (la copie \code{sq = t3} a disparu), son \omterm{def:b3:program-optimisation:regalloc}{graphe d'interférence} avec le \omterm{def:b3:program-optimisation:spill}{coût de déversement} et les voisins de chaque temporaire, et des coloriages à trois et à quatre registres.}\label{out:b3:program-optimisation:colour}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\ttfamily\small, x=14mm, y=12mm,
+  r/.style={circle, draw, minimum size=8mm, inner sep=0pt}]
+  \node[r, fill=omDef!25] (n) at (0, 0) {n};
+  \node[r, fill=omMeth!30] (s) at (1.5, 0.9) {s};
+  \node[r, fill=omThm!20] (i) at (1.5, -0.9) {i};
+  \node[r, fill=black!8] (t3) at (3, 0) {t3};
+  \node[r, fill=black!8] (t5) at (-1.5, -0.9) {t5};
+  \node[r, fill=black!8] (t6) at (-1.5, 0.9) {t6};
+  \draw (n) -- (s) (n) -- (i) (n) -- (t3) (n) -- (t5) (n) -- (t6);
+  \draw (s) -- (i) (s) -- (t3) (s) -- (t6);
+  \draw (i) -- (t3) (i) -- (t5);
+  \node[font=\scriptsize\rmfamily, align=left, anchor=west] at (3.6, 0) {couleur 0~: \texttt{t3}, \texttt{t5}, \texttt{t6}\\couleur 1~: \texttt{i}\\couleur 2~: \texttt{n}\\couleur 3~: \texttt{s}};
+\end{tikzpicture}
+\par\smallskip{\small Le \omterm{def:b3:program-optimisation:regalloc}{graphe d'interférence} de \code{sumsq}, 6 sommets et 10 arêtes comme dans la \cref{out:b3:program-optimisation:colour}, colorié avec quatre couleurs. \code{n}, \code{s}, \code{i} et \code{t3} forment une clique, donc trois couleurs ne suffisent pas. Les trois temporaires à courte durée de vie partagent la couleur 0.}
+\end{omfigure}
+
+La \omterm{def:b3:code-generation:selection}{sélection d'instructions} du chapitre~\ref{ch:b3:code-generation} est adaptée en un point~: un opérande placé dans un registre est utilisé là où il se trouve, et seul un opérande \omterm{def:b3:program-optimisation:spill}{déversé} est chargé dans un registre temporaire (\cref{lst:b3:program-optimisation:get}). Un résultat est calculé directement dans son registre, et il n'est enregistré que s'il est \omterm{def:b3:program-optimisation:spill}{déversé}.
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/rvgen.rs}{35}{63}{Opérandes et résultats une fois que les temporaires ont une localisation. La constante 0 est le registre \code{zero}.}\label{lst:b3:program-optimisation:get}
+
+\begin{definition}[Fusion de registres]\label{def:b3:program-optimisation:coalescing}
+La \emph{fusion de registres}\index{fusion de registres} réunit en un seul sommet les deux sommets d'une copie \code{x = y} qui n'interfèrent pas, de sorte qu'ils reçoivent le même registre et que la copie devienne \code{mv r, r}, qui est supprimée.
+\end{definition}
+
+Notre allocateur ne fusionne pas, et sa sortie en montre le coût~: dans la boucle de \code{sumsq}, \code{s = t5} et \code{i = t6} deviennent des instructions \code{mv} exécutées à chaque itération. Fusionner des sommets augmente les degrés et peut transformer un graphe coloriable en un graphe qui ne l'est pas~; la fusion n'est donc faite que lorsqu'elle ne peut pas provoquer de déversement, par exemple lorsque le sommet fusionné a moins de $k$ voisins de degré $k$ ou plus.
+
+\section{Mesures}\label{sec:b3:program-optimisation:measured}
+
+\code{moorc_opt} compile à trois niveaux~: \code{-O0} est le compilateur du chapitre~\ref{ch:b3:code-generation}, \code{-O1} applique les optimisations de ce chapitre et conserve chaque temporaire sur la pile, et \code{-O2} ajoute l'allocateur. La \Cref{out:b3:program-optimisation:measured} exécute trois échantillons à chaque niveau sur \code{rv}, qui compte exactement~; ce sont des nombres d'instructions, non des durées.
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/before_after.txt}{Trois échantillons du chapitre~\ref{ch:b3:code-generation} compilés aux trois niveaux~: instructions exécutées, chargements et enregistrements. Chaque niveau affiche le même résultat et sort avec le même code.}\label{out:b3:program-optimisation:measured}
+
+Trois choses ressortent. D'abord, \code{-O1} aide à peine ces échantillons~: leurs copies sont des variables de boucle, \omterm{def:b3:program-optimisation:liveness}{vivantes} autour de la boucle, qu'aucune passe ici ne peut supprimer. Sur du code \omterm{def:b3:type-systems:linear}{linéaire}, il aide beaucoup~: \code{expr.moor} passe de 45 instructions à 13, car tout ce qu'il contient est une constante. Ensuite, l'allocateur supprime la plupart des accès mémoire partout~: \code{sum_array} passe de 263 à 34 chargements et enregistrements. Enfin, sur \code{fib}, \code{-O2} exécute \emph{davantage} d'instructions que \code{-O1}, 448\,781 contre 426\,885, bien qu'il fasse un quart d'accès mémoire en moins. Chaque appel sauvegarde et restaure désormais les registres \code{s} qu'il utilise, trois d'entre eux et \code{ra}, et la moitié des appels sont des feuilles qui retournent aussitôt~: l'appel de feuille est passé de 11 à 16 instructions. Un compilateur qui teste $n < 2$ avant de sauvegarder quoi que ce soit, comme gcc le faisait au chapitre~\ref{ch:b3:code-generation}, évite ce coût~; la technique, qui ne place les sauvegardes que sur les chemins qui en ont besoin, s'appelle \emph{shrink-wrapping}.
+
+\begin{inpractice}[Compter avant de chronométrer]
+Les comptages de \code{rv} sont exacts et identiques à chaque exécution, de sorte qu'un changement d'une instruction par itération se voit, ce qu'aucune mesure de durée sur un ordinateur portable ne montrerait. Ce ne sont pas des durées~: sur un processeur réel, un chargement coûte plus ou moins cher selon l'endroit où se trouvent les données, et ce sont les caches du volume de deuxième année qui en décident. Compter indique si une optimisation fait ce qu'elle doit faire~; seul le chronométrage sur la cible indique si elle compte.
+\end{inpractice}
+
+\begin{history}[Flot de données et coloriage]
+Gary Kildall publia en 1973 une approche unifiée de l'optimisation globale des programmes, les analyses de ce chapitre comme un seul algorithme sur un treillis. % ledger: b3:kildall-1973
+John Kam et Jeffrey Ullman caractérisèrent les \omterm{def:b3:program-optimisation:framework}{cadres monotones} de flot de données en 1977. % ledger: b3:kam-ullman-1977
+Gregory Chaitin décrivit en 1982 l'\omterm{def:b3:program-optimisation:regalloc}{allocation de registres} et le déversement par coloriage de graphes. % ledger: b3:chaitin-1982
+Ron Cytron, Jeanne Ferrante, Barry Rosen, Mark Wegman et Kenneth Zadeck montrèrent en 1991 comment calculer efficacement la \omterm{def:b3:program-optimisation:ssa}{forme SSA} (affectation unique statique), à l'aide des \omterm{def:b3:program-optimisation:dominator}{frontières de dominance}. % ledger: b3:cytron-1991
+\end{history}
+
+\section{Exercices}\label{sec:b3:program-optimisation:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:program-optimisation:1}
+Dans \code{sumsq} (\cref{out:b3:program-optimisation:live}), quels temporaires sont \omterm{def:b3:program-optimisation:liveness}{vivants} après \code{s = 0}, après \code{sq = t3} et après \code{t6 = i + 1}~? Lequel est \omterm{def:b3:program-optimisation:liveness}{vivant} à l'entrée, et pourquoi celui-là seulement~?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:program-optimisation:2}
+Donner les \omterm{def:b3:program-optimisation:dominator}{dominateurs} et le \omterm{def:b3:program-optimisation:dominator}{dominateur} immédiat de chaque bloc de la fonction \code{f} de l'exercice~\ref{exo:b3:code-generation:9} du chapitre~\ref{ch:b3:code-generation}, une boucle \code{while} contenant un \code{return}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:program-optimisation:3}
+Placer les fonctions $\phi$ de \texttt{fn f(n:\ int) -> int \{ var x = 0; var y = 1; if n > 0 \{ x = n; \} else \{ y = n; \} while x < 10 \{ x = x + y; \} return x; \}}, et donner leurs arguments.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:program-optimisation:4}
+Prévoir le \omterm{def:b3:code-generation:tac}{code à trois adresses} de \code{var a = 6; var b = a * 7; var c = b - 40; if c > 1 { print(b); } else { print(a); } return c * a;} après \code{optimise}, ainsi que le nombre de passes qu'il faut.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:program-optimisation:5}
+\code{exercises/ex5_wrong_way.rs} est la \omterm{def:b3:program-optimisation:liveness}{vivacité} avec le sens réglé sur avant et rien d'autre de modifié. Sur \code{sumsq}, il affirme que rien n'est \omterm{def:b3:program-optimisation:liveness}{vivant} à l'entrée et que \code{n}, \code{s} et \code{i} sont \omterm{def:b3:program-optimisation:liveness}{vivants} après le \code{return} final. Expliquer ces deux réponses à partir des équations, et dire ce qu'un allocateur en ferait.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:program-optimisation:6}
+Écrire l'élimination des écritures mortes pour les variables globales~: une écriture \code{g = v} est supprimée si, plus loin dans le même bloc, \code{g} est de nouveau écrite sans lecture de \code{g} ni appel entre les deux. Pourquoi un appel doit-il arrêter la recherche~? Le tester sur \code{g = 1; h = 2; g = 3; print(g); g = 4; h = g; g = 5; return g + h;}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:program-optimisation:7}
+Démontrer que l'\omterm{thm:b3:program-optimisation:kleene}{algorithme à liste de travail} visite les blocs au plus $n + h \cdot e$ fois, pour $n$ blocs, $e$ arêtes et un treillis de hauteur $h$ par bloc.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:program-optimisation:8}
+Colorier le \omterm{def:b3:program-optimisation:regalloc}{graphe d'interférence} de la \cref{out:b3:program-optimisation:colour} avec trois registres, ou démontrer qu'un déversement est nécessaire.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:program-optimisation:9}
+Une imbrication de $d$ boucles \code{while}, chacune avec son propre compteur \code{i0}, \dots, initialisé juste avant elle, incrémente un accumulateur \code{s} dans le corps le plus interne. Combien de fonctions $\phi$ pose le placement du \cref{thm:b3:program-optimisation:phi}, en fonction de $d$~? Combien sont utiles~?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:program-optimisation:10}
+Un cadre est \emph{distributif} si $f(x \sqcup y) = f(x) \sqcup f(y)$ pour toute \omterm{def:b3:program-optimisation:framework}{fonction de transfert}. Montrer que la \omterm{def:b3:program-optimisation:constprop}{propagation des constantes} n'est pas distributive, avec le programme de la remarque de la \cref{sec:b3:program-optimisation:optimisations}, et démontrer que, pour un cadre distributif, le \omterm{def:b3:program-optimisation:lfp}{plus petit point fixe} est égal à la jointure, sur tous les chemins menant à un point, des faits calculés le long de chaque chemin.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:program-optimisation:11}
+Un graphe est \emph{cordal} si tout cycle d'au moins quatre sommets possède une corde. Admettre que le \omterm{def:b3:program-optimisation:regalloc}{graphe d'interférence} d'un programme sous \omterm{def:b3:program-optimisation:ssa}{forme SSA}, l'interférence étant définie aux \omterm{def:b3:program-optimisation:reaching}{définitions}, est cordal. Démontrer qu'un graphe cordal possède un sommet dont les voisins forment une clique, en déduire que simplify ne reste jamais bloqué lorsque $k$ est au moins égal à la plus grande clique, et conclure qu'un tel programme demande exactement autant de registres que le plus grand nombre de \omterm{def:b3:program-optimisation:liveness}{temporaires vivants} en un même point.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:program-optimisation:12}
+Écrire le déplacement de code invariant de boucle~: déplacer une opération dont aucune instruction de la boucle n'écrit les opérandes, dans un temporaire écrit nulle part ailleurs, juste avant l'en-tête de la boucle. Pourquoi ce déplacement est-il \omterm{def:b3:type-systems:safety}{sûr} même si le corps de la boucle pourrait ne jamais s'exécuter, étant donné la division de Moor~? Le tester sur \code{while i < 100 { s = s + a * b + i; i = i + 1; }} et compter les instructions économisées.
+\end{exercise}
+
+\section{Problème du week-end}\label{sec:b3:program-optimisation:problem}
+
+\begin{problem}[{Problème du week-end --- Une boucle chaude dans la facturation de la ville}]\label{pb:b3:program-optimisation:1}
+La bibliothèque de la ville fictive de ce livre inflige des amendes pour les retours tardifs~: 10 cents par jour pour la première semaine, 25 cents par jour au-delà, au plus 500. \code{billing.moor} lit le nombre de jours de retard de chaque prêt rendu, puis calcule l'amende de chacun et les totalise dans une seule boucle. Les données sont la table \code{loans} de la ville (\code{data/town/loans.csv}). La \Cref{out:b3:program-optimisation:pbgraph} donne le \omterm{def:b3:program-optimisation:regalloc}{graphe d'interférence} du programme après \code{-O1} et deux coloriages~; la \cref{out:b3:program-optimisation:pbcounts} compile le programme à chaque niveau, avec de moins en moins de registres, et en compte les instructions.
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/billing.moor}{15}{28}{La boucle chaude de \code{billing.moor}. Les taux et le plafond sont des variables affectées avant elle.}\label{lst:b3:program-optimisation:billing}
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/pb_graph.txt}{Le \omterm{def:b3:program-optimisation:regalloc}{graphe d'interférence} de \code{billing.moor} après \code{-O1}, et des coloriages avec sept et six registres. \code{t0} est \code{n}~: la \omterm{def:b3:program-optimisation:others}{propagation des copies} a remplacé \code{n} par le temporaire renvoyé par \code{read}.}\label{out:b3:program-optimisation:pbgraph}
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/pb_billing.txt}{Le programme en \code{-O0}, \code{-O1} et \code{-O2} avec 12 à 1 registres, exécuté sur les 378 prêts rendus~: comptages pour toute l'exécution, puis pour la seule boucle chaude. Tous affichent 87 prêts en retard, 24\,305 cents d'amendes et une amende maximale de 500.}\label{out:b3:program-optimisation:pbcounts}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie I --- Vivacité.}
+\begin{enumerate}
+\item Lesquelles parmi \code{n}, \code{i}, \code{days}, \code{fine}, \code{total}, \code{count}, \code{worst}, \code{day_rate}, \code{week_rate} et \code{cap} sont \omterm{def:b3:program-optimisation:liveness}{vivantes} en haut de la boucle dans la source, avant toute optimisation~?
+\item Après \code{-O1}, \code{day_rate}, \code{week_rate} et \code{cap} ont disparu du graphe. Quelle passe les a fait disparaître, et par quoi les a-t-elle remplacées~?
+\item Pourquoi \code{fine} est-elle vivante au travers du test \code{fine > cap}, et \code{days} ne l'est-elle plus après le calcul de \code{fine}~?
+\item Quels temporaires sont \omterm{def:b3:program-optimisation:liveness}{vivants} au point où il y en a le plus, et combien sont-ils~?
+\item Pourquoi \code{t3}, la valeur renvoyée par \code{read} dans la première boucle, n'interfère-t-elle qu'avec deux temporaires~?
+\item Que mesure le coût 82 de \code{i}~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie II --- Coloriage.}
+\begin{enumerate}[resume]
+\item Trouver une clique de sept sommets dans le graphe. Que prouve-t-elle sur les registres nécessaires~?
+\item Vérifier que le coloriage à sept registres est propre sur les arêtes de \code{fine}.
+\item Pourquoi les dix temporaires \code{t3}, \code{t4}, \code{t11}, \code{t14}, \dots, \code{t21} peuvent-ils tous partager la couleur 0~?
+\item Avec 12 registres disponibles, combien l'allocateur en utilise-t-il, et quels registres \code{s} la fonction doit-elle sauvegarder~?
+\item Expliquer pourquoi \code{total} et \code{count} ne peuvent pas partager un registre, et pourquoi \code{t14} et \code{t16} le peuvent.
+\item Simuler à la main simplify avec $k = 7$ pour les trois premiers sommets qu'il retire.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie III --- Moins de registres.}
+\begin{enumerate}[resume]
+\item Avec six registres, quel temporaire est \omterm{def:b3:program-optimisation:spill}{déversé}, et pourquoi celui-là selon le coût par voisin~?
+\item Compter, à partir du programme, les chargements supplémentaires que le déversement de \code{t0} ajoute à chaque itération de chaque boucle, et vérifier avec le tableau.
+\item Avec cinq registres, quels temporaires devrait-on voir \omterm{def:b3:program-optimisation:spill}{déversés} ensuite~? Vérifier les chargements et les stockages du tableau.
+\item Pourquoi les comptages avec 12 et avec 8 registres coïncident-ils, alors que ceux avec 6 diffèrent~? (8 ne figure pas dans le tableau~; argumenter à partir du graphe.)
+\item Avec un registre, la moitié des temporaires sont \omterm{def:b3:program-optimisation:spill}{déversés}. Pourquoi le total reste-t-il nettement inférieur à celui de \code{-O1}~?
+\item Tracer ou tabuler le nombre d'instructions en fonction de $k$~? Où se situe le plus grand saut~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie IV --- Les comptages.}
+\begin{enumerate}[resume]
+\item Dans la boucle chaude, quelle fraction des chargements et des stockages de \code{-O0} est supprimée par \code{-O1}, et quelle fraction de ses instructions~?
+\item Dans la boucle chaude, quelle fraction des chargements et des stockages de \code{-O1} supprime l'allocateur avec 12 registres, et quelle fraction de ses instructions~? Comparer avec l'exécution complète.
+\item D'où viennent les 385 chargements qui subsistent dans l'exécution complète avec 12 registres~? Et les 385 stockages~?
+\item Combien d'instructions une itération de la boucle chaude exécute-t-elle, en moyenne, avec \code{-O1} et avec \code{-O2}~?
+\item Qu'est-ce que la \omterm{def:b3:program-optimisation:coalescing}{fusion de registres} économiserait sur cette boucle~? Compter les instructions \code{mv} qu'elle contient.
+\item Faire le bilan~: le pourcentage de chargements et de stockages, et celui de toutes les instructions, que l'allocation par coloriage de graphe supprime dans la boucle de facturation, et ce qui la limite.
+\end{enumerate}
+\end{problem}

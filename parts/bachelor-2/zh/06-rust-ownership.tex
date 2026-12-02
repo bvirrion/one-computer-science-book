@@ -1,0 +1,518 @@
+% Book 4, Year 2, chapter 6 -- Rust: ownership and borrowing.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 6.
+\chapter{Rust：所有权与借用}\label{ch:b2:rust-ownership}
+
+去年最常见的错误，只需五行 C 代码即可写出：一块堆内存经由一个指针被\omterm{def:b2:rust-ownership:drop}{释放}，却又经由另一个指针被读取。
+编译器照样接受；只有地址检测器在运行时、在执行到该行的输入上，才能察觉。
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/use_after_free.c}{9}{13}{通过一个指针\omterm{def:b2:rust-ownership:drop}{释放}，再通过
+另一个指针读取}\label{lst:b2:rust-ownership:uaf-c}
+
+\omoutput[1-5,7-7]{code/bachelor-2/06-rust-ownership/outputs/run_use_after_free.txt}{\omterm{def:b2:rust-ownership:drop}{释放}后使用，由地址检测器
+在程序运行时发现。}\label{out:b2:rust-ownership:uaf-c}
+
+下面是同一程序的 Rust 版本，即本书这一部分所用的语言：
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/use_after_free.rs}{3}{8}{用 Rust 写的
+同一程序}\label{lst:b2:rust-ownership:uaf-rs}
+
+\omoutput[1-12,22-22]{code/bachelor-2/06-rust-ownership/outputs/use_after_free.txt}{编译器拒绝，
+不生成任何程序。}\label{out:b2:rust-ownership:uaf-rs}
+
+编译器未运行任何程序，便已查明：字符串在其引用仍将被使用时就被交还，
+并指出了涉及的三行代码。它依靠几条规则判定每个值归谁所有、何时可由谁使用。
+本章将阐明这些规则。它们禁止在任何能通过编译的程序中出现\omterm{def:b2:rust-ownership:drop}{释放}后使用、重复\omterm{def:b2:rust-ownership:drop}{释放}，
+以及\cref{ch:b2:threads-and-synchronisation}将说明的数据竞争。
+
+\begin{recall}
+第~3~册：堆中的一块内存用 \code{malloc} 申请，用 \code{free} 归还；之后再使用它
+（\omterm{def:b2:rust-ownership:drop}{释放}后使用）或两次\omterm{def:b2:rust-ownership:drop}{释放}（重复\omterm{def:b2:rust-ownership:drop}{释放}）都是未定义行为，地址检测器在
+运行时将其检出。\cref{ch:b2:cpp-classes-raii,ch:b2:cpp-copy-move}：在 C++ 中，拥有资源的对象在
+其\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}中\omterm{def:b2:rust-ownership:drop}{释放}该资源（RAII），\omterm{def:b2:rust-ownership:move}{移动}则转移资源，使源对象变空，但仍可使用。
+\end{recall}
+
+\section{Rust 速览}\label{sec:b2:rust-ownership:basics}
+
+Rust 与 C、C++ 一样是编译型语言：\code{rustc file.rs} 生成可执行文件，没有垃圾回收器，
+也没有超出 C 的运行时系统。其语法看上去很熟悉。
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/hello.rs}{2}{19}{绑定、类型、函数、循环与
+向量}\label{lst:b2:rust-ownership:hello}
+
+\omoutput{code/bachelor-2/06-rust-ownership/outputs/hello.txt}{四笔贷款的罚款，并使整数
+溢出可见。}\label{out:b2:rust-ownership:hello}
+
+与 C 不同之处有几点。\code{let} 引入一个\emph{绑定}，默认不可变，除非声明为 \code{mut}。类型
+写在名字之后（\code{total: u32}），并在可能时由编译器推断：\code{u8} 到 \code{u64}，以及 \code{i8} 到
+\code{i64} 为按位数标明大小的整数，\code{usize} 为指针的大小，\code{f64} 即
+\code{double}。Rust 中数值类型之间没有隐式转换，需用 \code{as} 进行转换。代码块是一个表达式，
+其值为最后一个表达式，写时不加分号，\code{fine_cents} 正是这样返回的。算术
+溢出会在调试构建中使程序停止；\code{checked_add} 返回 \code{None}，而不是
+溢出；\code{wrapping_add} 则有意按 $2^8$ 取模回绕。\code{println!} 是一个\emph{宏}，因此
+带 \code{!} 的写法，其中的 \code{{}} 由实参或其中所命名的变量替换。测试放在一个
+\emph{crate}（Rust 的编译单元）中，由工具 \code{cargo} 管理；本章的测试构成 crate
+\code{tests/ownership}。Rust 2021 是本书通篇使用的语言版本，即随 Rust
+1.56 于 2021 年 10 月推出的那一版。
+% ledger: b2:rust-2021
+
+\section{所有权}\label{sec:b2:rust-ownership:ownership}
+
+\begin{definition}[所有者、所有权]\label{def:b2:rust-ownership:ownership}
+在 Rust 中，每个值恰好有一个\emph{所有者}\index{所有者（Rust）}，即持有该值的变量（或字段，或集合中的
+元素）。所有者离开作用域时，该值即被\omterm{def:b2:rust-ownership:drop}{释放}。\emph{所有权}\index{所有权}
+即这种归属关系，以及它在任一时刻都唯一的规则。
+\end{definition}
+
+\begin{definition}[释放]\label{def:b2:rust-ownership:drop}
+\emph{释放}\index{释放（Rust）}一个值，即运行其清理代码（若有 \code{Drop} 实现），
+再释放其各字段，最后释放其所占内存。编译器在\omterm{def:b2:rust-ownership:ownership}{所有者}的作用域结束处插入释放操作，
+顺序与声明相反；\code{drop(x)} 使 \code{x} 提前被释放。
+\end{definition}
+
+\code{String} 在栈上占三个机器字，即指针、长度和容量，另有堆上的一块缓冲区，它
+归其所有。把它赋值给另一个变量时，并不复制该缓冲区。
+
+\begin{definition}[移动]\label{def:b2:rust-ownership:move}
+\emph{移动}\index{移动（Rust）}转移一个值的\omterm{def:b2:rust-ownership:ownership}{所有权}：赋值语句 \code{let b = a;}、按值把
+\code{a} 作为实参传入，或从函数返回，都会把 \code{a} 栈上部分的字节复制到
+目标处，目标即成为\omterm{def:b2:rust-ownership:ownership}{所有者}。源随后\emph{被移动}，编译器禁止此后再使用它，
+且不会\omterm{def:b2:rust-ownership:drop}{释放}它。
+\end{definition}
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/move_string.rs}{2}{19}{\omterm{def:b2:rust-ownership:move}{移动}、复制与
+克隆}\label{lst:b2:rust-ownership:move}
+
+\omoutput{code/bachelor-2/06-rust-ownership/outputs/move_string.txt}{执行 \code{clone} 之后，
+有两块缓冲区。}\label{out:b2:rust-ownership:move}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize]
+\begin{scope}
+\node[font=\footnotesize\bfseries, anchor=west] at (-0.2,1.5) {\texttt{let b = a;} 之前};
+\node[cell, minimum width=12mm] (ap) at (0.8,0.6) {指针};
+\node[cell, minimum width=12mm, below=0mm of ap] (al) {长度 11};
+\node[cell, minimum width=12mm, below=0mm of al] (ac) {容量 11};
+\node[left=1mm of al, font=\scriptsize\ttfamily] {a};
+\node[cell, minimum width=30mm, fill=omDef!10, font=\scriptsize\ttfamily] (buf) at (3.6,-2.0) {码头街};
+\draw[ptr] (ap.east) to[out=0, in=90] (buf.north);
+\node[font=\scriptsize, text=black!60] at (0.8,-2.0) {栈};
+\node[font=\scriptsize, text=black!60] at (3.6,-2.65) {堆};
+\end{scope}
+\begin{scope}[xshift=7.0cm]
+\node[font=\footnotesize\bfseries, anchor=west] at (-0.2,1.5) {之后};
+\node[cell, minimum width=12mm, fill=black!8, text=black!45] (ap) at (0.8,0.6) {指针};
+\node[cell, minimum width=12mm, fill=black!8, text=black!45, below=0mm of ap] (al) {长度 11};
+\node[cell, minimum width=12mm, fill=black!8, text=black!45, below=0mm of al] (ac) {容量 11};
+\node[left=1mm of al, font=\scriptsize\ttfamily, text=black!45] {a};
+\node[cell, minimum width=12mm] (bp) at (3.0,0.6) {指针};
+\node[cell, minimum width=12mm, below=0mm of bp] (bl) {长度 11};
+\node[cell, minimum width=12mm, below=0mm of bl] (bc) {容量 11};
+\node[left=1mm of bl, font=\scriptsize\ttfamily] {b};
+\node[cell, minimum width=30mm, fill=omDef!10, font=\scriptsize\ttfamily] (buf) at (5.0,-2.0) {码头街};
+\draw[ptr] (bp.east) to[out=0, in=90] (buf.north);
+\node[align=center, font=\scriptsize, text=black!60] at (0.8,-2.1) {被移动：不可用，\\ 不释放};
+\end{scope}
+\end{tikzpicture}
+\par\smallskip{\small \code{String} 的一次\omterm{def:b2:rust-ownership:move}{移动}。\code{a} 的三个机器字被复制到 \code{b}；缓冲区
+原地不动，只有一个\omterm{def:b2:rust-ownership:ownership}{所有者} \code{b}。编译器禁止此后再使用 \code{a}，且只\omterm{def:b2:rust-ownership:drop}{释放}
+\code{b}，因此该缓冲区恰被\omterm{def:b2:rust-ownership:drop}{释放}一次。在 C++ 中，\omterm{def:b2:rust-ownership:move}{移动}还会使 \code{a} 变空，并
+在之后运行其\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}；在 Rust 中，对 \code{a} 则什么也不运行。}
+\end{omfigure}
+
+\omoutput[2-10,20-20]{code/bachelor-2/06-rust-ownership/outputs/use_after_move.txt}{\code{a} 在 \code{let b = a;}
+之后被使用，该用法被拒绝。}\label{out:b2:rust-ownership:use-after-move}
+
+\begin{definition}[可复制类型]\label{def:b2:rust-ownership:copy-type}
+一个\emph{可复制类型}\index{可复制类型(Rust)}是这样的类型：其值通过复制字节而被复制，
+且不含需要\omterm{def:b2:rust-ownership:drop}{释放}的资源，并实现了 \code{Copy} 特征：整数、\code{f64}、\code{bool}、\code{char}、
+共享引用，以及由可复制类型构成的元组和数组。对于可复制类型，赋值与按值传递都会复制，
+源值仍可使用。拥有资源的类型，如 \code{String} 或 \code{Vec}，不能实现 \code{Copy}。
+\end{definition}
+
+对 \code{String} 的一次有意复制就是 \code{clone}，即新建一块字节相同的缓冲区。
+克隆在代码中清晰可见，这正是要点：C++ 的复制在初始化或赋值时悄然发生（\omterm{def:b2:cpp-copy-move:copy}{拷贝构造函数}、拷贝赋值），
+而 Rust 的克隆必须显式写出。
+
+\section{借用}\label{sec:b2:rust-ownership:borrowing}
+
+若把每个值都移入读取它的每个函数，实在不便。函数可以改为
+\emph{\omterm{def:b2:rust-ownership:borrow}{借用}}它。
+
+\begin{definition}[借用]\label{def:b2:rust-ownership:borrow}
+\emph{借用}\index{借用(Rust)}是对某个值的引用，它不取得该值的\omterm{def:b2:rust-ownership:ownership}{所有权}。\emph{共享
+借用} \code{&x}，类型为 \code{&T}，允许读取该值；一个\emph{可变}或\emph{独占}借用，
+即 \code{&mut x}，类型为 \code{&mut T}，允许修改该值。\emph{借用规则}：在程序的任一位置，
+一个值要么同时有任意多个共享借用正在使用，要么恰有一个独占借用正在使用，二者不得兼有；且
+任何借用都不得在该值\omterm{def:b2:rust-ownership:move}{被移动}或\omterm{def:b2:rust-ownership:drop}{释放}之后仍被使用。
+\end{definition}
+
+\omterm{def:b2:rust-ownership:borrow}{借用}自创建起直到最后一次使用为止，都处于\emph{正在使用}状态，而不是直到所在代码块结束：编译器
+沿程序的各条路径逐行跟踪。
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/borrow_rules.rs}{2}{23}{读取时用共享\omterm{def:b2:rust-ownership:borrow}{借用}，
+修改时用独占\omterm{def:b2:rust-ownership:borrow}{借用}}\label{lst:b2:rust-ownership:borrow-rules}
+
+\omoutput{code/bachelor-2/06-rust-ownership/outputs/borrow_rules.txt}{每个\omterm{def:b2:rust-ownership:borrow}{借用}都在下一个独占
+\omterm{def:b2:rust-ownership:borrow}{借用}开始之前已经结束。}\label{out:b2:rust-ownership:borrow-rules}
+
+\omoutput[2-10]{code/bachelor-2/06-rust-ownership/outputs/two_mut.txt}{两个独占\omterm{def:b2:rust-ownership:borrow}{借用}同时处于使用中：被拒绝
+（程序为 \code{two_mut.rs}）。}\label{out:b2:rust-ownership:two-mut}
+
+\begin{definition}[借用检查器]\label{def:b2:rust-ownership:checker}
+\emph{借用检查器}\index{借用检查器}是 Rust 编译器的一部分，它对每个函数进行检查，
+确保每个值仅在仍归其所有且未\omterm{def:b2:rust-ownership:move}{被移动}时才被使用，并在每个程序位置都满足\omterm{def:b2:rust-ownership:borrow}{借用规则}，
+且只使用本函数形参与返回值的类型，而不使用所调用函数的函数体。
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, v/.style={draw, rounded corners=3pt, fill=omDef!12, minimum width=18mm, minimum height=7mm},
+    r/.style={draw, rounded corners=2pt, fill=black!4, minimum width=12mm, minimum height=5mm}]
+\node[font=\footnotesize\bfseries] at (1.3,1.9) {允许};
+\node[v] (s) at (0,0) {\texttt{street}};
+\node[r] (r1) at (2.6,0.9) {\texttt{\&street}};
+\node[r] (r2) at (2.6,0) {\texttt{\&street}};
+\node[r] (r3) at (2.6,-0.9) {\texttt{\&street}};
+\foreach \r in {r1,r2,r3} \draw[ptr] (\r.west) -- (s.east);
+\node[align=center, text=black!60] at (1.3,-1.7) {任意多个读取者};
+\begin{scope}[xshift=4.9cm]
+\node[font=\footnotesize\bfseries] at (1.3,1.9) {允许};
+\node[v] (s) at (0,0) {\texttt{street}};
+\node[r, fill=omThm!12] (m) at (2.6,0) {\texttt{\&mut street}};
+\draw[ptr, thick] (m.west) -- (s.east);
+\node[align=center, text=black!60] at (1.3,-1.7) {一个写入者，独占};
+\end{scope}
+\begin{scope}[xshift=9.8cm]
+\node[font=\footnotesize\bfseries] at (1.3,1.9) {被拒绝};
+\node[v] (s) at (0,0) {\texttt{street}};
+\node[r, fill=omThm!12] (m) at (2.6,0.5) {\texttt{\&mut street}};
+\node[r] (r) at (2.6,-0.5) {\texttt{\&street}};
+\draw[ptr, thick] (m.west) -- (s.east);
+\draw[ptr] (r.west) -- (s.east);
+\draw[red!70!black, very thick] (0.9,-0.95) -- (3.6,0.95) (0.9,0.95) -- (3.6,-0.95);
+\node[align=center, text=black!60] at (1.3,-1.7) {一个写入者与其他任何借用};
+\end{scope}
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b2:rust-ownership:borrow}{借用规则}针对程序某一位置上正在使用的\omterm{def:b2:rust-ownership:borrow}{借用}。两个写入者，与
+一个写入者和一个读取者，同样被拒绝，见\cref{out:b2:rust-ownership:two-mut}。}
+\end{omfigure}
+
+这一规则使开头示例中的\omterm{def:b2:rust-ownership:drop}{释放}后使用成为不可能：\omterm{def:b2:rust-ownership:drop}{释放} \code{name} 需要\omterm{def:b2:rust-ownership:move}{移动}它，\omterm{def:b2:rust-ownership:move}{移动}
+是一种与任何正在使用的\omterm{def:b2:rust-ownership:borrow}{借用}都不相容的使用，而 \code{shown} 直到 \code{println!} 为止仍在使用中。规则还排除了
+一整类与\omterm{def:b2:rust-ownership:drop}{释放}无关的错误。
+
+% ledger: b2:rustbelt-2018
+\begin{proposition}[别名排除修改]\label{prop:b2:rust-ownership:no-race}
+在一个被\omterm{def:b2:rust-ownership:checker}{借用检查器}接受、且不含 \code{unsafe} 代码的程序中，若在某一位置某个值经某条路径（其\omterm{def:b2:rust-ownership:ownership}{所有者}或一个独占\omterm{def:b2:rust-ownership:borrow}{借用}）被修改，
+则在该位置，该值的任何其他路径都不处于使用中。特别地，
+除为共享修改而设计的类型之外（\code{Cell}、原子操作类型、\code{Mutex}，它们均构建于 \code{UnsafeCell} 之上；
+见\cref{ch:b2:threads-and-synchronisation}），任意两次对同一值的访问，其中一次为写入，
+绝不会同时处于使用中：在同一线程内，值不会在读取者背后改变；跨线程时，不存在数据竞争。这些
+类型经共享引用改变值，但仍排除数据竞争。
+\end{proposition}
+
+\begin{proof}
+写入须经由\omterm{def:b2:rust-ownership:ownership}{所有者}进行，这要求不存在正在使用的\omterm{def:b2:rust-ownership:borrow}{借用}；或经由独占\omterm{def:b2:rust-ownership:borrow}{借用}进行，依\omterm{def:b2:rust-ownership:borrow}{借用规则}，
+它是此时唯一正在使用的\omterm{def:b2:rust-ownership:borrow}{借用}；而在独占\omterm{def:b2:rust-ownership:borrow}{借用}使用期间，\omterm{def:b2:rust-ownership:ownership}{所有者}本身也不能被使用，
+因为使用它将结束或违背该\omterm{def:b2:rust-ownership:borrow}{借用}。若同一位置还有另一次正在使用的访问，
+它只能是第二个\omterm{def:b2:rust-ownership:borrow}{借用}或对\omterm{def:b2:rust-ownership:ownership}{所有者}的使用，二者都违反规则。线程只通过\omterm{def:b2:rust-ownership:move}{移动}或\omterm{def:b2:rust-ownership:borrow}{借用}接收值，因此
+同样的计数论证也适用于线程之间。本论证假设编译器正确地把规则应用于整个
+语言，且以 \code{unsafe} 编写的库代码遵守这些规则。这些规则确实使该语言
+安全，这一点已于 2018 年针对 Rust 的一个现实子集、以机器检验的形式化证明给出，
+该证明还涵盖若干库类型；此处直接承认。
+\end{proof}
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/race.rs}{6}{11}{两个线程递增同一个
+计数器}\label{lst:b2:rust-ownership:race}
+
+\omoutput[2-16]{code/bachelor-2/06-rust-ownership/outputs/race.txt}{数据竞争与其他任何第二个
+独占\omterm{def:b2:rust-ownership:borrow}{借用}一样被拒绝。}\label{out:b2:rust-ownership:race}
+
+每个闭包 \code{|| count += 1} 修改 \code{count}，因此它持有对其的独占\omterm{def:b2:rust-ownership:borrow}{借用}；两个线程可能
+同时运行，因此两个\omterm{def:b2:rust-ownership:borrow}{借用}同时处于使用中。在\cref{ch:b2:threads-and-synchronisation}中给出了
+使这种计数器成为可能的类型：一个原子整数、一个互斥锁。
+
+\begin{method}[修正借用错误]\label{met:b2:rust-ownership:fix-borrow}
+当\omterm{def:b2:rust-ownership:checker}{借用检查器}拒绝一个程序时，应阅读错误信息指出的三处位置：\omterm{def:b2:rust-ownership:borrow}{借用}开始之处、
+发生冲突的使用，以及\omterm{def:b2:rust-ownership:borrow}{借用}在之后被使用的位置。然后，按下列优先顺序处理：
+\begin{enumerate}
+\item \emph{缩短}第一个\omterm{def:b2:rust-ownership:borrow}{借用}：在冲突的使用之前结束对它的使用，
+例如复制出它所需的那个小值（长度或索引）；
+\item \emph{拆分}\omterm{def:b2:rust-ownership:borrow}{借用}：\omterm{def:b2:rust-ownership:borrow}{借用}该值的两个不相交部分，而非整个值，即两个字段，或
+用 \code{split_at_mut} \omterm{def:b2:rust-ownership:borrow}{借用}\omterm{def:b2:rust-ownership:slice}{切片}的两半；
+\item \emph{克隆}：若值较小，或无论如何都需要复制，则克隆，并计算其代价；
+\item \emph{重构}：改变由谁拥有何物，例如返回一个拥有\omterm{def:b2:rust-ownership:ownership}{所有权}的值而非引用，或
+保留索引而不用引用。
+\end{enumerate}
+\end{method}
+
+\section{生存期}\label{sec:b2:rust-ownership:lifetimes}
+
+\begin{definition}[悬垂引用]\label{def:b2:rust-ownership:dangling}
+一个\emph{悬垂引用}\index{悬垂引用}是指在其所指的值被\omterm{def:b2:rust-ownership:drop}{释放}
+或\omterm{def:b2:rust-ownership:move}{被移动}之后仍被使用的引用：即 C 语言所说的悬空指针，也就是开篇读到的\omterm{def:b2:rust-ownership:drop}{释放}后使用。
+\end{definition}
+
+\begin{definition}[引用的生命周期]\label{def:b2:rust-ownership:lifetime}
+\emph{引用的生命周期}\index{生存期 (Rust)}，记作 \code{'a}，是程序中
+该引用可以被使用的区域。它必须位于所指对象的生存期之内，即从对象创建
+到其被\omterm{def:b2:rust-ownership:drop}{释放}或\omterm{def:b2:rust-ownership:move}{被移动}之间的这段跨度（即第~3~册中对象生存期的含义）。返回引用的函数，
+借助签名中的生存期参数，指明结果可能\omterm{def:b2:rust-ownership:borrow}{借用}的实参。
+\end{definition}
+
+返回引用的函数必须从其某个实参处\omterm{def:b2:rust-ownership:borrow}{借用}该引用：对自身局部变量的引用
+一经返回便会成为\omterm{def:b2:rust-ownership:dangling}{悬垂引用}。
+
+\omoutput[2-8,13-16]{code/bachelor-2/06-rust-ownership/outputs/dangling.txt}{返回了一个没有
+可\omterm{def:b2:rust-ownership:borrow}{借用}来源的引用（程序为 \code{dangling.rs}）。}\label{out:b2:rust-ownership:dangling}
+
+当函数接受两个引用并返回其中之一时，编译器无法猜测返回的是哪一个；
+这一点由签名说明。
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/longest.rs}{2}{29}{一个生存期参数，以及一个被
+省略的生存期}\label{lst:b2:rust-ownership:longest}
+
+\omoutput{code/bachelor-2/06-rust-ownership/outputs/longest.txt}{两次使用都
+保持在各自实参的生存期之内。}\label{out:b2:rust-ownership:longest}
+
+\code{fn longest<'a>(x: &'a str, y: &'a str) -> &'a str} 读作：对于某个区域 \code{'a}，两个实参
+在其中都有效，则结果在 \code{'a} 中也有效。因此调用者只能在两个实参都仍存活时使用该结果。
+\code{first_letter} 无需标注：根据\emph{省略规则}，恰好带有一个引用形参的函数
+返回从该形参\omterm{def:b2:rust-ownership:borrow}{借用}的引用，带有 \code{&self} 的方法则返回从 \code{self} \omterm{def:b2:rust-ownership:borrow}{借用}的引用。调用者
+只检查签名，从不检查函体：\code{longest_scope.rs} 取得 \code{longest} 的结果，
+并在 \code{b} 被\omterm{def:b2:rust-ownership:drop}{释放}之后仍保留它，因而被拒绝，即便就这些字符串而言，\code{longest} 返回的是 \code{a}。
+
+\omoutput[2-12]{code/bachelor-2/06-rust-ownership/outputs/longest_scope.txt}{签名至多承诺
+较短的生存期。}\label{out:b2:rust-ownership:longest-scope}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize\ttfamily, x=1cm, y=0.5cm]
+\foreach \l/\t in {1/let a = String::from(\textquotedbl Orchard Way\textquotedbl);, 2/let result;, 3/\{, 4/{\ \ \ \ let b = String::from(\textquotedbl Mill Row\textquotedbl);},
+  5/{\ \ \ \ result = longest(\&a, \&b);}, 6/\}, 7/println!(\textquotedbl\{result\}\textquotedbl);}
+  \node[anchor=west] at (0,-\l) {\t};
+\draw[very thick, omDef] (6.4,-1) -- (6.4,-7.3);
+\node[above, font=\scriptsize\rmfamily, text=omDef] at (6.4,-0.9) {a};
+\draw[very thick, omMeth] (6.9,-4) -- (6.9,-6);
+\node[above, font=\scriptsize\rmfamily, text=omMeth] at (6.9,-3.9) {b};
+\draw[very thick, omThm] (7.4,-5) -- (7.4,-7.3);
+\node[above, font=\scriptsize\rmfamily, text=omThm] at (7.6,-4.9) {结果};
+\draw[red!70!black, thick, dashed] (6.1,-6.3) -- (7.8,-6.3);
+\node[font=\scriptsize\rmfamily, text=red!70!black, anchor=west, align=left] at (8.0,-6.3) {b 已被释放：结果可能借自 b，\\仍待使用};
+\end{tikzpicture}
+\par\smallskip{\small \code{longest_scope.rs} 的生存期，以竖线标于源代码行之上。结果
+必须在 \code{println!}（第 7 行）处有效，但它可能\omterm{def:b2:rust-ownership:borrow}{借用}自 \code{b}，而该变量在
+第 6 行末尾被\omterm{def:b2:rust-ownership:drop}{释放}：不存在同时位于两者之内的区域 \code{'a}，因此该程序被拒绝。}
+\end{omfigure}
+
+\section{切片与字符串}\label{sec:b2:rust-ownership:slices}
+
+\begin{definition}[切片、字符串切片]\label{def:b2:rust-ownership:slice}
+一个\emph{切片}\index{切片 (Rust)} \code{&[T]} 是对类型为 \code{T} 的一段连续值的\omterm{def:b2:rust-ownership:borrow}{借用}视图，
+位于数组、向量或其他切片之内，由指向其第一个元素的指针与元素个数构成。一个\emph{字符串
+切片}\code{&str} 是对一段有效 UTF-8 字节序列的\omterm{def:b2:rust-ownership:borrow}{借用}视图；\code{String} 拥有这些字节并可增长，
+而 \code{&str} 只\omterm{def:b2:rust-ownership:borrow}{借用}它们。\code{&v[i..j]} 是由从 \code{i} 起、
+直至 \code{j}（不含）为止的元素所组成的切片。
+\end{definition}
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/slices.rs}{2}{20}{数组、向量与
+字符串的\omterm{def:b2:rust-ownership:slice}{切片}}\label{lst:b2:rust-ownership:slices}
+
+\omoutput{code/bachelor-2/06-rust-ownership/outputs/slices.txt}{每一段
+连续的 \code{u32} 对应一个函数。}\label{out:b2:rust-ownership:slices}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize]
+\foreach \v [count=\i from 0] in {65,133,412,98,251} {
+  \node[cell, minimum width=11mm, fill=omDef!10] (p\i) at (1.1*\i,0) {\v};
+  \node[below=0.5mm of p\i, text=black!60] {\i};
+}
+\node[left=2mm of p0, font=\scriptsize\ttfamily] {pages};
+\node[cell, minimum width=12mm] (sp) at (1.1,2.0) {指针};
+\node[cell, minimum width=12mm, right=0mm of sp] (sl) {长度 3};
+\node[left=1mm of sp, font=\scriptsize\ttfamily] {middle};
+\draw[ptr] (sp.south) -- (p1.north);
+\draw[decorate, decoration={brace, mirror, amplitude=4pt}] ($(p1.south west)+(0,-0.45)$) -- ($(p3.south east)+(0,-0.45)$)
+  node[midway, below=5pt, font=\scriptsize] {\texttt{\&pages[1..4]} 的元素};
+\end{tikzpicture}
+\par\smallskip{\small \code{middle} 是 \cref{lst:b2:rust-ownership:slices} 中的\omterm{def:b2:rust-ownership:slice}{切片}：两个机器字，即指向
+元素 1 的指针与长度 3，且不复制元素。使用期间，\code{pages} 被\omterm{def:b2:rust-ownership:borrow}{借用}：它不能
+被修改或被\omterm{def:b2:rust-ownership:drop}{释放}。}
+\end{omfigure}
+
+\code{&str} 是字节的\omterm{def:b2:rust-ownership:slice}{切片}，但其边界是字节索引，UTF-8 以两个字节编码 é：在
+字符串 Café Lane 中，字节 3 与字节 4 合为一个字符。若某\omterm{def:b2:rust-ownership:slice}{切片}会把一个字符切成两半，则它不再是
+字符串，索引操作会在运行时拒绝它（索引只有到那时才已知）。
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/char_boundary.rs}{8}{10}{运行时计算的字节
+索引}\label{lst:b2:rust-ownership:char-boundary}
+
+\omoutput{code/bachelor-2/06-rust-ownership/outputs/char_boundary.txt}{恐慌而非字符串被破坏：程序
+停止运行（开头几行打印恐慌信息，其中不含线程编号，该编号每次
+运行都不同）。}\label{out:b2:rust-ownership:char-boundary}
+
+恐慌（已在\cref{ch:b2:rust-enums-and-errors}中定义）会有序地终止程序，它是一种被报告的程序错误，
+而不是内存被破坏。切割字符串的安全方法有 \code{s.get(0..n)}（返回 \code{None}）或
+\code{char_indices}，二者都在\cref{ch:b2:rust-enums-and-errors}中讨论。
+
+\begin{inpractice}[拥有还是借用？]
+形参应写成 \code{&str} 与 \code{&[T]}，而不是 \code{&String} 与 \code{&Vec<T>}：每个字符串和每个
+向量都可以\omterm{def:b2:rust-ownership:borrow}{借用}为\omterm{def:b2:rust-ownership:slice}{切片}，因此该函数能接受所有这些类型。返回拥有\omterm{def:b2:rust-ownership:ownership}{所有权}的值（\code{String}、
+\code{Vec<T>}）：当函数自己创建它们时；仅当结果是某个实参的一部分时才返回引用。将
+拥有\omterm{def:b2:rust-ownership:ownership}{所有权}的值存入结构体，除非该结构体显然只是其他数据的短期视图。
+\end{inpractice}
+
+\section{练习}\label{sec:b2:rust-ownership:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:rust-ownership:1}
+对五个代码片段 a 至 e 中的每一个，判断其能否编译；若不能，指出它违反了哪条规则。然后用
+解答中的会话依次构建每个片段，以便核对。
+\omcode{code/bachelor-2/06-rust-ownership/listings/exo_compile.rs}{4}{43}{五个代码片段}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:rust-ownership:2}
+结合\cref{def:b2:rust-ownership:borrow}解释该错误，然后按
+\cref{met:b2:rust-ownership:fix-borrow}中的两种方法修正程序。
+\omcode{code/bachelor-2/06-rust-ownership/listings/exo_e0502.rs}{3}{8}{最短的名字，再加上一个}
+\omoutput[2-10]{code/bachelor-2/06-rust-ownership/outputs/exo_e0502.txt}{错误信息。}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:rust-ownership:3}
+编写 \code{fn first_word(s: &str) -> &str}，它返回 \code{s} 中第一个空白字符之前的部分，
+若无空白字符则返回整个 \code{s}。为什么它的签名不需要生命周期标注？为什么它返回的\omterm{def:b2:rust-ownership:slice}{切片}永远
+不会把一个字符切成两半？用包含 é 的单词对它进行测试。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:rust-ownership:4}
+下面的 \code{main} 会进行多少次堆分配？缓冲区被扩容多少次？请逐行计数，
+再阅读解答中的输出：空的 \code{Vec} 不分配任何内存，第一次 \code{push} 为
+可容纳四个 \code{String} 的空间分配内存。
+\omcode{code/bachelor-2/06-rust-ownership/listings/exo_clones.rs}{19}{32}{克隆与分配}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:rust-ownership:5}
+\code{Noisy} 在被\omterm{def:b2:rust-ownership:drop}{释放}时打印自己的名字。请结合
+\cref{def:b2:rust-ownership:drop}预测程序打印的十行，再在解答中核对。解释 \code{drop c} 与
+\code{drop a2} 这两行。
+\omcode{code/bachelor-2/06-rust-ownership/listings/exo_drop.rs}{2}{27}{谁在何时被\omterm{def:b2:rust-ownership:drop}{释放}？}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:rust-ownership:6}
+该函数返回对其自身局部变量的引用。解释这一错误，并给出编译器在
+\cref{out:b2:rust-ownership:dangling}中建议的修正。等价的 C 函数会返回什么？这一程序错误会在何时暴露？
+\omcode{code/bachelor-2/06-rust-ownership/listings/exo_return_local.rs}{3}{6}{连接后的名字}
+\omoutput[2-6]{code/bachelor-2/06-rust-ownership/outputs/exo_return_local.txt}{错误信息。}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:rust-ownership:7}
+\code{let (l, r) = (&mut v[..m], &mut v[m..]);} 会被拒绝：对 \code{v} 有两个独占\omterm{def:b2:rust-ownership:borrow}{借用}。编写 \code{add_halves}，
+它把可变\omterm{def:b2:rust-ownership:slice}{切片}前半部分的每个元素加到后半部分对应的元素上，借助
+\code{split_at_mut}。为什么标准库在此可以给出两个独占\omterm{def:b2:rust-ownership:borrow}{借用}，而编译器却不行？然后编写
+\code{largest_first}，它借助 \code{split_first_mut} 把最大元素交换到最前面。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:rust-ownership:8}
+解释为什么 \code{fn f<'a>(x: &'a str, y: &str) -> &'a str} 可以返回 \code{x} 但不能返回 \code{y}。该
+签名向调用者承诺了什么？若 \code{y} 可以被返回，哪一次调用会变得不安全？改写
+签名，使两者都可以被返回，并说明调用者失去了什么。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:rust-ownership:9}
+编写 \code{fn reverse_words(s: String) -> String}，它颠倒单词（以单个空格分隔）的顺序，
+并在字符串自身的缓冲区中完成，不做新的分配：先反转全部字节，再逐个反转每个单词。证明
+即使单词含有多字节字符，结果仍是合法的 UTF-8，并测试返回的缓冲区是
+原来的那一个。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:rust-ownership:10}
+编写一个泛型栈 \code{Stack<T>}，它由一串结点构成，每个结点是一个 \code{Box<Node<T>>}，并拥有下一个结点，
+提供 \code{push}、\code{pop}、\code{peek} 与 \code{peek_mut} 操作。为什么 \code{push} 需要 \code{Option::take}？说明
+由一百万个结点组成的链，其默认\omterm{def:b2:rust-ownership:drop}{释放}是深度为一百万次调用的递归，并编写一个 \code{Drop} 实现，
+用循环\omterm{def:b2:rust-ownership:drop}{释放}它。用 \code{Vec} 对该栈进行测试。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:rust-ownership:11}
+\cref{lst:b2:cpp-standard-library:invalidation}中的循环在 \code{push_back} 之后读取了已\omterm{def:b2:rust-ownership:drop}{释放}的内存。(a) 请借助
+\cref{def:b2:rust-ownership:borrow}证明：不使用 \code{unsafe} 的 Rust 程序不可能
+在循环遍历某个向量的同时，向该向量 push 元素。(b) 对照解答中编译器针对 Rust 版同一循环给出的信息检验你的论证，
+(c) 以 Rust 接受的方式改写该循环，并与 C++ 章中的修正方法比较。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:rust-ownership:12}
+为了通过\omterm{def:b2:rust-ownership:checker}{借用检查器}，某个 C 程序的移植版本把 \code{distinct} 写成如下形式。输出统计了堆
+为 $n$ 个名字（每个出现两次）所作的堆分配次数。找出隐藏的代价，把分配次数精确地
+表示为 $n$ 的函数，并在不克隆 \code{seen} 的前提下修正该函数；然后给出期望时间为 $O(n)$ 的版本。
+\omcode{code/bachelor-2/06-rust-ownership/listings/exo_quadratic.rs}{13}{23}{不同的名字}
+\omoutput{code/bachelor-2/06-rust-ownership/outputs/exo_quadratic.txt}{分别对 100、200 与 400 个名字的分配次数。}
+\end{exercise}
+
+\section{问题：移植那个崩溃的字典}\label{sec:b2:rust-ownership:problem}
+
+\begin{problem}[{周末问题——移植那个崩溃的字典}]\label{pb:b2:rust-ownership:1}
+一个用 C 编写的词频统计程序，其核心是 \code{dict.h} 中采用开放寻址法的哈希表，多年运行正常，后来
+先后崩溃了三次，分别出现在三个版本中，每次都是在一个看似无害的改动之后。本题找出这三处错误，再把
+该词频统计程序移植到 Rust，并度量移植所付出的代价。
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——C 中的三处内存错误。}\par\nopagebreak
+函数 \code{dict_count(d, word)} 返回指向 \code{word} 计数器的指针，计数器不存在时以 0 创建；一次
+插入可能使表扩容，把每个槽位移到新的内存块中，并\omterm{def:b2:rust-ownership:drop}{释放}旧块。下面的每个版本都
+以 \code{-DBUG=1}、2 或 3 编译，并在镇上书籍的书名上运行。
+\omcode{code/bachelor-2/06-rust-ownership/listings/dict.c}{9}{36}{\code{dict.c}：主程序及其
+三个版本}
+\omoutput[2-4,6-8,14-18,61-64,66-67,73-75,86-86,88-89,93-93,99-101]{code/bachelor-2/06-rust-ownership/outputs/run_dict_c.txt}{四次运行的
+关键行。}
+\begin{enumerate}[beginpenalty=10000]
+\item 若没有错误，程序打印 34 个单词；上一章在同样的书名中统计出 33 个。为什么？
+\item 版本 1：哪个指针在其所指的内存块被\omterm{def:b2:rust-ownership:drop}{释放}之后仍被读取？该内存块是被哪一次调用\omterm{def:b2:rust-ownership:drop}{释放}的？
+\item 为什么版本 1 并非对每个输入都会崩溃？给出一个输入，使其读取的内存都未被\omterm{def:b2:rust-ownership:drop}{释放}。
+\item 版本 2：\code{best} 所指向的字符串归谁所有？解释这次重复\omterm{def:b2:rust-ownership:drop}{释放}。
+\item 版本 3：\code{dict_count} 保存的是调用者的指针，而不是副本。它指向哪个缓冲区，
+以及为什么在崩溃之前就有一些计数已经错误？
+\item 若不使用 sanitizer，每个版本可能打印什么？三者之中哪一个最危险？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——Rust 中的\omterm{def:b2:rust-ownership:ownership}{所有权}设计。}\par\nopagebreak
+\omcode{code/bachelor-2/06-rust-ownership/listings/dict_table.rs}{40}{52}{\code{Dict::count}，取自
+\code{dict_table.rs}}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 槽位的类型为 \code{Vec<Option<(String, u32)>>}。每个单词归谁所有？何时由谁\omterm{def:b2:rust-ownership:drop}{释放}？
+\item \code{grow} 借助 \code{std::mem::replace} 替换向量，再把每一对移入新向量。为什么没有
+任何单词被复制，为什么 \code{grow} 不能在填充将存入 \code{self.slots} 的新向量时，
+仍直接读取 \code{self.slots}？
+\item \code{count} 返回 \code{&mut u32}。其省略的生命周期说明了什么？
+\item 为什么 Rust 中没有 \code{dict_free}？谁来承担它的作用？
+\item \code{dict.rs} 把每一行读入一个新的 \code{String}。为什么这一行中的单词可以传给 \code{count}，并以 \code{&str} 的形式出现，
+尽管该行在每次迭代结束时即被丢弃？
+\item 写出保存 34 个单词的 \code{Dict} 在 \code{main} 结束时其内存的\omterm{def:b2:rust-ownership:drop}{释放}顺序。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——三个错误被拒绝。}\par\nopagebreak
+\code{dict_bugs.rs} 用 Rust 写出每个错误；会话将其编译三次。
+\omoutput[2-13,15-19,25-34]{code/bachelor-2/06-rust-ownership/outputs/run_dict_rs.txt}{不含错误的程序，
+然后是三次拒绝。}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 错误 E0499：将其与版本 1 以及规则\emph{指针在下一次插入之前有效}联系起来，
+该规则写在 \code{dict.h} 的注释中。
+\item 错误 E0507：将其与版本 2 联系起来。谁可以\omterm{def:b2:rust-ownership:drop}{释放} \code{String}？
+\item 错误 E0597：将其与版本 3 联系起来，其中 \code{HashMap<&str, u32>} 保存了被\omterm{def:b2:rust-ownership:borrow}{借用}的单词。
+\item 对这三个错误中的每一个，给出修复方法：即能完成程序员原本意图的 Rust 代码。
+\item 这三个错误中，哪一个同样会被使用 \code{std::string} 和 \code{std::unordered_map} 的 C++ 捕获，
+哪一个不会？
+\item C 注释记录了版本 1 的规则，但错误仍然发生了。Rust 中
+\code{count} 的签名做了哪些注释没有做到的事？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——两个版本的测量。}\par\nopagebreak
+同样的 400 万个单词，由同一生成器从 100\,000 个中抽取，由 \code{dict.h} 和
+\code{dict_table.rs} 计数，各运行三次，在作者的笔记本电脑上进行。
+\omoutput{code/bachelor-2/06-rust-ownership/outputs/run_bench.txt}{各三次运行，在作者的笔记本电脑上。}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 检验两个程序计算的是否为同一结果。
+\item 计算每个程序的平均时间，以及同一程序各次运行之间的离散程度。两个均值之差是否
+大于该离散程度？
+\item Rust 会检查每一个 \code{self.slots[i]} 的索引。为什么在这里代价很小？
+\item Rust 版本为每个新单词进行一次堆分配，C 版本则进行一次 \code{strdup}。两者在其他
+哪些方面的代价可能不同？
+\item 要进行公平的比较，还需要这些运行所不具备的哪些条件？
+\item 陈述本题的结果：三个内存错误及其后果，以及两个版本的
+测得速度。
+\end{enumerate}
+\end{problem}

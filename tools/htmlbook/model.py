@@ -12,7 +12,8 @@ from .lexer import STATEMENT_KINDS, ParseError
 # Kinds numbered N.M by their own per-chapter counter (the quant books'
 # \refstepcounter'd boxes, listings and table floats).
 OWN_COUNTER_KINDS = ("listing", "table", "dated", "strategyfile",
-                     "predictorcard", "interviewq", "question", "output")
+                     "predictorcard", "interviewq", "question", "output",
+                     "paperfile", "failure")
 
 
 def anchor_for(label):
@@ -91,6 +92,15 @@ def number_chapter(blocks, chapter_number, solutions=None,
                 if not node["star"]:
                     subsection += 1
                     node["number"] = f"{chapter_number}.{section}.{subsection}"
+                    if node.get("label"):
+                        # AI books: \cref to a numbered subsection
+                        # ("Section 15.2.4"), the h3's own sec-N-M-K id
+                        labels[node["label"]] = {
+                            "kind": "section",
+                            "number": node["number"],
+                            "anchor": "sec-"
+                            + node["number"].replace(".", "-"),
+                        }
                 elif node.get("label") and section:
                     # \subsection*{…}\label{…}: \cref names the enclosing
                     # section, as cleveref does; the link lands on the
@@ -186,6 +196,9 @@ def resume_list_starts(blocks):
             t = node["t"]
             if t == "list" and node["kind"] == "enumerate":
                 start = state["last"] + 1 if node["resume"] else 1
+                if "counter" in node:
+                    # \setcounter{enumi}{N} (AI books)
+                    start = node["counter"] + 1
                 node["start"] = start
                 state["last"] = start + len(node["items"]) - 1
                 for item in node["items"]:

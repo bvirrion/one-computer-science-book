@@ -1,0 +1,316 @@
+\chapter{Penguraian Top-Down}\label{ch:b3:top-down-parsing}
+
+Pemindai menyerahkan \code{x = x * ;} sebagai enam token yang terbentuk dengan benar. Ada yang harus kini menyadari bahwa perkalian kehilangan operand kanannya, menyebutkannya pada kolom yang tepat, dan melanjutkan mencari kesalahan berikutnya alih-alih berhenti pada kesalahan pertama. Hal yang sama harus membaca \code{1 - 2 - 3} sebagai $(1 - 2) - 3$ dan bukan $1 - (2 - 3)$, yang berbeda sebesar 4, serta \code{a + b * c} dengan hasil kali berada di dalam jumlah. Bab ini membangun parser untuk Moor: sebuah tata bahasa, himpunan yang memberi tahu parser aturan mana yang dipakai dengan melihat satu token, tabel tempat himpunan-himpunan itu diisi, dan parser yang ditulis tangan dan dipakai kompilator produksi, dengan satu fungsi untuk setiap aturan dan sebuah perulangan untuk operator. Keluarannya adalah sebuah pohon, yang dibekukan di sini untuk sisa buku ini.
+
+\section{Tata bahasa untuk Moor}\label{sec:b3:top-down-parsing:grammar}
+
+\begin{recall}
+Tata bahasa bebas konteks memiliki terminal, nonterminal, simbol awal, dan produksi $A \to \alpha$. Sebuah derivasi menulis ulang satu nonterminal pada satu waktu; derivasi paling kiri selalu menulis ulang nonterminal paling kiri. Sebuah pohon penurunan mencatat suatu derivasi tanpa urutannya; sebuah tata bahasa disebut ambigu jika ada suatu kata yang memiliki dua pohon penurunan. Automata tumpukan adalah automaton hingga dengan tumpukan, dan tepat mengenali bahasa-bahasa bebas konteks (Buku~2, \emph{Context-Free Grammars and Pushdown Automata}). Enum Rust yang memuat data adalah tipe jumlah, dan \code{match} membongkarnya (Buku~2).
+\end{recall}
+
+Parser membaca token dan memeriksanya terhadap sebuah tata bahasa. Berikut ini sebuah contoh kecil untuk jumlah dan hasil kali, dengan \code{id} mewakili identifier mana pun:
+\[
+E \to E + T \mid T \qquad T \to T * F \mid F \qquad F \to (\,E\,) \mid \mathit{id}.
+\]
+Pohon penurunannya untuk \code{a + b * c} memiliki delapan simpul internal, satu untuk setiap aturan yang dipakai. Kebanyakan dari simpul itu tidak membawa apa pun yang dibutuhkan tahap-tahap berikutnya: bahwa $b$ diturunkan melalui $F$ dan $T$ hanya menyatakan bahwa ia sebuah operand. Yang dibutuhkan kompilator adalah strukturnya: sebuah jumlah yang operand kanannya berupa hasil kali.
+
+\begin{definition}[Pohon sintaks abstrak]\label{def:b3:top-down-parsing:ast}
+Yang disebut \emph{pohon sintaks abstrak}\index{pohon sintaks abstrak} (AST) dari sebuah program adalah pohon yang simpulnya berupa konstruk bahasa (sebuah penjumlahan, pemanggilan, pernyataan \code{if}), masing-masing dengan operandnya sebagai anak dan \omterm{def:b3:lexical-analysis:scanner}{rentangnya}. Ia menghilangkan apa yang hanya dibutuhkan tata bahasa agar tidak ambigu atau mudah diurai: tanda kurung, pemisah, dan rantai nonterminal yang menyandikan presedensi.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, level distance=8mm,
+  every node/.style={inner sep=1.5pt},
+  nt/.style={text=omDef!80!black}, tk/.style={font=\ttfamily\small}]
+  \begin{scope}
+  \node[nt] {$E$}
+    child {node[nt] {$E$} child {node[nt] {$T$} child {node[nt] {$F$} child {node[tk] {a}}}}}
+    child {node[tk] {+}}
+    child {node[nt] {$T$}
+      child {node[nt] {$T$} child {node[nt] {$F$} child {node[tk] {b}}}}
+      child {node[tk] {*}}
+      child {node[nt] {$F$} child {node[tk] {c}}}};
+  \node[font=\scriptsize] at (0,-4.3) {pohon penurunan: 8 simpul internal};
+  \end{scope}
+  \begin{scope}[xshift=6.2cm, level distance=10mm, sibling distance=14mm]
+  \node[draw, circle, minimum size=6mm] {$+$}
+    child {node[tk] {a}}
+    child {node[draw, circle, minimum size=6mm] {$*$}
+      child {node[tk] {b}}
+      child {node[tk] {c}}};
+  \node[font=\scriptsize] at (0,-4.3) {pohon sintaks abstrak: 2 simpul};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Pohon penurunan dan \omterm{def:b3:top-down-parsing:ast}{pohon sintaks abstrak} dari \code{a + b * c}. AST mempertahankan operator dan operandnya, dan membuang nonterminal yang hanya menyandikan presedensi.}
+\end{omfigure}
+
+AST Moor adalah \cref{lst:b3:top-down-parsing:ast}. Sebuah ekspresi berupa jenis dan \omterm{def:b3:lexical-analysis:scanner}{rentang}; sebuah pernyataan juga demikian. Pemanggilan menyebutkan fungsinya dan indeks menyebutkan array-nya: Moor tidak memiliki nilai fungsi maupun nilai array, sehingga yang dipanggil atau diindeks selalu berupa nama. Sisa berkas (blok, fungsi, item-item program, dan pencetak yang menulis ekspresi sebagai S-expression seperti \code{(+ a (* b c))}) mengikuti pola yang sama. Setiap bab berikutnya pada Bagian I membaca pohon ini, dan tidak satu pun mengubahnya.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/ast.rs}{15}{43}{Ekspresi dan pernyataan dalam AST Moor. Dibekukan.}\label{lst:b3:top-down-parsing:ast}
+
+\section{Nullable, FIRST, dan FOLLOW}\label{sec:b3:top-down-parsing:first-follow}
+
+Parser top-down membangun pohon dari akarnya. Berhadapan dengan nonterminal $A$ dan token berikutnya $a$, ia harus memilih sebuah produksi dari $A$. Tiga himpunan, yang dihitung sekali dari tata bahasa, memberitahunya produksi mana yang mungkin diawali dengan $a$.
+
+\begin{definition}[Nullable, FIRST, dan FOLLOW]\label{def:b3:top-down-parsing:first-follow}
+Misalkan $G$ sebuah tata bahasa dan $\alpha$ sebuah string terminal dan nonterminal. $\alpha$ disebut \emph{nullable}\index{nullable} jika $\alpha \Rightarrow^* \varepsilon$. \emph{Himpunan FIRST}\index{himpunan FIRST} $\mathrm{FIRST}(\alpha)$ adalah himpunan terminal $a$ sedemikian sehingga $\alpha \Rightarrow^* a\beta$ untuk suatu $\beta$. Untuk nonterminal $A$, \emph{himpunan FOLLOW}\index{himpunan FOLLOW} $\mathrm{FOLLOW}(A)$ adalah himpunan terminal $a$ sedemikian sehingga $S \Rightarrow^* \beta A a \gamma$ untuk suatu $\beta, \gamma$, dengan $S$ simbol awal; ia memuat penanda akhir \$ jika $S \Rightarrow^* \beta A$.
+\end{definition}
+
+Definisi-definisi itu merujuk pada semua derivasi, yang jumlahnya tak terhingga. Himpunan-himpunan itu sebagai gantinya dihitung sebagai solusi terkecil dari persamaan yang dibaca dari produksi. Untuk setiap produksi $A \to X_1 \dots X_n$:
+\begin{itemize}
+\item $A$ \omterm{def:b3:top-down-parsing:first-follow}{nullable} jika setiap $X_i$ \omterm{def:b3:top-down-parsing:first-follow}{nullable};
+\item $\mathrm{FIRST}(A) \supseteq \mathrm{FIRST}(X_i)$ setiap kali $X_1 \dots X_{i-1}$ \omterm{def:b3:top-down-parsing:first-follow}{nullable} (dan $\mathrm{FIRST}(a) = \{a\}$ untuk terminal);
+\item untuk setiap nonterminal $X_i$, $\mathrm{FOLLOW}(X_i)$ memuat $\mathrm{FIRST}(X_{i+1} \dots X_n)$, dan juga $\mathrm{FOLLOW}(A)$ jika $X_{i+1} \dots X_n$ \omterm{def:b3:top-down-parsing:first-follow}{nullable}.
+\end{itemize}
+
+\begin{method}[Himpunan melalui iterasi]\label{met:b3:top-down-parsing:iterate}
+Mulailah dengan setiap himpunan kosong dan tidak ada nonterminal yang \omterm{def:b3:top-down-parsing:first-follow}{nullable}, serta $\$ \in \mathrm{FOLLOW}(S)$. Telusuri produksi-produksi, terapkan setiap inklusi di atas dan perbesar himpunan-himpunan; ulangi hingga satu putaran penuh tidak mengubah apa pun. Kerjakan lebih dulu \omterm{def:b3:top-down-parsing:first-follow}{nullable} dan FIRST, baru FOLLOW, yang membutuhkannya.
+\end{method}
+
+Setiap putaran hanya bisa menambah, dan himpunan-himpunan dibatasi oleh banyaknya terminal, sehingga iterasi berhenti; yang dihitungnya adalah solusi terkecil, yaitu yang digambarkan oleh definisi (latihan~\ref{exo:b3:top-down-parsing:7}). Bab~8 bertemu pola ini lagi, sebagai titik tetap dari persamaan dataflow. \Cref{lst:b3:top-down-parsing:compute} adalah metode itu atas tata bahasa yang dibaca dari berkas teks.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/grammar.rs}{68}{106}{\omterm{def:b3:top-down-parsing:first-follow}{Nullable}, FIRST, dan FOLLOW sebagai titik tetap terkecil. \code{first_seq} menghitung FIRST dari suatu barisan dan menyatakan apakah ia \omterm{def:b3:top-down-parsing:first-follow}{nullable}.}\label{lst:b3:top-down-parsing:compute}
+
+Tata bahasa untuk jumlah dan hasil kali di atas tidak dapat diurai secara top-down apa adanya, karena alasan yang diberikan subbab berikutnya. Di sini ia ditulis ulang menjadi tata bahasa yang ekuivalen dan dapat diurai, beserta himpunan-himpunannya.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/expr.grammar}{1}{6}{Jumlah dan hasil kali, dengan \omterm{def:b3:top-down-parsing:left-recursion}{rekursi kiri} dihapus: $E'$ adalah ``sisa dari suatu jumlah''.}\label{lst:b3:top-down-parsing:exprgrammar}
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/first_follow.txt}{\omterm{def:b3:top-down-parsing:first-follow}{Nullable}, FIRST, dan FOLLOW dari \cref{lst:b3:top-down-parsing:exprgrammar}.}\label{out:b3:top-down-parsing:sets}
+
+Bacalah \omterm{def:b3:top-down-parsing:first-follow}{himpunan FOLLOW} sebagai ``apa yang boleh datang sesudahnya''. Sebuah hasil kali $T$ boleh diikuti oleh \code{+} (jumlah lanjutan), oleh \code{)} (akhir dari jumlah dalam tanda kurung), atau oleh akhir masukan. Sebuah faktor $F$ selain itu boleh diikuti oleh \code{*}.
+
+\section{Tata bahasa LL(1)}\label{sec:b3:top-down-parsing:ll1}
+
+\begin{definition}[Tata bahasa LL(1), tabel penguraian prediktif]\label{def:b3:top-down-parsing:ll1}
+Yang disebut \emph{tabel penguraian prediktif}\index{tabel penguraian prediktif} dari sebuah tata bahasa memiliki satu baris untuk tiap nonterminal dan satu kolom untuk tiap terminal (dan \$). Produksi $A \to \alpha$ ditempatkan di sel $[A, a]$ untuk setiap $a \in \mathrm{FIRST}(\alpha)$, dan, jika $\alpha$ \omterm{def:b3:top-down-parsing:first-follow}{nullable}, untuk setiap $a \in \mathrm{FOLLOW}(A)$. Sebuah tata bahasa disebut \emph{tata bahasa LL(1)}\index{tata bahasa LL(1)} jika tidak ada sel pada tabelnya yang memuat dua produksi.
+\end{definition}
+
+Namanya menyatakan bagaimana tata bahasa seperti itu diurai: dari kiri ke kanan, membangun derivasi paling kiri, dengan 1 token lookahead. Secara ekuivalen, untuk dua produksi $A \to \alpha \mid \beta$ mana pun: $\mathrm{FIRST}(\alpha)$ dan $\mathrm{FIRST}(\beta)$ saling lepas, paling banyak salah satu dari keduanya \omterm{def:b3:top-down-parsing:first-follow}{nullable}, dan jika $\beta$ \omterm{def:b3:top-down-parsing:first-follow}{nullable} maka $\mathrm{FIRST}(\alpha)$ dan $\mathrm{FOLLOW}(A)$ saling lepas.
+
+\begin{method}[Parser prediktif]\label{met:b3:top-down-parsing:predictive}
+Pertahankan sebuah tumpukan simbol tata bahasa, mulanya \$ di bawah simbol awal, serta masukan yang diikuti \$. Ulangi: jika puncak tumpukan berupa terminal, ia harus sama dengan token masukan berikutnya; lakukan pop dan maju. Jika puncaknya nonterminal $A$ dan token berikutnya $a$, lihat $[A, a]$: jika kosong, laporkan galat; jika tidak, lakukan pop pada $A$ dan lakukan push pada ruas kanan produksi itu, dengan simbol pertamanya di puncak. Terima ketika tumpukan dan masukan sama-sama tinggal \$.
+\end{method}
+
+Ini adalah automata tumpukan yang transisinya dibaca dari tabel. \Cref{out:b3:top-down-parsing:driver} menjalankannya pada \code{id + id * id}, dan gambar sesudahnya melukiskan tumpukan-tumpukan pertama.
+
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/ll1_driver.txt}{Parser prediktif dari \cref{lst:b3:top-down-parsing:exprgrammar} pada \code{id + id * id}: setiap baris menampilkan tumpukan, masukan yang tersisa, dan apa yang dikatakan tabel.}\label{out:b3:top-down-parsing:driver}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=12mm,
+  cel/.style={draw, minimum width=9mm, minimum height=4.5mm, inner sep=0pt, fill=omDef!6}]
+  \foreach \col/\items/\lab in {0/{\$,E}/start, 1/{\$,E',T}/{$E \to T E'$}, 2/{\$,E',T',F}/{$T \to F T'$},
+                                3/{\$,E',T',id}/{$F \to id$}, 4/{\$,E',T'}/{baca id}, 5/{\$,E'}/{$T' \to \varepsilon$},
+                                6/{\$,E',T,+}/{$E' \to + T E'$}, 7/{\$,E',T}/{baca +}} {
+    \foreach \s [count=\k from 0] in \items
+      \node[cel] at (\col*1.05, \k*0.5) {\s};
+    \node[anchor=north, align=center, text width=11mm] at (\col*1.05, -0.4) {\lab};
+  }
+\end{tikzpicture}
+\par\smallskip{\small Delapan tumpukan pertama parser prediktif, dari bawah ke atas: setiap kolom adalah tumpukan setelah aksi yang tertulis di bawahnya. Prediksi sebuah produksi menggantikan nonterminal dengan ruas kanannya; pencocokan melakukan pop pada terminal.}
+\end{omfigure}
+
+\begin{theorem}[Penguraian prediktif benar untuk tata bahasa LL(1)]\label{thm:b3:top-down-parsing:ll1}
+Jika $G$ adalah LL(1), parser prediktif menerima kata $w$ jika dan hanya jika $w \in L(G)$, dan produksi yang diprediksinya, secara berurutan, adalah produksi dari derivasi paling kiri dari $w$.
+\end{theorem}
+
+\begin{proof}
+Pada setiap langkah, tumpukan, dibaca dari atas ke bawah, adalah bentuk kalimat $\gamma$ sedemikian sehingga $S \Rightarrow^*_{\mathrm{lm}} u\gamma$ dengan $u$ adalah masukan yang sudah dicocokkan: ini berlaku di awal ($u = \varepsilon$, $\gamma = S$), dan setiap prediksi atau pencocokan mempertahankannya. Jadi, kata yang diterima diturunkan oleh produksi-produksi yang diprediksi, dimulai dari yang paling kiri. Sebaliknya, misalkan $w \in L(G)$ dengan derivasi paling kiri $D$. Anggap parser sudah mengikuti $D$ sejauh ini dan $D$ berikutnya menulis ulang nonterminal teratas $A$ dengan $A \to \alpha$, dengan $a$ adalah token berikutnya. Entah $\alpha$ menurunkan kata yang diawali $a$, sehingga $a \in \mathrm{FIRST}(\alpha)$, atau $\alpha$ menurunkan $\varepsilon$ dalam $D$ dan $a$ berasal dari apa yang mengikuti $A$, sehingga $a \in \mathrm{FOLLOW}(A)$ dan $\alpha$ \omterm{def:b3:top-down-parsing:first-follow}{nullable}. Dalam kedua kasus $A \to \alpha$ berada di sel $[A, a]$, dan ia sendirian di sana karena $G$ adalah LL(1): parser memprediksi produksi dari $D$. Dengan induksi, ia mengikuti $D$ sampai akhir dan menerima.
+\end{proof}
+
+Dua fitur tata bahasa menempatkan dua produksi dalam satu sel. Yang pertama adalah fitur yang membuat $E \to E + T$ tidak dapat dipakai.
+
+\begin{definition}[Rekursi kiri, pemfaktoran kiri]\label{def:b3:top-down-parsing:left-recursion}
+Sebuah tata bahasa memiliki \emph{rekursi kiri}\index{rekursi kiri} jika suatu nonterminal $A$ menurunkan $A\alpha$ dalam satu atau lebih langkah. \emph{Pemfaktoran kiri}\index{pemfaktoran kiri} menggantikan produksi $A \to \beta\gamma_1 \mid \beta\gamma_2$ yang memiliki prefiks $\beta$ bersama dengan $A \to \beta A'$ dan $A' \to \gamma_1 \mid \gamma_2$, dengan nonterminal baru $A'$.
+\end{definition}
+
+Produksi rekursif kiri $A \to A\alpha \mid \beta$ menempatkan kedua produksi di setiap sel dari $\mathrm{FIRST}(\beta)$: apa pun yang memulai $\beta$ juga memulai $A\alpha$. Penulisan ulang yang baku menggantinya dengan $A \to \beta A'$ dan $A' \to \alpha A' \mid \varepsilon$, yang menghasilkan kata yang sama, $\beta\alpha^*$, dari kiri. Itu adalah penulisan ulang yang diterapkan dua kali pada \cref{lst:b3:top-down-parsing:exprgrammar}. \omterm{def:b3:top-down-parsing:left-recursion}{Pemfaktoran kiri} menangani masalah kedua. Sebuah pernyataan Moor dapat berupa \code{x = e;} atau ekspresi \code{e;}, dan keduanya dapat diawali dengan sebuah identifier. Pada \cref{out:b3:top-down-parsing:table} dicetak tabel tata bahasa kecil dengan konflik persis seperti itu, sebelum dan sesudah pemfaktoran \code{id} yang sama.
+
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/ll1_table.txt}{Tabel dari \code{S -> id = E ; | E ;} (satu konflik), dan dari bentuk hasil \omterm{def:b3:top-down-parsing:left-recursion}{pemfaktoran kirinya}, yang LL(1).}\label{out:b3:top-down-parsing:table}
+
+Seluruh Moor dapat ditulis sebagai \omterm{def:b3:top-down-parsing:ll1}{tata bahasa LL(1)}: \code{moor.grammar} dalam listing bab ini melakukannya dengan 37 nonterminal, dan tabelnya yang berisi 278 sel tidak memiliki konflik (tes-tesnya memeriksanya). Namun, pemfaktoran yang dibutuhkan untuk pernyataan menyebar ke setiap tingkat presedensi: setelah \code{x} dibaca sebagai awal dari sebuah pernyataan ekspresi, tata bahasa membutuhkan nonterminal untuk ``sisa dari sebuah ekspresi yang operan pertamanya adalah nama'', yaitu ekor dari perkalian, lalu dari penjumlahan, dari perbandingan, dan seterusnya hingga \code{||}. Tidak ada yang menulis parser dari tata bahasa itu dengan tangan. Parser pada bagian berikutnya membaca satu token lebih jauh sebagai gantinya.
+
+\begin{history}[LL dan Pratt]
+Philip Lewis dan Richard Stearns mendefinisikan tata bahasa LL($k$) pada Juli 1968, dalam sebuah makalah tentang terjemahan terarah sintaks. % ledger: b3:lewis-stearns-1968
+Pada 1973, Vaughan Pratt menyajikan ``top down operator precedence'' di simposium Principles of Programming Languages yang pertama: sebuah parser yang setiap tokennya membawa \omterm{def:b3:top-down-parsing:precedence}{daya ikatnya} sendiri, metode yang oleh bab ini disebut \omterm{def:b3:top-down-parsing:precedence}{pendakian presedensi}. % ledger: b3:pratt-1973
+\end{history}
+
+\section{Penurunan rekursif}\label{sec:b3:top-down-parsing:descent}
+
+\begin{definition}[Penurunan rekursif]\label{def:b3:top-down-parsing:descent}
+Sebuah parser \emph{penurunan rekursif}\index{penurunan rekursif} memiliki satu fungsi untuk setiap nonterminal. Fungsi untuk $A$ melihat token berikutnya (atau beberapa token berikutnya), memilih sebuah produksi dari $A$, dan menelusuri ruas kanannya: ia mengonsumsi setiap terminal dan memanggil fungsi dari setiap nonterminal. Call stack program berperan sebagai tumpukan parser.
+\end{definition}
+
+Fungsi untuk definisi fungsi Moor ditampilkan pada \cref{lst:b3:top-down-parsing:func}: ia mengikuti produksi \code{fn id ( params ) [-> type] block} simbol demi simbol, dengan perulangan pada bagian tata bahasa yang memiliki repetisi.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/parser.rs}{164}{188}{\omterm{def:b3:top-down-parsing:descent}{Penurunan rekursif} untuk definisi fungsi: setiap baris adalah satu simbol dari produksi.}\label{lst:b3:top-down-parsing:func}
+
+Jika Moor tidak LL(1) seperti tertulis, parser melihat dua token ke depan. Sebuah identifier yang diikuti \code{=} memulai penugasan; selain itu memulai ekspresi. Penugasan ke elemen array, \code{a[i] = e;}, ditemukan dengan cara lain: parser membaca sebuah ekspresi, dan jika \code{=} mengikuti, memeriksa bahwa ekspresi yang dibacanya adalah sebuah elemen. ``Urai, lalu periksa targetnya'' ini adalah cara sebagian besar parser yang ditulis tangan menangani penugasan, dan memberi pesan yang lebih baik untuk \code{f(x) = 1;} daripada yang bisa dilakukan tata bahasa.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/parser.rs}{282}{306}{Akhir fungsi pernyataan: pandangan dua token ke depan untuk \code{x = e;}, dan pemeriksaan target sebuah penugasan.}\label{lst:b3:top-down-parsing:stmt}
+
+Ekspresi adalah tempat tata letak klasik \omterm{def:b3:top-down-parsing:descent}{penurunan rekursif} boros. Dengan satu fungsi per tingkat presedensi, seperti yang disarankan tata bahasa untuk penjumlahan dan perkalian, sebuah angka dalam kondisi Moor melewati delapan pemanggilan: \code{||}, \texttt{\&\&}, kesamaan, perbandingan, penjumlahan, perkalian, prefiks, dan primer, yang masing-masing tidak menemukan operator miliknya sendiri lalu kembali. \omterm{def:b3:top-down-parsing:precedence}{Pendakian presedensi} menggantikan semua tingkat itu dengan satu fungsi dan sebuah tabel.
+
+\begin{definition}[Daya ikat, pendakian presedensi]\label{def:b3:top-down-parsing:precedence}
+\emph{Daya ikat}\index{daya ikat} dari operator biner adalah integer positif, makin tinggi untuk operator yang makin erat mengikat: dalam Moor, 1 untuk \code{||}, 2 untuk \texttt{\&\&}, 3 untuk \code{==} dan \code{!=}, 4 untuk perbandingan, 5 untuk \code{+} dan \code{-}, 6 untuk \code{*}, \code{/} dan \texttt{\%}. \emph{Pendakian presedensi}\index{pendakian presedensi} mengurai sebuah ekspresi yang semua operatornya memiliki daya paling sedikit $m$ dengan cara berikut: urai sebuah operan; lalu, selama token berikutnya adalah operator dengan daya $p \ge m$, konsumsi, urai operan kanannya sebagai ekspresi dengan daya minimum $p + 1$, dan gabungkan.
+\end{definition}
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/parser.rs}{332}{356}{\omterm{def:b3:top-down-parsing:precedence}{Pendakian presedensi} dan operator prefiks. \code{bp + 1} membuat setiap operator biner bersifat asosiatif kiri.}\label{lst:b3:top-down-parsing:climb}
+
+\begin{theorem}[Pendakian presedensi sesuai dengan tabel]\label{thm:b3:top-down-parsing:climb}
+Dalam pohon yang dibangun \code{expr_bp(1)} dari operan dan operator biner, setiap simpul operator berdaya $p$ memiliki anak kiri berdaya paling sedikit $p$ dan anak kanan berdaya lebih besar dari $p$ (sebuah operan dihitung berdaya $\infty$). Jadi, operator berdaya lebih tinggi berada lebih dalam, dan operator berdaya sama dikelompokkan ke kiri.
+\end{theorem}
+
+\begin{proof}
+Sebuah pemanggilan \texttt{expr\_bp($m$)} mengembalikan pohon yang semua operatornya berdaya paling sedikit $m$: ia hanya menggabungkan operator dengan $p \ge m$, dan operan kanan mereka berasal dari pemanggilan dengan daya minimum $p + 1 > m$; ini adalah induksi pada kedalaman pemanggilan. Sekarang ambil sebuah simpul yang dibangun oleh perulangan untuk sebuah operator berdaya $p$. Anak kanannya berasal dari \texttt{expr\_bp($p + 1$)}, sehingga akarnya berdaya paling sedikit $p + 1$. Anak kirinya adalah pohon yang sudah dibangun sejauh ini dalam pemanggilan yang sama: entah operan pertama, atau sebuah simpul untuk operator $q$ yang digabungkan lebih awal dalam perulangan yang sama. Ketika perulangan menggabungkan $q$, operan kanan dari $q$ berhenti di operator kita, sehingga $p < q + 1$, yaitu $q \ge p$.
+\end{proof}
+
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/prec_demo.txt}{Pohon yang dibangun oleh \omterm{def:b3:top-down-parsing:precedence}{pendakian presedensi}. Ekspresi terakhir ditolak: Moor hanya mengindeks sebuah nama, bukan hasil dari pemanggilan.}\label{out:b3:top-down-parsing:prec}
+
+Gambar di bawah membandingkan pemanggilan kedua tata letak pada \code{a + b * c}. \omterm{def:b3:top-down-parsing:precedence}{Pendakian presedensi} membuat satu pemanggilan per operan dan satu per sisi kanan operator; parser berlapis membuat satu pemanggilan per tingkat untuk setiap operan, apakah operator dari tingkat itu muncul atau tidak.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, level distance=6.5mm, sibling distance=9mm,
+  every node/.style={inner sep=1pt}]
+  \node {atau} child {node {dan} child {node {kesamaan} child {node {perbandingan} child {node {penjumlahan}
+      child[sibling distance=22mm] {node {perkalian} child {node {prefiks} child {node {primer a}}}}
+      child[sibling distance=22mm] {node {perkalian}
+         child[sibling distance=13mm] {node {prefiks} child {node {primer b}}}
+         child[sibling distance=13mm] {node {prefiks} child {node {primer c}}}}}}}};
+  \node[font=\small] at (0,-5.4) {penurunan berlapis: 13 pemanggilan};
+  \begin{scope}[xshift=7cm]
+  \node {expr(1)}
+    child[sibling distance=24mm] {node {prefiks} child {node {primer a}}}
+    child[sibling distance=24mm] {node {expr(6)}
+      child[sibling distance=16mm] {node {prefiks} child {node {primer b}}}
+      child[sibling distance=16mm] {node {expr(7)} child {node {prefiks} child {node {primer c}}}}};
+  \node[font=\small] at (0,-5.4) {pendakian presedensi: 9 pemanggilan};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Pohon pemanggilan untuk \code{a + b * c}. Kiri: satu fungsi untuk setiap tingkat \code{||}, \texttt{\&\&}, kesamaan, perbandingan, penjumlahan, perkalian, lalu operator prefiks dan primer. Kanan: parser pada \cref{lst:b3:top-down-parsing:climb}, tempat sisi kanan \code{+} diurai dengan daya minimum 6 dan sisi kanan \code{*} dengan 7.}
+\end{omfigure}
+
+Pada \cref{out:b3:top-down-parsing:fib}, seluruh parser dijalankan pada program Fibonacci dan pohonnya dicetak, satu pernyataan per baris.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/fib.moor}{2}{10}{\texttt{fib.moor}.}\label{lst:b3:top-down-parsing:fib}
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/parse_demo.txt}{\omterm{def:b3:top-down-parsing:ast}{Pohon sintaks abstrak} dari \texttt{fib.moor}.}\label{out:b3:top-down-parsing:fib}
+
+\section{Memulihkan dari galat}\label{sec:b3:top-down-parsing:recovery}
+
+Parser yang berhenti pada galat pertama membuat penggunanya memperbaiki satu kesalahan per kompilasi. Parser yang terus berjalan tanpa pertimbangan melaporkan deret galat yang sebenarnya semuanya adalah galat pertama dalam samaran. Kompromi yang lazim murah dan bekerja baik.
+
+\begin{definition}[Pemulihan mode panik, token sinkronisasi]\label{def:b3:top-down-parsing:recovery}
+Pada \emph{pemulihan mode panik}\index{pemulihan mode panik}, parser yang menemui galat mencatatnya, lalu melompati token sampai mencapai \emph{token sinkronisasi}\index{token sinkronisasi}: token yang sesudahnya penguraian dapat dilanjutkan dalam keadaan yang diketahui. Parser kemudian melanjutkan dari fungsi yang menangani keadaan itu.
+\end{definition}
+
+Dalam Moor, sebuah pernyataan berakhir pada \code{;}, dan \code{var}, \code{if}, \code{while}, \code{return} serta \texttt{\}} memulai atau mengakhiri satu pernyataan: inilah \omterm{def:b3:top-down-parsing:recovery}{token sinkronisasi} untuk pernyataan. Fungsi pernyataan yang gagal mengembalikan penanda galat ke fungsi blok, yang memanggil \cref{lst:b3:top-down-parsing:sync} lalu mencoba pernyataan berikutnya. Di tingkat atas, \code{fn}, \code{var} dan \code{array} berperan sama.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/parser.rs}{236}{251}{Mode panik: lompat ke akhir pernyataan, atau ke awal pernyataan berikutnya.}\label{lst:b3:top-down-parsing:sync}
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/errors.moor}{1}{6}{Tiga galat sintaksis.}\label{lst:b3:top-down-parsing:errors}
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/recover.txt}{Ketiganya dilaporkan, masing-masing sekali, dan pohon dibangun untuk sisanya.}\label{out:b3:top-down-parsing:recover}
+
+Galat ketiga memperlihatkan suatu batas: titik koma yang hilang berada setelah \code{print(x)}, tetapi parser hanya dapat menyadarinya pada \texttt{\}} yang mengikutinya. Galat selalu dilaporkan di tempat parser pertama kali menemukan masukan itu mustahil, yang mungkin setelah kesalahan. Mode panik juga kehilangan apa pun yang terkandung dalam bagian yang dilompati, sehingga galat di dalam bagian yang dilompati tidak dilaporkan sampai kompilasi berikutnya.
+
+\begin{inpractice}[Pesan galat adalah bagian dari bahasa]
+Pesan-pesan pada \cref{out:b3:top-down-parsing:recover} menyebutkan apa yang diharapkan dan apa yang ditemukan, serta menunjuk sebuah kolom. Itulah sebagian besar yang dibutuhkan programmer. Parser produksi menambahkan dua hal: tebakan perbaikan ketika kemungkinannya besar (``\code{;} yang hilang?''), dan kehati-hatian agar sebuah galat dilaporkan sekali saja meskipun beberapa fungsi menyadarinya. Keduanya lebih mudah dilakukan pada parser yang ditulis tangan daripada pada parser yang dihasilkan, dan inilah alasan utama sebagian besar kompilator bahasa yang banyak dipakai menggunakan \omterm{def:b3:top-down-parsing:descent}{penurunan rekursif}.
+\end{inpractice}
+
+\section{Latihan}\label{sec:b3:top-down-parsing:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:top-down-parsing:1}
+Hitung \omterm{def:b3:top-down-parsing:first-follow}{nullable} dan \omterm{def:b3:top-down-parsing:first-follow}{himpunan FIRST} untuk tata bahasa $S \to A\,B\,c \mid d$, $A \to a\,A \mid \varepsilon$, $B \to b \mid \varepsilon$.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:top-down-parsing:2}
+Tulis S-expression yang dibangun parser pada bab ini untuk \texttt{a - -b * c \% d || !e}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:top-down-parsing:3}
+Apakah tata bahasa $S \to A\,a \mid b$, $A \to a \mid \varepsilon$ merupakan LL(1)? Isi tabelnya dan sebutkan sel mana yang menentukan. Jelaskan bahasa yang dibangkitkannya dan berikan \omterm{def:b3:top-down-parsing:ll1}{tata bahasa LL(1)} untuknya.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:top-down-parsing:4}
+Hilangkan \omterm{def:b3:top-down-parsing:left-recursion}{rekursi kiri} dari $L \to L\,,\,\mathit{id} \mid \mathit{id}$ (sebuah daftar yang dipisahkan koma), dan tulis fungsi \omterm{def:b3:top-down-parsing:descent}{penurunan rekursif} untuk hasilnya sebagai perulangan.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:5}
+\Cref{lst:b3:top-down-parsing:minus} adalah kalkulator untuk bilangan satu digit. Tiga dari lima jawabannya pada \cref{out:b3:top-down-parsing:minus} salah. Temukan bug-nya, jelaskan jawaban yang salah, dan perbaiki.
+\omcode{code/bachelor-3/02-top-down-parsing/listings/minus_bug.rs}{10}{30}{Kalkulator dengan \omterm{def:b3:top-down-parsing:precedence}{pendakian presedensi}.}\label{lst:b3:top-down-parsing:minus}
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/minus_bug.txt}{Jawabannya.}\label{out:b3:top-down-parsing:minus}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:6}
+Tambahkan ke \code{moor.grammar} sebuah perulangan \texttt{for i = a to b \{ \dots\ \}}, dengan \code{step c} opsional sebelum blok, dan periksa dengan alat-alat bab ini bahwa tata bahasanya tetap LL(1). Kemudian jelaskan bagaimana parser dapat membangun perulangan ini hanya dari simpul AST yang sudah ada, dan pilihan apa yang harus dibuat perancang bahasa mengenai \code{b}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:7}
+Buktikan bahwa \cref{met:b3:top-down-parsing:iterate} berhenti, setelah paling banyak $|N|\,(|T| + 1) + 1$ putaran untuk FOLLOW, dengan $N$ dan $T$ adalah himpunan nonterminal dan terminal, dan bahwa himpunan yang dihitungnya adalah himpunan terkecil yang memenuhi inklusi-inklusi tersebut. Kemudian buktikan bahwa solusi terkecil itu adalah FOLLOW dari definisi FOLLOW.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:8}
+Prediksikan pesan-pesan, beserta baris dan kolom, dari parser pada berkas ini (baris dinomori mulai dari 1), dan sebutkan apa yang dilewati mode panik setelah masing-masing:
+\omcode{code/bachelor-3/02-top-down-parsing/exercises/ex8.moor}{1}{5}{Berkas dengan kesalahan.}\label{lst:b3:top-down-parsing:ex8}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:9}
+Hitung pemanggilan yang dibuat parser pada \cref{lst:b3:top-down-parsing:climb} (untuk \code{expr_bp}, \code{prefix} dan \code{primary}) pada rangkaian $n$ operand yang digabungkan dengan \code{+}, dan pemanggilan yang dibuat parser \omterm{def:b3:top-down-parsing:descent}{penurunan rekursif} berlapis (satu fungsi per tingkat seperti pada gambar pohon pemanggilan). Lakukan hal yang sama untuk rangkaian perkalian.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:top-down-parsing:10}
+Buktikan bahwa \omterm{def:b3:top-down-parsing:ll1}{tata bahasa LL(1)} tidak ambigu. Apakah kebalikannya benar?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:top-down-parsing:11}
+Tunjukkan bahwa tata bahasa $S \to A \mid B$, $A \to a\,A\,b \mid c$, $B \to a\,B\,b\,b \mid d$ tidak LL($k$) untuk $k$ apa pun: tidak ada jumlah token pandangan ke depan yang tetap yang memungkinkan parser top-down memilih antara $A$ dan $B$. Berikan parser yang memang mengenali bahasanya dengan membaca masukan sekali, dan jelaskan mengapa parser itu bukan top-down dalam pengertian bab ini.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:top-down-parsing:12}
+Beberapa bahasa memungkinkan programmer mendeklarasikan operator baru dengan presedensi dan asosiatif. Tulis parser \omterm{def:b3:top-down-parsing:precedence}{pendakian presedensi} yang tabel operatornya diberikan saat run time: setiap operator memiliki \omterm{def:b3:top-down-parsing:precedence}{daya ikat} dan bersifat asosiatif kiri, asosiatif kanan, atau tidak asosiatif (\code{a == b == c} kemudian menjadi galat). Uji parser itu pada tabel yang berisi pangkat yang asosiatif kanan dan konstruktor daftar \code{::}.
+\end{exercise}
+
+\section{Soal akhir pekan}\label{sec:b3:top-down-parsing:problem}
+
+\begin{problem}[{Soal akhir pekan --- Rumus denda perpustakaan}]\label{pb:b3:top-down-parsing:1}
+Perpustakaan Brenmoor menghitung denda keterlambatan dengan rumus yang diketik oleh seorang petugas, misalnya
+\begin{center}\small\ttfamily max(0, days - 14) * rate + 2 \textasciicircum{} late \textasciicircum{} 2 * (items > 3)\\ + 10 * (lost or damaged and items >= 1)\end{center}
+Rumus memiliki bilangan, nama, pemanggilan \texttt{max(\dots)} dan \texttt{min(\dots)}, tanda kurung, dan tujuh tingkat operator biner, dari yang paling longgar: \code{or}; \code{and}; \code{==} \code{!=}; \code{<} \code{<=} \code{>} \code{>=}; \code{+} \code{-}; \code{*} \code{/}; dan \texttt{\textasciicircum}, pangkat, yang asosiatif kanan. Berkas \code{exercises/pb_fines.rs} mengurai rumus dengan dua cara dan menghitung pemanggilannya; pikirkan setiap jawabanmu terlebih dahulu sebelum menjalankan berkasnya.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian I --- Tata bahasa.}
+\begin{enumerate}
+\item Tulis tata bahasa untuk rumus dengan satu nonterminal per tingkat, dengan gaya $E \to E + T \mid T$. Produksi mana yang rekursif kiri, dan yang mana satu yang rekursif kanan, serta mengapa?
+\item Hilangkan \omterm{def:b3:top-down-parsing:left-recursion}{rekursi kiri}, seperti pada \cref{lst:b3:top-down-parsing:exprgrammar}. Berapa banyak nonterminal yang dimiliki hasilnya?
+\item Tingkat pangkat adalah $P \to U\,\textasciicircum\,P \mid U$. Lakukan \omterm{def:b3:top-down-parsing:left-recursion}{pemfaktoran kiri} padanya.
+\item Sebuah nama boleh diikuti \code{(} untuk pemanggilan. Tulis produksi untuk primer sedemikian rupa sehingga tata bahasanya tetap LL(1).
+\item Gambarkan \omterm{def:b3:top-down-parsing:ast}{pohon sintaks abstrak} dari \texttt{2 \textasciicircum{} late \textasciicircum{} 2 * (items > 3)}.
+\item Berapa nilai rumus contoh untuk days 20, rate 3, late 1, items 4, lost 0 dan damaged 1 (\code{and} dan \code{or} menghasilkan 1 atau 0)?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian II --- Himpunan dan tabel.}
+\begin{enumerate}[resume]
+\item Hitung \omterm{def:b3:top-down-parsing:first-follow}{himpunan FIRST} dari primer dan dari nonterminal setiap tingkat. Mengapa semuanya sama?
+\item Hitung \omterm{def:b3:top-down-parsing:first-follow}{himpunan FOLLOW} dari primer, dan dari nonterminal ``sisa penjumlahan''.
+\item Isi baris nonterminal ``sisa penjumlahan'' pada tabel. Kolom mana yang memuat produksi $\varepsilon$-nya?
+\item Periksa bahwa tata bahasa itu LL(1) dengan \code{grammar.rs}.
+\item Petugas meminta minus unary \code{-x}. Tambahkan ke tingkat yang tepat dan periksa bahwa tata bahasanya tetap LL(1).
+\item Apakah rangkaian perbandingan \code{a < b < c} dapat diurai? Apa artinya jika 0 dan 1 dianggap nilai kebenaran, dan apakah tata bahasa seharusnya mengizinkannya?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian III --- Penurunan rekursif, dihitung.}
+\begin{enumerate}[resume]
+\item Parser berlapis memiliki satu fungsi per tingkat ditambah satu untuk primer: $p + 1 = 8$ fungsi. Tunjukkan bahwa fungsi tingkat $k$ (dimulai dari 0, yang paling longgar) dipanggil $1 + \sum_{j < k} o_j$ kali pada rumus tanpa tanda kurung, pemanggilan, atau pangkat, dengan $o_j$ menyatakan jumlah operator tingkat $j$.
+\item Turunkan jumlah pemanggilan pada rangkaian $n$ operand yang digabungkan dengan \code{or}, dengan \code{+}, dan dengan \texttt{\textasciicircum}.
+\item Rangkaian mana yang menjadi kasus terburuk untuk $n$ tetap, dan berapa pemanggilan yang diperlukannya dengan $p$ tingkat?
+\item Bagaimana tanda kurung dan argumen pemanggilan dihitung?
+\item Hitung pemanggilan pada rumus contoh, dan periksa dengan programnya.
+\item Ke mana waktu itu pergi: berapa banyak pemanggilan ini yang tidak menemukan operator pada tingkatnya sendiri?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian IV --- Pendakian presedensi.}
+\begin{enumerate}[resume]
+\item Berikan \omterm{def:b3:top-down-parsing:precedence}{daya ikat} yang membuat \omterm{def:b3:top-down-parsing:precedence}{pendakian presedensi} membangun pohon yang sama, dan sebutkan apa yang diubah oleh pangkat yang asosiatif kanan dalam pemanggilan rekursif.
+\item Tunjukkan bahwa \omterm{def:b3:top-down-parsing:precedence}{pendakian presedensi} membuat tepat dua pemanggilan per primer: satu untuk mengurai primer dan satu untuk mengurai ekspresi yang diawali oleh primer itu, atau seluruh rumus.
+\item Hitung pemanggilannya pada ketiga rangkaian pada pertanyaan~14 dan pada rumus contoh.
+\item Programnya mengurai 2\,000 rumus acak dengan kedua cara. Apa yang harus diperiksanya, dan mengapa itu cukup untuk memercayai hitungan itu?
+\item Menambahkan tingkat kedelapan ke bahasa: berapa biaya tiap parser, per primer?
+\item Nyatakan hasilnya: pemanggilan setiap parser pada rangkaian $n$ operand pada tingkat paling longgar dengan $p$ tingkat, dan pada rumus contoh.
+\end{enumerate}
+\end{problem}

@@ -1,0 +1,402 @@
+\chapter{程序分析与优化}\label{ch:b3:program-optimisation}
+
+第~\ref{ch:b3:code-generation}~章中的编译器既正确又慢：每个临时变量都存放在内存中，每次复制都要执行，而在编译时即可算出的常量，机器却要在运行时重新算一遍。本章在不损失正确性的前提下使其变快。每一项优化都依赖于程序的某个事实，该事实对程序的所有执行都成立，例如“这个临时变量之后不再被读取”或“这个临时变量总是保存 42”。这类事实由同一种方法计算：在控制流图上建立方程组，并将其作为\omterm{def:b3:program-optimisation:lfp}{不动点}求解。借助这些事实，本章从\omterm{def:b3:code-generation:tac}{三地址码}中删去无用的工作，然后通过图的着色为临时变量分配寄存器，并借助 \code{rv} 计算每一步节省的开销。
+
+\section{作为不动点的数据流分析}\label{sec:b3:program-optimisation:dataflow}
+
+在函数的每个点上考虑这样一个问题：“哪些临时变量之后仍可能被读取？”若某条指令读取了某个临时变量，或该变量在指令之后仍被需要且该指令没有覆盖它，则该变量在此指令之前被需要。在一个块之后，若它的某个后继块开头需要该变量，则它被需要。这些是方程，每个块对应一对方程，而循环使方程形成环：循环体末尾需要什么，取决于循环顶部需要什么，而后者又取决于循环体本身。求解时，从“什么都不需要”出发反复应用这些方程，直到不再变化。为什么这一过程会结束，以及为什么结束时得到正确的结果，是关于有序集的一个定理。
+
+\begin{recall}
+集合上的偏序 $\sqsubseteq$ 满足自反性、反对称性与传递性。两个元素的上界位于二者之上；若它们的最小上界存在，则它位于其他任何上界之下。
+\end{recall}
+
+\begin{definition}[数据流格，高度]\label{def:b3:program-optimisation:lattice}
+称\emph{数据流格}\index{数据流格}为一个事实集合 $L$，连同偏序 $\sqsubseteq$（读作“论断的信息量不超过”），其中任意两个事实 $x, y$ 都有最小上界 $x \sqcup y$，即它们的\emph{连接}，且有最小元 $\bot$。其\emph{高度}为链 $x_0 \sqsubset x_1 \sqsubset \dots \sqsubset x_h$ 中严格步数的最大值。
+\end{definition}
+
+对于\omterm{def:b3:program-optimisation:liveness}{活跃性}，事实是按包含关系排序的临时变量集合，连接为并集，$\bot$ 为空集；有 $m$ 个临时变量时，高度为 $m$。对于常量，关于一个临时变量的事实是“尚未见到”（$\bot$）、“总是常量 $k$”或“不是常量”（$\top$），无论有多少个常量，该格的高度都是 2（见下图）；对于 $m$ 个临时变量，每个临时变量取一个这样的事实，高度为 $2m$。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, x=10mm, y=11mm,
+  v/.style={font=\small, inner sep=2pt}]
+  \node[v] (top) at (0, 2) {$\top$（非常量）};
+  \foreach \k/\j in {-2/1, -1/2, 0/3, 1/4, 2/5}
+    \node[v] (c\j) at ({1.2*\k}, 1) {$\k$};
+  \node[v] at (-3.3, 1) {$\cdots$};
+  \node[v] at (3.3, 1) {$\cdots$};
+  \node[v] (bot) at (0, 0) {$\bot$（尚未见到）};
+  \foreach \j in {1, ..., 5} {
+    \draw (c\j) -- (top.south);
+    \draw (c\j) -- (bot.north);
+  }
+  \begin{scope}[xshift=75mm]
+    \node[v] (abc) at (0, 3) {$\{n, s, i\}$};
+    \node[v] (ns) at (-1.4, 2) {$\{n, s\}$};
+    \node[v] (ni) at (0, 2) {$\{n, i\}$};
+    \node[v] (si) at (1.4, 2) {$\{s, i\}$};
+    \node[v] (n) at (-1.4, 1) {$\{n\}$};
+    \node[v] (s) at (0, 1) {$\{s\}$};
+    \node[v] (i) at (1.4, 1) {$\{i\}$};
+    \node[v] (e) at (0, 0) {$\emptyset$};
+    \draw (abc) -- (ns) (abc) -- (ni) (abc) -- (si);
+    \draw (ns) -- (n) (ns) -- (s) (ni) -- (n) (ni) -- (i) (si) -- (s) (si) -- (i);
+    \draw (n) -- (e) (s) -- (e) (i) -- (e);
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small 两个\omterm{def:b3:program-optimisation:lattice}{数据流格}，较小元素在下方。左：一个临时变量的值，用于\omterm{def:b3:program-optimisation:constprop}{常量传播}；两个不同的常量连接为 $\top$，因此高度为 2。右：三个临时变量的集合按包含关系排序，即\omterm{def:b3:program-optimisation:liveness}{活跃性}的格，其高度为 3。}
+\end{omfigure}
+
+\begin{definition}[传递函数，单调框架]\label{def:b3:program-optimisation:framework}
+称\emph{传递函数}\index{传递函数} $f_B : L \to L$ 由块 $B$ 一端的事实给出另一端的事实：在\emph{前向}分析中由开始端推出末尾端，在\emph{后向}分析中由末尾端推出开始端。若 $x \sqsubseteq y$ 蕴含 $f_B(x) \sqsubseteq f_B(y)$，则称其为\emph{单调}的。称\omterm{def:b3:program-optimisation:lattice}{数据流格}、方向、每个块的一个单调传递函数以及边界处（入口或出口）的一个事实为一个\emph{单调框架}\index{单调框架}。其方程为 $\mathit{in}(B) = \bigsqcup_{P} \mathit{out}(P) \sqcup \mathit{boundary}$，其中 $P$ 取遍向本块提供事实的各块，且 $\mathit{out}(B) = f_B(\mathit{in}(B))$。
+\end{definition}
+
+把所有块的事实放入一个向量 $X \in L^n$，并按分量排序。方程可写成 $X = F(X)$，其中 $F : L^n \to L^n$ 是一个函数；由于连接运算和各 $f_B$ 都是单调的，该函数亦为单调的。方程的解即 $F$ 的\omterm{def:b3:program-optimisation:lfp}{不动点}，其中有用的是最小的那个。
+
+\begin{definition}[最小不动点]\label{def:b3:program-optimisation:lfp}
+$F$ 的\emph{不动点}\index{不动点}是一个 $X$，满足 $F(X) = X$。\emph{最小不动点}\index{最小不动点}是位于其他每个不动点之下的不动点。
+\end{definition}
+
+\begin{theorem}[通过迭代求不动点]\label{thm:b3:program-optimisation:kleene}
+设 $F$ 是\omterm{def:b3:program-optimisation:reaching}{定义}在有限高度 $h$ 的格上的单调函数，该格的最小元为 $\bot$。序列 $\bot, F(\bot), F(F(\bot)), \dots$ 是递增的，至多经过 $h$ 步严格递增后变为常数，其最终值即为 $F$ 的\omterm{def:b3:program-optimisation:lfp}{最小不动点}。
+\end{theorem}
+
+\begin{proof}
+$\bot \sqsubseteq F(\bot)$，因为 $\bot$ 是最小元；若 $F^{k-1}(\bot) \sqsubseteq F^{k}(\bot)$，则由单调性得 $F^{k}(\bot) \sqsubseteq F^{k+1}(\bot)$，故序列递增。严格递增的链至多有 $h$ 步，因此至多经过 $h$ 步严格递增后，必有两个相邻项相等，即 $F(X) = X$，此后序列保持不变。关于最小性，设 $Y$ 为任一\omterm{def:b3:program-optimisation:lfp}{不动点}。$\bot \sqsubseteq Y$；若 $F^k(\bot) \sqsubseteq Y$，则 $F^{k+1}(\bot) \sqsubseteq F(Y) = Y$；于是 $X \sqsubseteq Y$。
+\end{proof}
+
+对整个向量反复应用 $F$，只要有一个块发生变化，就会重新计算所有块。\emph{工作表算法}\index{工作表算法}只重新计算输入发生变化的块：它维护一个块的队列，开始时包含全部块；当某个块的输出发生变化时，就把其事实所流向的块加入队列（见\cref{lst:b3:program-optimisation:solve}）。它计算出的是同一个\omterm{def:b3:program-optimisation:lfp}{最小不动点}，因为每次重新计算都只是 $F$ 的一个分量作用于一个低于\omterm{def:b3:program-optimisation:lfp}{不动点}的向量，且取值只增不减；练习~\ref{exo:b3:program-optimisation:7} 给出了其工作量的上界。\Cref{lst:b3:program-optimisation:trait} 是分析需要实现的接口。
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/dataflow.rs}{13}{21}{用 Rust 特征表示的\omterm{def:b3:program-optimisation:framework}{单调框架}：格（其最小元与连接运算）、方向、边界以及\omterm{def:b3:program-optimisation:framework}{传递函数}。}\label{lst:b3:program-optimisation:trait}
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/dataflow.rs}{40}{75}{\omterm{thm:b3:program-optimisation:kleene}{工作表算法}，两种方向均适用。只有当块所读取的某个事实发生变化时，该块才会被重新加入队列。}\label{lst:b3:program-optimisation:solve}
+
+\subsection{活跃性与到达定义}
+
+\begin{definition}[活跃的临时变量]\label{def:b3:program-optimisation:liveness}
+若从某点出发的某条路径在写入某临时变量之前读取了它，则称该临时变量在此点是\emph{活跃的}\index{活跃性}\index{活跃的临时变量}。\emph{活跃性}是一种后向分析，其事实为临时变量的集合，以并集为连接运算，在出口处取空集，且有 $\mathit{live}_{\mathrm{before}}(i) = \mathit{uses}(i) \cup (\mathit{live}_{\mathrm{after}}(i) \setminus \mathit{def}(i))$，对每条指令 $i$ 成立。
+\end{definition}
+
+块的\omterm{def:b3:program-optimisation:framework}{传递函数}从最后一条指令到第一条指令依次应用这一规则（见\cref{lst:b3:program-optimisation:liveness}）。它是单调的，因为事后集合越大，事前集合也越大。\Cref{out:b3:program-optimisation:live} 在函数 \code{sumsq}（来自 \code{loop.moor}，求平方和）上运行它；求解共进行了 12 次访问（涉及 6 个块），即对循环做了两遍扫描。
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/liveness.rs}{34}{59}{\omterm{def:b3:program-optimisation:liveness}{活跃性}：先处理单条指令，再处理整个块，均按逆序进行。}\label{lst:b3:program-optimisation:liveness}
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/live_demo.txt}{\code{sumsq} 各块开头与结尾处的活跃临时变量。\code{n}、\code{s} 和 \code{i} 在循环前后始终保持活跃；在循环体内，\code{t3}、\code{sq}、\code{t5} 和 \code{t6} 各自只活跃一条指令。}\label{out:b3:program-optimisation:live}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\ttfamily\scriptsize, >=Stealth,
+  b/.style={draw, fill=omDef!6, rounded corners=1pt, align=left, inner sep=3pt},
+  lv/.style={font=\scriptsize, text=omThm},
+  lab/.style={font=\sffamily\scriptsize\bfseries, text=omThm}]
+  \node[b] (b0) at (0, 0) {s = 0\\i = 0};
+  \node[b] (b1) at (0, -1.7) {L1:\\若 i < n 则转到 L2};
+  \node[b] (b3) at (3.6, -3.4) {L2:\\t3 = i * i\\sq = t3\\t5 = s + sq\\s = t5\\t6 = i + 1\\i = t6\\转到 L1};
+  \node[b] (b2) at (-2.4, -3.1) {转到 L3};
+  \node[b] (b4) at (-2.4, -4.6) {L3:\\返回 s};
+  \foreach \n/\k in {b0/B0, b1/B1, b2/B2, b4/B4}
+    \node[lab, anchor=south east] at (\n.north west) {\k};
+  \node[lab, anchor=north west] at (b3.north east) {B3};
+  \draw[->] (b0) -- (b1);
+  \draw[->] (b1) -- (b2);
+  \draw[->] (b1) -- (b3);
+  \draw[->] (b2) -- (b4);
+  \draw[->] (b3.north) |- (b1.east);
+  \node[lv, anchor=south west] at (b0.north east) {$\{n\}$};
+  \node[lv, anchor=north west] at (b0.south east) {$\{n, s, i\}$};
+  \node[lv, anchor=north, yshift=-1pt] at (b1.south) {$\{n, s, i\}$};
+  \node[lv, anchor=north] at (b3.south) {$\{n, s, i\}$};
+  \node[lv, anchor=north west] at (b2.south east) {$\{s\}$};
+  \node[lv, anchor=north west] at (b4.south east) {$\emptyset$};
+\end{tikzpicture}
+\par\smallskip{\small \code{sumsq} 的控制流图，其中以红色标出\cref{out:b3:program-optimisation:live}中的活跃集合，即函数开始处及每个块之后的集合。不可达的最后一条 \code{return} 未画出。}
+\end{omfigure}
+
+\begin{definition}[到达定义]\label{def:b3:program-optimisation:reaching}
+\emph{定义}\index{到达定义}是写入一个临时变量的指令。若从某个定义到某点的某条路径上没有其他地方再写入同一临时变量，则称该定义\emph{到达}该点。到达定义是在指令集合上的前向分析，以并集为连接运算：写入 $t$ 的指令将自身加入集合，并删去集合中 $t$ 的其他定义。
+\end{definition}
+
+\code{reaching.rs} 以同样的特征用二十行实现了它。在 \code{sumsq} 循环的开头，到达的\omterm{def:b3:program-optimisation:reaching}{定义}有：来自入口的 $s = 0$ 与 $i = 0$，以及循环体中经后向边绕回的六个\omterm{def:b3:program-optimisation:reaching}{定义}（测试 \code{reaching_definitions_of_the_loop}）。\code{i} 的两个\omterm{def:b3:program-optimisation:reaching}{定义}到达测试 \code{i < n}：一个来自入口，一个来自循环体。下一节将为它们各自赋予一个名字。
+
+\section{静态单赋值}\label{sec:b3:program-optimisation:ssa}
+
+第~\ref{ch:b3:code-generation}~章中的大多数临时变量都是在构造时就只写一次的。例外是变量，每次赋值都会再次写入它们。因此，关于某个变量的分析必须在每一点询问它指的是哪一次赋值，这正是\omterm{def:b3:program-optimisation:reaching}{到达定义}所回答的问题，代价是每一点都要一个集合。若每个临时变量都只有一个\omterm{def:b3:program-optimisation:reaching}{定义}，这个问题便消失了：名字本身就标明了\omterm{def:b3:program-optimisation:reaching}{定义}。
+
+\begin{definition}[静态单赋值形式，phi 函数]\label{def:b3:program-optimisation:ssa}
+若函数中每个临时变量在其文本中恰有一个\omterm{def:b3:program-optimisation:reaching}{定义}，则称该函数为\emph{静态单赋值形式}\index{静态单赋值形式}。在块的开头，若同一变量的来自不同路径的\omterm{def:b3:program-optimisation:reaching}{定义}在此相遇，则放置一个\emph{$\phi$ 函数}\index{phi-function@$\phi$ 函数} $x_3 = \phi(B_1{:}\,x_1, B_2{:}\,x_2)$，它\omterm{def:b3:program-optimisation:reaching}{定义}一个新名字，其值为 $x_1$（控制流来自 $B_1$ 时）或 $x_2$（来自 $B_2$ 时）。
+\end{definition}
+
+问题是 $\phi$ 函数应放在哪里。两条路径相汇的每一处都可行，但那样会放得太多。正确的位置由\omterm{def:b3:program-optimisation:dominator}{支配}关系给出。
+
+\begin{definition}[支配者，支配边界]\label{def:b3:program-optimisation:dominator}
+称块 $d$ \emph{支配}\index{支配者}块 $b$，若从入口到 $b$ 的每条路径都经过 $d$；每个块都支配其自身，而称 $d$ \emph{严格}支配 $b$，是指另有 $d \ne b$。$b \ne$ 入口的\emph{直接支配者}是 $b$ 的这样一个严格支配者：$b$ 的每个其他严格支配者都支配它。\emph{支配边界}\index{支配边界} $\mathrm{DF}(x)$ 是块 $y$ 的集合，其中 $x$ 支配 $y$ 的某个前驱，但不严格支配 $y$。对集合 $S$，$\mathrm{DF}^{+}(S)$ 是 $S_1 = \mathrm{DF}(S)$、$S_{k+1} = \mathrm{DF}(S \cup S_k)$ 的极限，即\emph{迭代}支配边界。
+\end{definition}
+
+$b$ 的\omterm{def:b3:program-optimisation:dominator}{支配者}为其自身的集合，加上其所有前驱共有的\omterm{def:b3:program-optimisation:dominator}{支配者}：$\mathrm{Dom}(b) = \{b\} \cup \bigcap_{p} \mathrm{Dom}(p)$，且 $\mathrm{Dom}(\mathrm{entry}) = \{\mathrm{entry}\}$。这同样是一个\omterm{def:b3:program-optimisation:lfp}{不动点}问题：它是以交为连接运算的前向分析，从“所有块”出发（见\cref{lst:b3:program-optimisation:dom}）。一个块的\omterm{def:b3:program-optimisation:dominator}{支配者}构成一条链，每一个都\omterm{def:b3:program-optimisation:dominator}{支配}下一个，因此它们是树中的一条路径，即\emph{\omterm{def:b3:program-optimisation:dominator}{支配}树}，其中每个块的父结点是它的直接\omterm{def:b3:program-optimisation:dominator}{支配者}。\omterm{def:b3:program-optimisation:dominator}{支配边界}则沿\omterm{def:b3:program-optimisation:dominator}{支配}树，从连接点的每个前驱向上走来计算（见\cref{lst:b3:program-optimisation:df}）。
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/ssa.rs}{21}{56}{通过迭代计算\omterm{def:b3:program-optimisation:dominator}{支配者}。不可达的块被略去：没有路径能到达它们，故没有任何块\omterm{def:b3:program-optimisation:dominator}{支配}它们。}\label{lst:b3:program-optimisation:dom}
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/ssa.rs}{71}{102}{\omterm{def:b3:program-optimisation:dominator}{支配边界}，以及一组块的迭代\omterm{def:b3:program-optimisation:dominator}{支配边界}，即 $\phi$ 函数的放置位置。}\label{lst:b3:program-optimisation:df}
+
+\begin{lemma}[离开支配]\label{lem:b3:program-optimisation:leave}
+设 $x = u_0, u_1, \dots, u_k = y$ 为一条路径。若 $x$ 不严格\omterm{def:b3:program-optimisation:dominator}{支配} $y$，则存在某个 $u_i$（$i \ge 1$）属于 $\mathrm{DF}(x)$。
+\end{lemma}
+
+\begin{proof}
+令 $i \ge 1$ 为使 $x$ 不严格\omterm{def:b3:program-optimisation:dominator}{支配} $u_i$ 的最小下标；这样的下标存在，因为 $u_k = y$ 满足该条件。于是 $x$ \omterm{def:b3:program-optimisation:dominator}{支配} $u_{i-1}$：或者 $i - 1 = 0$ 且 $u_0 = x$，或者 $x$ 严格\omterm{def:b3:program-optimisation:dominator}{支配} $u_{i-1}$，这由 $i$ 的选取而得。因此 $x$ \omterm{def:b3:program-optimisation:dominator}{支配} $u_i$ 的一个前驱，且不严格\omterm{def:b3:program-optimisation:dominator}{支配} $u_i$，即 $u_i \in \mathrm{DF}(x)$。
+\end{proof}
+
+\begin{theorem}[放置 phi 函数]\label{thm:b3:program-optimisation:phi}
+设 $S$ 为\omterm{def:b3:program-optimisation:reaching}{定义}变量 $v$ 的块的集合，若 $v$ 是形参，则计入入口块，并放置 $\phi$ 函数（对应 $v$），位于 $\mathrm{DF}^{+}(S)$ 中每个块的开头。于是 (a) 在 $v$ 的每次使用处，$v$ 的最后一次\omterm{def:b3:program-optimisation:reaching}{定义}（原始\omterm{def:b3:program-optimisation:reaching}{定义}或 $\phi$ 函数）在从入口出发的每条路径上都相同，且其所在块\omterm{def:b3:program-optimisation:dominator}{支配}该次使用。(b) 以此方式放置的每个 $\phi$ 函数，都位于来自 $v$ 的不同\omterm{def:b3:program-optimisation:reaching}{定义}的两条路径首次相遇之处：不会放在只有一个\omterm{def:b3:program-optimisation:reaching}{定义}能到达的地方。有些可能仍位于 $v$ 已不活跃之处，这些可以删去而不影响 (a)；剪枝 SSA 会将它们删去（见\cref{exo:b3:program-optimisation:9}）。
+\end{theorem}
+
+\begin{proof}
+我们证明 (a)，(b) 则予以承认。令 $D = S \cup \mathrm{DF}^{+}(S)$，即 $v$ 在 $\phi$ 函数放置之后被\omterm{def:b3:program-optimisation:reaching}{定义}的块的集合。$D$ 对\omterm{def:b3:program-optimisation:dominator}{支配边界}封闭：$\mathrm{DF}(D) \subseteq D$，由极限的构造可得。取 $v$ 的一次使用，它位于块 $y$ 中，且在 $v$ 的任一\omterm{def:b3:program-optimisation:reaching}{定义}之后（若 $y$ 中没有这样的\omterm{def:b3:program-optimisation:reaching}{定义}，则对 $y$ 的开头作同样处理），再取一条路径 $\pi$，它从入口通向 $y$。设 $x$ 为 $D$ 中在 $\pi$ 上的最后一个块（包括 $y$），它存在，因为 $v$ 在使用前已被\omterm{def:b3:program-optimisation:reaching}{定义}。若 $x \ne y$ 且 $x$ 不严格\omterm{def:b3:program-optimisation:dominator}{支配} $y$，则对 $\pi$ 中从 $x$ 到 $y$ 的部分应用\cref{lem:b3:program-optimisation:leave}，可得一个更靠后的块，它属于 $\mathrm{DF}(x) \subseteq D$ 且位于 $\pi$ 上，与 $x$ 的选取矛盾。因此 $x$ \omterm{def:b3:program-optimisation:dominator}{支配} $y$。
+
+令 $x'$ 为 $D$ 中在另一条路径 $\pi'$ 上的最后一个块。二者都\omterm{def:b3:program-optimisation:dominator}{支配} $y$，故其中之一\omterm{def:b3:program-optimisation:dominator}{支配}另一个；不妨设 $x$ 严格\omterm{def:b3:program-optimisation:dominator}{支配} $x'$。由于 $x'$ 不\omterm{def:b3:program-optimisation:dominator}{支配} $x$，必有一条从入口到 $x$ 的路径避开 $x'$。沿该路径走，再接上 $\pi$ 在最后一次访问 $x$ 之后的部分：该部分不含 $D$ 中除 $x$ 以外的块，因此它也避开 $x'$，于是整体是一条从入口到 $y$ 且避开 $x'$ 的路径，这与 $x'$ \omterm{def:b3:program-optimisation:dominator}{支配} $y$ 相矛盾。因此 $x = x'$：每条路径都通过同一个最后\omterm{def:b3:program-optimisation:reaching}{定义}到达该次使用。
+\end{proof}
+
+重命名沿\omterm{def:b3:program-optimisation:dominator}{支配}树自入口开始遍历，每个变量各有一个当前名字的栈：一次\omterm{def:b3:program-optimisation:reaching}{定义}压入一个新名字，一次使用取栈顶的名字；离开一个块时，栈被弹回原样。在离开某块之前，遍历把该块后继的 $\phi$ 函数的实参填为该块末尾的当前名字。\Cref{out:b3:program-optimisation:ssa} 给出了 \code{sumsq} 的结果：\code{s} 与 \code{i} 各被赋值两次，因此它们在循环头 B1 处各有一个 $\phi$ 函数，而 B1 是循环体 B3 的\omterm{def:b3:program-optimisation:dominator}{支配边界}。只写一次的临时变量保持其名字不变。
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/ssa_demo.txt}{\code{sumsq} 的\omterm{def:b3:program-optimisation:dominator}{支配者}、直接\omterm{def:b3:program-optimisation:dominator}{支配者}和\omterm{def:b3:program-optimisation:dominator}{支配边界}，以及其 SSA 形式。每个变量的名字从 0 开始编号。}\label{out:b3:program-optimisation:ssa}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, x=13mm, y=10mm,
+  n/.style={draw, circle, fill=omDef!8, minimum size=7mm, inner sep=0pt, font=\sffamily\small}]
+  \node[n] (b0) at (0, 0) {B0};
+  \node[n] (b1) at (0, -1.2) {B1};
+  \node[n] (b2) at (-1, -2.4) {B2};
+  \node[n] (b3) at (1, -2.4) {B3};
+  \node[n] (b4) at (-1, -3.6) {B4};
+  \draw[->, thick] (b0) -- (b1);
+  \draw[->, thick] (b1) -- (b2);
+  \draw[->, thick] (b1) -- (b3);
+  \draw[->, thick] (b2) -- (b4);
+  \draw[->, densely dashed, omThm] (b3) to[bend right=40] node[right, font=\scriptsize] {DF(B3)} (b1);
+  \draw[->, densely dashed, omThm] (b1) to[loop left, min distance=9mm] node[left, font=\scriptsize] {DF(B1)} (b1);
+  \node[font=\scriptsize, align=left, anchor=west] at (1.8, -1.2) {$\phi$ 函数，作用于 \texttt{s} 与 \texttt{i}，位于 B1：\\$\mathrm{DF}^{+}(\{\mathrm{B0}, \mathrm{B3}\}) = \{\mathrm{B1}\}$};
+\end{tikzpicture}
+\par\smallskip{\small \code{sumsq} 的\omterm{def:b3:program-optimisation:dominator}{支配}树（实线）中，每个块位于其直接\omterm{def:b3:program-optimisation:dominator}{支配者}之下；两条非空的\omterm{def:b3:program-optimisation:dominator}{支配边界}以虚线画出。\code{s} 与 \code{i} 在 B0 与 B3 中\omterm{def:b3:program-optimisation:reaching}{定义}，这些块的迭代\omterm{def:b3:program-optimisation:dominator}{支配边界}为 B1，即循环头。}
+\end{omfigure}
+
+SSA 是优化编译器在各遍之间表示程序的方式：关于某个名字的分析，即关于一次\omterm{def:b3:program-optimisation:reaching}{定义}的分析，因此下一节中的许多分析只需一遍即可完成。本章的程序仍用\omterm{def:b3:code-generation:tac}{三地址码}表示，并使用数据流方程；SSA 形式只是被计算并输出，练习中会用到它。
+
+\section{经典优化}\label{sec:b3:program-optimisation:optimisations}
+
+优化是对代码的一种变换，并保持其含义，这里的含义取第~\ref{ch:b3:code-generation}~章中的意义：对原程序能正常终止的每一个输入，变换后的程序输出相同，并以相同的退出码退出。下面的每种优化都由某个数据流分析所计算的事实来保证，而该事实正是证明所需的。
+
+\begin{definition}[常量传播]\label{def:b3:program-optimisation:constprop}
+\emph{常量传播}\index{常量传播}是一种前向分析，其在每一点的事实将每个临时变量映射为 $\bot$、某个常量 $k$ 或 $\top$ 之一，并在上图的格中逐点连接；入口处的形参为 $\top$。其变换将临时变量的使用替换为 $k$（当事实表明其值为 $k$ 时），在编译时计算操作数均为常量的运算（即\emph{常量折叠}\index{常量折叠}），并将随之可以确定结果的分支替换为跳转或直接删去。
+\end{definition}
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/opt.rs}{15}{29}{单个临时变量的格及其连接运算，传统上称为 \code{meet}。}\label{lst:b3:program-optimisation:lattice}
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/opt.rs}{140}{172}{\omterm{def:b3:program-optimisation:constprop}{常量传播}的变换：从每个块的开头起，逐条指令重新计算事实。}\label{lst:b3:program-optimisation:constprop}
+
+\begin{theorem}[常量传播是可靠的]\label{thm:b3:program-optimisation:cpsound}
+若\omterm{def:b3:program-optimisation:lfp}{最小不动点}在某点将 $t$ 映射为常量 $k$，则在每一个到达该点的执行中，$t$ 在该点的值都是 $k$。
+\end{theorem}
+
+\begin{proof}
+称具体状态（即每个临时变量的一个取值）与某个事实\emph{一致}，若该事实中每个映射为常量的临时变量都取该常量。对执行的指令数作归纳，每一点处的状态都与解在该点给出的事实一致。在入口处，事实只将形参映射为 $\top$，每个状态都一致。对于一条指令：若执行前的状态与执行前的事实一致，则执行后的状态与该事实的\omterm{def:b3:program-optimisation:framework}{传递函数}的结果一致，因为\omterm{def:b3:program-optimisation:framework}{传递函数}对相同的常量施行相同的运算，且只要有操作数未知便给出 $\top$；折叠采用解释器所用的 Moor 32 位算术。沿一条边，目标处的事实是其各前驱事实的连接，因此它位于所经边的事实之上，而与某事实一致的状态也与其上方的每个事实一致。在一个可达点处映射为 $\bot$ 的临时变量，在通往该点的任何路径上都未被写入，而\omterm{def:b3:lexical-analysis:phases}{前端}不允许读取它。
+\end{proof}
+
+于是，将使用替换为其常量不改变任何值，因此也不改变输出。两个常量之间的分支总是走同一方向，因此将其替换为跳转或删去，都不改变任何实际运行的路径。
+
+\begin{definition}[复制传播、值编号与死代码]\label{def:b3:program-optimisation:others}
+\emph{复制传播}\index{复制传播}将使用 $x$ 替换为 $y$，前提是复制 $x = y$ 为\emph{可用}：在到达该点的每条路径上，该复制都已执行，且此后 $x$ 与 $y$ 均未被写入。\emph{值编号}\index{值编号}为每个计算出的值赋予一个编号，使得在编号相同的操作数上施行相同运算符的两个运算得到相同的编号；若某计算的值已有某个临时变量持有，则将该计算替换为对它的一次复制。若某条指令永远不会执行，或仅写入一个此后不\omterm{def:b3:program-optimisation:liveness}{活跃的临时变量}而无其他效果，则它是\emph{死代码}\index{死代码}；\emph{死代码消除}即删去它。
+\end{definition}
+
+可用复制是与其他分析相似的前向分析，只有一点不同：复制必须在\emph{每}条路径上成立，因此连接运算为交，最小元为“所有复制”。\code{opt.rs} 仅在每个块之内为\omterm{def:b3:program-optimisation:others}{值编号}，这足以找出在同一表达式中被计算两次的 \code{a * b}。\Cref{lst:b3:program-optimisation:dce} 借助上一节的\omterm{def:b3:program-optimisation:liveness}{活跃性}删去\omterm{def:b3:program-optimisation:others}{死代码}。每一种变换的正确性证明方式都与\omterm{def:b3:program-optimisation:constprop}{常量传播}相同：事实在每次执行中都成立，而在该事实之下，变换不改变任何会被读取的值。
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/opt.rs}{284}{310}{\omterm{def:b3:program-optimisation:others}{死代码}消除。存储、调用或跳转永远不会因为死而被删去，因为其效果并非某个临时变量的写入。}\label{lst:b3:program-optimisation:dce}
+
+各遍相互促进。折叠 \code{a * 7}（已知 \code{a} 为 6）得 42；传播它可能确定某个分支；删去该分支使某个块不可达；删去该块使某些临时变量成为死的；删去它们的\omterm{def:b3:program-optimisation:reaching}{定义}又使更多临时变量成为死的。因此 \code{optimise} 依次运行这四遍，直至某一轮不再改变任何东西，这一定会发生，因为每一遍只删去指令或将操作数替换为常量。练习~\ref{exo:b3:program-optimisation:4} 预测了一个能被完全折叠的程序的结果。
+
+\begin{remark}
+\omterm{def:b3:program-optimisation:constprop}{常量传播}所计算的\omterm{def:b3:program-optimisation:lfp}{不动点}并非最优的事实。在 \code{if c > 0 { a = 2; b = 3; } else { a = 3; b = 2; } x = a + b;} 中，$x$ 在两条路径上都是 5，但 \code{if} 末尾的连接使得 \code{a} 与 \code{b} 在加法之前都为 $\top$，于是 $x$ 被判定为 $\top$。练习~\ref{exo:b3:program-optimisation:10} 表明，产生这一现象的原因是\omterm{def:b3:program-optimisation:constprop}{常量传播}的\omterm{def:b3:program-optimisation:framework}{传递函数}不对连接运算满足分配律。
+\end{remark}
+
+另一种变换只作简述，留作练习~\ref{exo:b3:program-optimisation:12}。在 \code{while i < 100 { s = s + a * b + i; i = i + 1; }} 中，乘积 \code{a * b} 在每次迭代中都相同，因为循环中没有任何东西写入 \code{a} 或 \code{b}。\emph{循环不变式代码外提}将其在循环之前计算一次。借助\omterm{def:b3:program-optimisation:dominator}{支配}关系可以找出循环：边 $b \to h$ 若满足 $h$ \omterm{def:b3:program-optimisation:dominator}{支配} $b$，则它是一条\emph{后向边}；能够到达 $b$ 而不经过 $h$ 的块，连同 $h$，构成该后向边所闭合的循环。
+
+\section{基于图着色的寄存器分配}\label{sec:b3:program-optimisation:regalloc}
+
+\begin{definition}[寄存器分配，冲突图]\label{def:b3:program-optimisation:regalloc}
+\emph{寄存器分配}\index{寄存器分配}为每个临时变量决定它位于寄存器中（并决定是哪一个寄存器），还是位于内存中。若一个临时变量在另一个临时变量处于活跃状态的某点被写入，且二者可能持有不同的值，则称这两个临时变量\emph{相互冲突}。\emph{冲突图}\index{冲突图}以临时变量为顶点，并在每一对相互冲突的临时变量之间连一条边。
+\end{definition}
+
+两个互不冲突的临时变量可以共用一个寄存器：只要其中一个存放着之后会被读取的值，另一个在那一点上就不存放任何会被读取的内容。冲突\omterm{def:b3:program-optimisation:reaching}{定义}中对复制有一个例外：执行 \code{x = y} 之后，两者存放的是同一个值，共用寄存器无害，甚至有用（复制指令因此可以消去）。\Cref{lst:b3:program-optimisation:interference} 根据每条指令之后的活跃集构造\omterm{def:b3:program-optimisation:regalloc}{冲突图}。参数依次放在 \code{a0}、\code{a1}、\dots 中，因此它们彼此相互冲突，也与入口处\omterm{def:b3:program-optimisation:liveness}{活跃的}所有量相互冲突。
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/regalloc.rs}{31}{59}{\omterm{def:b3:program-optimisation:regalloc}{冲突图}的构造：每个\omterm{def:b3:program-optimisation:reaching}{定义}与其之后仍\omterm{def:b3:program-optimisation:liveness}{活跃的临时变量}相连，复制的源除外。}\label{lst:b3:program-optimisation:interference}
+
+\begin{recall}
+一年级分册讲过图的着色：用 $k$ 种颜色着色，是指给每个顶点分配 $k$ 种颜色之一，使每条边的两端颜色不同。它把“是否存在 $k$-着色？”这一问题编码为可满足性问题。
+\end{recall}
+
+\omterm{def:b3:program-optimisation:regalloc}{冲突图}的一个 $k$-着色就是用 $k$ 个寄存器的一种分配。对每个固定的 $k \ge 3$，判定图是否存在这样的着色都是 NP 完全的，$k = 3$ 的证明见第~\ref{ch:b3:np-completeness}~章；能满足要求的最少颜色数，即图的色数，同样难以计算。因此编译器采用一种启发式方法，它基于一个简单的事实。
+
+\begin{proposition}[简化]\label{prop:b3:program-optimisation:simplify}
+若 $v$ 为 $G$ 的一个顶点，且其邻居少于 $k$ 个，则 $G$ 是 $k$-可着色的，当且仅当 $G - v$ 是。
+\end{proposition}
+
+\begin{proof}
+$G$ 的一个着色限制到 $G - v$ 上仍是一个着色。反之，先为 $G - v$ 着色；$v$ 的邻居至多用了 $k - 1$ 种颜色，因此 $k$ 种颜色中必有一种可供 $v$ 使用。
+\end{proof}
+
+\begin{definition}[溢出]\label{def:b3:program-optimisation:spill}
+\emph{溢出}\index{溢出}的临时变量存放在\omterm{def:b3:code-generation:frame}{栈帧}的一个槽中而非寄存器中，每次使用前装入，每次\omterm{def:b3:program-optimisation:reaching}{定义}后存回。它的\emph{溢出代价}估计了由此增加的内存访问：这里每次使用或\omterm{def:b3:program-optimisation:reaching}{定义}计为 $10^{d}$，其中 $d$ 为其外围循环的深度。
+\end{definition}
+
+分配器（\cref{lst:b3:program-optimisation:colour}）重复了该命题的论证：只要某个顶点的邻居少于 $k$ 个，就将其移去并入栈（\emph{简化}）。若没有这样的顶点，则选取分摊到每个邻居上\omterm{def:b3:program-optimisation:spill}{溢出代价}最小的顶点移去，并标记为\omterm{def:b3:program-optimisation:spill}{溢出}（\emph{\omterm{def:b3:program-optimisation:spill}{溢出}}）。然后依次出栈，为每个顶点分配其已着色邻居未使用的最小颜色（\emph{选择}）；由该命题，总有一种颜色可用。寄存器为 \code{s0}--\code{s11}，被调用者必须保持其值，因此其中的值能经受住调用；每个函数保存它用到的那些寄存器。 % ledger: b3:rv-preserved
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/regalloc.rs}{104}{137}{简化、\omterm{def:b3:program-optimisation:spill}{溢出}与选择。被\omterm{def:b3:program-optimisation:spill}{溢出}的临时变量不着色，仍保留一个栈槽。}\label{lst:b3:program-optimisation:colour}
+
+\Cref{out:b3:program-optimisation:colour}对 \code{sumsq} 进行优化，构造其\omterm{def:b3:program-optimisation:regalloc}{冲突图}并着色。\code{n}、\code{s}、\code{i} 和 \code{t3} 在 \code{t3 = i * i} 之后都是\omterm{def:b3:program-optimisation:liveness}{活跃的}，因此构成一个团，需要四个寄存器；若只有三个，则其中一个将被\omterm{def:b3:program-optimisation:spill}{溢出}，而按邻居分摊计代价最低的是 \code{n}，它每次迭代读取一次，并有五个邻居。
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/color_demo.txt}{优化后的 \code{sumsq}（复制 \code{sq = t3} 已消去），其\omterm{def:b3:program-optimisation:regalloc}{冲突图}及各临时变量的\omterm{def:b3:program-optimisation:spill}{溢出代价}和邻居，以及使用三个和四个寄存器的着色。}\label{out:b3:program-optimisation:colour}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\ttfamily\small, x=14mm, y=12mm,
+  r/.style={circle, draw, minimum size=8mm, inner sep=0pt}]
+  \node[r, fill=omDef!25] (n) at (0, 0) {n};
+  \node[r, fill=omMeth!30] (s) at (1.5, 0.9) {s};
+  \node[r, fill=omThm!20] (i) at (1.5, -0.9) {i};
+  \node[r, fill=black!8] (t3) at (3, 0) {t3};
+  \node[r, fill=black!8] (t5) at (-1.5, -0.9) {t5};
+  \node[r, fill=black!8] (t6) at (-1.5, 0.9) {t6};
+  \draw (n) -- (s) (n) -- (i) (n) -- (t3) (n) -- (t5) (n) -- (t6);
+  \draw (s) -- (i) (s) -- (t3) (s) -- (t6);
+  \draw (i) -- (t3) (i) -- (t5);
+  \node[font=\scriptsize\rmfamily, align=left, anchor=west] at (3.6, 0) {颜色 0：\texttt{t3}、\texttt{t5}、\texttt{t6}\\颜色 1：\texttt{i}\\颜色 2：\texttt{n}\\颜色 3：\texttt{s}};
+\end{tikzpicture}
+\par\smallskip{\small \code{sumsq} 的\omterm{def:b3:program-optimisation:regalloc}{冲突图}有 6 个顶点和 10 条边（与\cref{out:b3:program-optimisation:colour}中相同），用四种颜色着色。\code{n}、\code{s}、\code{i} 和 \code{t3} 构成一个团，因此三种颜色不够。三个寿命短的临时变量共用颜色 0。}
+\end{omfigure}
+
+第~\ref{ch:b3:code-generation}~章的\omterm{def:b3:code-generation:selection}{指令选择}在一处作了改动：位于寄存器中的操作数原地使用，只有\omterm{def:b3:program-optimisation:spill}{溢出}的操作数才装入暂存寄存器（\cref{lst:b3:program-optimisation:get}）。结果直接计算到其寄存器中，只有在\omterm{def:b3:program-optimisation:spill}{溢出}时才存回。
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/rvgen.rs}{35}{63}{临时变量有了位置之后的操作数与结果。常量 0 即寄存器 \code{zero}。}\label{lst:b3:program-optimisation:get}
+
+\begin{definition}[寄存器合并]\label{def:b3:program-optimisation:coalescing}
+\emph{寄存器合并}\index{寄存器合并}将一条复制 \code{x = y} 中两个互不冲突的顶点合并为一个，使它们得到同一个寄存器，于是该复制变为 \code{mv r, r}，并被删除。
+\end{definition}
+
+该分配器不做合并，其输出显示了这一代价：在 \code{sumsq} 的循环中，\code{s = t5} 和 \code{i = t6} 变成了 \code{mv} 指令，每次迭代都要执行。合并顶点会提高度数，可能把一个可着色的图变成不可着色的，因此只有在不会引起\omterm{def:b3:program-optimisation:spill}{溢出}时才进行合并，例如合并后的顶点的邻居中，度数不小于 $k$ 的少于 $k$ 个。
+
+\section{实测}\label{sec:b3:program-optimisation:measured}
+
+\code{moorc_opt} 在三个级别上编译：\code{-O0} 为第~\ref{ch:b3:code-generation}~章的编译器，\code{-O1} 运行本章的优化并把每个临时变量都保存在栈上，\code{-O2} 再加上分配器。\Cref{out:b3:program-optimisation:measured}在 \code{rv} 上对每个级别运行三个样本，其计数是精确的；这些数字是指令条数，而不是时间。
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/before_after.txt}{第~\ref{ch:b3:code-generation}~章的三个样本在三个级别下编译后的结果：执行的指令数、加载次数与存储次数。各级别输出相同，退出码也相同。}\label{out:b3:program-optimisation:measured}
+
+有三点值得注意。第一，\code{-O1} 对这些样本几乎没有帮助：它们的复制都是循环变量，贯穿整个循环，本章的任何一遍都无法消去。对直线代码它帮助很大：\code{expr.moor} 从 45 条指令减少到 13 条，因为其中的一切都是常量。第二，分配器处处都消去了大部分内存访问：\code{sum_array} 的加载与存储次数从 263 降到 34。第三，在 \code{fib} 上，\code{-O2} 执行的指令\emph{更多}，为 448\,781 条，而 \code{-O1} 为 426\,885 条，尽管其内存访问少了四分之一。现在每次调用都要保存并恢复它所用的三个 \code{s} 寄存器以及 \code{ra}，而一半的调用是立即返回的叶函数：叶函数调用从 11 条指令增至 16 条。像第~\ref{ch:b3:code-generation}~章中 gcc 所做的那样，先测试 $n < 2$，再保存任何东西，就能避免这一开销；这种只在需要的路径上放置保存操作的技术称为\emph{收缩包装}。
+
+\begin{inpractice}[先计数，再计时]
+\code{rv} 的计数是精确的，每次运行都相同，因此每次迭代少一条指令的变化也能看出来，而在笔记本电脑上的任何计时都看不出这种变化。它们并非时间：在真实的处理器上，一次加载的代价取决于数据所在的位置，而这由二年级分册中的高速缓存决定。计数可以说明优化是否做到了它的本意；只有在目标机器上计时，才能说明它是否重要。
+\end{inpractice}
+
+\begin{history}[数据流与着色]
+加里·基尔达尔于 1973 年发表了全局程序优化的统一方法，把本章的各种分析统一为格上的一个算法。 % ledger: b3:kildall-1973
+约翰·卡姆和杰弗里·厄尔曼于 1977 年刻画了单调数据流框架。 % ledger: b3:kam-ullman-1977
+格雷戈里·蔡廷于 1982 年描述了借助图着色进行的\omterm{def:b3:program-optimisation:regalloc}{寄存器分配}与\omterm{def:b3:program-optimisation:spill}{溢出}。 % ledger: b3:chaitin-1982
+罗恩·赛特龙、珍·费兰特、巴里·罗森、马克·韦格曼和肯尼思·扎德克于 1991 年发表了如何借助\omterm{def:b3:program-optimisation:dominator}{支配边界}高效计算\omterm{def:b3:program-optimisation:ssa}{静态单赋值形式}。 % ledger: b3:cytron-1991
+\end{history}
+
+\section{练习}\label{sec:b3:program-optimisation:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:program-optimisation:1}
+在 \code{sumsq}（见\cref{out:b3:program-optimisation:live}）中，分别在 \code{s = 0}、\code{sq = t3} 和 \code{t6 = i + 1} 之后\omterm{def:b3:program-optimisation:liveness}{活跃的临时变量}有哪些？入口处哪一个临时变量是\omterm{def:b3:program-optimisation:liveness}{活跃的}，为什么只有它？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:program-optimisation:2}
+求第~\ref{ch:b3:code-generation}~章练习~\ref{exo:b3:code-generation:9}中函数 \code{f} 的每个\omterm{def:b3:code-generation:cfg}{基本块}的\omterm{def:b3:program-optimisation:dominator}{支配}结点和直接\omterm{def:b3:program-optimisation:dominator}{支配者}。该函数为一个 \code{while} 循环，循环内含 \code{return}。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:program-optimisation:3}
+在 \texttt{fn f(n:\ int) -> int \{ var x = 0; var y = 1; if n > 0 \{ x = n; \} else \{ y = n; \} while x < 10 \{ x = x + y; \} return x; \}} 中放置 $\phi$函数，并给出它们的实参。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:program-optimisation:4}
+给出 \code{var a = 6; var b = a * 7; var c = b - 40; if c > 1 { print(b); } else { print(a); } return c * a;} 经 \code{optimise} 之后的\omterm{def:b3:code-generation:tac}{三地址码}，以及所需的轮数。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:program-optimisation:5}
+\code{exercises/ex5_wrong_way.rs} 是将方向设为前向、其余不变的\omterm{def:b3:program-optimisation:liveness}{活跃性}分析。在 \code{sumsq} 上，它断言入口处没有任何\omterm{def:b3:program-optimisation:liveness}{活跃的}量，并且 \code{n}、\code{s} 和 \code{i} 在最后的 \code{return} 之后是\omterm{def:b3:program-optimisation:liveness}{活跃的}。根据方程解释这两个结果，并说明分配器会对它们作何处理。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:program-optimisation:6}
+编写针对全局变量的死存储消除：若存储 \code{g = v} 之后，在同一代码块中 \code{g} 再次被存储，且其间既没有对 \code{g} 的加载也没有调用，则删去该存储。为什么调用必须终止这一搜索？在 \code{g = 1; h = 2; g = 3; print(g); g = 4; h = g; g = 5; return g + h;} 上测试它。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:program-optimisation:7}
+证明\omterm{thm:b3:program-optimisation:kleene}{工作表算法}访问\omterm{def:b3:code-generation:cfg}{基本块}的次数至多为 $n + h \cdot e$，其中共有 $n$ 个\omterm{def:b3:code-generation:cfg}{基本块}、$e$ 条边，每个\omterm{def:b3:code-generation:cfg}{基本块}上的格的高度为 $h$。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:program-optimisation:8}
+用三个寄存器为\cref{out:b3:program-optimisation:colour}的\omterm{def:b3:program-optimisation:regalloc}{冲突图}着色，或证明必须发生\omterm{def:b3:program-optimisation:spill}{溢出}。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:program-optimisation:9}
+一组共 $d$ 个 \code{while} 循环嵌套，每个循环各有自己的计数器 \code{i0}，\dots，都在循环之前初始化，最内层循环体中对一个累加器 \code{s} 加一。依\cref{thm:b3:program-optimisation:phi}所给的放置方法，共放置多少个 $\phi$函数（写成 $d$ 的函数）？其中有用的有多少个？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:program-optimisation:10}
+称框架为\emph{分配的}，若对每个\omterm{def:b3:program-optimisation:framework}{传递函数}都有 $f(x \sqcup y) = f(x) \sqcup f(y)$。证明\omterm{def:b3:program-optimisation:constprop}{常量传播}不是分配的，可使用\cref{sec:b3:program-optimisation:optimisations}中注记里的程序；并证明对分配框架，\omterm{def:b3:program-optimisation:lfp}{最小不动点}等于到达某点的所有路径上各自计算出的事实之汇合。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:program-optimisation:11}
+若图中每个顶点数不少于四的环都有弦，则称该图为\emph{弦图}。假设一个 SSA 形式程序的\omterm{def:b3:program-optimisation:regalloc}{冲突图}（冲突在\omterm{def:b3:program-optimisation:reaching}{定义}处确定）是弦图。证明弦图必有一个顶点，其邻居构成一个团；由此推出，当 $k$ 不小于最大团的规模时，simplify 永远不会卡住；由此得出结论：这样的程序所需的寄存器数，恰好与某一点同时\omterm{def:b3:program-optimisation:liveness}{活跃的临时变量}个数的最大值相同。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:program-optimisation:12}
+编写循环不变式代码外提：把一个操作数不被循环中任何指令写入的操作，移入一个别处不再写入的临时变量，并放到循环头之前。若循环体可能根本不执行，按 Moor 的除法规则，为什么移动它仍然安全？在 \code{while i < 100 { s = s + a * b + i; i = i + 1; }} 上进行测试，并数出节省的指令数。
+\end{exercise}
+
+\section{周末问题}\label{sec:b3:program-optimisation:problem}
+
+\begin{problem}[{周末问题 --- 小镇账单中的热点循环}]\label{pb:b3:program-optimisation:1}
+本系列虚构的小镇图书馆对逾期归还的借书罚款：第一周每天 10 美分，之后每天 25 美分，罚款最多 500 美分。\code{billing.moor} 读入每笔归还借书的逾期天数，然后在同一循环中计算罚款并求和。数据取自小镇的 \code{loans} 表（\code{data/town/loans.csv}）。\cref{out:b3:program-optimisation:pbgraph} 给出 \code{-O1} 之后程序的\omterm{def:b3:program-optimisation:regalloc}{冲突图}及两种着色；\cref{out:b3:program-optimisation:pbcounts} 则在每个优化级别下、寄存器数逐渐减少的情况下编译该程序并计数。
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/billing.moor}{15}{28}{\code{billing.moor} 的热点循环。费率与上限是在循环之前设置的变量。}\label{lst:b3:program-optimisation:billing}
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/pb_graph.txt}{\code{billing.moor} 在 \code{-O1} 之后的\omterm{def:b3:program-optimisation:regalloc}{冲突图}，以及用七个和六个寄存器得到的着色。\code{t0} 即 \code{n}：\omterm{def:b3:program-optimisation:others}{复制传播}把 \code{n} 替换为 \code{read} 返回的临时变量。}\label{out:b3:program-optimisation:pbgraph}
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/pb_billing.txt}{\code{-O0}、\code{-O1}、\code{-O2} 三种级别下的程序，寄存器数从 12 减到 1，在 378 笔归还的借书记录上运行：先给出整个运行的计数，再给出仅热点循环的计数。三种情况都输出 87 笔逾期借书、罚款合计 24\,305 美分，最大罚款为 500 美分。}\label{out:b3:program-optimisation:pbcounts}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分 --- \omterm{def:b3:program-optimisation:liveness}{活跃性}。}
+\begin{enumerate}
+\item 在源程序中，未经任何优化时，循环顶部的以下哪些变量是\omterm{def:b3:program-optimisation:liveness}{活跃的}：\code{n}、\code{i}、\code{days}、\code{fine}、\code{total}、\code{count}、\code{worst}、\code{day_rate}、\code{week_rate} 和 \code{cap}？
+\item 经过 \code{-O1} 之后，\code{day_rate}、\code{week_rate} 和 \code{cap} 已从图中消失。是哪一遍优化删去了它们？它又用什么代替了它们？
+\item 为什么 \code{fine} 在测试 \code{fine > cap} 处仍然活跃，而 \code{days} 在计算 \code{fine} 之后就不再活跃？
+\item 在临时变量最多的那一点，哪些临时变量是\omterm{def:b3:program-optimisation:liveness}{活跃的}？共有多少个？
+\item 为什么 \code{t3}，即第一个循环中由 \code{read} 返回的值，只与两个临时变量相互冲突？
+\item \code{i} 的代价 82 统计的是什么？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分 --- 着色。}
+\begin{enumerate}[resume]
+\item 在图中找出一个由七个顶点组成的团。这对所需寄存器的数目说明了什么？
+\item 检验用七个寄存器得到的着色，在 \code{fine} 所关联的各条边上是否为正常着色。
+\item 为什么十个临时变量 \code{t3}、\code{t4}、\code{t11}、\code{t14}、\dots、\code{t21} 可以全部共用颜色 0？
+\item 若可用寄存器为 12 个，分配器实际使用几个？函数必须保存哪些 \code{s} 寄存器？
+\item 解释为什么 \code{total} 与 \code{count} 不能共用一个寄存器，而 \code{t14} 与 \code{t16} 可以。
+\item 取 $k = 7$，手工模拟 simplify 在最先移除的前三个顶点上的过程。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分 --- 寄存器更少。}
+\begin{enumerate}[resume]
+\item 若用六个寄存器，哪个临时变量被\omterm{def:b3:program-optimisation:spill}{溢出}？为什么按每个邻居的代价来衡量，恰好是它？
+\item 从程序中数出\omterm{def:b3:program-optimisation:spill}{溢出} \code{t0} 在每个循环的每次迭代中增加的额外加载次数，并与表格核对。
+\item 若用五个寄存器，你预计下一步会\omterm{def:b3:program-optimisation:spill}{溢出}哪些临时变量？核对表格中的加载与存储次数。
+\item 为什么用 12 个和 8 个寄存器时的计数相同，而用 6 个时不同？（表中没有 8 个寄存器的情况，请根据\omterm{def:b3:program-optimisation:regalloc}{冲突图}论证。）
+\item 若只用一个寄存器，一半的临时变量被\omterm{def:b3:program-optimisation:spill}{溢出}。为什么计数仍明显低于 \code{-O1} 的计数？
+\item 以 $k$ 为自变量，画出指令数的图或列出指令数表。指令数在哪一处跳跃最大？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分 --- 计数。}
+\begin{enumerate}[resume]
+\item 在热点循环中，相对于 \code{-O0}，\code{-O1} 消除了多大比例的加载与存储，又消除了多大比例的指令？
+\item 在热点循环中，使用 12 个寄存器时，分配器消除了 \code{-O1} 加载与存储次数的多大比例？它又消除了指令数的多大比例？请与整个运行相比较。
+\item 在 12 个寄存器的整个运行中，仍然保留的 385 次加载从何而来？那 385 次存储呢？
+\item 在 \code{-O1} 与 \code{-O2} 下，热点循环的一次迭代平均执行多少条指令？
+\item \omterm{def:b3:program-optimisation:coalescing}{寄存器合并}在这个循环上能节省多少？数一数其中的 \code{mv} 指令。
+\item 总结：图着色分配在账单循环上消除了多少百分比的加载与存储，以及多少百分比的全部指令，并说明是什么限制了它的效果。
+\end{enumerate}
+\end{problem}

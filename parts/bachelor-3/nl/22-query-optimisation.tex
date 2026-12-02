@@ -1,0 +1,273 @@
+\chapter{Queryverwerking en optimalisatie}\label{ch:b3:query-optimisation}
+
+Een SQL-query zegt welke rijen gewenst zijn, nooit hoe ze gevonden worden. Tussen die twee staat de optimizer, die de query omzet in een boom van algoritmen en, uit de vele equivalente bomen, er één kiest waarvan hij verwacht dat die goedkoop is. Dit hoofdstuk bouwt beide helften op de paginabestanden van \cref{ch:b3:database-storage}: een uitvoerder waarvan de operatoren elke pagina tellen die ze lezen en schrijven, de vijf manieren om twee tabellen te joinen met hun exacte kosten, de algebraïsche herschrijvingen die de betekenis van een query behouden terwijl de tussenresultaten kleiner worden, de statistieken die schatten hoeveel rijen elke stap zal opleveren, en het dynamisch programmeren dat de joinvolgordes doorzoekt. Het rapport van late uitleningen van de bibliotheek wordt met de hand gepland, door het programma en door SQLite, en de drie worden met elkaar vergeleken.
+
+\begin{recall}
+Relationele algebra bouwt queries op uit selectie $\sigma$, projectie $\pi$, hernoemen, product en join $\bowtie$, die elk relaties op een relatie afbeelden; een equi-join $R \bowtie_{a = b} S$ houdt de paren tupels over met $r.a = s.b$ (deel over jaar~1). Sorteren op vergelijking heeft $\Omega(n \log n)$ vergelijkingen nodig; een hashtabel vindt een sleutel in verwachte constante tijd; dynamisch programmeren lost een probleem op uit de oplossingen van zijn deelproblemen, die elk één keer worden berekend (deel over jaar~1). Een \omterm{def:b3:database-storage:bptree}{B+-boom} van hoogte $h$ vindt een sleutel in $h$ paginalezingen (\cref{thm:b3:database-storage:height}).
+\end{recall}
+
+\section{Operatoren, sorteren en joins}\label{sec:b3:query-optimisation:operators}
+
+\begin{definition}[Queryplan, fysieke operator, toegangspad]\label{def:b3:query-optimisation:plan}
+Een \emph{queryplan}\index{queryplan} is een boom waarvan de bladeren opgeslagen relaties lezen en waarvan de inwendige knopen \emph{fysieke operatoren}\index{fysieke operatoren} zijn: algoritmen die een relationele operator implementeren, zoals een \omterm{def:b3:query-optimisation:joins}{blokgewijze geneste-lusjoin} of een externe sortering, elk met een kost in paginalezingen en -schrijvingen. Een \emph{toegangspad}\index{toegangspad} is een manier om de tupels van één opgeslagen relatie te lezen: een volledige scan, of een zoekactie via een index.
+\end{definition}
+
+De uitvoerder van dit hoofdstuk volgt het iteratormodel: elke operator is een Python-generator die zijn kinderen één voor één tupels laat aanleveren, zodat een plan draait zonder op te slaan wat er tussen pijplijnoperatoren doorgaat. Het is het model van het Volcano-systeem van Goetz Graefe uit 1994, en zijn overzicht uit 1993 beschrijft het samen met de andere technieken van queryevaluatie. % ledger: b3:volcano-1994, b3:graefe-1993
+Een relatie is een lijst van pagina's met elk tien tupels, en elke pagina die gelezen of geschreven wordt, loopt via een \code{Disk} die haar telt.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/exec.py}{29}{47}{Scan, selectie en projectie als generatoren; \code{materialise} schrijft een stroom uit als pagina's.}\label{lst:b3:query-optimisation:exec}
+
+Een relatie die groter is dan het geheugen kan niet met \code{sorted} worden gesorteerd. Met $B$ pagina's geheugen wordt ze in doorgangen over het bestand gesorteerd.
+
+\begin{definition}[Externe mergesort]\label{def:b3:query-optimisation:sort}
+\emph{Externe mergesort}\index{externe mergesort} sorteert een bestand van $N$ pagina's met $B$ bufferpagina's. Doorgang 0 leest $B$ pagina's tegelijk, sorteert ze in het geheugen en schrijft ze weg als een gesorteerde \emph{reeks}, wat $\lceil N/B \rceil$ reeksen oplevert. Elke latere doorgang voegt groepen van $B - 1$ reeksen samen tot één, leest elke reeks via één bufferpagina en schrijft via de laatste, totdat één reeks overblijft.
+\end{definition}
+
+\begin{theorem}[Kosten van externe mergesort]\label{thm:b3:query-optimisation:sort}
+\omterm{def:b3:query-optimisation:sort}{Externe mergesort} van $N > B$ pagina's maakt $1 + \lceil \log_{B-1} \lceil N/B \rceil \rceil$ doorgangen en $2N(1 + \lceil \log_{B-1} \lceil N/B \rceil \rceil)$ paginalezingen en -schrijvingen.
+\end{theorem}
+
+\begin{proof}
+Doorgang 0 laat $r_0 = \lceil N/B \rceil$ reeksen achter. Een samenvoegdoorgang maakt van $r$ reeksen er $\lceil r/(B-1) \rceil$, dus na $k$ samenvoegdoorgangen zijn er $\lceil r_0 / (B-1)^k \rceil$ reeksen (de afrondingen stapelen: $\lceil \lceil x \rceil / m \rceil = \lceil x/m \rceil$ voor een geheel getal $m$). Er blijft precies één reeks over wanneer $(B-1)^k \ge r_0$, dus het kleinste zulke $k$ is $\lceil \log_{B-1} r_0 \rceil$. Elke doorgang leest elke pagina eenmaal en schrijft elke pagina eenmaal: $2N$ per doorgang.
+\end{proof}
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/sort_ext.py}{12}{28}{\omterm{def:b3:query-optimisation:sort}{Externe mergesort}: reeksen van $B$ pagina's, daarna $(B-1)$-voudige samenvoegingen met \code{heapq.merge}.}\label{lst:b3:query-optimisation:sort}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/sort_ext.txt}{Geteld I/O is gelijk aan de formule voor elke grootte. Met 100 bufferpagina's sorteren 10\,000 pagina's in drie doorgangen; met 3 in dertien.}\label{out:b3:query-optimisation:sort}
+
+Het grondtal van de logaritme is wat het geheugen oplevert: met $B = 100$ sorteren twee doorgangen elk bestand van tot $100 \times 99 = 9\,900$ pagina's, en drie doorgangen bijna een miljoen. De meeste echte sorteringen hebben twee doorgangen nodig.
+
+\begin{definition}[Geneste-lus-, blokgewijze geneste-lus-, geïndexeerde geneste-lus-, sort-merge- en hashjoins]\label{def:b3:query-optimisation:joins}
+Laat $R$ $M$ pagina's en $|R|$ tupels hebben, $S$ $N$ pagina's, en $B$ bufferpagina's vrij. De \emph{geneste-lusjoin}\index{geneste-lusjoin} scant $S$ eenmaal voor elk tupel van $R$: $M + |R| N$ paginalezingen. De \emph{blokgewijze geneste-lusjoin}\index{blokgewijze geneste-lusjoin} laadt $B - 2$ pagina's van $R$ tegelijk en scant $S$ eenmaal per blok: $M + \lceil M/(B-2) \rceil N$. De \emph{geïndexeerde geneste-lusjoin}\index{geïndexeerde geneste-lusjoin} zoekt in een index op de joinkolom van $S$, voor elk tupel van $R$: $M + |R|(h + 1)$ voor een index van hoogte $h$ en één overeenkomend tupel. De \emph{sort-merge-join}\index{sort-merge-join} sorteert beide invoeren op de joinkolom en voegt ze samen: de twee sorteringen plus $M + N$. De \emph{hashjoin}\index{hashjoin} bouwt een hashtabel op de kleinste invoer en onderzoekt die met de andere: $M + N$ als de kleinste in $B - 2$ pagina's past; anders verdeelt de Grace-variant eerst beide invoeren op schijf in $B - 1$ buckets via een hash van de joinkolom en voegt bucket voor bucket samen: $3(M + N)$.
+\end{definition}
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/joins.py}{18}{33}{De twee geneste lussen: eenmaal per tupel, of eenmaal per blok van $B - 2$ pagina's.}\label{lst:b3:query-optimisation:nested}
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/joins.py}{59}{94}{Sort-merge- en \omterm{def:b3:query-optimisation:joins}{hashjoins}. De samenvoeging schuift alleen in $S$ op, omdat de kolom van $S$ een sleutel is.}\label{lst:b3:query-optimisation:merge-hash}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/join_demo.txt}{De vijf joins van 10\,000 uitleningen met 1\,000 boeken, 12 bufferpagina's. Elke geteld kost is gelijk aan zijn formule, behalve de \omterm{def:b3:query-optimisation:joins}{Grace-hashjoin}, waarvan de 22 bucketbestanden eindigen in gedeeltelijk gevulde pagina's.}\label{out:b3:query-optimisation:joins}
+
+De geneste lus die per tupel werkt, kost een miljoen paginalezingen, waar de \omterm{def:b3:query-optimisation:joins}{hashjoin} er 3\,328 kost: driehonderd keer zoveel voor dezelfde 10\,000 rijen. De blokgewijze geneste lus deelt het door het aantal tupels per pagina en de blokgrootte. De geïndexeerde geneste lus betaalt $h + 1 = 3$ lezingen per uitlening, wat hier verliest omdat elke uitlening overeenkomt; hij wint wanneer weinig tupels van $R$ meedoen, na een selectieve conditie. De \omterm{def:b3:query-optimisation:joins}{sort-merge-join} betaalt voor twee sorteringen, maar laat zijn resultaat gesorteerd op de joinkolom achter, wat een latere operator kan gebruiken.
+
+\begin{omfigure}
+\begin{tikzpicture}
+    \begin{axis}[omrecord, width=0.6\linewidth, height=6cm, xlabel={$M$, pagina's van $R$}, ylabel={I/O-pagina's}, ymode=log, xmin=100, xmax=1000, legend pos=outer north east, legend cell align=left, legend style={font=\small}]
+    \addplot[omThm, thick, mark=triangle*] table[x=M, y=inl] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{geïndexeerde geneste lus}
+    \addplot[omDef, thick, mark=square*] table[x=M, y=bnl] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{blokgewijze geneste lus}
+    \addplot[omThm, thick, dashed, mark=o] table[x=M, y=sm] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{sort-merge}
+    \addplot[omDef, thick, dashed, mark=*] table[x=M, y=hash] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{hashing (Grace)}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small\sloppy Geteld I/O van vier joins naarmate $R$ groeit van 100 tot 1\,000 pagina's, $S$ vast op 100 pagina's, 12 bufferpagina's. De tupel-geneste-lus valt buiten de grafiek: al bij $M = 100$ zijn dat 100\,100.}
+\end{omfigure}
+
+\section{Algebraïsche herschrijving}\label{sec:b3:query-optimisation:rewriting}
+
+Dezelfde query heeft veel algebraboomen. De wetten uit het deel over jaar~1 bepalen welke bomen gelijk zijn: een conjunctie van condities is een keten van selecties, $\sigma_{c_1 \wedge c_2}(E) = \sigma_{c_1}(\sigma_{c_2}(E))$; joins zijn commutatief en associatief, op de volgorde van kolommen na; en een selectie kan door een join heen bewegen.
+
+\begin{theorem}[Een selectie door een join duwen]\label{thm:b3:query-optimisation:push}
+Als de conditie $c$ alleen kolommen van $E_1$ gebruikt, dan geldt $\sigma_c(E_1 \bowtie_\theta E_2) = \sigma_c(E_1) \bowtie_\theta E_2$.
+\end{theorem}
+
+\begin{proof}
+Een tupel van het linkerlid is een paar $(t_1, t_2)$ met $t_1 \in E_1$, $t_2 \in E_2$, $\theta(t_1, t_2)$ waar en $c(t_1, t_2)$ waar. Omdat $c$ alleen kolommen van $E_1$ leest, geldt $c(t_1, t_2) = c(t_1)$, dus de voorwaarden zijn $t_1 \in E_1$ en $c(t_1)$, dat is $t_1 \in \sigma_c(E_1)$, samen met $t_2 \in E_2$ en $\theta(t_1, t_2)$: precies de tupels van het rechterlid.
+\end{proof}
+
+De herschrijving verandert het resultaat nooit en maakt het bijna altijd vroeg kleiner: een selectie die naar beneden wordt geduwd, filtert vóór de join in plaats van erna. \code{rewrite.py} duwt elke selectie zo ver naar beneden als haar kolommen toestaan en laat beide bomen lopen op de tabellen van de stad.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/rewrite.py}{25}{39}{Duw een selectie in de kant van een join die alle kolommen bevat die ze leest.}\label{lst:b3:query-optimisation:push}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/rewrite.txt}{Late mysterieuze uitleningen, zoals geschreven en herschreven: dezelfde 11 rijen, met 1\,331 tussenliggende rijen teruggebracht tot 162.}\label{out:b3:query-optimisation:rewrite}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, level distance=0.95cm, every node/.style={inner sep=2pt}, sibling distance=1.9cm]
+  \node at (0, 0) {$\pi$}
+    child {node {$\sigma_{\mathit{myst}}$}
+      child {node {$\sigma_{\mathit{late}}$}
+        child {node {$\bowtie$}
+          child {node {$\bowtie$}
+            child {node {$\bowtie$}
+              child {node {uitleningen}}
+              child {node {boeken}}}
+            child {node {leden}}}
+          child {node {personen}}}}};
+  \draw[->, thick, omDef] (2.6, -2.6) -- node[above, font=\scriptsize] {duwen} (3.8, -2.6);
+  \begin{scope}[xshift=7.2cm, sibling distance=2.3cm]
+  \node at (0, 0) {$\pi$}
+    child {node {$\bowtie$}
+      child {node {$\bowtie$}
+        child {node {$\bowtie$}
+          child {node {$\sigma_{\mathit{late}}$} child {node {uitleningen}}}
+          child {node {$\sigma_{\mathit{myst}}$} child {node {boeken}}}}
+        child {node {leden}}}
+      child {node {personen}}};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small De twee bomen van \cref{out:b3:query-optimisation:rewrite}. Links draagt elke join alle 400 uitleningen mee, en de condities verwijderen er aan het eind 389; rechts heeft de eerste join al slechts 11 rijen.}
+\end{omfigure}
+
+Projecties kunnen op dezelfde manier naar beneden worden geduwd, mits elke projectie de kolommen behoudt die latere joins en selecties nodig hebben. Een plan dat alleen uit deze regels is opgebouwd, met selecties en projecties zo laag mogelijk, is al goed; wat overblijft, is de volgorde van de joins en een algoritme per join kiezen, en daarvoor heeft de optimizer getallen nodig.
+
+\section{Groottes schatten}\label{sec:b3:query-optimisation:estimates}
+
+\begin{definition}[Selectiviteit, kardinaliteitsschatting, equi-diepte histogram]\label{def:b3:query-optimisation:estimates}
+De \emph{selectiviteit}\index{selectiviteit} van een conditie op een relatie is het deel van zijn tupels dat aan de conditie voldoet. Een \emph{kardinaliteitsschatting}\index{kardinaliteitsschatting} is de voorspelling van de optimizer over het aantal tupels dat een operator zal opleveren, berekend uit opgeslagen statistieken. Een \emph{equi-breedte histogram} van een kolom verdeelt het \omterm{def:b3:lexical-analysis:scanner}{bereik} in buckets van gelijke breedte en slaat per bucket het aantal op; een \emph{equi-diepte histogram}\index{equi-diepte histogram} verdeelt het op kwantielen, zodat elke bucket ongeveer hetzelfde aantal tupels bevat. Binnen een bucket worden de waarden verondersteld gelijkmatig verspreid te zijn, en komt elke afzonderlijke waarde even vaak voor.
+\end{definition}
+
+Zonder statistieken gaat een optimizer uit van uniforme waarden: een gelijkheid op een kolom met $V$ verschillende waarden selecteert $1/V$ van de tupels. Met histogrammen gaat het beter waar de waarden scheef verdeeld zijn. De dagelijkse regen in het stadje is sterk scheef verdeeld: 447 van de 731 dagen zijn droog.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/histogram.py}{17}{37}{Een \omterm{def:b3:query-optimisation:estimates}{equi-diepte histogram}, en de schatting die elk histogram geeft voor een \omterm{def:b3:lexical-analysis:scanner}{bereik} of een gelijkheid.}\label{lst:b3:query-optimisation:histogram}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/histogram.txt}{Twee histogrammen van 8 buckets op dezelfde 731 waarden, drie condities, en twee gecorreleerde kolommen van de uitleningen.}\label{out:b3:query-optimisation:histogram}
+
+Het equi-breedte histogram plaatst 568 dagen in zijn eerste bucket en spreidt ze over 2.5\,mm: het schat 22 droge dagen in plaats van 447, en 358 dagen tussen 1 en 3\,mm in plaats van 85. Het \omterm{def:b3:query-optimisation:estimates}{equi-diepte histogram} geeft vier buckets aan de droge dagen en zit bij beide dicht in de buurt; het is alleen slechter in de lange staart, waar de laatste bucket 92 dagen verspreidt van 4.6 tot 20.1\,mm. Elk soort histogram is goed waar het veel buckets toekent.
+
+Condities op meerdere kolommen worden gecombineerd door onafhankelijkheid aan te nemen: de \omterm{def:b3:query-optimisation:estimates}{selectiviteit} van $c_1 \wedge c_2$ is het product van hun \omterm{def:b3:query-optimisation:estimates}{selectiviteiten}. Voor twee kolommen van de uitleningen gaat dit slecht mis: een uitlening vervalt 21 dagen nadat ze is uitgegaan, dus een uitlening die vóór maart vervalt, is vóór maart uitgegaan. Het product voorspelt 6.4 zulke uitleningen; het zijn er 40. Voor een join op kolommen met $V(R, a)$ en $V(S, b)$ verschillende waarden neemt de standaardschatting aan dat elke waarde van de kolom met de minste waarden in de andere voorkomt:
+\[ |R \bowtie_{a = b} S| \approx \frac{|R|\,|S|}{\max(V(R, a), V(S, b))}. \]
+Voor een join op een vreemde sleutel is de schatting exact; bij andere joins kan de fout groot zijn, en fouten vermenigvuldigen zich over een plan, omdat de schatting van elke join rust op de schattingen eronder. Yannis Ioannidis en Stavros Christodoulakis bestudeerden in 1991 deze voortplanting van fouten door joins. % ledger: b3:ioannidis-1991
+
+\section{Een plan zoeken}\label{sec:b3:query-optimisation:search}
+
+\begin{definition}[Linksdiep plan, interessante orde, kostgebaseerde optimizer]\label{def:b3:query-optimisation:search}
+Een \emph{linksdiep plan}\index{linksdiep plan} voegt één opgeslagen relatie tegelijk toe: elke join heeft een opgeslagen relatie als rechter invoer. Een \emph{kostgebaseerde optimizer}\index{kostgebaseerde optimizer} doorloopt plannen, schat de kosten van elk uit statistieken en houdt het goedkoopste over. Een \emph{interessante orde}\index{interessante orde} is een sorteervolgorde van een tussenresultaat die een latere operator kan gebruiken, zoals de orde op een joinkolom die een latere \omterm{def:b3:query-optimisation:joins}{sort-merge-join} nodig heeft.
+\end{definition}
+
+Voor $n$ relaties zijn er $n!$ linksdiepe volgorden en $(2n - 2)!/(n - 1)!$ jointbomen van elke vorm (zie \cref{exo:b3:query-optimisation:8}): 720 en 30\,240 voor zes relaties. Patricia Selinger en haar collega's beschreven in 1979 de dynamische programmering die hierop volgt. % ledger: b3:selinger-1979
+Het goedkoopste linksdiepe plan voor een verzameling $S$ van relaties eindigt met het joinen van een $r \in S$ aan een plan voor $S \setminus \{r\}$, en dat plan mag gerust het goedkoopste voor $S \setminus \{r\}$ zijn: de beste plannen worden dus berekend voor verzamelingen van toenemende grootte, elk uit de beste plannen van de verzamelingen die één kleiner zijn. Plannen die twee relaties zonder conditie tussen hen joinen, dus een cartesiaans product, worden overgeslagen.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/selinger.py}{17}{46}{Dynamisch programmeren over verzamelingen van relaties; elke join wordt gekost als \omterm{def:b3:query-optimisation:joins}{hashjoin} en als \omterm{def:b3:query-optimisation:joins}{sort-merge-join}.}\label{lst:b3:query-optimisation:selinger}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/selinger.txt}{Ketenqueries en sterqueries op gegenereerde relaties: enkele tientallen plannen gekost in plaats van $n!$ volgorden.}\label{out:b3:query-optimisation:selinger}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1cm, y=1.1cm, on/.style={draw, fill=omDef!12, inner sep=2pt, rounded corners=2pt}, off/.style={draw=black!35, text=black!45, inner sep=2pt, rounded corners=2pt}]
+  \foreach \s/\x in {1/1.5, 2/3.5, 3/5.5, 4/7.5} { \node[on] (n\s) at (\x, 0) {\s}; }
+  \node[on] (n12) at (2.5, 1.2) {12}; \node[on] (n23) at (4.5, 1.2) {23}; \node[on] (n34) at (6.5, 1.2) {34};
+  \node[on] (n123) at (3.5, 2.4) {123}; \node[on] (n234) at (5.5, 2.4) {234};
+  \node[on] (n1234) at (4.5, 3.6) {1234};
+  \foreach \a/\b in {1/12, 2/12, 2/23, 3/23, 3/34, 4/34, 12/123, 23/123, 23/234, 34/234, 123/1234, 234/1234} { \draw[omDef] (n\a) -- (n\b); }
+  \draw[black!30, dashed] (8.4, -0.3) -- (8.4, 3.9);
+  \node[off] at (9.2, 1.2) {13}; \node[off] at (10.1, 1.2) {14}; \node[off] at (11.0, 1.2) {24};
+  \node[off] at (9.6, 2.4) {124}; \node[off] at (10.7, 2.4) {134};
+  \node[font=\scriptsize, black!55] at (10.1, 3.6) {overgeslagen};
+\end{tikzpicture}
+\par\smallskip{\small De verzamelingen van relaties van een ketenquery $R_1 - R_2 - R_3 - R_4$. De dynamische programmering vult de gearceerde verzamelingen van onder naar boven; de grijze verzamelingen rechts zouden een cartesiaans product nodig hebben en worden overgeslagen. Elke lijn is een join die wordt gekost.}
+\end{omfigure}
+
+Het programma houdt per verzameling één plan bij. Hier komen \omterm{def:b3:query-optimisation:search}{interessante orden} in beeld: een plan voor $\{R_1, R_2\}$ dat iets meer kost maar zijn resultaat gesorteerd laat op de volgende joinkolom, kan het hele plan goedkoper maken. Een optimizer kan per verzameling het goedkoopste plan voor elke \omterm{def:b3:query-optimisation:search}{interessante orde} bewaren, naast het goedkoopste totaal; \cref{exo:b3:query-optimisation:12} voegt dit toe en vindt een query waarbij het loont. Optimizers voor veel relaties, waarbij zelfs de deelverzamelingen te talrijk zijn, vallen terug op greedy-heuristieken: join telkens de relatie die het kleinste tussenresultaat oplevert.
+
+\section{SQLite-plannen lezen}\label{sec:b3:query-optimisation:sqlite}
+
+SQLite implementeert elke join als geneste scans, en \code{EXPLAIN QUERY PLAN} print één regel per lus, de buitenste eerst. % ledger: b3:sqlite-nested
+De optimizer kiest de volgorde van de lussen en het \omterm{def:b3:query-optimisation:plan}{toegangspad} van elk: een scan, een zoekactie op rowid, of een zoekactie via een index. \code{ANALYZE} verzamelt statistieken over de tabellen en indexen in interne tabellen die de planner leest; het is nooit verplicht, maar het kan de plannen wel veranderen. % ledger: b3:sqlite-analyze
+De tabel \code{sqlite_stat1} heeft één rij per index: het geschatte aantal rijen, daarna het gemiddelde aantal rijen dat een waarde van de eerste kolom deelt; een rij zonder index bevat het aantal rijen van de tabel. % ledger: b3:sqlite-stat1
+
+\omoutput[1-31]{code/bachelor-3/22-query-optimisation/outputs/plans.txt}{Het rapport van de late uitleningen en een telling van uitleningen per persoon bij de bibliotheek van het stadje: elke join is een lus, en elke binnenste lus zoekt op rowid.}\label{out:b3:query-optimisation:plans}
+
+\omoutput[33-77]{code/bachelor-3/22-query-optimisation/outputs/plans.txt}{Dezelfde telling na een index op \code{loans.member_id}, daarna na \code{ANALYZE}: met de statistieken verschuift de buitenste lus naar de 60 leden, die elk ongeveer 7 uitleningen in de index zoeken.}\label{out:b3:query-optimisation:analyze}
+
+Zonder statistieken scant SQLite de uitleningen en zoekt voor elke uitlening het lid en de persoon op via rowid: de binnenste lussen zijn \omterm{def:b3:query-optimisation:joins}{geïndexeerde geneste-lusjoins} op primaire sleutels. De index op \code{member_id} verandert eerst alleen de scan van de uitleningen in een scan van de kleinere index, die de query dekt. Zodra \code{ANALYZE} heeft vastgelegd dat de index 400 rijen bevat, ongeveer 7 per lid, draait de planner de lussen om: 60 leden aan de buitenkant, elk met een zoekactie in de index. Statistieken veranderen het plan, niet het resultaat.
+
+\section{Oefeningen}\label{sec:b3:query-optimisation:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:1}
+$R$ heeft 2\,000 pagina's en $S$ 300 pagina's. Met 52 bufferpagina's: wat kost een \omterm{def:b3:query-optimisation:joins}{blokgewijze geneste-lusjoin} met $R$ aan de buitenkant, en met $S$ aan de buitenkant? Welke relatie moet in het algemeen de buitenste zijn?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:2}
+Hoeveel passes en pagina-I/O heeft \omterm{def:b3:query-optimisation:sort}{externe mergesort} nodig voor 5\,000 pagina's met 11 bufferpagina's, en met 101? Wat is het grootste bestand dat met 11 pagina's in twee passes wordt gesorteerd?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:3}
+Bereken uit de histogrammen van \cref{out:b3:query-optimisation:histogram} met de hand de twee schattingen van het aantal droge dagen. Welke aanname van \cref{def:b3:query-optimisation:estimates} maakt de schatting van het equi-breedte histogram zo laag?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:4}
+\code{exercises/ex4_plan.sql} somt de mysterieboeken op met hun uitleningen, vóór en na een index op \code{loans.book_id}. Voorspel de twee plannen van SQLite en voer het daarna uit.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:5}
+\code{exercises/ex5_hash.py} bouwt zijn hashtabel altijd op zijn eerste invoer. Zijn resultaten zijn correct. Join een relatie van 20 pagina's met een van 5, met 8 bufferpagina's, en vergelijk de I/O ervan met die van een join die op de kleinere invoer bouwt. Verklaar het verschil en repareer het.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:6}
+Schrijf \code{sort_merge_dup}, een \omterm{def:b3:query-optimisation:joins}{sort-merge-join} voor joinkolommen met duplicaten aan beide kanten, waarbij elk tupel van een groep gelijke sleutels in $R$ elk tupel van de bijbehorende groep in $S$ ontmoet. Hij wordt getest tegen de geneste lus op willekeurige relaties.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:7}
+Bewijs dat een projectie door een join naar beneden kan worden geduwd, $\pi_L(E_1 \bowtie_\theta E_2) = \pi_L(\pi_{L_1}(E_1) \bowtie_\theta \pi_{L_2}(E_2))$, waarbij $L_i$ de verzameling kolommen van $E_i$ is die in $L$ of in $\theta$ voorkomen. Waarom moet $L_i$ de kolommen van $\theta$ bevatten?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:8}
+Toon aan dat er $n!$ linksdiepe joinvolgorden van $n$ relaties zijn en $(2n - 2)!/(n - 1)!$ jointbomen van elke vorm, waarbij de twee invoeren van elke join geordend zijn. Hoeveel linksdiepe volgorden vermijden cartesiaanse producten in een ketenquery van $n$ relaties?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:9}
+Schat het aantal paren uitleningen die door hetzelfde lid zijn gemaakt, een join van de uitleningen met zichzelf op \code{member_id}, uit de 400 uitleningen en 60 leden, en tel het daarna op de gegevens van het stadje. Bewijs dat voor een join van een relatie met zichzelf op één kolom de schatting van \cref{sec:b3:query-optimisation:estimates} nooit te hoog is.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:query-optimisation:10}
+Bewijs dat de \omterm{def:b3:query-optimisation:joins}{Grace-hashjoin} $3(M + N)$ pagina's leest en schrijft wanneer elke bucket van de kleinere invoer in $B - 2$ pagina's past, en dat dit bij een gelijkmatige hash geldt wanneer $\min(M, N) \le (B-1)(B-2)$. Wat kost één extra ronde partitioneren wanneer dat niet zo is?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:query-optimisation:11}
+Vergelijk in \code{exercises/ex11_twocol.py} voor vier paren maanden het werkelijke aantal uitleningen dat vóór de ene maand uitgaat en vóór de andere maand vervalt, met de schatting onder onafhankelijkheid. Bouw daarna een statistiek op twee kolommen die uitleningen telt per (maand uit, maand vervallen), en schat opnieuw. Wanneer is de schatting op twee kolommen exact, en wat kost het om die op te slaan?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:query-optimisation:12}
+Breid \code{best_plan} uit zodat het voor elke verzameling relaties het goedkoopste plan per orde van zijn uitvoer bewaart. Vind voor vier relaties van 50 tupels die in een keten op één kolom worden gejoind het plan dat het nu kiest en het plan dat het vroeger koos. Bewijs dat de uitgebreide zoektocht het goedkoopste linksdiepe plan vindt onder het kostenmodel.
+\end{exercise}
+
+\section{Weekendprobleem}\label{sec:b3:query-optimisation:problem}
+
+\begin{problem}[{Weekendprobleem --- Het rapport met te late uitleningen}]\label{pb:b3:query-optimisation:1}
+Elke week drukt de bibliotheek haar te late uitleningen af, met de titel van elk boek en de naam van de lener: een join van vier tabellen en één conditie, \emph{late}, die waar is wanneer een boek na de vervaldatum is teruggebracht of nog steeds is uitgeleend. Met tien tupels per pagina hebben de tabellen 40, 8, 6 en 12 pagina's, en 5 bufferpagina's zijn vrij. Dit probleem plant het rapport op drie manieren, berekent de kosten van de plannen met een formule, voert ze uit en vergelijkt het resultaat met de keuze van Selinger en die van SQLite.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/overdue.py}{21}{43}{Drie fysieke plannen; elk tussenresultaat wordt weggeschreven en weer gelezen.}\label{lst:b3:query-optimisation:overdue}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/overdue.txt}{De drie plannen geteld, en het plan dat door \code{selinger.py} is gekozen, met de kosten in het eigen model.}\label{out:b3:query-optimisation:overdue}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel I --- De query.}
+\begin{enumerate}
+  \item Schrijf het rapport in relationele algebra, de selectie als laatste.
+  \item Naar welke tabel kan \emph{late} worden geduwd, en volgens welke stelling?
+  \item Waarom kan het niet in de boeken, leden of personen worden geduwd?
+  \item Teken de querygraaf, één knoop per tabel en één boog per joinconditie. Welke vorm heeft die?
+  \item Hoeveel linksdiepe volgordes hebben vier relaties, en hoeveel daarvan vermijden hier een cartesiaans product?
+  \item Waarom gaat de projectie op titel, naam en vervaldatum niet heel onder de joins door?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel II --- Kosten met een formule.}
+\begin{enumerate}[resume]
+  \item Plan A joint met blokgewijze geneste lussen in de volgorde van de query en selecteert als laatste. Bereken het aantal lees- en schrijfacties, waarbij elk joinresultaat 400 tupels heeft.
+  \item Plan C selecteert eerst, waarbij 109 tupels worden geschreven, en joint daarna met geïndexeerde geneste lussen op de drie primaire sleutels, waarvan de indexen hoogte 1 hebben. Bereken het aantal lees- en schrijfacties.
+  \item Plan B selecteert eerst en joint daarna personen met leden, het resultaat met de te late uitleningen en dat met de boeken, allemaal met \omterm{def:b3:query-optimisation:joins}{Grace-hashjoins}. Bereken de kosten met een formule, waarbij de tussenresultaten 60 en 109 tupels hebben.
+  \item Waarom is plan C, het plan met indexen, hier het duurst?
+  \item Wat zou plan C kosten als de drie kleine tabellen en hun indexen in de \omterm{def:b3:database-storage:buffer}{bufferpool} bleven?
+  \item Welk plan zou je kiezen voor deze database, en welk als uitleningen een miljoen rijen hadden en 1\,\% te laat was?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel III --- Gemeten.}
+\begin{enumerate}[resume]
+  \item Controleer de geteld lees- en schrijfacties van plan A aan de hand van vraag 7.
+  \item Controleer die van plan C aan de hand van vraag 8.
+  \item Plan B telt 244 pagina-I/O tegenover de formule van vraag 9. Waar komen de extra pagina's vandaan?
+  \item Alle drie de plannen geven dezelfde 109 rijen terug. Welke stellingen garanderen dat?
+  \item Hoeveel paginalezingen besteedt plan A aan het joinen van uitleningen die niet te laat zijn?
+  \item Hoe zou pipelining, waarbij tupels van join naar join worden doorgegeven zonder ze weg te schrijven, de plannen A en B veranderen?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel IV --- De optimizers.}
+\begin{enumerate}[resume]
+  \item \code{selinger.py} kiest de volgorde van plan B. Waarom verschilt de modelkost van 162 van de 244 die zijn geteld?
+  \item Waarom begint die bij personen en leden in plaats van bij de te late uitleningen?
+  \item Welk van de drie plannen is dat van SQLite, in \cref{out:b3:query-optimisation:plans}?
+  \item Waarom is dat plan een goede keuze voor SQLite, hoewel het in de telling van dit hoofdstuk het slechtste is?
+  \item Wat heeft \code{ANALYZE} in \cref{out:b3:query-optimisation:analyze} aan SQLite verteld, en waarom veranderde het plan?
+  \item Samengevat: wat kost het gekozen plan vergeleken met het plan zoals geschreven, en hoeveel plannen heeft de optimizer bekeken?
+\end{enumerate}
+\end{problem}

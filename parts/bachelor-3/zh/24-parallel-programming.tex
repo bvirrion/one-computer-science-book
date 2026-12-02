@@ -1,0 +1,353 @@
+\chapter{并行编程}\label{ch:b3:parallel-programming}
+
+一台笔记本电脑有许多内核，只使用其中一个的程序会让其余内核闲置。拆分工作很容易开始，却很难做好：各部分不能相互干扰，拆分与合并所花的时间必须足够小，而且有些步骤根本无法拆分。本章测量拆分在笔记本电脑上能带来多大收益，证明限制这一收益的两条定律，把一个计算建模为有向无环图，由其总规模与最长路径决定任意数量的处理器能跑多快，并构造并行\omterm{def:b3:parallel-programming:scan}{前缀和}，这是一个看似串行、实则不然的小算法。途中，Rust 编译器拒绝了数据竞争，两个线程虽未共享任何变量却相互拖慢，而 C 编译器把一个循环变成了一条一次同时做四个数加法的指令。
+
+\begin{recall}
+同一进程的各线程共享其内存，并以无人能控制的顺序交错运行；数据竞争是两个线程对同一位置的两次未同步访问，其中至少有一次是写。高速缓存以 64 字节的缓存行为单位，把最近使用过的内存保存在靠近处理器的地方（见大学二年级分册）。分治法把问题分解为同类的较小问题，其代价满足递推式，例如 $T(n) = 2T(n/2) + n$，其解为 $\Theta(n \log n)$（见大学一年级分册）。Rust 中的作用域线程可以借用生成它的函数中的数据，因为作用域会在返回前等待该线程结束。
+\end{recall}
+
+\section{加速比及其局限}\label{sec:b3:parallel-programming:speedup}
+
+\begin{definition}[加速比，效率]\label{def:b3:parallel-programming:speedup}
+设 $T_1$ 为一个计算在一个处理器上的时间，$T_p$ 为其在 $p$ 个处理器上的时间。其在 $p$ 个处理器上的\emph{加速比}\index{加速比}为 $S_p = T_1 / T_p$，其\emph{效率}\index{效率（并行）}为 $E_p = S_p / p$。加速比为 $p$、效率为 1 时称为线性的。
+\end{definition}
+
+第一个程序把两项工作分给 $p$ 个限域线程。一项是把 $2^{25}$ 个数相加，每读入一个数做一次加法，需要访问内存；另一项是对同样多的数做一个由移位和异或组成的循环，每个数需要 120 步移位-异或，共 240 次运算，且完全不访问内存。
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/sum_threads.rs}{15}{42}{每项工作切成 $p$ 块，每块由一个限域线程处理；线程汇合之后再把部分结果相加。}\label{lst:b3:parallel-programming:sum}
+
+\omoutput{code/bachelor-3/24-parallel-programming/outputs/sum_threads.txt}{作者笔记本电脑上的一次运行，每个 $p$ 取五次中的最佳值：访存型求和约在 3.5 处停止增长，计算型循环则达到 5 至 6 之间。}\label{out:b3:parallel-programming:sum}
+
+两项工作都达不到 8 倍。计算型循环不共享任何数据，因此其损失并非来自通信。创建和汇合 8 个线程只需几微秒，与 80 ms 的运行时间相比可以忽略不计。更可能的原因在机器本身：程序给每个线程分配相等的块，但笔记本电脑的处理器混合了快、慢两类内核，因此最慢的线程决定作业何时结束；此外，当更多内核同时工作时，它们的时钟频率也会降低，而且其他程序也在与它们共享。曲线在 $p = 4$ 之后弯曲，正与这些原因相符。访存型求和较早停止，原因则不同，且无论增加多少内核都无法解决：各内核共享通往内存的通道，而其中少数几个内核的读取速度已与该通道的供数速度相当。
+
+每个程序也都有不能拆分的部分。若一个程序在一个处理器上运行时，比例为 $f$ 的部分必须串行执行，则其余部分至多获得 $p$ 倍加速。
+
+\begin{theorem}[阿姆达尔定律]\label{thm:b3:parallel-programming:amdahl}
+若一个计算在一个处理器上的时间中，比例为 $f$ 的部分必须串行执行，其余部分在 $p$ 个处理器上完全均分，则其\omterm{def:b3:parallel-programming:speedup}{加速比}为 $S_p = 1 / (f + (1 - f)/p)$，它随 $p$ 增大而递增并趋于 $1/f$，但永远不会达到它。
+\end{theorem}
+
+\begin{proof}
+取 $T_1 = 1$，则无论使用多少个处理器，串行部分都耗时 $f$，其余部分耗时 $(1 - f)/p$，于是 $T_p = f + (1 - f)/p$，$S_p = 1 / (f + (1 - f)/p)$。随着 $p$ 增大，分母严格递减并趋于 $f > 0$，因此 $S_p$ 严格递增并趋于 $1/f$，但永远不会达到它。
+\end{proof}
+
+该定律由阿姆达尔在 1967 年的一次会议上提出。 % ledger: b3:amdahl-1967, b3:amdahl-named
+其教训十分严峻：串行工作占 5\,\% 时，即使使用一百万个处理器，\omterm{def:b3:parallel-programming:speedup}{加速比}也不到 20。
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.72\linewidth, height=6cm, xlabel={处理器数 $p$}, ylabel={加速比 $S_p$}, xmin=1, xmax=64, ymin=0, ymax=40, legend pos=outer north east, legend cell align=left, legend style={font=\small}, samples=64, domain=1:64]
+    \addplot[black!40, dashed] {x};
+    \addlegendentry{线性}
+    \addplot[omDef, thick] {1/(0.01 + 0.99/x)};
+    \addlegendentry{$f = 1\,\%$}
+    \addplot[omDef, thick, dashed] {1/(0.05 + 0.95/x)};
+    \addlegendentry{$f = 5\,\%$}
+    \addplot[omThm, thick] {1/(0.1 + 0.9/x)};
+    \addlegendentry{$f = 10\,\%$}
+    \addplot[omThm, thick, dashed] {1/(0.2 + 0.8/x)};
+    \addlegendentry{$f = 20\,\%$}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small 四种串行比例下的阿姆达尔定律。串行工作占 1\,\% 时，64 个处理器给出 39；占 20\,\% 时，给出 4.7，且无论多少个处理器都达不到 5。}
+\end{omfigure}
+
+阿姆达尔定律假定问题规模固定。实践中，人们会用更大的机器处理更大的问题，此时并行部分增长而串行部分保持不变，问题也就变为：在同样的时间内，能多完成多少工作。
+
+\begin{theorem}[古斯塔夫森定律]\label{thm:b3:parallel-programming:gustafson}
+若一次在 $p$ 个处理器上的运行中，比例为 $f$ 的时间用于串行工作，其余时间所有 $p$ 个处理器都处于忙碌状态，则同一计算在一个处理器上所需的时间为 $f + (1 - f)p$ 倍，其缩放\omterm{def:b3:parallel-programming:speedup}{加速比}为 $p - f(p - 1)$。
+\end{theorem}
+
+\begin{proof}
+取并行运行的时间为 1。其串行部分在一个处理器上同样耗时 $f$。其并行部分使 $p$ 个处理器忙碌了 $1 - f$，即 $(1 - f)p$ 个处理器时间单位，而一个处理器完成这些工作所需的时间正是这么长。因此 $T_1 = f + (1 - f)p$，且 $T_1 / T_p = f + (1 - f)p = p - f(p - 1)$。
+\end{proof}
+
+该定律以古斯塔夫森及其同事埃德温·巴西斯命名；古斯塔夫森于 1988 年在一篇题为 \emph{Reevaluating Amdahl's law} 的文章中提出了它。 % ledger: b3:gustafson-1988, b3:gustafson-barsis
+两条定律并不矛盾，它们回答的是不同的问题。若 $f = 10\,\%$ 是在 8 个处理器上测得的，则古斯塔夫森的缩放\omterm{def:b3:parallel-programming:speedup}{加速比}为 7.3；而若 $f = 10\,\%$ 是在一个处理器上测得的，阿姆达尔定律给出的\omterm{def:b3:parallel-programming:speedup}{加速比}为 4.7。
+
+\omterm{def:b3:parallel-programming:speedup}{加速比}甚至可以超过 $p$。当一个作业的数据装不进一个内核的高速缓存，而其 $p$ 个部分恰好能各自装进 $p$ 个高速缓存时，每一部分都从自己的高速缓存中运行，整体便会快于原来的 $p$ 倍：这种超线性加速来自更多的高速缓存，而不是更多的处理器。
+
+\section{任务并行与数据并行}\label{sec:b3:parallel-programming:kinds}
+
+\begin{definition}[任务并行、数据并行、分叉-合并]\label{def:b3:parallel-programming:kinds}
+\emph{数据并行}\index{数据并行}对数据的不同部分同时施加相同的操作，与\cref{lst:b3:parallel-programming:sum}中的各块一样。\emph{任务并行}\index{任务并行}则同时运行不同的计算，例如排序的两次递归调用。在\emph{分叉-合并}\index{分叉-合并}模式中，一个计算分叉为若干并行运行的部分，只有在合并点，即所有部分都已结束之后，才继续执行。
+\end{definition}
+
+递归归并排序属于\omterm{def:b3:parallel-programming:kinds}{分叉-合并}模式：两半并行排序，然后归并。下面的 C 程序使用 POSIX 线程，在递归的前 $\log_2 p$ 层中每层分叉一个线程，并在归并前与之汇合。
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/psort.c}{22}{40}{把左半部分分叉到新线程中，当前线程同时对右半部分排序；汇合后归并。}\label{lst:b3:parallel-programming:psort}
+
+\omoutput{code/bachelor-3/24-parallel-programming/outputs/psort.txt}{在作者的笔记本电脑上对 $2^{24}$ 个整数排序，取三次中的最佳值：8 个线程时为 4.5。}\label{out:b3:parallel-programming:psort}
+
+每个线程对数组中自己的那一段排序，因此没有两个线程会写同一个元素。C 语言对此不作检查。Rust 中则由借用检查器检查：限域线程只有在没有其他线程持有同一数据的引用时才能持有可变引用，而这正是不存在数据竞争的条件。
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/race_reject.rs}{6}{21}{两个线程对同一计数器做加法：这是一个数据竞争，用 Rust 写成。}\label{lst:b3:parallel-programming:race}
+
+\omoutput[1-21,29,31-32]{code/bachelor-3/24-parallel-programming/outputs/race_reject.txt}{编译器的拒绝信息，分段报出的错误：计数器不能同时被两个线程可变地借用。指向标准库的一条注释已被省略。}\label{out:b3:parallel-programming:race}
+
+修正该程序的办法有三种，三种都能通过编译：为每个线程各自分配一个计数器，在汇合之后相加，正如 \code{sum_threads.rs} 所做的那样；或者使用原子计数器；或者使用互斥锁。
+
+\section{工作量与跨度}\label{sec:b3:parallel-programming:workspan}
+
+并行程序的运行时间取决于运行它的处理器数量以及它们的调度方式。计算本身的两个数量，无论机器如何，都会对运行时间给出界限。
+
+\begin{definition}[工作量、跨度、并行度]\label{def:b3:parallel-programming:workspan}
+计算被建模为一个有向无环图，简称 DAG：每个操作对应一个结点，耗时一个单位时间；从每个操作到每个使用其结果的操作都有一条边。该计算的\emph{工作量}\index{工作量（计算）} $W$（也记作 $T_1$）是其结点数；其\emph{跨度}\index{跨度} $S$（也记作 $T_\infty$）是最长路径上的结点数，即其关键路径。其\emph{并行度}\index{并行度（比值）}为比值 $W / S$。
+\end{definition}
+
+一台处理器每步执行一个结点，因此需要 $W$ 步；即使有无穷多台处理器，仍需要 $S$ 步，因为路径上的结点必须依次执行。因此，在 $p$ 个处理器上，有 $T_p \ge W/p$（\omterm{def:b3:parallel-programming:workspan}{工作量}定律）和 $T_p \ge S$（\omterm{def:b3:parallel-programming:workspan}{跨度}定律）。\omterm{def:b3:parallel-programming:workspan}{并行度}即该计算允许的最大\omterm{def:b3:parallel-programming:speedup}{加速比}：$T_1 / T_p \le W / S$。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1.15cm, y=0.95cm, op/.style={draw, circle, minimum size=0.6cm, inner sep=0pt}, crit/.style={op, fill=omThm!25, very thick}]
+  \node[crit] (a1) at (0,3) {1};
+  \node[crit] (a2) at (0,2) {2};
+  \node[op] (b1) at (2,3) {1};
+  \node[op] (b2) at (2,2) {2};
+  \foreach \k in {1,...,4} \node[crit] (c\k) at (1,2-\k) {\k};
+  \draw[-{Stealth}, very thick, omThm] (a1) -- (a2);
+  \draw[-{Stealth}] (b1) -- (b2);
+  \draw[-{Stealth}, very thick, omThm] (a2) -- (c1);
+  \draw[-{Stealth}] (b2) -- (c1);
+  \foreach \k/\l in {1/2, 2/3, 3/4} \draw[-{Stealth}, very thick, omThm] (c\k) -- (c\l);
+  \node[left=4pt of a1, align=right] {归并 \\ 元素 0、1};
+  \node[right=4pt of b1, align=left] {归并 \\ 元素 2、3};
+  \node[right=4pt of c2, align=left] {两半的 \\ 归并};
+\end{tikzpicture}
+\par\smallskip{\small 对四个元素进行归并排序的 DAG，每次归并是一条链，每输出一个元素需一步。\omterm{def:b3:parallel-programming:workspan}{工作量} 8，\omterm{def:b3:parallel-programming:workspan}{跨度} 6；阴影所示的关键路径先经过两个小归并之一，再经过整个最终归并。}
+\end{omfigure}
+
+本程序逐节点构建本章各算法的 DAG 并测量其规模。
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/workspan.py}{8}{16}{\omterm{def:b3:parallel-programming:workspan}{工作量}为节点总数；\omterm{def:b3:parallel-programming:workspan}{跨度}为最大深度，每个节点比其最深的输入深一层。}\label{lst:b3:parallel-programming:workspan}
+
+\omoutput{code/bachelor-3/24-parallel-programming/outputs/workspan.txt}{四个 DAG 的\omterm{def:b3:parallel-programming:workspan}{工作量}、\omterm{def:b3:parallel-programming:workspan}{跨度}与\omterm{def:b3:parallel-programming:workspan}{并行度}。归并排序中顺序进行的归并使其在 1\,024 个元素时的\omterm{def:b3:parallel-programming:workspan}{并行度}至多为 5。}\label{out:b3:parallel-programming:workspan}
+
+调度程序决定每一步运行哪些就绪节点；当一个节点的所有输入都已运行时，该节点即为就绪的。
+
+\begin{definition}[贪心调度器、工作窃取]\label{def:b3:parallel-programming:scheduler}
+在 $p$ 个处理器上，\emph{贪心调度器}\index{贪心调度器}只要有节点就绪，就不让任何处理器空闲：每一步运行 $\min(p, r)$ 个节点，$r$ 为就绪节点的个数。在\emph{工作窃取}\index{工作窃取}策略下，每个处理器保留一个队列，存放它派生的任务，并从该队列中取任务执行；队列为空的处理器则随机选择另一个处理器的队列，从中窃取一个任务。
+\end{definition}
+
+\begin{theorem}[布伦特定理]\label{thm:b3:parallel-programming:brent}
+\omterm{def:b3:parallel-programming:workspan}{工作量}为 $W$、\omterm{def:b3:parallel-programming:workspan}{跨度}为 $S$ 的计算在 $p$ 个处理器上运行时，\omterm{def:b3:parallel-programming:scheduler}{贪心调度器}所需的步数满足 $T_p \le W/p + S$。由于任何调度至少需要 $\max(W/p, S)$ 步，因此贪心调度所用时间至多是最优调度的两倍。
+\end{theorem}
+
+\begin{proof}
+若某一步运行了 $p$ 个节点，称该步为满步，否则称为非满步。每个满步运行 $p$ 个节点，而节点共 $W$ 个，因此满步至多有 $W/p$ 个。在非满步中，\omterm{def:b3:parallel-programming:scheduler}{贪心调度器}运行了所有就绪节点。设 $G$ 为尚未运行节点构成的 DAG；其源点恰为就绪节点，并且 $G$ 的每条最长路径都从某个源点开始，因为若最长路径从某节点下方开始，则可以延长至该节点。运行所有源点会使 $G$ 的每条最长路径缩短一个节点，因此每个非满步使 $G$ 的\omterm{def:b3:parallel-programming:workspan}{跨度}减一，而非满步至多有 $S$ 个。于是 $T_p \le W/p + S$。任何调度至少需要 $W/p$ 步和 $S$ 步，故最优调度满足 $T^*_p \ge \max(W/p, S)$，从而 $W/p + S \le 2\max(W/p, S) \le 2T^*_p$。
+\end{proof}
+
+该定理可追溯到理查德·布伦特 1974 年发表的关于并行计算算术表达式的论文。% ledger: b3:brent-1974, b3:brent-scheduling
+本程序对两个 DAG 进行贪心调度，并将结果与两个界进行比较。
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/brent.py}{12}{30}{\omterm{def:b3:parallel-programming:scheduler}{贪心调度器}：每一步至多运行 $p$ 个就绪节点，然后对其使用者仍在等待的输入计数减一。}\label{lst:b3:parallel-programming:brent}
+
+\omoutput{code/bachelor-3/24-parallel-programming/outputs/brent.txt}{一个含 2\,000 个节点的随机 DAG 与一个含 256 个元素的归并排序，在 1 至 8 个处理器上运行。每个时间都位于下界与布伦特界之间；最差的比值 1.5 出现在 4 个处理器上的归并排序中。}\label{out:b3:parallel-programming:brent}
+
+对于\omterm{def:b3:parallel-programming:workspan}{并行度}超过 9 的随机 DAG，贪心调度在处理器数不超过 8 时几乎是完美的。对于\omterm{def:b3:parallel-programming:workspan}{并行度}为 4 的归并排序，最后的几次归并会使处理器空闲，因此处理器数超过 4 后，增加处理器带来的收益很小。实际的运行时系统事先并不知道 DAG：任务是随着程序派生而逐个出现的。\omterm{def:b3:parallel-programming:scheduler}{工作窃取}随任务的出现而进行负载均衡；Blumofe 与 Leiserson 于 1999 年证明，对于结构良好的\omterm{def:b3:parallel-programming:kinds}{分叉-合并}计算，它的期望运行时间为 $W/p + O(S)$，与布伦特界相近。% ledger: b3:blumofe-leiserson-1999
+
+\section{并行算法}\label{sec:b3:parallel-programming:algorithms}
+
+\begin{definition}[并行归约、前缀和]\label{def:b3:parallel-programming:scan}
+\emph{并行归约}\index{并行归约}用结合运算合并 $n$ 个值（如 $+$ 或 $\max$），方式为一棵组合树：\omterm{def:b3:parallel-programming:workspan}{工作量}为 $n - 1$，\omterm{def:b3:parallel-programming:workspan}{跨度}为 $\lceil \log_2 n \rceil$。$a_0, \ldots, a_{n-1}$ 的\emph{前缀和}\index{前缀和}，又称扫描，是其累计总和构成的序列：包含式的前缀和为 $a_0 + \cdots + a_i$，位于位置 $i$；排除式的前缀和为 $a_0 + \cdots + a_{i-1}$，其首项为 0。
+\end{definition}
+
+结合性使组合树成为可能：$(a + b) + (c + d)$ 等于 $((a + b) + c) + d$，因此各对元素可以同时相加。浮点加法并不严格满足结合律，浮点数的并行求和结果可能与顺序求和在最后几位上不同；本章的程序均对整数求和。
+
+扫描看起来是顺序的：每个累计总和都需要前一个的结果。Hillis 与 Steele 于 1986 年给出了一种\omterm{def:b3:parallel-programming:workspan}{跨度}为 $\log_2 n$ 的扫描方法，其中每个元素与其左侧 $2^d$ 个位置上的元素相加，$d$ 为轮次；其加法次数为 $n \log_2 n - (n - 1)$，而非 $n - 1$。% ledger: b3:hillis-steele-1986
+Blelloch 的扫描方法以树的形式进行，其加法次数为 $2(n - 1)$。% ledger: b3:blelloch-1989
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/scan.rs}{21}{52}{Blelloch 排除式扫描：上扫使每棵子树的和留在其最右端；下扫把其前面的总和交给每棵左子树，并把该总和加上左和后交给每棵右子树。}\label{lst:b3:parallel-programming:scan}
+
+\omoutput{code/bachelor-3/24-parallel-programming/outputs/scan.txt}{对八天降雨量进行扫描的过程，以及两种扫描方法的加法次数与轮数：Blelloch 方法的\omterm{def:b3:parallel-programming:workspan}{工作量}为最小\omterm{def:b3:parallel-programming:workspan}{工作量}的两倍，Hillis 与 Steele 的方法约为其 $\log_2 n - 1$ 倍。}\label{out:b3:parallel-programming:scan}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=0.9cm, y=0.62cm, cell/.style={draw, minimum width=0.85cm, minimum height=0.55cm, inner sep=0pt}, new/.style={cell, fill=omDef!25}]
+  \node[anchor=east] at (0.3,0) {降雨};
+  \foreach \v [count=\c] in {0,62,0,29,8,34,0,0} {
+    \node[cell] at (\c,0) {\v};
+  }
+  \foreach \row/\name/\vals/\hot in {
+      1/up 1/{0,62,0,29,8,42,0,0}/{2,4,6,8},
+      2/up 2/{0,62,0,91,8,42,0,42}/{4,8},
+      3/up 4/{0,62,0,91,8,42,0,133}/{8},
+      4/down 4/{0,62,0,0,8,42,0,91}/{4,8},
+      5/down 2/{0,0,0,62,8,91,0,133}/{2,4,6,8},
+      6/down 1/{0,0,62,62,91,99,133,133}/{1,2,3,4,5,6,7,8}} {
+    \node[anchor=east] at (0.3,-\row) {\name};
+    \foreach \v [count=\c] in \vals {
+      \node[cell] at (\c,-\row) {\v};
+    }
+    \foreach \h in \hot {
+      \node[new] at (\h,-\row) {};
+    }
+    \foreach \v [count=\c] in \vals {
+      \node at (\c,-\row) {\v};
+    }
+  }
+\end{tikzpicture}
+\par\smallskip{\small 以十分之一毫米为单位的八天降雨量上的 Blelloch 扫描，按 \code{scan.rs} 的输出逐行排列；阴影单元格表示该轮中被写入的单元格，即使其数值未变。上扫阶段结束后，最后一个单元格存放总和 133；随后将其替换为 0，下扫阶段最终得到排除式的累计总和。}
+\end{omfigure}
+
+\begin{theorem}[Blelloch 扫描]\label{thm:b3:parallel-programming:blelloch}
+对于 $n = 2^k$，Blelloch 扫描以 $2(n - 1)$ 次加法在 $2k$ 轮内计算排除式\omterm{def:b3:parallel-programming:scan}{前缀和}，每轮内的加法彼此独立。
+\end{theorem}
+
+\begin{proof}
+将位置 $0, \ldots, n - 1$ 视为一棵完全二叉树的叶子；高度为 $h$ 的结点覆盖 $2^h$ 个连续位置，并存放在其中最后一个位置上。\emph{上扫。}在第 $d = 2^{h-1}$ 轮中，位置 $i$ 与位置 $i - d$ 相加：此后它存放的是其结点的左子结点（存放于 $i - d$）与右子结点（存放于 $i$）之和，由对 $h$ 的归纳可得。同一轮中被写入的位置互不相同，且没有任何位置被本轮的另一次加法读取，因此各次加法彼此独立。第 $d$ 轮进行 $n/(2d)$ 次加法，各轮合计 $n/2 + n/4 + \cdots + 1 = n - 1$ 次，共 $k$ 轮。\emph{下扫。}断言：当下扫到达高度 $h$ 时，每个高度为 $h$ 的结点所在位置存放的是该结点之前所有位置的和。根结点处的值被置为 0。设某结点的值为 $v$，存放于 $i$ 处，其左子结点存放于 $i - d$ 处且仍保留上扫得到的左和 $\ell$；本轮将 $v$ 写入 $i - d$，将 $v + \ell$ 写入 $i$：恰好分别是左子结点与右子结点之前的和。在高度 0 处，每个位置都存放其之前所有位置的和。下扫同样进行 $n - 1$ 次彼此独立的加法，共 $k$ 轮。
+\end{proof}
+
+\code{workspan.py} 所得 DAG 的\omterm{def:b3:parallel-programming:workspan}{跨度}为 $2k - 1$，比 $2k$ 轮少一：根结点的和由上扫最后一次加法算出，随后被替换为 0，因此没有路径穿过它进入下扫。
+
+在 $p$ 个处理器上做扫描时，并不需要一棵有 $n$ 个叶子的树。周末问题中的分块扫描将数组切分为 $p$ 块：每个处理器先对自己的块求和，再对这 $p$ 个和做扫描，最后每个处理器从其前面的总和出发，重新扫描自己的块；练习~\ref{exo:b3:parallel-programming:11} 对其进行分析。
+
+并行线程即使不共享数据，也可能相互拖慢。缓存以 64 字节的行为单位工作，核心若要写入某一行，必须独占该行；两个核心分别写同一行中的两个不同变量，缓存行就会在两者之间来回传递。
+
+\begin{definition}[伪共享]\label{def:b3:parallel-programming:false-sharing}
+\emph{伪共享}\index{伪共享}指位于不同核心上的线程反复写入位于同一缓存行中的不同变量：尽管没有任何变量被共享，缓存行仍会在各核心的缓存之间随每次写入而移动。
+\end{definition}
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/false_sharing.c}{11}{23}{八个计数器位于同一个 64 字节的缓存行中，或分别位于八个缓存行中；每个线程只对自己的计数器做加法。}\label{lst:b3:parallel-programming:false-sharing}
+
+\omoutput{code/bachelor-3/24-parallel-programming/outputs/false_sharing.txt}{作者笔记本电脑上的一次运行，取三次中的最好结果：使用 8 个线程时，相邻计数器约比填充后的计数器慢 17 倍。}\label{out:b3:parallel-programming:false-sharing}
+
+只有一个线程时，两种布局耗时相同。使用 8 个线程时，每个线程所做的工作与单独运行时相同，但相邻计数器的耗时超过单线程的 30 倍，而填充后的计数器耗时不到单线程的两倍。修复办法是使用 \code{struct padded} 中的填充：每个计数器独占一行。
+
+\section{向量指令与加速器}\label{sec:b3:parallel-programming:simd}
+
+并行性也存在于单个核心之内。
+
+\begin{definition}[SIMD、向量化]\label{def:b3:parallel-programming:simd}
+\emph{SIMD}\index{SIMD}指令（单指令多数据）将同一操作施加于并排存放在一个宽寄存器中的多个值上，这些值称为其通道：一个 16 字节的寄存器可容纳四个 32 位浮点数。\emph{向量化}\index{向量化}是编译器对循环的改写，使每条指令处理多次迭代，每个通道处理一次迭代。
+\end{definition}
+
+只有当同时运行若干次迭代与按顺序运行的结果相同时，循环才能被\omterm{def:b3:parallel-programming:simd}{向量化}。GCC 在被要求时会报告它所做的工作。
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/saxpy.c}{1}{12}{两个浮点数循环：第一个循环的每次迭代彼此独立，第二个循环的每次迭代都需要前一次迭代的结果。}\label{lst:b3:parallel-programming:saxpy}
+
+\omoutput{code/bachelor-3/24-parallel-programming/outputs/vec.txt}{编译器以 16 字节向量对第一个循环\omterm{def:b3:parallel-programming:simd}{向量化}，其余部分以 8 字节向量处理，但不\omterm{def:b3:parallel-programming:simd}{向量化}累计总和的循环。汇编代码中可见打包指令（\code{ps}，每条处理四个浮点数）与标量指令（\code{ss}，每条处理一个浮点数）。}\label{out:b3:parallel-programming:vec}
+
+\code{restrict} 限定符保证 \code{x} 与 \code{y} 互不重叠；若没有它们，编译器就必须在运行时检查对 \code{y} 的写入是否会改变之后的 \code{x[i]}。累计总和是一个扫描，其距离为一的依赖使每个通道都要等待前一个通道。
+
+\begin{omfigure}
+\raisebox{-0.5\height}{\includegraphics[width=0.42\linewidth]{images/book5/b3-24-cray-1.jpg}}\hfill
+\begin{minipage}{0.52\linewidth}\small
+慕尼黑德意志博物馆陈列的一台 Cray-1（摄影：Clemens Pfeiffer，2006, CC BY 2.5）。由西摩·克雷设计，1976 年首次安装于洛斯阿拉莫斯，它是第一台成功实现向量处理器设计的超级计算机，峰值为每秒 160 百万次浮点运算，共售出八十台。底座周围的长凳下方是电源。 % ledger: b3:cray-1
+\end{minipage}
+\end{omfigure}
+
+图形处理器（GPU）把同样的思想推得更远：成千上万个通道组成许多内核，每组对许多数据同时执行一条指令，并且在通道与主内存之间设有各自的存储层次结构。它适合大数组上的\omterm{def:b3:parallel-programming:kinds}{数据并行}，尤其是神经网络中的矩阵乘积；本系列的人工智能丛书和量化丛书都对此有较长的论述。
+
+\section{练习}\label{sec:b3:parallel-programming:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:parallel-programming:1}
+一个程序将其单处理器运行时间的 10\,\% 用于顺序工作。按阿姆达尔定律，它在 8 个处理器上的\omterm{def:b3:parallel-programming:speedup}{加速比}是多少，其极限是多少？要使它在 8 个处理器上达到 6 倍加速，顺序部分的比例应为多少？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:parallel-programming:2}
+画出 $(a + b)(c + d) + (e + f)(g + h)$ 求值过程的 DAG，每个运算一个结点。求其\omterm{def:b3:parallel-programming:workspan}{工作量}、\omterm{def:b3:parallel-programming:workspan}{跨度}与\omterm{def:b3:parallel-programming:workspan}{并行度}。对 $((((a + b) + c) + d) + e)$ 做同样的事。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:parallel-programming:3}
+一个计算的\omterm{def:b3:parallel-programming:workspan}{工作量}为 $10^6$，\omterm{def:b3:parallel-programming:workspan}{跨度}为 $10^3$。给出\omterm{def:b3:parallel-programming:scheduler}{贪心调度器}在 8 个处理器上以及在 10\,000 个处理器上的运行时间的上界与下界。\omterm{def:b3:parallel-programming:speedup}{加速比}超过多少个处理器后便不再明显增长？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:parallel-programming:4}
+\code{exercises/ex4_loops.c} 中有三个循环：\code{y[i] = 2 * y[i + 1]}、\code{y[i] = y[i - 4] + x[i]} 与 \code{y[i] = y[i - 1] + x[i]}。预测 \code{gcc -O3} 会以 16 字节的浮点数向量对其中哪些循环进行\omterm{def:b3:parallel-programming:simd}{向量化}，然后用 \code{-fopt-info-vec-optimized} 加以验证。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:parallel-programming:5}
+一个 C 程序中的并行求和让每个线程都执行 \code{total += a[i]}，所有线程都作用于同一个全局变量 \code{total}。运行 \code{exercises/ex5_interleave.py}，它按脚本指定的顺序模拟两个线程的加载、加法与存储，解释它打印出的总和。修改该 C 程序，使其在循环中不加锁的情况下，对每一种交错执行都正确。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:parallel-programming:6}
+编写 \texttt{par\_max(a:\ \&[i64], p:\ usize) -> Option<i64>}，它返回由 $p$ 个作用域线程计算出的 \code{a} 中的最大元素；若 $p = 0$，则返回 \code{None}，\code{a} 为空时亦然。将其与顺序计算的最大值进行对照检验。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:parallel-programming:7}
+证明希利斯和斯蒂尔的扫描是正确的，其加法次数为 $n \log_2 n - (n - 1)$（$n = 2^k$），且\omterm{def:b3:parallel-programming:workspan}{跨度}为 $\log_2 n$。对于 $n = 2^{20}$ 与 8 个处理器，用布伦特界比较两种扫描。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:parallel-programming:8}
+证明 $n = 2^k$ 个元素的归并排序 DAG（其中归并为顺序执行，与 \code{workspan.py} 中相同）的\omterm{def:b3:parallel-programming:workspan}{工作量}为 $nk$、\omterm{def:b3:parallel-programming:workspan}{跨度}为 $2n - 2$。它的\omterm{def:b3:parallel-programming:workspan}{并行度}是多少？为什么 \code{psort.c} 的\omterm{def:b3:parallel-programming:workspan}{并行度}仍然很小？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:parallel-programming:9}
+启动线程有代价：把 $p$ 个处理器上的时间建模为 $T(p) = f + (1 - f)/p + cp$，其中除开销外 $T_1 = 1$。求实数 $p$，使 $T$ 最小，并求最优的整数 $p$ 及其\omterm{def:b3:parallel-programming:speedup}{加速比}（取 $f = 0.05$，$c = 0.001$）。该模型对超过这一最优值后继续增加处理器说明了什么？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:parallel-programming:10}
+要并行地合并两个已排序的数组：取较大数组的中位数，用二分查找确定它在另一数组中的位置，然后并行地合并两个较低部分以及两个较高部分。证明该归并的\omterm{def:b3:parallel-programming:workspan}{跨度}为 $O(\log^2 n)$、\omterm{def:b3:parallel-programming:workspan}{工作量}为 $O(n)$，并由此推出使用它的归并排序的\omterm{def:b3:parallel-programming:workspan}{工作量}与\omterm{def:b3:parallel-programming:workspan}{跨度}。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:parallel-programming:11}
+证明 \cref{lst:b3:parallel-programming:weather} 中的分块扫描对任意 $n$ 与 $p$ 都是正确的。计算其加法次数，以及在每块的代价等于其长度、中间的扫描为顺序进行时，它在 $p$ 个处理器上的时间。证明按加法次数计算，它相对于顺序扫描的\omterm{def:b3:parallel-programming:speedup}{加速比}小于 $p/2$，并说明当 $p$ 很大时如何使中间一步保持较小。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:parallel-programming:12}
+为 \code{psort.c} 建模：在顶部 $\log_2 p$ 层以下，每个线程单独对 $n/p$ 个元素排序，而在顶部各层，每次归并都是顺序进行的。推导 $T_p$，并给出该模型对 $p = 2, 4, 8$ 与 $n = 2^{24}$ 所预测的\omterm{def:b3:parallel-programming:speedup}{加速比}，将它们与 \cref{out:b3:parallel-programming:psort} 进行比较，并解释差距的形态。
+\end{exercise}
+
+\section{周末问题}\label{sec:b3:parallel-programming:problem}
+
+\begin{problem}[{周末问题——小镇天气的前缀和}]\label{pb:b3:parallel-programming:1}
+小镇的两个气象站记录每天的降雨量。累计总和可以回答诸如两个日期之间降了多少雨之类的问题：只需将两个总和相减。本题计算 $2^{24}$ 天的累计总和，这些天是小镇两年的数据重复若干次得到的，分别用顺序与并行方法计算，并将并行时间与理论所允许的结果相比较。
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/weather_scan.rs}{17}{42}{分块扫描：每块由各自的线程求和，各块的和按顺序扫描，然后每块从其偏移量开始重新扫描。}\label{lst:b3:parallel-programming:weather}
+
+\omoutput{code/bachelor-3/24-parallel-programming/outputs/weather_scan.txt}{作者笔记本电脑上运行一次的结果，取五次中最好的一次：分块扫描与顺序扫描在 1 到 8 个线程下的对比。}\label{out:b3:parallel-programming:weather}
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.72\linewidth, height=6cm, xlabel={线程数 $p$}, ylabel={加速比}, xmin=1, xmax=8, ymin=0, ymax=8, legend pos=north west, legend cell align=left, legend style={font=\small}]
+    \addplot[black!40, dashed, domain=1:8] {x};
+    \addlegendentry{线性加速}
+    \addplot[omDef, thick, mark=*] table[x=p, y=cpu] {code/bachelor-3/24-parallel-programming/figures/speedup.dat};
+    \addlegendentry{计算密集型循环}
+    \addplot[omDef, thick, dashed, mark=o] table[x=p, y=mem] {code/bachelor-3/24-parallel-programming/figures/speedup.dat};
+    \addlegendentry{内存受限的求和}
+    \addplot[omThm, thick, mark=square*] table[x=p, y=scan] {code/bachelor-3/24-parallel-programming/figures/speedup.dat};
+    \addlegendentry{分块扫描}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b3:parallel-programming:speedup}{加速比}为作者笔记本电脑上的实测值，取自 \cref{out:b3:parallel-programming:sum,out:b3:parallel-programming:weather}。扫描的\omterm{def:b3:parallel-programming:speedup}{加速比}以顺序扫描为基准，而顺序扫描所做的加法次数只有分块扫描的一半。}
+\end{omfigure}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——顺序扫描。}
+\begin{enumerate}
+  \item 顺序扫描 $n$ 个值时做多少次加法？作为 DAG，它的\omterm{def:b3:parallel-programming:workspan}{工作量}与\omterm{def:b3:parallel-programming:workspan}{跨度}各是多少？
+  \item 哪种依赖使它只能顺序进行？
+  \item 如何由累计总和求出第 $i$ 天与第 $j$ 天之间的降雨量？需要多少次运算？
+  \item 为什么累计总和可以按另一种顺序计算？用到了加法的哪一条性质？
+  \item 降雨量以十分之一毫米为单位、以整数形式存储。为什么不用浮点数？
+  \item 由\cref{out:b3:parallel-programming:scan}中 8 天的累计总和，能说明第一周的什么？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——布莱洛克算法。}
+\begin{enumerate}[resume]
+  \item 对于 $n = 2^{24}$，布莱洛克扫描的\omterm{def:b3:parallel-programming:workspan}{工作量}与轮数各是多少？
+  \item 在\cref{out:b3:parallel-programming:scan}中验证：当 $n = 2^{20}$ 时，\omterm{def:b3:parallel-programming:workspan}{工作量}为 $2(n - 1)$。
+  \item 为什么 \code{workspan.py} 测得的\omterm{def:b3:parallel-programming:workspan}{跨度}比轮数少一？
+  \item 对于 $n = 2^{24}$，布莱洛克扫描的\omterm{def:b3:parallel-programming:workspan}{并行度}是多少？
+  \item 对于 $n = 2^{24}$，希利斯和斯蒂尔的扫描需要多少次加法？在什么情况下应优先选用它？
+  \item \cref{lst:b3:parallel-programming:weather}中的分块扫描与布莱洛克的树相比有何不同？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——布伦特界。}
+\begin{enumerate}[resume]
+  \item 写出布莱洛克扫描在 $n = 2^{24}$ 时、$p$ 个处理器上的布伦特界。
+  \item 按加法次数计算，它在 $p$ 个处理器上相对于顺序扫描能保证多大的\omterm{def:b3:parallel-programming:speedup}{加速比}？
+  \item 分别计算 $p = 1, 2, 4, 8$ 时的值。
+  \item \omterm{def:b3:parallel-programming:workspan}{工作量}定律对同一\omterm{def:b3:parallel-programming:speedup}{加速比}给出的上界是多少？
+  \item 为什么这里两个界几乎重合？
+  \item 在 1\,000 个处理器上，两个界会变成多少？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——实测。}
+\begin{enumerate}[resume]
+  \item 为什么单线程上的分块扫描比顺序扫描慢，但仍快于后者速度的一半？
+  \item 笔记本电脑在 8 个线程上测得的\omterm{def:b3:parallel-programming:speedup}{加速比}是多少？与第 16 题的界相比如何？
+  \item \cref{out:b3:parallel-programming:sum}中的计算密集型循环\omterm{def:b3:parallel-programming:speedup}{加速比}超过 5，是什么使扫描与之不同？
+  \item 为什么扫描的曲线与内存受限求和的曲线大致在相同的线程数处趋于平缓？
+  \item 什么条件会使并行扫描在这台机器上值得采用？
+  \item 总结：对于 8 个内核与 $n = 2^{24}$，理论预测是什么？笔记本电脑的实测结果又是什么？
+\end{enumerate}
+\end{problem}

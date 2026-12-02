@@ -1,0 +1,336 @@
+\chapter{إدارة الذاكرة وجمع القمامة}\label{ch:b3:garbage-collection}
+
+يطلب برنامج C الذاكرة عبر \code{malloc} ويعيدها عبر \code{free}؛ أما برنامج بايثون أو Java أو Lisp فيكتفي بالطلب، ويقرّر شيءٌ آخر متى يمكن إعادة استخدام كتلة. يفتح هذا الفصل الصندوقين معًا. يكتب \omterm{def:b3:garbage-collection:allocator}{المخصِّص} الذي يقف خلف \code{malloc} ويقيس كيف تتفتّت ذاكرته الحرة إلى قطع؛ ثم يكتب الطرق الكلاسيكية الثلاث لإيجاد الكتل التي لم يعد البرنامج قادرًا على استعمالها (\omterm{def:b3:garbage-collection:refcount}{عدّ المراجع}، والتتبّع من الجذور، والنسخ)، ويُثبت ما تضمنه كل منها، ويقيس تكلفة كل منها على نموذج لخادم المدينة. ويسأل القسم الأخير عما تدفعه لغة بلا جامع، مثل Rust، في مقابل ذلك.
+
+\begin{recall}
+الكومة في مجلد السنة~1 هي المنطقة التي يسلّم منها \code{malloc} الكتل أثناء تشغيل البرنامج، و\code{free} يعيد كتلة. والكتلة التي لا يعود البرنامج قادرًا على الوصول إليها ولم يحررها أبدًا هي تسرب الذاكرة؛ والمؤشر الذي يُستخدم بعد تحرير كتلته مؤشر معلَّق.
+\end{recall}
+
+\omimg{images/book5/b3-09-core-memory.jpg}{0.5\linewidth}{مستوى من ذاكرة النواة المغناطيسية: حلقات فريتية بترتيب 32 في 32 عند تقاطعات الأسلاك، تحمل كل منها بتًّا واحدًا، أي 1024 بت في المجموع، أو 128 بايت. تحتاج البرامج التي تبني القوائم والأشجار أثناء تشغيلها إلى إعادة استخدام الذاكرة: مستوى كامل لا يتسع إلا لثماني خلايا من خلايا هذا الفصل.} % ledger: b3:core-plane-bits
+
+\section{المخصِّصات}\label{sec:b3:garbage-collection:allocators}
+
+\begin{definition}[المخصِّص، قائمة الكتل الحرة، أول ملاءمة، أفضل ملاءمة، وسم الحدود]\label{def:b3:garbage-collection:allocator}
+\emph{المخصِّص}\index{المخصِّص} يدير منطقة من الذاكرة: يسلّم الكتل عند الطلب ويستعيدها. و\emph{قائمة الكتل الحرة}\index{قائمة الكتل الحرة} هي مجموعة كتله الحرة، تُجمع بالمرور على جميع الكتل وفق ترتيب عناوينها، أو بربطها بعضها ببعض عبر الكتل الحرة نفسها. عند طلب ما، تأخذ \emph{أول ملاءمة}\index{أول ملاءمة} أول كتلة حرة كافية الحجم وفق ترتيب العناوين، وتأخذ \emph{أفضل ملاءمة}\index{أفضل ملاءمة} أصغر كتلة حرة كافية الحجم. و\emph{وسم الحدود}\index{وسم الحدود} كلمة تقع عند كل طرف من الكتلة، تسجّل حجمها وهل هي مستخدمة.
+\end{definition}
+
+\Cref{lst:b3:garbage-collection:tags} يرتّب الساحة: تُرصف الكتل فيها من طرف إلى طرف، فيقود الحجم المسجّل في ترويسة الكتلة إلى الكتلة التالية، ويتيح التذييل في نهاية الكتلة للكتلة التي تليها أن تجد بداية هذه الكتلة. وتُحجز كلمة مستخدمة عند كل طرف من طرفي الساحة، وهما التمهيدية والختامية، فتوفّر على كل مرور فحص الحدود.
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/arena.c}{1}{17}{وسوم الحدود. أحجام الكتل مضاعفات 16 بايت، فيبقى أدنى بت في الوسم حرًّا للدلالة على استخدام الكتلة.}\label{lst:b3:garbage-collection:tags}
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/arena.c}{19}{40}{ساحة فارغة، وسياستا الملاءمة، وكلٌّ منهما مرور على الكتل.}\label{lst:b3:garbage-collection:fits}
+
+يحتاج طلب بحجم $n$ بايت إلى كتلة بحجم $n$ مضافًا إليه وسمان، ويُقرَّب الناتج إلى الأعلى ليصبح مضاعفًا للعدد 16 بايت. فإذا كانت الكتلة الحرة المختارة أكبر، قسّمها \omterm{def:b3:garbage-collection:allocator}{المخصِّص} وبقي ذيلها حرًّا؛ وإذا كان الذيل أصغر من أن يتسع لوسميه وقدر يسير من الحمولة، أخذ الطلب الكتلة كلها (\cref{lst:b3:garbage-collection:allocfree}).
+
+\begin{definition}[التجزئة، دمج الكتل الحرة]\label{def:b3:garbage-collection:fragmentation}
+\emph{التجزؤ الداخلي}\index{التجزؤ الداخلي} هو ذاكرة داخل الكتل المستخدمة لم يطلبها البرنامج: الوسوم والتقريب. \emph{التجزؤ الخارجي}\index{التجزؤ الخارجي} هو ذاكرة حرة مقسَّمة إلى كتل أصغر من أن تخدم طلبًا، مع أن مجموعها يكفيه؛ ونقيسه بالعبارة $1 - \text{أكبر كتلة حرة}/\text{إجمالي المساحة الحرة}$. \emph{دمج الكتل الحرة}\index{دمج الكتل الحرة} يضمّ الكتلة المحرَّرة إلى الكتل الحرة المجاورة لها في الذاكرة، بحيث لا تتجاور كتلتان حرتان.
+\end{definition}
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/arena.c}{48}{71}{تخصيص مع تقسيم، وتحرير مع دمج من الجهتين. يعطي التذييل عند $i - 1$ حجم الكتلة السابقة، فتُعرف بدايتها في زمن ثابت.}\label{lst:b3:garbage-collection:allocfree}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1mm, y=1mm,
+  u/.style={draw, fill=omDef!25, minimum height=6mm, inner sep=0pt},
+  f/.style={draw, fill=white, minimum height=6mm, inner sep=0pt},
+  t/.style={draw, fill=black!20, minimum width=2mm, minimum height=6mm, inner sep=0pt}]
+  \newcommand{\blk}[4]{% x, width, style, label
+    \node[t, anchor=west] at (#1, 0) {};
+    \node[#3, anchor=west, minimum width=#2 mm - 4mm] at (#1 + 2, 0) {#4};
+    \node[t, anchor=west] at (#1 + #2 - 2, 0) {};}
+  \begin{scope}[yshift=12mm]
+    \node[anchor=east] at (-2, 0) {قبل};
+    \blk{0}{24}{u}{used 96}
+    \blk{24}{20}{f}{free 64}
+    \blk{44}{24}{u}{freed: 96}
+    \blk{68}{28}{f}{free 128}
+    \blk{96}{20}{u}{used 64}
+  \end{scope}
+  \node[anchor=east] at (-2, 0) {بعد};
+  \blk{0}{24}{u}{used 96}
+  \blk{24}{72}{f}{free $64 + 96 + 128 = 288$}
+  \blk{96}{20}{u}{used 64}
+  \draw[->, >=Stealth, omThm] (56, 8.5) -- (56, 3.5);
+  \node[font=\scriptsize, text=omThm, anchor=west] at (57, 6) {\code{arena_free}: وسم واحد عند كل طرف};
+\end{tikzpicture}
+\par\smallskip{\small تحرير الكتلة الوسطى البالغة 96 بايت. جارتاها على الجهتين حرّتان: التذييل الذي يسبقها يعطي بداية الكتلة البالغة 64، وحجمها يعطي ترويسة الكتلة البالغة 128. تصير الكتل الثلاث كتلة واحدة بحجم 288 بايت؛ تُعاد كتابة وسمي الحدود الرماديين عند طرفيها، أما الوسوم التي بينهما فتُهمل ببساطة.}
+\end{omfigure}
+
+أيّ السياستين تُجزّئ الذاكرة أقل يتوقف على البرنامج. \Cref{out:b3:garbage-collection:frag} يشغّل حملَ عمل واحدًا من 20\,000 خطوة بمولّد عشوائي ذي بذرة ثابتة، تحت كلٍّ من السياستين: تُخصَّص 280 خانة وتُحرَّر عشوائيًا، كل منها فارغ أو يحمل كتلة، مع أغلب الطلبات صغيرة، ويكون واحد من كل خمسة طلبات مخزنًا مؤقتًا بحجم يتراوح بين 400 و2\,000 بايت، في ساحة بحجم \mbox{\textdir TLT 64~KiB}.
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/frag.txt}{حمل عمل واحد تحت \omterm{def:b3:garbage-collection:allocator}{أول ملاءمة} \omterm{def:b3:garbage-collection:allocator}{وأفضل ملاءمة}: الطلبات التي لم تجد كتلة حرة كافية الحجم، والساحة في نهاية التشغيل.}\label{out:b3:garbage-collection:frag}
+
+رفضت \omterm{def:b3:garbage-collection:allocator}{أفضل ملاءمة} 11 طلبًا، ورفضت \omterm{def:b3:garbage-collection:allocator}{أول ملاءمة} 17، وكلها مخازن مؤقتة بحجم 2\,016 بايت على الأكثر، مع أن ما لا يقل عن 6\,208 بايت كان حرًّا في كل مرة: إنه تجزؤ خارجي، لا نقص في الذاكرة. وتنتهي \omterm{def:b3:garbage-collection:allocator}{أول ملاءمة} وفيها 17 كتلة حرة تقل كل منها عن 64 بايت، شظايا صغيرة جدًّا على معظم الطلبات. \omterm{def:b3:garbage-collection:fragmentation}{والتجزؤ الداخلي} دون 10~\%، وهو ثمن الوسوم والتقريب. ويحتفظ \omterm{def:b3:garbage-collection:allocator}{المخصِّص} الحقيقي بقائمة حرة منفصلة لكل فئة حجم (\emph{القوائم المفصولة})، حتى لا يبحث الطلب الصغير في الكتل الكبيرة أبدًا، وتتجاور كتل الحجم الواحد؛ ويكون زمن البحث لطلب من فئة معيّنة ثابتًا.
+
+\section{عدّ المراجع}\label{sec:b3:garbage-collection:refcount}
+
+من هنا فصاعدًا لا يستدعي البرنامج \code{free}: على وقت التشغيل أن يكتشف بنفسه متى لا يعود من الممكن استعمال كتلة مرة أخرى.
+
+\begin{definition}[عدّ المراجع]\label{def:b3:garbage-collection:refcount}
+\emph{عدّ المراجع}\index{عدّ المراجع} يخزّن في كل كائن \emph{عدّاد المراجع}\index{عدّاد المراجع}، أي عدد المراجع إليه التي تحملها المتغيرات والكائنات الأخرى. يزيد كلُّ نسخٍ لمرجعٍ عدّادَ هدفه، وينقص عدّادَ هدفه كلُّ مرجع يُكتب فوقه أو يُهمَل، ويُحرَّر الكائن الذي يبلغ عدّاده صفرًا في الحال، فينقص عدّادات الكائنات التي يشير إليها.
+\end{definition}
+
+يعدّ CPython المراجع. يُظهر \code{sys.getrefcount} عدّادًا أعلى بواحد من المتوقَّع، لأن وسيطه نفسه مرجع أثناء تشغيله (\cref{lst:b3:garbage-collection:refcount}). % ledger: b3:py-getrefcount-plus-one
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/refcount.py}{1}{33}{ارتفاع العدّادات وانخفاضها، وكائن يُحرَّر في اللحظة التي يبلغ فيها عدّاده 0، ودورة من المراجع لا يستطيع العدّ تحريرها.}\label{lst:b3:garbage-collection:refcount}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/refcount.txt}{يُحرَّر \code{Dune} بواسطة \code{del a}، قبل أن يُنفَّذ السطر التالي. ويبقى \code{Emma} و\code{Ulysses} حيَّين رغم زوال اسميهما: كل منهما يُبقي عدّاد الآخر عند 1، إلى أن يعثر جامع الدورات على أنهما غير قابلين للوصول.}\label{out:b3:garbage-collection:refcount}
+
+الجانب الإيجابي للعدّ في النصف الأول من الخرج: تعود الذاكرة في لحظة معلومة، على خطوات صغيرة، دون توقف. أما الجانب السلبي ففي النصف الثاني: كائنان يشير كل منهما إلى الآخر يُبقيان عدّاديهما أكبر من 0 إلى الأبد، سواء أمكن للبرنامج الوصول إليهما أم لا. لذلك يضيف CPython جامعًا تتبعيًا للدورات، وهو موضوع القسم التالي، و\code{gc.collect} يُبلغ عن عدد الكائنات غير القابلة للوصول التي عثر عليها. % ledger: b3:py-gc-collect-returns
+للعدّ كلفتان أخريان: كل إسناد لمرجع يحدّث عدّادين، وهو مكلف حين تشترك عدة خيوط تنفيذ في الكائنات، وتحرير قائمة طويلة يُحرِّر خلاياها واحدةً بعد أخرى في دفعة واحدة. يتجاهل \emph{العدّ المؤجَّل} المراجع المحفوظة في المتغيرات المحلية، ويفحص العدّادات الصفرية بين حين وآخر؛ ويقسم \emph{العدّ الموزون} وزنًا بين نسخ المرجع، بحيث لا يمسّ النسخُ الهدفَ.
+
+\section{التتبّع: التعليم والمسح}\label{sec:b3:garbage-collection:tracing}
+
+\begin{definition}[مجموعة الجذور، الكائن القابل للوصول، القمامة]\label{def:b3:garbage-collection:reachability}
+\emph{مجموعة الجذور}\index{مجموعة الجذور} لبرنامج قيد التنفيذ هي مجموعة المراجع التي يحملها خارج الكومة: في متغيراته وسجلاته ومكدس استدعاءاته. \emph{الكائن القابل للوصول}\index{الكائن القابل للوصول} هو الكائن الذي يقود إليه مسار من المراجع انطلاقًا من أحد الجذور. أما الكائن الذي لا يكون قابلًا للوصول من كائنات الكومة فهو \emph{القمامة}\index{القمامة}: لا تستطيع أي خطوة مقبلة من البرنامج أن تقرأه.
+\end{definition}
+
+\omterm{def:b3:garbage-collection:reachability}{القمامة} تقريب آمن لفكرة «لا يُستخدم من جديد»: فالكائن غير القابل للوصول لن يُستخدم قطعًا، أما القابل للوصول فقد يُستخدم وقد لا يُستخدم. لا يحرّر الجامع إلا \omterm{def:b3:garbage-collection:reachability}{القمامة}، فلا يحرّر أبدًا كائنًا سيستخدمه البرنامج.
+
+تدير الجوامع الواردة في هذا الفصل كومةً من \emph{الخلايا} (\code{heap.h})، تحمل كل خلية عددًا صحيحًا ومرجعين، وهذا يكفي للقوائم والأشجار والرسوم البيانية كيفما كانت. وبرنامجها نموذج لخادم المدينة (\code{server.h}): يبني كل طلب قائمةً من العمل قصير العمر، ثم جلسةً، وهي قائمة من بضع خلايا تُحفظ في جدول أحدث الجلسات، وهذا الجدول هو \omterm{def:b3:garbage-collection:reachability}{مجموعة الجذور}. كل مرجع يحتفظ به البرنامج عبر تخصيص يكون في ذلك الجدول، لأن التخصيص قد يُشغّل \omterm{def:b3:garbage-collection:marksweep}{جمع القمامة}.
+
+\begin{definition}[جمع القمامة، التعليم والمسح، الثلاثية اللونية غير المتغيرة]\label{def:b3:garbage-collection:marksweep}
+\emph{جمع القمامة}\index{جمع القمامة} هو التحرير التلقائي للقمامة. ويُعلِّم جامع \emph{التعليم والمسح}\index{التعليم والمسح} كل كائن قابل للوصول من الجذور، ثم يكنس الكومة كلها ويحرّر كل كائن بقي غير معلَّم. وأثناء التعليم يكون الكائن \emph{أبيض} إذا لم يُبلَغ بعد، و\emph{رمادي} إذا بُلِغ ولم تُفحص مراجعه بعد، و\emph{أسود} إذا بُلِغ وفُحصت مراجعه كلها. \emph{الثلاثية اللونية غير المتغيرة}\index{الثلاثية اللونية غير المتغيرة} تنص على أنه لا يشير كائن أسود إلى كائن أبيض.
+\end{definition}
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/marksweep.c}{24}{56}{التعليم بمكدس صريح: الخلية الرمادية خلية معلَّمة ما زالت على المكدس. ويزور الكنسُ كل خلية في الكومة.}\label{lst:b3:garbage-collection:marksweep}
+
+\begin{theorem}[صحة التعليم]\label{thm:b3:garbage-collection:tricolour}
+تحافظ حلقة التعليم في \cref{lst:b3:garbage-collection:marksweep} على \omterm{def:b3:garbage-collection:marksweep}{الثلاثية اللونية غير المتغيرة}، وتتوقف والخلايا القابلة للوصول كلها سوداء وسائر الخلايا بيضاء.
+\end{theorem}
+
+\begin{proof}
+الخلايا الرمادية هي بالضبط الخلايا الموجودة على المكدس: تُعلَّم الخلية حين تُدفع، وتصير سوداء حين تُسحب ويُفحص مرجعاها. في البداية لا شيء أسود. تسحب تكرارةٌ واحدة خليةً رمادية $c$ وتفحص مراجعها؛ فكل خلية بيضاء تشير إليها تُعلَّم وتُدفع فتصير رمادية. وبعد ذلك يصير $c$ أسود ولا يشير إلى أي خلية بيضاء؛ ولا تفقد أي خلية سوداء أخرى لونها، لأن الألوان لا تنتقل إلا من الأبيض إلى الرمادي ثم إلى الأسود. فتبقى الثلاثية محفوظة بعد كل تكرار. تُدفع كل خلية مرة واحدة على الأكثر، حين تكفّ عن أن تكون بيضاء، فتتوقف الحلقة وقد صار المكدس فارغًا، أي لا توجد خلية رمادية. ولنأخذ خلية قابلة للوصول $x$ ومسارًا $r = x_0, x_1, \dots, x_k = x$ من أحد الجذور. صارت $x_0$ رمادية بالحلقة الأولى، فهي سوداء في النهاية. إذا كانت $x_i$ سوداء، فإن $x_{i+1}$ ليست بيضاء بحكم الثلاثية، وليست رمادية لأنه لم يبقَ رمادي، فهي سوداء. وبالاستقراء تكون $x$ سوداء. وبالعكس، لا تصير خلية رمادية إلا إذا بلغتها من جذر أو من خلية رمادية، فكل خلية معلَّمة قابلة للوصول.
+\end{proof}
+
+\omterm{def:b3:garbage-collection:marksweep}{الثلاثية اللونية غير المتغيرة} هي ما يجعل التعليم \omterm{def:b3:type-systems:safety}{آمنًا} عند تداخله مع البرنامج، وهو موضوع الجوامع التي تعمل جنبًا إلى جنب معه: قد يغيّر البرنامج المراجع أثناء سير التعليم، وعليه عندئذٍ ألّا يخزّن أبدًا مرجعًا إلى خلية بيضاء داخل خلية سوداء دون أن يُخطر الجامع (يلتقي التمرين~\ref{exo:b3:garbage-collection:11} بالقيد نفسه في صورة أخرى). يستطيع المكدس الصريح أن يحمل كل خلية في الكومة؛ أما الجامع الذي لا يتحمل مثل هذا المكدس فيعلِّم بمكدس محدود، وعند حدوث الفيض يُعيد مسح الكومة بحثًا عن الخلايا المعلَّمة التي ما زالت مراجعها تشير إلى خلايا بيضاء.
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/ms_demo.txt}{الخادم على كومة من 3\,000 خلية: 150 جلسة من 8 خلايا، تُغلَق كل منها على شكل دورة، و24 خلية عمل لكل طلب. وفي الحالة المستقرة يعلّم الجمع 1\,208 خلية حية، ويكنس 1\,792 خلية أخرى.}\label{out:b3:garbage-collection:ms}
+
+كل جلسة هي دورة، ومع ذلك يحرّرها الجامع، لأن الدورة التي لا يصل إليها أي جذر قمامة كأي خلية أخرى. تكلفة جمع واحد هي عدد الخلايا القابلة للوصول لأجل التعليم زائدًا حجم الكومة كلها لأجل الكنس؛ وبين جمعين يُخصِّص البرنامج الخلايا التي كُنِسَت.
+
+\section{الجمع بالنسخ والجمع حسب الأجيال}\label{sec:b3:garbage-collection:copying}
+
+\begin{definition}[جامع النسخ، مؤشر إعادة التوجيه]\label{def:b3:garbage-collection:copying}
+يقسم \emph{جامع النسخ}\index{جامع النسخ} الكومة إلى نصفين: \emph{الفضاء المصدر}، وهو الذي يُخصِّص فيه البرنامج، و\emph{الفضاء الهدف}، ويُترك فارغًا. يقوم الجمع بنسخ كل خلية قابلة للوصول من الفضاء المصدر إلى الفضاء الهدف، ويحدّث كل مرجع ليشير إلى النسخة، ثم يتبادل دوري النصفين. وعند نسخ خلية، يُوضع في موضعها القديم \emph{مؤشر إعادة التوجيه}\index{مؤشر إعادة التوجيه}، وهو عنوان النسخة، حتى تُوجَّه المراجع اللاحقة إليها بدلًا من نسخها مرتين.
+\end{definition}
+
+تُنفَّذ خوارزمية تشيني بالترتيب حسب العرض دون مكدس، إذ تشكّل الخلايا المنسوخة إلى الفضاء الهدف الطابور. ويتنقّل مؤشّران في الفضاء الهدف: \code{next}، وهو الموضع الذي تذهب إليه النسخة التالية، و\code{scan}، وهو أول خلية منسوخة لم تُحدَّث مراجعها. الخلايا التي قبل \code{scan} سوداء، والتي بين \code{scan} و\code{next} رمادية، وخلايا الفضاء المصدر التي لا تحمل مؤشر إعادة توجيه بيضاء (انظر \cref{lst:b3:garbage-collection:cheney}).
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/cheney.c}{22}{46}{خوارزمية تشيني: إعادة توجيه الجذور، ثم مسح الفضاء الهدف حتى يلحق مؤشر scan بمؤشر free.}\label{lst:b3:garbage-collection:cheney}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=9mm, y=8mm, >=Stealth,
+  c/.style={draw, minimum width=8mm, minimum height=5mm, inner sep=0pt}]
+  \node[anchor=east] at (-0.6, 2) {من};
+  \foreach \n/\x/\col in {D/0/white, C/1/black!8, B/2/black!8, A/3/black!8, E/4/white} {
+    \node[c, fill=\col] (f\n) at (\x, 2) {};
+    \node[font=\tiny, above] at (f\n.north) {\n};
+  }
+  \node at (fA) {$\to 0$};
+  \node at (fB) {$\to 1$};
+  \node at (fC) {$\to 2$};
+  \node at (fD) {D};
+  \node at (fE) {\textcolor{black!50}{قمامة}};
+  \node[anchor=east] at (-0.6, 0) {إلى};
+  \foreach \n/\x/\col in {A/0/black!45, B/1/black!20, C/2/black!20, e1/3/white, e2/4/white, e3/5/white}
+    \node[c, fill=\col] (t\n) at (\x, 0) {};
+  \node at (tA) {A}; \node at (tB) {B}; \node at (tC) {C};
+  \draw[->] (0.5, -0.9) node[below] {\code{scan}} -- (0.5, -0.3);
+  \draw[->] (2.5, -0.9) node[below] {\code{next}} -- (2.5, -0.3);
+  \draw[->, omThm, densely dashed] (fA.south) -- (tA.north);
+  \draw[->, omThm, densely dashed] (fB.south) -- (tB.north);
+  \draw[->, omThm, densely dashed] (fC.south) -- (tC.north);
+  \node[anchor=west, align=left] at (6, 0.9) {\foreignlanguage{arabic}{أسود: A (تم مسحها)}\\\foreignlanguage{arabic}{رمادي: B، C (نُسخت)}\\\foreignlanguage{arabic}{أبيض: D (لم تُبلغ بعد)}};
+\end{tikzpicture}
+\par\smallskip{\small على الرسم البياني للتمرين~\ref{exo:b3:garbage-collection:8}، بعد نسخ الجذر A ومسحه. وقد أُعيد توجيه مراجع A: نُسخت B و C، وتحمل أماكنها القديمة مؤشرات إعادة التوجيه (إلى الخلايا 1 و2). أما E، وهي \omterm{def:b3:garbage-collection:reachability}{القمامة}، فلا تُمسّ أبدًا. وعند مسح B التالي تُنسخ D إلى الخلية 3.}
+\end{omfigure}
+
+\begin{theorem}[خوارزمية تشيني]\label{thm:b3:garbage-collection:cheney}
+يقوم الجمع بنسخ كل خلية قابلة للوصول من الجذور مرة واحدة بالضبط، ولا يَنسخ غيرها، ويُبقي كل مرجع مُشيرًا إلى نسخة هدفه، ويؤدّي من العمل ما يتناسب مع عدد الخلايا القابلة للوصول زائدًا عدد الجذور.
+\end{theorem}
+
+\begin{proof}
+لا تُنسخ خلية إلا بالدالة \code{forward}، وذلك أول مرّة يُوجَّه فيها إليها مرجع؛ إذ يجعل \omterm{def:b3:garbage-collection:copying}{مؤشر إعادة التوجيه} الذي تتركه كل استدعاء لاحق يعيد النسخة نفسها. وتُمسح كل نسخة مرة واحدة، حين يمرّ بها \code{scan}، فيُوجَّه مرجعاها بعد ذلك؛ ومن ثَمّ تكون مجموعة الخلايا المنسوخة مغلقة تحت المراجع، وتحتوي على أهداف الجذور وعلى كل خلية قابلة للوصول. وبالعكس، لا تُنسخ خلية إلا إذا أشار إليها جذر أو خلية منسوخة، فكل خلية منسوخة قابلة للوصول. وكل مرجع في الفضاء الهدف وكل جذر قد وُجِّه، فيشير إلى نسخة. ويبلغ العمل توجيهة واحدة لكل جذر وتوجيهتين لكل خلية منسوخة، وكل منها في زمن ثابت. ولا يُفحص \omterm{def:b3:garbage-collection:reachability}{القمامة} أبدًا.
+\end{proof}
+
+هذه أهم خاصية \omterm{def:b3:garbage-collection:copying}{لجامع النسخ}: إذ لا تتوقّف كلفته على كمية \omterm{def:b3:garbage-collection:reachability}{القمامة}. \Cref{out:b3:garbage-collection:cheney} يُشغّل حِمل الخادم الوارد في \cref{out:b3:garbage-collection:ms} تحت \omterm{def:b3:garbage-collection:copying}{جامع النسخ}، على الكومة نفسها من 3\,000 خلية.
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/cheney_demo.txt}{نفس الحِمل على كومة \omterm{def:b3:garbage-collection:copying}{بجامع النسخ} من 3\,000 خلية، أي 1\,500 لكل نصف. ينسخ الجمع الخلايا الحية وحدها، ولا ينسخ شيئًا غيرها.}\label{out:b3:garbage-collection:cheney}
+
+على الذاكرة نفسها يُجري \omterm{def:b3:garbage-collection:copying}{جامع النسخ} 211 جمعًا بدلًا من 34، لأنّ البرنامج لا يملك إلا نصفها: فبعد نسخ 1\,204 خلية حية لا يبقى حرًّا في الفضاء المصدر سوى 296 خلية. وتُقدّر مسألة نهاية الأسبوع كلفة ذلك النصف: يُثبت التمرين~\ref{exo:b3:garbage-collection:10} أنّه إذا كانت $L$ خلية حية في كومة من $H$ خلية، فإنّ \omterm{def:b3:garbage-collection:copying}{جامع النسخ} ينسخ $L/(H/2 - L)$ خلية لكل خلية تُخصَّص.
+
+تموت معظم الكائنات مبكرًا: إذ تصير قائمة العمل الخاصة بالطلب قمامةً قبل أن ينتهي الطلب. وتُراهن \emph{جوامع الأجيال} على هذه \emph{فرضية الأجيال}: فجمع الكائنات الحديثة كثيرًا، والقديمة نادرًا، يُنفق وقتًا قليلًا على الكائنات التي تبقى حيّة.
+
+\begin{definition}[الجمع بالأجيال، حاجز الكتابة، مجموعة التذكّر]\label{def:b3:garbage-collection:generational}
+يُخصِّص \emph{جامع الأجيال}\index{جامع الأجيال} في \emph{حضانة} صغيرة، ويجمعها وحدها في \emph{الجمع الصغرى}، فينقل الناجين منها إلى جيل قديم (\emph{ترقية})؛ أما \emph{الجمع الكبرى} فيجمع الكومة كلها. وتحتفظ \emph{مجموعة التذكّر}\index{مجموعة التذكّر} بالكائنات القديمة التي قد تشير إلى كائنات الحضانة، ويعاملها الجمع الصغرى معاملة الجذور. و\emph{حاجز الكتابة}\index{حاجز الكتابة} شيفرة تُنفَّذ عند كل تخزين لمرجع في كائن؛ وهو هنا يضيف الكائن إلى مجموعة التذكّر حين يتلقّى الكائن القديم مرجعًا إلى كائن حديث.
+\end{definition}
+
+من دون \omterm{def:b3:garbage-collection:generational}{مجموعة التذكّر}، كان على الجمع الصغرى أن يتتبّع الجيل القديم كله ليجد المراجع إلى الحضانة، ولما بقي الجمع صغرى. وفي \code{gen.c} يكون الجمع الصغرى حلقةَ تشيني مطبّقةً على الحضانة وحدها، تنسخ إلى الطرف الحر من الجيل القديم (انظر \cref{lst:b3:garbage-collection:gen})؛ ويُترك المرجع إلى خلية قديمة كما هو.
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/gen.c}{30}{58}{الجزءان اللذان تتألف منهما خوارزمية تشيني في \omterm{def:b3:garbage-collection:generational}{جامع الأجيال}: لا تنقل \code{copy} خلية إلا إذا كانت حديثة أو في جمع كبرى؛ ويبدأ الجمع الصغرى من الخلايا المتذكَّرة ومن الجذور.}\label{lst:b3:garbage-collection:gen}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=10mm, >=Stealth,
+  c/.style={draw, circle, minimum size=5mm, inner sep=0pt, fill=white}]
+  \draw[fill=black!6] (0, 0) rectangle (6, 1.6);
+  \node[anchor=north west] at (0, 1.6) {الجيل القديم};
+  \draw[fill=omDef!10] (6.4, 0) rectangle (9, 1.6);
+  \node[anchor=north west] at (6.4, 1.6) {الحضانة};
+  \node[c] (o1) at (1, 0.6) {};
+  \node[c] (o2) at (2.5, 0.6) {};
+  \node[c, fill=omThm!25] (o3) at (4.5, 0.6) {$s$};
+  \node[c] (y1) at (7.2, 0.6) {$y$};
+  \node[c, fill=black!30] (y2) at (8.3, 0.6) {};
+  \draw[->] (o1) -- (o2);
+  \draw[->, thick, omThm] (o3) to[bend left=15] (y1);
+  \node[font=\scriptsize, text=omThm] at (6.2, 1.85) {\code{gc_write}};
+  \node[draw, rounded corners, anchor=north, align=left] (rs) at (4.5, -0.5) {\foreignlanguage{arabic}{مجموعة التذكّر: \mbox{\textdir TLT $\{s\}$}}};
+  \draw[->, densely dashed] (rs.north) -- (o3.south);
+  \node[anchor=west] at (9.2, 0.6) {رمادي: قمامة};
+  \draw[->] (-0.8, 1.2) node[left] {الجذر} -- (o1);
+\end{tikzpicture}
+\par\smallskip{\small جيلان. يمرّ تخزين مرجع إلى الخلية الحديثة $y$ داخل الخلية القديمة $s$ عبر \omterm{def:b3:garbage-collection:generational}{حاجز الكتابة}، فيضيف $s$ إلى \omterm{def:b3:garbage-collection:generational}{مجموعة التذكّر}. ويبدأ الجمع الصغرى التالي من الجذور ومن $s$، فيُرقّي $y$؛ أما الخلية الرمادية، التي لا يشير إليها شيء، فلا تُفحص أبدًا.}
+\end{omfigure}
+
+لا يتضمّن حِمل التشغيل هنا جلسات دائرية، فلا يُخزّن الخادم أبدًا في خلية بعد إنشائها: فالخلية الجديدة لا تشير إلا إلى خلايا أقدم، وتبقى مجموعة تذكّرها فارغة؛ ويكتب التمرين~\ref{exo:b3:garbage-collection:11} الحاجز لبرنامج يُخزّن فعلًا. \Cref{out:b3:garbage-collection:gen} يُشغّل حِمل مسألة نهاية الأسبوع بعدد 2\,000 خلية حية، تحت \omterm{def:b3:garbage-collection:generational}{جامع الأجيال} على 12\,000 خلية في المجموع.
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/gen_demo.txt}{\omterm{def:b3:garbage-collection:generational}{جامع الأجيال} بحضانات من 250 إلى 2\,000 خلية: الجموع الصغرى والكبرى، والخلايا المُرقّاة في الجموع الصغرى والمنسوخة في الكبرى، وجميع النسخ لكل خلية مُخصَّصة.}\label{out:b3:garbage-collection:gen}
+
+يَنسخ \omterm{def:b3:garbage-collection:copying}{جامع النسخ} على الكومة نفسها من 12\,000 خلية 0.492 خلية لكل خلية مُخصَّصة (انظر \cref{out:b3:garbage-collection:pbcopy} أدناه)؛ أما \omterm{def:b3:garbage-collection:generational}{جامع الأجيال} فبين 0.390 و0.427. ويبقى الكسب متواضعًا لأن الفرضية لا تصدق هنا إلا بنحو ثلاثة أرباع: فتنتمي 4 خلايا من كل 16 إلى جلسة، تبقى حيّة خلال 500 طلب تالٍ، فتُرقّيها كل الجموع الصغرى، ويمتلئ الجيل القديم بجلسات تموت فيه. وحين يموت كل شيء تقريبًا مبكرًا، لا تنسخ الجموع الصغرى شيئًا يُذكر، ويكون الكسب كبيرًا؛ والبرنامج هو الذي يقرّر.
+
+\section{أمان الذاكرة دون جامع}\label{sec:b3:garbage-collection:ownership}
+
+تُحرّر Rust القيمة، كما وردت في الكتاب~2، حين يخرج مالكها الوحيد من نطاقه، ويتحقق المترجم من ذلك: فلا عدّ ولا تتبّع ولا توقّف. أما القيمة ذات المالكين المتعددين فتوفّر لها Rust النوع \code{Rc}، وهو مؤشر \omterm{def:b3:garbage-collection:refcount}{بعدّ المراجع}، مع ضعف كل عدّ: فلا تُحرَّر دورة بين مؤشرات \code{Rc} أبدًا. وعلاجه \code{Weak}، وهو مرجع لا يُعَدّ، ويُرجِع \code{Weak::upgrade} القيمة \code{None} بعد أن تزول القيمة (انظر \cref{lst:b3:garbage-collection:rc}). % ledger: b3:rust-rc-cycle
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/rc_cycle.rs}{21}{44}{عضوان كلٌّ منهما صديق الآخر لا يُسقطان أبدًا. وعضو يحمل كفيله بمؤشر \code{Weak} لا يُبقيه \omterm{def:b3:program-optimisation:liveness}{حيًّا}.}\label{lst:b3:garbage-collection:rc}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/rc_cycle.txt}{آن وبوب يتسرّبان: لا يُطبع شيء حين ينتهي نطاقهما. ويُسقَط كليو ودان فور أن يصل آخر عدّ قوي لكليو إلى الصفر.}\label{out:b3:garbage-collection:rc}
+
+تُعطي وثائق Rust القاعدة الخاصة بالشجرة: مؤشرات قوية من الأب إلى أبنائه، ومؤشرات ضعيفة من الابن عائدةً إلى أبيه. وثمّة طريقة ثالثة تتجنّب التحرير لكل كائن على حدة تمامًا، وهي \emph{الساحة}، أي منطقة يُخصَّص فيها الحساب بحرية، وتُحرَّر دفعةً واحدة حين ينتهي الحساب، كما يفعل المترجم بشجرة التحليل النحوي كلها. \Cref{tab:b3:garbage-collection:costs} يُلخّص كلفة كل استراتيجية. % ledger: b3:rust-rc-cycle
+
+\begin{table}[ht]
+\centering\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{22mm}>{\raggedright\arraybackslash}p{28mm}>{\raggedright\arraybackslash}p{34mm}>{\raggedright\arraybackslash}p{22mm}>{\raggedright\arraybackslash}p{26mm}@{}}
+\hline
+الاستراتيجية & كلفة كل عملية تخزين لمؤشّر & كلفة الاسترداد & الدورات & متى تعود الذاكرة \\
+\hline
+التحرير اليدوي \code{free} & لا شيء & ثابتة لكل كتلة & من مهمّة المبرمج & حين يأمر البرنامج \\
+\omterm{def:b3:garbage-collection:refcount}{عدّ المراجع} & عدّان يُحدَّثان & ثابتة لكل كائن & تسرّب & فورًا \\
+\omterm{def:b3:garbage-collection:marksweep}{التعليم والمسح} & لا شيء & الكائنات الحية + الكومة كلها & تُحرَّر & عند الجمع \\
+النسخ & لا شيء & الكائنات الحية وحدها؛ نصف الذاكرة خامل & تُحرَّر & عند الجمع \\
+الأجيال & \omterm{def:b3:garbage-collection:generational}{حاجز الكتابة} & الكائنات الحديثة الحية، والجموع الكبرى النادرة & تُحرَّر & عند الجمع \\
+الملكية & لا شيء (يتحقّق منه المترجم) & ثابتة لكل كائن & مستحيلة دون \code{Rc} & نهاية نطاق المالك \\
+الساحة & لا شيء & خطوة واحدة للساحة & تُحرَّر معها & حين تزول الساحة \\
+\hline
+\end{tabular}
+\caption{كلفة كل طريقة لإدارة الذاكرة، ومتى تقع.}\label{tab:b3:garbage-collection:costs}
+\end{table}
+
+\begin{history}[جامعو القمامة]
+تقع في البداية ورقتان بحثيتان من عام 1960 عن معالجة القوائم: لجون مكارثي \emph{\babelsublr{Recursive functions of symbolic expressions and their computation by machine}}، في أبريل، ولجورج كولينز \emph{\babelsublr{A method for overlapping and erasure of lists}}، في ديسمبر. % ledger: b3:mccarthy-1960, b3:collins-1960
+نشر سي.~جيه.~تشيني خوارزميته غير التكرارية لضغط القوائم في نوفمبر 1970. % ledger: b3:cheney-1970
+نشر إدسخر ديكسترا، وليزلي لامبورت، وإيه.~جيه.~مارتن، وسي.~إس.~شولتن، وإي.~إف.~إم.~ستيفنز جمعَ \omterm{def:b3:garbage-collection:reachability}{القمامة} الفوري في 1978. % ledger: b3:dijkstra-onthefly-1978
+وصف هنري ليبرمان وكارل هيويت جامعًا للقمامة في الزمن الحقيقي يعتمد على أعمار الكائنات عام 1983، ووصف ديفيد أونغار التنظيف بالأجيال عام 1984. % ledger: b3:lieberman-hewitt-1983, b3:ungar-1984
+\end{history}
+
+\section{تمارين}\label{sec:b3:garbage-collection:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:1}
+تحوي الساحة، مرتّبةً حسب العنوان، كتلًا حرّة حجمها 96 و48 و160 و64 بايت، تفصل بينها كتل مستخدمة، ثم كتلة حرّة كبيرة واحدة. تصل طلبات حجمها 40 و24 و130 و80 بايت بهذا الترتيب؛ يحتاج كل طلب إلى كتلة بحجمه مضافًا إليه 16 بايت من الوسوم، مُقرَّبًا إلى الأعلى بمضاعفات 16. أيّ كتلة يأخذها كل طلب بموجب \omterm{def:b3:garbage-collection:allocator}{أول ملاءمة}، وأيّها بموجب \omterm{def:b3:garbage-collection:allocator}{أفضل ملاءمة}؟
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:2}
+بعد \texttt{a = O(); b = a; c = [a, b]; d = \{\textquotesingle{}k\textquotesingle{}:\ a\}; del a; b = None; c.append(c[0]); d[\textquotesingle{}k\textquotesingle{}] = None}، ما \omterm{def:b3:garbage-collection:refcount}{عدّاد المراجع} للكائن، وماذا تطبع \code{sys.getrefcount(c[0])}؟
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:3}
+الجذور: $r_1 \to A$ و$r_2 \to D$. المراجع: $A \to B$، $B \to C$، $C \to A$، $E \to F$، $F \to E$، $G \to D$. أيّ الكائنات تُعدّ من \omterm{def:b3:garbage-collection:reachability}{القمامة}؟ أيّ منها يحرّره \omterm{def:b3:garbage-collection:refcount}{عدّ المراجع}؟
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:4}
+في \cref{lst:b3:garbage-collection:rc}، يصبح السطر الذي يجعل آن صديقةً لبوب \code{*bob.sponsor.borrow_mut() = Rc::downgrade(&ann);}. توقّع الكتلة الأولى من المخرجات.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:5}
+\code{exercises/ex5_sweep_bug.c} هو \code{marksweep.c} مع سطر ناقص واحد. على حمل العمل في \cref{out:b3:garbage-collection:ms} يعلّم الخلايا أقل فأقل، ويمسح أقل فأقل، وينفد من الذاكرة أثناء الطلب 367. اعثر على السطر، واشرح هذا التشغيل.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:6}
+اكتب الملاءمة التالية: سياسة وضع تُطبَّق في \code{arena.c}، تبدأ كل عملية بحث من الكتلة التي توقّف عندها البحث السابق، وتعود إلى البداية عند النهاية. لماذا يمكن أن يصبح موضعها المحفوظ خاطئًا بعد \code{arena_free}، وكيف تحافظ على صحّته؟
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:7}
+باستخدام \omterm{def:b3:garbage-collection:marksweep}{الثلاثية اللونية غير المتغيرة}، بيّن أنّ \omterm{def:b3:garbage-collection:allocator}{قائمة الكتل الحرة} بعد \code{mark} و\code{sweep} تحوي بالضبط الخلايا التي كانت قمامة أو حرّة من قبل، وأنّ كل خلية صارت بيضاء من جديد.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:8}
+تحوي الكومة الخلايا \babelsublr{D, C, B, A, E}، خُصِّصت بهذا الترتيب، مع $A \to B, C$؛ $B \to D, A$؛ $C \to D$؛ $E \to A$. الجذر الوحيد هو A. اذكر الخلايا التي تنسخها خوارزمية تشيني بالترتيب، مع القيمة الجديدة لكل مرجع.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:9}
+اعثر على تسلسل قصير من الطلبات على ساحة فيها كتلتان حرّتان، بحجمي 2\,000 و1\,504 بايت وبهذا الترتيب، تخدمه \omterm{def:b3:garbage-collection:allocator}{أول ملاءمة} كاملًا ولا تخدمه \omterm{def:b3:garbage-collection:allocator}{أفضل ملاءمة}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:garbage-collection:10}
+يُبقي برنامج $L$ خلية حيّة بالضبط، ويخصّص بلا انقطاع، في كومة نسخ سعتها $H$ خلية مع $H/2 > L$. بيّن أنّ الجامع في الحالة المستقرة ينسخ $L/(H/2 - L)$ خلية لكل خلية تُخصَّص. ما كلفة \omterm{def:b3:garbage-collection:marksweep}{التعليم والمسح} المماثلة، إذا عُدّت وحدة واحدة لكل خلية تُعلَّم ووحدة واحدة لكل خلية تُمسح؟
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:garbage-collection:11}
+اكتب \code{gc_write(c, k, v)} للملف \code{gen.c}، وهي دالة تخزّن المرجع $v$ في الحقل $k$ من الخلية $c$ مع حاجز كتابة. اختبر أنّ الخلية القديمة التي تستقبل مرجعًا إلى خلية حديثة تُبقي الأخيرة حيّة عبر عملية الجمع الصغرى، وأنّ الخلية الحديثة تُحرَّر خطأً دون الحاجز.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:garbage-collection:12}
+بيّن أنّ \omterm{def:b3:garbage-collection:refcount}{عدّ المراجع} يحرّر بالضبط كائنات \omterm{def:b3:garbage-collection:reachability}{القمامة} التي لا يمكن الوصول إليها من دورة من كائنات \omterm{def:b3:garbage-collection:reachability}{القمامة}.
+\end{exercise}
+
+\section{مسألة نهاية الأسبوع}\label{sec:b3:garbage-collection:problem}
+
+\begin{problem}[{مسألة نهاية الأسبوع --- اختيار حجم الكومة لخادم المدينة}]\label{pb:b3:garbage-collection:1}
+يحفظ خادم المدينة جلسات آخر 500 طلب، بواقع 4 خلايا لكل جلسة؛ ويُنشئ كل طلب كذلك 12 خلية من العمل تموت معه (انظر \cref{lst:b3:garbage-collection:server}). كم ذاكرة ينبغي أن يُخصَّص له؟ \Cref{out:b3:garbage-collection:pbcopy} يُشغّل 20\,000 طلب تحت \omterm{def:b3:garbage-collection:copying}{جامع النسخ}، لكومات سعتها $H$ خلية تتراوح بين 2.5 و16 ضعفًا من البيانات الحيّة $L$؛ و\cref{out:b3:garbage-collection:pbms} يفعل الشيء نفسه تحت \omterm{def:b3:garbage-collection:marksweep}{التعليم والمسح}.
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/server.h}{24}{35}{طلب واحد للخادم: العمل، ثم جلسة تحلّ محلّ الأقدم.}\label{lst:b3:garbage-collection:server}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/pb_copying.txt}{\omterm{def:b3:garbage-collection:copying}{جامع النسخ}: عمليات الجمع، والخلايا المنسوخة، والخلايا المنسوخة لكل خلية مُخصَّصة، والنموذج $L/(H/2 - L)$ حيث $L$ متوسط عدد الخلايا التي تنسخها عملية جمع واحدة.}\label{out:b3:garbage-collection:pbcopy}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/pb_marksweep.txt}{\omterm{def:b3:garbage-collection:marksweep}{التعليم والمسح} على الطلبات نفسها: الخلايا المعلَّمة والممسوحة، والعمل لكل خلية مُخصَّصة (المعلَّمة مضافًا إليها الكومة الممسوحة عند كل جمع)، والنموذج $(L + H)/(H - L)$.}\label{out:b3:garbage-collection:pbms}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{الجزء الأول --- البيانات الحيّة والتخصيص.}
+\begin{enumerate}
+\item كم خلية تكون حيّة بعد تنفيذ 500 طلب، وكم خلية إضافية على الأكثر ما دام طلب قيد التنفيذ؟
+\item كم خلية يُخصِّصها طلب واحد، وما نسبة هذه الخلايا التي تصير قمامة بنهاية الطلب التالي؟
+\item إذا كانت الخلية بحجم 16 بايتًا، فكم بايتًا من البيانات الحيّة؟ وكم بايتًا يخصّصها الخادم عبر 20\,000 طلب؟
+\item لماذا يكون عدد الخلايا المنسوخة في عملية الجمع قريبًا من $L$ دون أن يساويه دائمًا؟
+\item فرضية الأجيال: ما نسبة الخلايا التي تموت قبل تخصيص 16 خلية إضافية؟ وقبل 8\,000؟
+\item لماذا يجب أن تكون قائمة العمل التي يجري بناؤها جذرًا؟
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{الجزء الثاني --- نموذج النسخ.}
+\begin{enumerate}[resume]
+\item بعد عملية جمع، كم خلية يمكن للبرنامج أن يخصّصها قبل الجمع التالي؟
+\item استنتج التكلفة $L/(H/2 - L)$ خلية منسوخة لكل خلية مُخصَّصة.
+\item ماذا يحدث للتكلفة عندما يقترب $H$ من $2L$؟ وما أصغر كومة تعمل أصلًا؟
+\item بيّن أنّه عندما يكون $H$ أكبر بكثير من $L$ فإنّ التكلفة تقارب $2L/H$، فتؤدي مضاعفة الكومة إلى تنصيف التكلفة.
+\item عند $L = 2\,000$، أيّ كومة تعطي خلية منسوخة واحدة لكل خلية مُخصَّصة؟
+\item الذاكرة التي لا يستخدمها البرنامج أبدًا تُعدّ كلفة أيضًا. ما نسبة كومة النسخ التي تحوي بيانات حيّة عند $H = 4L$؟
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{الجزء الثالث --- القيم المقاسة.}
+\begin{enumerate}[resume]
+\item تحقّق من النموذج بمقارنته بعمود القيم المقاسة عند $H = 2.5L$ و$H = 8L$.
+\item لماذا تقع القيمة المقاسة أدنى من النموذج قليلًا عندما يكون $H$ كبيرًا؟ (انظر إلى عدد عمليات الجمع.)
+\item كم عملية جمع يحتاج إليها $H = 32L$ بحسب النموذج؟
+\item من $H = 4L$ إلى $H = 8L$، بأيّ نسبة ينخفض العمل؟ ومن $8L$ إلى $16L$؟
+\item إجمالي عدد النسخ عند $H = 16L$ يساوي 22 مرة 2\,000 بالضبط. اشرح ذلك.
+\item إذا استغرق نسخ الخلية الواحدة \mbox{\textdir TLT 20~ns}، فكم من الوقت يُنفقه الجامع عند $H = 2.5L$ وعند $H = 6L$ عبر 20\,000 طلب؟
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{الجزء الرابع --- مقارنة \omterm{def:b3:garbage-collection:marksweep}{التعليم والمسح}.}
+\begin{enumerate}[resume]
+\item استنتج النموذج $(L + H)/(H - L)$ الخاص \omterm{def:b3:garbage-collection:marksweep}{بالتعليم والمسح}.
+\item قارن بين الجامعين بالذاكرة نفسها، $H = 4L$: أيّهما يُنجز عملًا أقل لكل خلية، مُحتسِبًا النسخة وخطوة المسح على حدّ سواء؟
+\item لماذا لا تنخفض تكلفة \omterm{def:b3:garbage-collection:marksweep}{التعليم والمسح} دون 1 أبدًا مهما كبُرت الكومة؟
+\item خطوة المسح أرخص من النسخة: تقرأ خلية واحدة وقد تربطها \omterm{def:b3:garbage-collection:allocator}{بقائمة الكتل الحرة}. إذا كانت خطوة المسح تكلّف ربع النسخة، فأيّ الجامعين يفوز عند $H = 4L$، وعند $H = 16L$؟
+\item ماذا يمنح \omterm{def:b3:garbage-collection:copying}{جامع النسخ} مقابل نصفه الخامل، إضافة إلى السرعة؟
+\item لخّص: ما حجم الكومة الذي تمنحه للخادم، ولماذا؟
+\end{enumerate}
+\end{problem}

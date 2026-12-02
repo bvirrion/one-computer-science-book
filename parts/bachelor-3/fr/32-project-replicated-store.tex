@@ -1,0 +1,304 @@
+% Book 5, Year 3, chapter 32 -- project: a replicated key-value store in Rust.
+% Provenance (never printed): sources/book5/BRIEFS.md, chapter 32.
+\chapter{Projet~: un magasin clé--valeur répliqué}\label{ch:b3:project-replicated-store}
+
+Le serveur clé--valeur du livre~2 conserve son dictionnaire sur une seule machine~: quand cette machine s'arrête, le service s'arrête, et quand son disque tombe en panne, les données sont perdues avec lui. Ce chapitre construit à nouveau ce même type de serveur, en Rust avec la seule bibliothèque standard, et le fait fonctionner sous la forme de trois répliques qui s'accordent sur chaque écriture grâce à \omterm{def:b3:replication-and-consensus:raft}{Raft}. Il survit à la panne de n'importe laquelle des répliques, à une panne au milieu d'une écriture sur le disque, et à un chef tué pendant que des clients écrivent~; un historique enregistré des opérations des clients est ensuite vérifié pour la \omterm{def:b3:concurrency:linearisability}{linéarisabilité}. Le \omterm{def:b3:parallel-programming:workspan}{travail} se déroule en six jalons, chacun avec son code, sa sortie et ses tests, et se termine par une mesure.
+
+\begin{recall}
+\omterm{def:b3:replication-and-consensus:raft}{Raft} (voir la \cref{def:b3:replication-and-consensus:raft})~: \omterm{def:b3:replication-and-consensus:raft}{mandats} d'élection, \omterm{def:b3:replication-and-consensus:raft}{élection de chef}, \omterm{def:b3:replication-and-consensus:raft}{journal répliqué}, règle de validation pour les entrées du \omterm{def:b3:replication-and-consensus:raft}{mandat} propre du chef, appariement des journaux (voir le \cref{thm:b3:replication-and-consensus:log-matching}) et complétude du chef. \omterm{def:b3:concurrency:linearisability}{Linéarisabilité} et \omterm{def:b3:complexity-classes:np}{vérificateur} par force brute qui essaie chaque ordre permis (voir la \cref{def:b3:concurrency:linearisability}). Le \omterm{def:b3:transactions-and-recovery:wal}{journal à écriture anticipée}, dont les enregistrements atteignent le disque avant que les modifications qu'ils décrivent ne soient prises en compte (voir la \cref{def:b3:transactions-and-recovery:wal}). Les \omterm{def:b3:distributed-systems:failures}{pannes franches} de la \cref{def:b3:distributed-systems:failures}. Du livre~2~: le protocole clé--valeur par lignes sur TCP, qui doit délimiter ses messages parce que TCP transporte un flux d'octets~; les threads et les canaux en Rust~; le CRC-32, qui détecte toute rafale d'erreurs d'au plus 32 bits.
+\end{recall}
+
+\textbf{Spécification.} Le magasin tient un dictionnaire qui associe à chaque clé une valeur, clés et valeurs étant des mots sans espaces. Un client ouvre une connexion TCP vers une réplique et envoie une commande par ligne, \code{SET key value}, \code{GET key} ou \code{DEL key}, et reçoit une ligne pour chacune~: \code{OK}, \code{VALUE v}, \code{NOTFOUND}, \code{ERR} suivi d'un motif, ou \code{REDIRECT n} lorsque la réplique $n$ doit être interrogée à sa place~; deux autres commandes, \code{STATUS} et \code{DUMP}, indiquent le rôle d'une réplique et son dictionnaire entier, pour les tests. Les trois répliques écoutent sur \code{127.0.0.1:24321} à \code{24323}. Chaque écriture passe par le chef \omterm{def:b3:replication-and-consensus:raft}{Raft} et n'est acquittée qu'une fois qu'elle est validée~; les écritures sont donc \omterm{def:b3:concurrency:linearisability}{linéarisables}, et le chef sert les lectures à partir de son dictionnaire. Chaque réplique force son état \omterm{def:b3:replication-and-consensus:raft}{Raft} dans un \omterm{def:b3:transactions-and-recovery:wal}{journal à écriture anticipée} avant d'agir sur lui, de sorte qu'une réplique qui redémarre, après une panne survenue à n'importe quel octet d'une écriture, retrouve tout ce qu'elle a acquitté. Une réplique quelconque peut tomber en panne à tout moment~; le magasin continue de répondre, et la réplique rattrape son retard lorsqu'elle revient.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >={Stealth[length=1.8mm]},
+  b/.style={draw, rounded corners=2pt, align=center, minimum height=13mm, minimum width=34mm},
+  w/.style={draw, font=\scriptsize, fill=omMeth!12, minimum width=20mm, minimum height=5mm}]
+\node[b, fill=omDef!8] (n1) at (0,0) {nœud 1, chef\\[-1pt]{\scriptsize\code{127.0.0.1:24321}}\\[-1pt]{\scriptsize Raft, dictionnaire, threads}};
+\node[b] (n2) at (7,1.6) {nœud 2, suiveur\\[-1pt]{\scriptsize\code{127.0.0.1:24322}}};
+\node[b] (n3) at (7,-1.6) {nœud 3, suiveur\\[-1pt]{\scriptsize\code{127.0.0.1:24323}}};
+\foreach \n in {1,2,3} \node[w, below=1.5mm of n\n] (w\n) {\texttt{node\n/wal.log}};
+\foreach \n in {1,2,3} \draw[->, omMeth] (n\n) -- (w\n);
+\node[draw, rounded corners=2pt, minimum width=15mm, minimum height=9mm] (c) at (-4.4,0) {client};
+\draw[->] ([yshift=1.8mm]c.east) -- node[above, font=\scriptsize] {\code{SET k v}} ([yshift=1.8mm]n1.west);
+\draw[<-] ([yshift=-1.8mm]c.east) -- node[below, font=\scriptsize] {\code{OK}} ([yshift=-1.8mm]n1.west);
+\draw[->, omProp] ([yshift=1.2mm]n1.east) -- node[above, sloped, font=\scriptsize] {\code{APPEND}} ([yshift=1.2mm]n2.west);
+\draw[<-, omProp] ([yshift=-1.2mm]n1.east) -- node[below, sloped, font=\scriptsize] {\code{APPENDED}} ([yshift=-1.2mm]n2.west);
+\draw[->, omProp] ([yshift=1.2mm]n1.east) -- node[above, sloped, font=\scriptsize] {\code{APPEND}} ([yshift=1.2mm]n3.west);
+\draw[<-, omProp] ([yshift=-1.2mm]n1.east) -- node[below, sloped, font=\scriptsize] {\code{APPENDED}} ([yshift=-1.2mm]n3.west);
+\draw[->, dashed] (c.south) to[bend right=22] node[below, font=\scriptsize, pos=0.6] {\code{GET k} vers le nœud 3~: \code{REDIRECT 1}} (n3.south west);
+\end{tikzpicture}
+\par\smallskip{\small Le magasin en action. Un client écrit au chef, qui ajoute la commande à son journal, la force dans son fichier journal et l'envoie aux deux suiveurs~; chaque suiveur la force dans son propre fichier et répond. Avec la réponse d'un seul suiveur, l'entrée se trouve sur une majorité de disques, et le chef l'applique à son dictionnaire et répond \code{OK}. Un suiveur à qui un client s'adresse le redirige vers le chef.}
+\end{omfigure}
+
+Le code forme une seule crate Cargo, \code{store}, d'environ 1\,400 lignes réparties en huit modules~: \code{protocol} (le protocole client), \code{wal} (le fichier journal), \code{raft} (l'algorithme de consensus), \code{sim} (un réseau simulé pour tester \code{raft}), \code{node} (une réplique en tant que processus), \code{client}, \code{lincheck} (le \omterm{def:b3:complexity-classes:np}{vérificateur} de \omterm{def:b3:concurrency:linearisability}{linéarisabilité}) et \code{main} (la ligne de commande). Un seul binaire, \code{store}, lance une réplique avec \code{store node 2} et sert de client et d'outil avec ses autres sous-commandes.
+
+\section{Jalon 1~: un nœud et son protocole}\label{sec:b3:project-replicated-store:protocol}
+
+Une commande est une ligne de texte~: des mots séparés par des espaces, terminée par un saut de ligne. Le saut de ligne délimite les messages~: TCP peut livrer une ligne en plusieurs morceaux ou plusieurs lignes d'un seul coup, et le serveur lit des octets jusqu'à disposer d'une ligne entière avant d'analyser quoi que ce soit. L'analyseur transforme une ligne en commande, ou en raison de son rejet~; cette raison revient au client après \code{ERR}.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/protocol.rs}{26}{47}{L'analyseur. Une clé ne peut pas contenir \code{=}, car \code{DUMP} affiche ses paires sous la forme \code{key=value}~; une ligne de plus de 1\,024 octets est refusée avant d'être découpée.}\label{lst:b3:project-replicated-store:parse}
+
+Chaque connexion est servie par son propre thread, qui lit des lignes, les analyse et transmet chaque commande valide à la boucle principale de la réplique, accompagnée d'un canal sur lequel recevoir la réponse. Le thread ne touche jamais au dictionnaire~; seule la boucle principale le fait, de sorte que le dictionnaire n'a besoin d'aucun verrou. Le même port reçoit aussi les messages des autres répliques~: une connexion dont la première ligne est \code{PEER n} provient de la réplique $n$, et transporte ensuite des messages \omterm{def:b3:replication-and-consensus:raft}{Raft}.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{87}{118}{Une connexion. \code{read_line} ne rend la main qu'à un saut de ligne ou à la fin du flux~; la ligne d'un client est transmise à la boucle principale sous forme d'événement, et le thread attend la réponse sur son propre canal.}\label{lst:b3:project-replicated-store:serve}
+
+Un groupe d'une seule réplique est déjà une grappe \omterm{def:b3:replication-and-consensus:raft}{Raft}~: sa majorité vaut un, si bien qu'elle s'élit elle-même dès que son délai d'expiration d'élection est atteint, et elle valide une entrée dès que celle-ci est dans son propre fichier journal. La session ci-dessous lance une telle réplique et lui parle deux fois~: d'abord par une connexion TCP brute ouverte par le shell, puis avec le client \code{store send}.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m1_session.txt}{Une seule réplique. Six lignes écrites d'un seul coup reviennent en six réponses, dans l'ordre, dont deux erreurs. Le journal de la réplique montre qu'elle a trouvé un fichier journal vide au démarrage et qu'elle est devenue chef au \omterm{def:b3:replication-and-consensus:raft}{mandat}~1.}\label{out:b3:project-replicated-store:m1}
+
+Le client de \code{store send} ouvre une connexion, écrit la commande, lit une ligne et affiche la réplique qui a répondu. Lorsque la réponse est \code{REDIRECT n}, il interroge à son tour la réplique $n$, au plus quatre fois~; la sortie montre alors chaque réplique rencontrée en chemin. Les tests de ce jalon affichent chaque commande et chaque réponse, les analysent de nouveau et vérifient le message d'erreur des lignes mal formées.
+
+\section{Jalon 2~: le journal à écriture anticipée}\label{sec:b3:project-replicated-store:wal}
+
+\omterm{def:b3:replication-and-consensus:raft}{Raft} conserve trois éléments à travers une panne~: le \omterm{def:b3:replication-and-consensus:raft}{mandat} d'élection courant, le serveur pour lequel il a voté dans ce \omterm{def:b3:replication-and-consensus:raft}{mandat}, et son journal~; l'article de \omterm{def:b3:replication-and-consensus:raft}{Raft} exige qu'ils soient mis à jour sur un stockage stable avant que le serveur ne réponde à un message. % ledger: b3:raft-persist
+Le magasin les écrit sous forme d'enregistrements ajoutés à un fichier par réplique, \code{wal.log}. Un enregistrement de vote contient un \omterm{def:b3:replication-and-consensus:raft}{mandat} d'élection et un vote~; un enregistrement d'entrée contient un indice, un \omterm{def:b3:replication-and-consensus:raft}{mandat} d'élection et une commande. Chaque enregistrement commence par la longueur de sa charge utile et par le CRC-32 de cette charge, tous deux sous forme d'entiers de 4 octets en petit-boutiste.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=4.6mm, y=1cm,
+  f/.style={draw, minimum height=9mm, inner sep=1pt, align=center, anchor=south west}]
+\foreach \x/\n/\top/\val in {0/4/length/13, 4/4/CRC-32/{\tiny 0x85028524}, 8/1/V/{}, 9/8/election term/1, 17/4/voted for/1} {
+  \node[f, minimum width=\n*4.6mm, fill=omDef!8] at (\x,1.3) {\top\\\val};
+  \node[anchor=north] at (\x+\n/2,1.3) {\n};
+}
+\node[anchor=east, align=right, font=\small] at (-0.3,1.75) {vote\\[-2pt]{\scriptsize 21 octets, à 0}};
+\foreach \x/\n/\top/\val in {0/4/length/21, 4/4/CRC-32/{\tiny 0xDA839FBB}, 8/1/E/{}, 9/8/index/1, 17/8/election term/1, 25/4/command/\code{NOOP}} {
+  \node[f, minimum width=\n*4.6mm, fill=omMeth!10] at (\x,-0.2) {\top\\\val};
+  \node[anchor=north] at (\x+\n/2,-0.2) {\n};
+}
+\node[anchor=east, align=right, font=\small] at (-0.3,0.25) {entrée\\[-2pt]{\scriptsize 29 octets, à 21}};
+\end{tikzpicture}
+\par\smallskip{\small Les deux premiers enregistrements du fichier journal de la \cref{out:b3:project-replicated-store:m2}, avec la taille de chaque champ en octets. La longueur ne compte que la charge utile, à partir de la lettre~; la somme de contrôle est calculée sur les mêmes octets. La commande d'une entrée occupe le reste de la charge utile, si bien que sa longueur est celle de la charge utile moins 17.}
+\end{omfigure}
+
+\omcodes{code/bachelor-3/32-project-replicated-store/listings/store/src/wal.rs}{28-47,68-86}{Encodage d'un enregistrement, et décodage d'un fichier entier. Le décodage s'arrête au premier enregistrement tronqué ou dont la somme de contrôle ne correspond pas, et renvoie la longueur de la partie correcte.}\label{lst:b3:project-replicated-store:decode}
+
+Une panne au milieu d'un ajout laisse en fin de fichier un enregistrement déchiré~: son en-tête, une partie de sa charge utile, ou rien du tout. Le champ de longueur seul ne détecterait pas le cas d'un enregistrement dont la charge utile est entièrement présente mais dont les octets ne sont pas ceux qui ont été écrits, par exemple après qu'un \omterm{def:b3:file-systems:disk}{secteur} n'a été écrit qu'en partie~; la somme de contrôle le remarque (l'exercice~\ref{exo:b3:project-replicated-store:5} casse le décodeur d'une autre manière).
+
+\begin{proposition}[Rejeu d'un journal déchiré]\label{prop:b3:project-replicated-store:replay}
+Soit un fichier journal constitué des encodages $e_1 e_2 \cdots e_n$ des enregistrements $r_1, \ldots, r_n$, et soit $P$ un préfixe quelconque de celui-ci, de longueur $L$. Alors \code{decode_all} appliqué à $P$ renvoie $r_1, \ldots, r_k$ et la longueur $|e_1 \cdots e_k|$, où $k$ est le plus grand entier tel que $|e_1 \cdots e_k| \leq L$.
+\end{proposition}
+
+\begin{proof}
+Faits utilisés~: \code{decode_payload} inverse la partie charge utile de \code{encode}~; la somme de contrôle d'une charge utile inchangée correspond. Par récurrence sur $j \leq k$, après $j$ étapes le décodeur a renvoyé $r_1, \ldots, r_j$ et se trouve au décalage $|e_1 \cdots e_j|$~: pour $j < k$, l'enregistrement $e_{j+1}$ est entièrement contenu dans $P$, donc son en-tête et sa charge utile sont lus en entier, sa somme de contrôle correspond, et sa charge utile se décode en $r_{j+1}$. Au décalage $|e_1 \cdots e_k|$, soit il reste moins de 8 octets, et l'en-tête ne peut pas être lu, soit l'en-tête de $e_{k+1}$ est là mais les $len$ octets de sa charge utile ne sont pas tous dans $P$, puisque $e_{k+1}$ ne se termine pas à l'intérieur de $P$~; dans les deux cas la boucle s'arrête.
+\end{proof}
+
+Au démarrage, \code{Wal::open} lit le fichier, garde les enregistrements corrects et coupe le fichier à la fin du dernier, de sorte que le suivant soit ajouté juste après lui plutôt qu'après les octets déchirés, là où aucun rejeu ne l'atteindrait jamais. Un ajout consiste en un seul \code{write_all} de tous les enregistrements de l'étape, suivi de \code{sync_all}, qui ne rend la main qu'une fois que les données et les métadonnées du fichier ont été envoyées sur le disque. % ledger: b3:rust-sync-all
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/wal.rs}{92}{117}{Ouverture d'un fichier journal, et ajout à celui-ci~: une écriture et un vidage forcé pour tous les enregistrements d'une même étape.}\label{lst:b3:project-replicated-store:wal}
+
+La session écrit deux fois, montre le début du fichier journal en hexadécimal, arrête la réplique et retranche les 5 derniers octets du fichier. Une vraie panne ne peut déchirer qu'un enregistrement dont \code{sync_all} n'a pas rendu la main, donc un enregistrement dont le client n'a jamais reçu \code{OK}~; la session ne déchire un enregistrement acquitté que parce qu'un shell ne peut pas faire tomber un processus au milieu d'une écriture à la demande.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m2_session.txt}{Le fichier journal après deux écritures~: un vote, l'entrée vide \code{NOOP} du chef, puis les deux écritures, de 21, 29, 40 et 42 octets, soit 132 au total. Coupé à 127 octets, le rejeu du fichier donne trois enregistrements~; la réplique le coupe à 90 octets, remporte le \omterm{def:b3:replication-and-consensus:raft}{mandat}~2 et ajoute un vote et une nouvelle entrée vide~: $90 + 21 + 29 = 140$. L'écriture déchirée a disparu et la précédente est relue.}\label{out:b3:project-replicated-store:m2}
+
+Les tests de ce jalon coupent un fichier de six enregistrements à chacun de ses octets et vérifient que \code{Wal::open} rend exactement les enregistrements entiers situés avant la \omterm{def:b3:distributed-systems:cuts}{coupure}, laisse le fichier à leur longueur et accepte un nouvel enregistrement après eux~; ils inversent à tour de rôle chaque octet du fichier et vérifient que le rejeu s'arrête à l'enregistrement qui le contient~; et ils vérifient le CRC-32 par rapport à sa valeur de vérification standard, \code{0xCBF43926} pour la chaîne de caractères ASCII \code{123456789}.
+
+\section{Jalon 3~: Raft comme automate à états pur}\label{sec:b3:project-replicated-store:raft}
+
+Un nœud \omterm{def:b3:replication-and-consensus:raft}{Raft} réagit à trois événements~: le temps qui passe, l'arrivée d'un message et la commande d'un client. Dans \code{raft.rs}, chacun est un appel de méthode, \code{tick}, \code{receive} et \code{propose}, et aucun ne lit une horloge, une socket ou un fichier. Chacune remplit un \code{Output} avec ce que le nœud doit faire ensuite~: les enregistrements à forcer dans le fichier journal, les messages à envoyer, et les entrées nouvellement validées à appliquer. L'ordre fait partie du contrat~: d'abord les enregistrements, puis les messages. Comme le module ne fait rien d'autre, il peut tourner sans changement dans un test, sur un réseau simulé, ou dans un processus sur un réseau réel.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{151}{188}{Le temps. Un suiveur ou un candidat dont la minuterie expire lance une élection dans un nouveau \omterm{def:b3:replication-and-consensus:raft}{mandat}, en inscrivant durablement son vote pour lui-même avant de demander celui des autres~; un chef envoie ses messages d'ajout tous les \code{HEARTBEAT} tops. Un nouveau chef propose aussitôt une entrée vide.}\label{lst:b3:project-replicated-store:tick}
+
+L'entrée vide \code{NOOP} est le dispositif de l'article de \omterm{def:b3:replication-and-consensus:raft}{Raft}~: un nouveau chef ne sait pas quelles entrées de son journal sont validées, et la règle de validation ne lui permet de valider que les entrées de son propre \omterm{def:b3:replication-and-consensus:raft}{mandat}~; il valide donc une entrée vide, et avec elle les entrées antérieures. % ledger: b3:raft-noop
+Le vote suit la restriction d'élection du \cref{ch:b3:replication-and-consensus}~: un candidat n'obtient un vote que si son journal est au moins aussi à jour que celui du votant, la comparaison se faisant d'abord sur le \omterm{def:b3:replication-and-consensus:raft}{mandat} de la dernière entrée, puis sur la longueur.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{236}{255}{Une requête de vote. Un message portant un \omterm{def:b3:replication-and-consensus:raft}{mandat} plus grand a déjà fait du nœud un suiveur dans ce \omterm{def:b3:replication-and-consensus:raft}{mandat}. Le vote est inscrit durablement avant que la réponse ne soit envoyée.}\label{lst:b3:project-replicated-store:vote}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{309}{345}{Un suiveur qui reçoit des entrées, après avoir refusé tout message d'un \omterm{def:b3:replication-and-consensus:raft}{mandat} plus ancien. Il refuse lorsqu'il n'a pas, à \code{prev_index}, d'entrée portant le \omterm{def:b3:replication-and-consensus:raft}{mandat} d'élection du chef, et sa réponse indique au chef où essayer ensuite~; sinon il retire un suffixe en conflit et ajoute les nouvelles entrées.}\label{lst:b3:project-replicated-store:append}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{347}{358}{La règle de validation du chef, appliquée après chaque réponse positive d'un suiveur.}\label{lst:b3:project-replicated-store:commit}
+
+Tester ce code sur de vrais processus permettrait de trouver peu de bogues~: les vrais réseaux perdent peu de messages, et les plantages surviennent quand le testeur le décide. Le simulateur de \code{sim.rs} fait tourner trois nœuds dans un seul processus, sur un réseau qui lui est propre. Le temps avance par tics. Un message est livré 1 à 3 tics après son envoi, ou perdu avec une probabilité donnée~; à chaque tic, chaque nœud tombe en panne avec une probabilité donnée, reste arrêté 20 à 59 tics, et redémarre à partir des enregistrements qu'il avait forcés sur son disque simulé, et de rien d'autre. Le chef propose une nouvelle commande tous les 2 tics. Tous les tirages aléatoires viennent d'un seul générateur initialisé avec le numéro de l'exécution, de sorte qu'une exécution qui échoue peut être rejouée à l'identique.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/sim.rs}{173}{210}{Un tic du simulateur~: redémarrages, pannes, puis le tic de chaque nœud en marche et la commande suivante du chef. Une panne conserve le disque du nœud et perd tout le reste.}\label{lst:b3:project-replicated-store:sim}
+
+Après chaque étape, le simulateur vérifie les \omterm{def:b3:concurrency:properties}{propriétés de sûreté} de \omterm{def:b3:replication-and-consensus:raft}{Raft}. Sûreté de l'élection~: aucun \omterm{def:b3:replication-and-consensus:raft}{mandat} d'élection n'a deux chefs. Complétude du chef~: un nœud qui devient chef détient toutes les entrées déjà appliquées quelque part. Sûreté de la machine d'état~: aucun indice n'est jamais appliqué avec deux entrées différentes. À la fin de l'exécution, la correspondance des journaux~: deux journaux qui concordent sur le \omterm{def:b3:replication-and-consensus:raft}{mandat} d'élection à un indice donné concordent sur tout ce qui le précède.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m3_session.txt}{Une exécution racontée événement par événement, et mille exécutions avec 5~\% de messages perdus et une probabilité de panne de 0,2~\% par nœud et par tic~: 2\,217 pannes, 1\,699 élections, 182\,137 entrées validées, et aucune propriété n'a été brisée.}\label{out:b3:project-replicated-store:m3}
+
+Une exécution sans violation ne prouve rien pour la suivante, mais le simulateur détecte bien les implémentations défaillantes. Deux fautes peuvent y être activées, et les pannes rendues plus fréquentes, à 0,5~\% par nœud et par tic~: un nœud qui perd son vote à son redémarrage, et une panne qui perd les enregistrements de la dernière étape du nœud, comme si celui-ci avait envoyé ses messages avant de forcer son journal. Sur 2\,000 exécutions, la première brise la sûreté dans 107 cas et la seconde dans 18, alors que le code correct ne la brise dans aucun (l'\cref{exo:b3:project-replicated-store:11}).
+
+\section{Jalon 4~: trois processus}\label{sec:b3:project-replicated-store:network}
+
+Un réplica est un processus qui comporte trois sortes de threads. L'écouteur accepte les connexions et lance un thread pour chacune (\cref{lst:b3:project-replicated-store:serve}). Pour chacun des autres réplicas, un thread émetteur possède la connexion vers celui-ci~: il reçoit les messages \omterm{def:b3:replication-and-consensus:raft}{Raft} sur un canal, les écrit, et se reconnecte lorsque la connexion se rompt~; un message qui ne peut pas être écrit est abandonné, ce que \omterm{def:b3:replication-and-consensus:raft}{Raft} tolère, puisque le chef renvoie à son battement suivant. La boucle principale possède tout le reste~: le nœud \omterm{def:b3:replication-and-consensus:raft}{Raft}, la table et le fichier journal. Chaque entrée lui parvient sous forme d'événement sur un seul canal, de sorte qu'elle traite une entrée à la fois et n'a besoin d'aucun verrou.
+
+Les messages \omterm{def:b3:replication-and-consensus:raft}{Raft} circulent sous forme de lignes de texte, comme le font les commandes des clients~:
+
+\begin{center}
+\small
+\begin{tabular}{p{0.45\linewidth}p{0.45\linewidth}}
+\hline
+ligne & message \\
+\hline
+\texttt{VOTE?\ t last\_index last\_term} & demande de vote au \omterm{def:b3:replication-and-consensus:raft}{mandat} d'élection $t$ \\
+\code{VOTE t g} & la réponse, $g = 1$ si le vote est accordé \\
+\code{APPEND t prev prev_term commit n} & entrées après l'indice \code{prev}~; les $n$ lignes suivantes sont les entrées, chacune \code{term command} \\
+\code{APPENDED t s match} & la réponse, $s = 1$ en cas de succès~; \code{match} est le dernier indice dont on sait qu'il concorde \\
+\hline
+\end{tabular}
+\end{center}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{192}{211}{La boucle principale attend un événement jusqu'à l'échéance du tic suivant~; un tic échoit toutes les 10~ms, que des événements continuent d'arriver ou non. Avec \code{--batch}, elle prend aussi tous les autres événements déjà en attente, pour la mesure de la fin du chapitre.}\label{lst:b3:project-replicated-store:loop}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{212}{243}{Les événements. L'écriture d'un client est proposée à \omterm{def:b3:replication-and-consensus:raft}{Raft}, et son canal de réponse est gardé dans \code{pending} sous l'indice de l'entrée~; une lecture reçoit sa réponse aussitôt, à partir de la table~; un suiveur répond en indiquant le chef qu'il connaît.}\label{lst:b3:project-replicated-store:events}
+
+Les délais d'élection d'un réplica sont tirés entre 15 et 30 tics de 10~ms, soit 150 à 300~ms, l'intervalle que l'article de \omterm{def:b3:replication-and-consensus:raft}{Raft} donne en exemple. % ledger: b3:raft-timeouts
+Pour les sessions de ce chapitre, l'option \code{--stagger} donne au réplica $n$ un délai d'environ $100 + 200(n - 1)$~ms à la place, de sorte que le réplica~1 soit le premier à se présenter et que les sessions puissent être rejouées avec le même chef. Chaque réplica écrit dans son propre répertoire, \code{node1} à \code{node3}, dans son fichier journal, et dans un fichier \code{pid} qui contient son numéro de processus, que les sessions utilisent pour l'arrêter.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m4_session.txt}{Trois réplicas. Le réplica~1 est élu au \omterm{def:b3:replication-and-consensus:raft}{mandat} d'élection~1~; sollicités par un client, les suiveurs le renvoient vers lui. Le réplica~3 n'applique l'écriture que lorsqu'il apprend qu'elle est validée, par un ajout ultérieur, de sorte que la session attend que sa table égale celle du chef avant de l'afficher.}\label{out:b3:project-replicated-store:m4}
+
+\section{Jalon 5~: tuer le chef}\label{sec:b3:project-replicated-store:kill}
+
+La session de ce jalon écrit cinq clés par le réplica~1, puis le tue avec \code{kill -9}, ce qui ne laisse au processus aucune chance de faire quoi que ce soit de plus~: ses threads, ses connexions et sa table disparaissent, et seul son fichier journal subsiste.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m5_session.txt}{Le chef tué. Le réplica~2 est élu au \omterm{def:b3:replication-and-consensus:raft}{mandat} d'élection~2 et sert les cinq clés écrites par le réplica~1~; après son redémarrage, le réplica~1 rejoue son journal, soit six entrées, et le nouveau chef lui envoie les deux qu'il avait manquées.}\label{out:b3:project-replicated-store:m5}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1.12cm, y=1cm, >={Stealth[length=1.6mm]},
+  ev/.style={fill, circle, inner sep=1.2pt}]
+\foreach \n/\y in {1/2.8, 2/1.4, 3/0} \node[anchor=east, font=\small] at (-0.2,\y) {node \n};
+\draw[thick] (0,2.8) -- (3.2,2.8); \draw[thick, dashed, black!40] (3.2,2.8) -- (8.8,2.8); \draw[thick] (8.8,2.8) -- (12,2.8);
+\draw[thick] (0,1.4) -- (12,1.4); \draw[thick] (0,0) -- (12,0);
+\node[ev] at (0.4,2.8) {}; \node[above, align=center] at (0.4,2.8) {chef,\\mandat 1};
+\node[above, align=center] at (1.8,2.8) {\code{SET} a à e,\\validée};
+\draw[->, omProp] (1.5,2.8) -- (1.7,1.4); \draw[->, omProp] (1.9,2.8) -- (2.3,0);
+\node[font=\normalsize, red!70!black] at (3.2,2.8) {$\times$}; \node[above=1.5mm] at (3.2,2.8) {\code{kill -9}};
+\node[ev] at (4.2,1.4) {}; \node[above, align=center] at (4.2,1.4) {candidat,\\mandat 2};
+\draw[->] (4.2,1.4) -- node[left] {\code{VOTE?}} (4.5,0);
+\draw[->] (4.9,0) -- node[right] {\code{VOTE}} (5.2,1.4);
+\node[ev] at (5.6,1.4) {}; \node[above, align=center] at (5.7,1.4) {chef,\\mandat 2};
+\node[ev] at (6.8,0) {}; \node[below, align=center] at (6.8,0) {\code{GET c}:\\\code{REDIRECT 2}};
+\node[ev] at (7.1,1.4) {}; \node[below] at (7.1,1.4) {\code{VALUE 1}};
+\node[ev] at (8.0,1.4) {}; \node[above, align=center] at (8.0,1.4) {\code{SET f 2}:\\\code{OK}};
+\node[ev] at (8.8,2.8) {}; \node[above, align=center] at (8.8,2.8) {à jour~: 6 entrées,\\mandat 1};
+\draw[->, omProp] (9.6,1.4) -- node[right, align=left] {\code{APPEND}, prev 6,\\entrées 7 et 8} (9.9,2.8);
+\node[ev] at (11.3,2.8) {}; \node[above, align=center] at (11.3,2.8) {6 clés,\\rattrapé};
+\end{tikzpicture}
+\par\smallskip{\small Les événements de \cref{out:b3:project-replicated-store:m5}, dans leur ordre, non à l'échelle. Pendant que le réplica~1 est arrêté, les réplicas 2 et 3 forment une majorité~: ils élisent un chef et valident. L'entrée~7 est le \code{NOOP} du nouveau chef, l'entrée~8 l'écriture de \code{f}.}
+\end{omfigure}
+
+Aucune des cinq écritures acquittées ne peut être perdue. Chacune n'a été acquittée qu'une fois inscrite dans les fichiers journaux d'une majorité, le réplica~1 et au moins un autre~; tout nouveau chef a besoin du vote de l'un de ces deux réplicas en plus du sien, et la restriction d'élection fait refuser à ce réplica un candidat dont le journal ne contient pas l'entrée. C'est la complétude du chef, rappelée plus haut~; la session n'en montre qu'un cas, et le test \code{kill_the_leader} de la caisse le répète avec vingt écritures réparties sur les trois réplicas.
+
+Un client dont l'écriture était en vol lorsque le chef est mort est dans une autre situation~: sa connexion se rompt, ou sa réponse n'arrive jamais, et il ne peut pas savoir si son écriture a été validée. Le nouveau chef peut détenir l'entrée et la valider, ou ne pas la détenir. Lorsqu'un réplica qui était chef perd son rôle, il répond à chaque écriture encore en attente par \code{ERR unknown outcome}, la seule réponse honnête~; il en va de même pour une écriture dont l'indice a été ensuite occupé par une entrée d'un autre chef.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{244}{272}{La fin de la boucle principale~: les enregistrements forcés avant que tout message ne parte, puis les messages, puis les entrées validées appliquées dans l'ordre, chacune répondant à son client si ce réplica l'a proposée.}\label{lst:b3:project-replicated-store:apply}
+
+\section{Jalon 6~: le contrôle de cohérence}\label{sec:b3:project-replicated-store:check}
+
+La commande \code{store load} lance quatre threads clients, chacun envoyant 150 commandes aléatoires sur trois clés et consignant chacune sous forme de ligne~: le client, les instants d'envoi de la requête et de réception de la réponse, en microsecondes sur une horloge commune aux threads, la clé, et le résultat. Une requête dont la réponse n'est jamais arrivée, ou est arrivée sous forme d'erreur, est consignée avec \code{?} à la place de sa fin et de tout résultat qu'elle aurait eu~: elle a pu prendre effet ou non, à n'importe quel instant après son début.
+
+Le \omterm{def:b3:complexity-classes:np}{vérificateur} traite chaque clé comme un registre, une valeur qu'une écriture remplace, qu'une lecture renvoie et qu'un effacement vide, et il cherche comme dans le \cref{ch:b3:concurrency}~: choisir une opération qui peut venir en premier, c'est-à-dire une opération commencée avant la fin de toutes les autres opérations restantes ayant une réponse~; l'appliquer au registre si son résultat consigné correspond~; et recommencer. Il retient les états déjà réfutés, un ensemble d'opérations restantes avec une valeur de registre, afin de ne jamais les explorer deux fois. Les opérations sans réponse peuvent être omises à la fin.
+
+\omcodes{code/bachelor-3/32-project-replicated-store/listings/store/src/lincheck.rs}{46-55,57-86}{La recherche pour une clé. \code{step} indique comment le registre change si l'opération prend effet maintenant, ou qu'elle ne le peut pas, parce que son résultat serait différent.}\label{lst:b3:project-replicated-store:lincheck}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1.05cm, y=0.75cm, >={Stealth[length=1.6mm]},
+  op/.style={draw, fill=omDef!10, minimum height=4mm, inner sep=0pt}]
+\draw[->] (0,-0.6) -- (12,-0.6) node[right] {ms};
+\foreach \t in {0,2,...,10} { \draw (\t,-0.65) -- (\t,-0.55); \node[below] at (\t,-0.65) {\t}; }
+\foreach \c/\y in {1/4, 2/3, 3/2, 4/1} \node[anchor=east, font=\small] at (-0.2,\y) {client \c};
+\newcommand{\hop}[4]{\node[op, minimum width=#3*1.05cm-0.4pt, anchor=west] at (#1,#2) {}; \node at (#1+#3/2,#2+0.45) {#4};}
+\hop{0}{4}{4}{\code{SET a}}
+\hop{2}{3}{4}{\code{GET}: \code{a}}
+\hop{3}{2}{5}{\code{SET b}}
+\hop{7}{3}{2}{\code{GET}: \code{b}}
+\hop{10}{4}{1}{\code{GET}: ?}
+\node[op, minimum width=5.6cm, anchor=west, fill=omDef!4, dashed] at (5,1) {}; \node at (7.5,1.45) {\code{DEL}, sans réponse};
+\draw[dashed, ->] (10.4,1) -- (11.8,1);
+\foreach \x/\y/\k in {1/4/1, 3.5/3/2, 5/2/3, 8/3/4, 9.5/1/5} { \fill[omProp] (\x,\y) circle (2pt); \node[omProp, below=1pt] at (\x,\y-0.15) {\k}; }
+\end{tikzpicture}
+\par\smallskip{\small Une petite histoire d'une clé, chaque requête étant tracée depuis son envoi jusqu'à sa réponse. Les points numérotés forment une linéarisation~: l'écriture de \code{a}, la lecture de \code{a}, l'écriture de \code{b}, la lecture de \code{b}, puis l'effacement, qui peut aussi n'avoir jamais eu lieu. La dernière lecture peut donc renvoyer \code{b} ou rien, et le \omterm{def:b3:complexity-classes:np}{vérificateur} accepte les deux~; il refuse \code{a}, qui avait été écrasé avant le début de cette lecture.}
+\end{omfigure}
+
+Vérifier chaque clé séparément suffit, car la \omterm{def:b3:concurrency:linearisability}{linéarisabilité} est locale.
+
+\begin{proposition}[Localité]\label{prop:b3:project-replicated-store:local}
+Une histoire d'opérations sur plusieurs clés est \omterm{def:b3:concurrency:linearisability}{linéarisable} si les opérations sur chaque clé, prises isolément, forment une histoire \omterm{def:b3:concurrency:linearisability}{linéarisable}.
+\end{proposition}
+
+\begin{proof}
+Faits utilisés~: \cref{def:b3:concurrency:linearisability}. Fixons pour chaque clé $k$ une linéarisation, un ordre $o_1, o_2, \ldots$ de ses opérations qui est une histoire correcte d'un registre et qui respecte l'ordre temporel réel. Donnons à chaque opération $o_j$ l'instant $t(o_j) = \max_{i \leq j} \mathrm{start}(o_i)$. Alors $t(o_j) \geq \mathrm{start}(o_j)$, et $t(o_j) \leq \mathrm{end}(o_j)$~: si un $o_i$ avec $i \leq j$ avait commencé après la fin de $o_j$, $o_j$ précéderait $o_i$ dans le temps réel et viendrait avant lui dans l'ordre, donc $i > j$, une contradiction. Les instants ne décroissent jamais le long de l'ordre. Trions maintenant toutes les opérations de toutes les clés selon leur instant, et les opérations d'une même clé ayant le même instant selon leur place dans l'ordre de cette clé. Le résultat conserve l'ordre de chaque clé, donc chaque clé voit une histoire correcte de registre, et les opérations sur des clés différentes n'interagissent pas. Il respecte l'ordre temporel réel~: si $a$ se termine avant que $b$ ne commence, alors $t(a) \leq \mathrm{end}(a) < \mathrm{start}(b) \leq t(b)$.
+\end{proof}
+
+La session lance la charge contre trois répliques et tue le chef 0.4 seconde après le début, puis vérifie l'histoire.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m6_session.txt}{Six cents opérations, dont celles en vol au moment de la panne ont une issue inconnue~; l'histoire admet une linéarisation sur chacune des trois clés.}\label{out:b3:project-replicated-store:m6}
+
+Une histoire reconnue \omterm{def:b3:concurrency:linearisability}{linéarisable} montre seulement que cette exécution n'a rien fait de mal. Les lectures du magasin ne sont en fait pas toujours \omterm{def:b3:concurrency:linearisability}{linéarisables}~: un chef répond à une lecture à partir de sa table, et dans deux situations sa table est en retard sur l'état validé (l'exercice~\ref{exo:b3:project-replicated-store:7}). Le remède proposé dans l'article de \omterm{def:b3:replication-and-consensus:raft}{Raft} consiste pour un chef à s'assurer qu'il n'a pas été destitué avant de répondre à une lecture, en échangeant d'abord des battements de cœur avec une majorité~; un bail fondé sur les battements de cœur évite cet échange, mais rend la sûreté dépendante d'une dérive d'horloge bornée. % ledger: b3:raft-reads
+Les tests de la caisse couvrent les six jalons~:
+
+\begin{center}
+\small
+\begin{tabular}{p{0.22\linewidth}p{0.68\linewidth}}
+\hline
+fichier de test & ce qu'il vérifie \\
+\hline
+\code{lincheck.rs} & le protocole affiché puis relu, le \omterm{def:b3:complexity-classes:np}{vérificateur} sur des histoires écrites à la main, parmi lesquelles celle de la figure ci-dessus, une lecture périmée, et des écritures et suppressions sans réponse \\
+\code{wal_crash.rs} & une \omterm{def:b3:distributed-systems:cuts}{coupure} à chaque octet (\cref{prop:b3:project-replicated-store:replay})~; chaque octet retourné arrête le rejeu à son enregistrement~; la valeur de contrôle du CRC-32 \\
+\code{raft_sim.rs} & 2\,000 exécutions simulées sans violation de sûreté~; le résumé de la \cref{out:b3:project-replicated-store:m3}~; les deux fautes détectées~; la restriction d'élection~; une lecture périmée par un chef destitué \\
+\code{cluster.rs} & trois processus~: le chef tué, chaque écriture acquittée relue depuis le nouveau chef, l'ancien chef remis à niveau~; une histoire sous panne, vérifiée \omterm{def:b3:concurrency:linearisability}{linéarisable} \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{Mesure}\label{sec:b3:project-replicated-store:measure}
+
+La \omterm{def:b3:replication-and-consensus:replication}{réplication} a un prix. La commande \code{store bench} lance 16 clients qui envoient des commandes \code{SET} au chef pendant 3 secondes, chacun attendant sa réponse avant d'envoyer la suivante, et compte les écritures acquittées. L'option \code{--batch} fait prendre à la boucle principale tous les événements déjà en attente, jusqu'à 256, avant de forcer le journal, de sorte qu'un seul \code{sync_all} couvre les écritures de nombreux clients.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/bench.txt}{Écritures par seconde sur l'ordinateur portable de l'auteur, une réplique puis trois sur la même machine, chacune sans puis avec regroupement.}\label{out:b3:project-replicated-store:bench}
+
+Sans regroupement, chaque écriture coûte un vidage forcé du journal au chef, et avec trois répliques un second vidage chez un suiveur avant que le chef puisse compter une majorité~: une réplique acquitte environ 260 écritures par seconde, trois en acquittent environ 150. Avec regroupement, les écritures en attente au même moment partagent leurs vidages, et le gain est important, plus de six fois pour une réplique et plus de deux fois pour trois. L'exercice~\ref{exo:b3:project-replicated-store:12} construit un modèle de ces nombres.
+
+\begin{inpractice}
+Trois éléments qu'un magasin d'usage réel exige sont absents de celui-ci. Le pipelining~: le chef peut envoyer de nouvelles entrées à un suiveur avant que les précédentes soient acquittées, afin que le réseau et les disques travaillent en même temps. Une borne sur le journal, qui ici croît indéfiniment~: une réplique peut écrire de temps en temps un instantané de sa table, supprimer le journal qui le précède, et envoyer l'instantané à un suiveur trop en retard (l'exercice~\ref{exo:b3:project-replicated-store:9} se contente de compacter le fichier). Les changements de l'ensemble des répliques, que mentionne le \cref{ch:b3:replication-and-consensus}~: ajouter une réplique ne doit jamais permettre à l'ancien et au nouvel ensemble de former deux majorités à la fois.
+\end{inpractice}
+
+\section{Exercices}\label{sec:b3:project-replicated-store:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:1}
+Écrire les octets qu'un client envoie pour fixer la clé \code{ferry} à \code{8h15}, et les compter. Donner ensuite la réponse du serveur à chacune des lignes \code{SET a=b 1}, \code{SET a b=c}, \code{GET a b}, \code{DEL}\,\textvisiblespace\,\textvisiblespace\code{a} (deux espaces), \code{status}, et aux trois octets \code{GET} envoyés sans saut de ligne juste avant que le client ferme la connexion.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:2}
+La réplique décrite dans la \cref{out:b3:project-replicated-store:m2} tombe en panne quand exactement 100 octets de son fichier de journal ont atteint le disque. Quels enregistrements trouve-t-elle au redémarrage, quelle est la taille du fichier après \code{Wal::open}, et quelle valeur de \code{bridge} un client peut-il lire~? Quels clients ont pu recevoir \code{OK}~?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:3}
+Trois répliques détiennent des journaux dont les entrées ont les \omterm{def:b3:replication-and-consensus:raft}{mandats} suivants~: S1~: 1, 1, 2~; S2~: 1, 1, 3~; S3~: 1, 1. Les trois sont au \omterm{def:b3:replication-and-consensus:raft}{mandat} 3 et aucune n'a voté pendant celui-ci. Laquelle d'entre elles peut remporter le \omterm{def:b3:replication-and-consensus:raft}{mandat} 4~? Si S1 gagne, que devient la troisième entrée de S2, et pourquoi cela ne fait-il perdre aucune écriture acquittée~?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:4}
+Trois répliques sont lancées avec \code{--stagger}, et la session exécute \code{store send 1 SET x 1}, tue la réplique~2 avec \code{kill -9}, exécute \code{store send 3 SET y 2}, tue la réplique~3 de la même façon, puis exécute \code{store send 1 SET z 3}, \code{store send 1 GET x} et \code{store send 1 STATUS}. Prédire chaque ligne qu'affichent les commandes, et expliquer la troisième.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:5}
+Une première version de \code{decode_all} faisait confiance au champ de longueur~: elle prenait comme charge utile les octets allant de la fin de l'en-tête à \code{min(at + 8 + len, bytes.len())}, sans vérifier la somme de contrôle. Tronquer de 5 octets avant sa fin le fichier de journal des deux écritures \code{SET bridge open} et \code{SET bridge closed}, et montrer ce que cette version rejoue. La corriger, puis tester la correction à chaque \omterm{def:b3:distributed-systems:cuts}{coupure}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:6}
+Ajouter une commande \code{CAS key old new}, qui fixe \code{key} à \code{new} si elle contient \code{old}, répond \code{OK} si c'est le cas, \code{VALUE v} avec la valeur trouvée si ce n'est pas le cas, et \code{NOTFOUND} si la clé est absente. Le chef doit-il la décider à sa réception, ou au moment où il l'applique~? Implémenter cette décision et tester que chaque réplique donne les mêmes réponses sur un journal de quatre commandes.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:7}
+Montrer deux exécutions dans lesquelles une \code{GET} auquel répond le magasin renvoie une valeur qu'une histoire ne peut pas linéariser~: l'une avec un chef coupé des deux autres répliques, l'autre avec un chef qui vient d'être élu. Décrire ensuite un indice de lecture~: ce que le chef enregistre à la réception d'une \code{GET}, ce qu'il attend, et pourquoi chacune des deux exécutions reçoit alors une réponse correcte ou n'en reçoit aucune.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:8}
+Avec trois répliques, sans perte et sans autre trafic, compter les messages de \omterm{def:b3:replication-and-consensus:raft}{Raft} depuis le moment où le chef propose une écriture jusqu'à celui où il l'applique, et les messages par lesquels les suiveurs apprennent que l'écriture est validée. Quels sont ces décomptes pour $N$ répliques~?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:9}
+Le fichier de journal ne fait que croître~: chaque enregistrement de vote y reste, et de même chaque entrée remplacée plus tard par une autre. Écrire une fonction qui compacte une liste d'enregistrements en la plus courte liste qui, rejouée, donne le même \omterm{def:b3:replication-and-consensus:raft}{mandat} d'élection, le même vote et le même journal, et tester que les deux listes se rejouent jusqu'au même état sur un journal qui commence par une entrée vide à l'indice 1, puis comporte 20 \omterm{def:b3:replication-and-consensus:raft}{mandats} d'élection dans lesquels chaque \omterm{def:b3:replication-and-consensus:raft}{mandat} $t$ écrit un enregistrement de vote et cinq entrées à partir de l'indice $2t$. Combien de ses 121 enregistrements subsistent~?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:10}
+Prouver que la recherche décrite dans le \cref{lst:b3:project-replicated-store:lincheck} renvoie vrai si et seulement si l'histoire de la clé admet une linéarisation dont on a retiré certaines opérations sans réponse. Prouver d'abord qu'une opération ne peut être la première d'une telle linéarisation que si elle a commencé avant la fin de chaque opération ayant reçu une réponse, puis que mémoriser les états réfutés ne change aucun résultat.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:11}
+Le premier défaut du simulateur redémarre un nœud sans ses enregistrements de vote~; le second fait perdre, lors d'une panne, les enregistrements de la dernière étape du nœud, après que ses messages ont été envoyés. Pour chacun, expliquer quelle \omterm{def:b3:concurrency:properties}{propriété de sûreté} se brise et comment, puis construire une courte exécution qui la brise. Sur 2\,000 exécutions avec 5~\% de pertes et 0.5~\% de pannes par nœud et par tic, la première faute brise la sûreté dans 107 exécutions, dont 106 d'abord par la sûreté de l'élection, et la seconde dans 18 exécutions, dont 17 d'abord par la complétude du chef. Pourquoi chaque faute brise-t-elle le plus souvent cette propriété-là~?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:12}
+D'après la \cref{out:b3:project-replicated-store:bench}, estimer la durée d'un vidage forcé sur l'ordinateur portable de l'auteur. Construire un modèle des quatre nombres, avec la durée d'un vidage et le nombre d'écritures en attente au moment où la boucle principale prend ses événements, et dire ce qui borne le gain du regroupement avec 16 clients. Pourquoi le gain est-il plus faible avec trois répliques qu'avec une seule~?
+\end{exercise}

@@ -1,0 +1,273 @@
+\chapter{Processamento e otimização de consultas}\label{ch:b3:query-optimisation}
+
+Uma consulta SQL diz quais linhas são desejadas, nunca como encontrá-las. Entre as duas coisas está o otimizador, que transforma a consulta em uma árvore de algoritmos e, entre as muitas árvores equivalentes, escolhe uma que espera ser barata. Este capítulo constrói as duas metades sobre os arquivos de páginas do \cref{ch:b3:database-storage}: um executor cujos operadores contam cada página que leem e escrevem, as cinco maneiras de juntar duas tabelas com seus custos exatos, as reescritas algébricas que preservam o significado de uma consulta enquanto reduzem seus resultados intermediários, as estatísticas que estimam quantas linhas cada passo vai produzir e a programação dinâmica que busca as ordens de junção. O relatório de empréstimos atrasados da biblioteca é planejado à mão, pelo programa e pelo SQLite, e os três são comparados.
+
+\begin{recall}
+A álgebra relacional constrói consultas a partir da seleção $\sigma$, da projeção $\pi$, da renomeação, do produto e da junção $\bowtie$, cada uma levando relações a uma relação; uma junção por igualdade $R \bowtie_{a = b} S$ mantém os pares de tuplas com $r.a = s.b$ (volume do primeiro ano). A ordenação por comparação exige $\Omega(n \log n)$ comparações; uma tabela de hash encontra uma chave em tempo constante esperado; a programação dinâmica resolve um problema a partir das soluções de seus subproblemas, cada uma calculada uma única vez (volume do primeiro ano). Uma \omterm{def:b3:database-storage:bptree}{árvore B+} de altura $h$ encontra uma chave em $h$ leituras de página (\cref{thm:b3:database-storage:height}).
+\end{recall}
+
+\section{Operadores, ordenação e junções}\label{sec:b3:query-optimisation:operators}
+
+\begin{definition}[Plano de consulta, operador físico, caminho de acesso]\label{def:b3:query-optimisation:plan}
+Um \emph{plano de consulta}\index{plano de consulta} é uma árvore cujas folhas leem relações armazenadas e cujos nós internos são \emph{operadores físicos}\index{operador físico}: algoritmos que implementam um operador relacional, como uma \omterm{def:b3:query-optimisation:joins}{junção por laços aninhados com blocos} ou uma ordenação externa, cada um com um custo em leituras e escritas de página. Um \emph{caminho de acesso}\index{caminho de acesso} é uma forma de ler as tuplas de uma relação armazenada: uma varredura completa ou uma busca por meio de um índice.
+\end{definition}
+
+O executor deste capítulo segue o modelo de iteradores: cada operador é um gerador do Python que puxa tuplas de seus filhos uma de cada vez, de modo que um plano roda sem armazenar o que passa entre operadores encadeados. É o modelo do sistema Volcano de Goetz Graefe, de 1994, e sua pesquisa de 1993 o descreve junto com as demais técnicas de avaliação de consultas. % ledger: b3:volcano-1994, b3:graefe-1993
+Uma relação é uma lista de páginas de dez tuplas, e cada página lida ou escrita passa por um \code{Disk} que a conta.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/exec.py}{29}{47}{Varredura, seleção e projeção como geradores; \code{materialise} escreve um fluxo como páginas.}\label{lst:b3:query-optimisation:exec}
+
+Uma relação maior que a memória não pode ser ordenada com \code{sorted}. Com $B$ páginas de memória, ela é ordenada em passagens sobre o arquivo.
+
+\begin{definition}[Ordenação externa por intercalação]\label{def:b3:query-optimisation:sort}
+A \emph{ordenação externa por intercalação}\index{ordenação externa por intercalação} ordena um arquivo de $N$ páginas com $B$ páginas de buffer. A passagem 0 lê $B$ páginas por vez, ordena-as na memória e as escreve como uma \emph{sequência} ordenada, obtendo $\lceil N/B \rceil$ sequências. Cada passagem seguinte intercala grupos de $B - 1$ sequências em uma só, lendo cada uma por meio de uma página de buffer e escrevendo pela última, até restar uma única sequência.
+\end{definition}
+
+\begin{theorem}[Custo da ordenação externa por intercalação]\label{thm:b3:query-optimisation:sort}
+A \omterm{def:b3:query-optimisation:sort}{ordenação externa por intercalação} de $N > B$ páginas faz $1 + \lceil \log_{B-1} \lceil N/B \rceil \rceil$ passagens e $2N(1 + \lceil \log_{B-1} \lceil N/B \rceil \rceil)$ leituras e escritas de página.
+\end{theorem}
+
+\begin{proof}
+A passagem 0 deixa $r_0 = \lceil N/B \rceil$ sequências. Uma passagem de intercalação transforma $r$ sequências em $\lceil r/(B-1) \rceil$, de modo que, após $k$ passagens de intercalação, restam $\lceil r_0 / (B-1)^k \rceil$ sequências (os arredondamentos se compõem: $\lceil \lceil x \rceil / m \rceil = \lceil x/m \rceil$ para um inteiro $m$). Resta exatamente uma sequência quando $(B-1)^k \ge r_0$, logo o menor $k$ com essa propriedade é $\lceil \log_{B-1} r_0 \rceil$. Cada passagem lê cada página uma vez e escreve cada página uma vez: $2N$ por passagem.
+\end{proof}
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/sort_ext.py}{12}{28}{\omterm{def:b3:query-optimisation:sort}{Ordenação externa por intercalação}: sequências de $B$ páginas, depois intercalações de $(B-1)$ vias com \code{heapq.merge}.}\label{lst:b3:query-optimisation:sort}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/sort_ext.txt}{A E/S contada é igual à fórmula para todos os tamanhos. Com 100 páginas de buffer, 10\,000 páginas são ordenadas em três passagens; com 3, em treze.}\label{out:b3:query-optimisation:sort}
+
+A base do logaritmo é o que a memória compra: com $B = 100$, duas passagens ordenam qualquer arquivo de até $100 \times 99 = 9\,900$ páginas, e três passagens quase um milhão. A maioria das ordenações reais leva duas passagens.
+
+\begin{definition}[Junção por laços aninhados, por laços aninhados com blocos, por laços aninhados indexada, por ordenação e intercalação e por hash]\label{def:b3:query-optimisation:joins}
+Sejam $R$ com $M$ páginas e $|R|$ tuplas, $S$ com $N$ páginas, e $B$ páginas de buffer livres. A \emph{junção por laços aninhados}\index{junção por laços aninhados} varre $S$ uma vez para cada tupla de $R$: $M + |R| N$ leituras de página. A \emph{junção por laços aninhados com blocos}\index{junção por laços aninhados com blocos} carrega $B - 2$ páginas de $R$ por vez e varre $S$ uma vez por bloco: $M + \lceil M/(B-2) \rceil N$. A \emph{junção por laços aninhados indexada}\index{junção por laços aninhados indexada} busca um índice sobre a coluna de junção de $S$ para cada tupla de $R$: $M + |R|(h + 1)$ para um índice de altura $h$ e uma tupla correspondente. A \emph{junção por ordenação e intercalação}\index{junção por ordenação e intercalação} ordena as duas entradas pela coluna de junção e as intercala: as duas ordenações mais $M + N$. A \emph{junção por hash}\index{junção por hash} constrói uma tabela de hash sobre a entrada menor e a sonda com a outra: $M + N$ se a menor couber em $B - 2$ páginas; caso contrário, a variante de Grace primeiro particiona as duas entradas em $B - 1$ baldes no disco, por meio de um hash da coluna de junção, e junta balde por balde: $3(M + N)$.
+\end{definition}
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/joins.py}{18}{33}{Os dois laços aninhados: uma vez por tupla, ou uma vez por bloco de $B - 2$ páginas.}\label{lst:b3:query-optimisation:nested}
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/joins.py}{59}{94}{Junções por ordenação e intercalação e por hash. A intercalação avança apenas em $S$, pois a coluna de $S$ é uma chave.}\label{lst:b3:query-optimisation:merge-hash}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/join_demo.txt}{As cinco junções de 10\,000 empréstimos com 1\,000 livros, 12 páginas de buffer. Cada custo contado é igual à sua fórmula, exceto o da \omterm{def:b3:query-optimisation:joins}{junção por hash} de Grace, cujos 22 arquivos de balde terminam em páginas parcialmente cheias.}\label{out:b3:query-optimisation:joins}
+
+A \omterm{def:b3:query-optimisation:joins}{junção por laços aninhados} tupla a tupla custa um milhão de leituras de página, enquanto a \omterm{def:b3:query-optimisation:joins}{junção por hash} custa 3\,328: trezentas vezes mais para as mesmas 10\,000 linhas. A \omterm{def:b3:query-optimisation:joins}{junção por laços aninhados com blocos} divide esse custo pelo número de tuplas por página e pelo tamanho do bloco. A \omterm{def:b3:query-optimisation:joins}{junção por laços aninhados indexada} paga $h + 1 = 3$ leituras por empréstimo, o que perde aqui porque todo empréstimo encontra correspondência; ela vence quando poucas tuplas de $R$ participam, depois de uma condição seletiva. A \omterm{def:b3:query-optimisation:joins}{junção por ordenação e intercalação} paga por duas ordenações, mas deixa seu resultado ordenado pela coluna de junção, o que um operador posterior pode aproveitar.
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.6\linewidth, height=6cm, xlabel={$M$, páginas de $R$}, ylabel={E/S de página}, ymode=log, xmin=100, xmax=1000, legend pos=outer north east, legend cell align=left, legend style={font=\small}]
+    \addplot[omThm, thick, mark=triangle*] table[x=M, y=inl] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{laços aninhados indexados}
+    \addplot[omDef, thick, mark=square*] table[x=M, y=bnl] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{laços aninhados por blocos}
+    \addplot[omThm, thick, dashed, mark=o] table[x=M, y=sm] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{ordenação e intercalação}
+    \addplot[omDef, thick, dashed, mark=*] table[x=M, y=hash] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{hash de Grace}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small E/S de página contada de quatro junções conforme $R$ cresce de 100 a 1\,000 páginas, com $S$ fixo em 100 páginas e 12 páginas de buffer. A \omterm{def:b3:query-optimisation:joins}{junção por laços aninhados} tupla a tupla está fora do gráfico: 100\,100 já em $M = 100$.}
+\end{omfigure}
+
+\section{Reescrita algébrica}\label{sec:b3:query-optimisation:rewriting}
+
+A mesma consulta tem muitas árvores algébricas. As leis do volume do primeiro ano dizem quais árvores são iguais: uma conjunção de condições é uma cascata de seleções, $\sigma_{c_1 \wedge c_2}(E) = \sigma_{c_1}(\sigma_{c_2}(E))$; as junções são comutativas e associativas, a menos da ordem das colunas; e uma seleção pode passar por uma junção.
+
+\begin{theorem}[Empurrar uma seleção através de uma junção]\label{thm:b3:query-optimisation:push}
+Se a condição $c$ usa apenas colunas de $E_1$, então $\sigma_c(E_1 \bowtie_\theta E_2) = \sigma_c(E_1) \bowtie_\theta E_2$.
+\end{theorem}
+
+\begin{proof}
+Uma tupla do lado esquerdo é um par $(t_1, t_2)$ com $t_1 \in E_1$, $t_2 \in E_2$, $\theta(t_1, t_2)$ verdadeira e $c(t_1, t_2)$ verdadeira. Como $c$ lê apenas colunas de $E_1$, $c(t_1, t_2) = c(t_1)$, de modo que as condições são $t_1 \in E_1$ e $c(t_1)$, isto é, $t_1 \in \sigma_c(E_1)$, junto com $t_2 \in E_2$ e $\theta(t_1, t_2)$: exatamente as tuplas do lado direito.
+\end{proof}
+
+A reescrita nunca altera o resultado e quase sempre o reduz cedo: uma seleção empurrada para baixo filtra antes da junção, em vez de depois. O \code{rewrite.py} empurra cada seleção o mais para baixo que suas colunas permitem e executa as duas árvores sobre as tabelas da cidade.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/rewrite.py}{25}{39}{Empurra uma seleção para o lado de uma junção que contém todas as colunas que ela lê.}\label{lst:b3:query-optimisation:push}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/rewrite.txt}{Empréstimos misteriosos atrasados, como escritos e como reescritos: as mesmas 11 linhas, com 1\,331 linhas intermediárias reduzidas a 162.}\label{out:b3:query-optimisation:rewrite}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, level distance=0.95cm, every node/.style={inner sep=2pt}, sibling distance=1.9cm]
+  \node at (0, 0) {$\pi$}
+    child {node {$\sigma_{\mathit{myst}}$}
+      child {node {$\sigma_{\mathit{late}}$}
+        child {node {$\bowtie$}
+          child {node {$\bowtie$}
+            child {node {$\bowtie$}
+              child {node {empréstimos}}
+              child {node {livros}}}
+            child {node {sócios}}}
+          child {node {pessoas}}}}};
+  \draw[->, thick, omDef] (2.6, -2.6) -- node[above, font=\scriptsize] {empurrar} (3.8, -2.6);
+  \begin{scope}[xshift=7.2cm, sibling distance=2.3cm]
+  \node at (0, 0) {$\pi$}
+    child {node {$\bowtie$}
+      child {node {$\bowtie$}
+        child {node {$\bowtie$}
+          child {node {$\sigma_{\mathit{late}}$} child {node {empréstimos}}}
+          child {node {$\sigma_{\mathit{myst}}$} child {node {livros}}}}
+        child {node {sócios}}}
+      child {node {pessoas}}};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small As duas árvores da \cref{out:b3:query-optimisation:rewrite}. À esquerda, cada junção carrega todos os 400 empréstimos e as condições eliminam 389 deles no final; à direita, a primeira junção já tem apenas 11 linhas.}
+\end{omfigure}
+
+Projeções podem ser empurradas para baixo do mesmo modo, desde que cada uma mantenha as colunas de que as junções e seleções posteriores precisam. Um plano construído apenas com essas regras, com seleções e projeções o mais baixo possível, já é bom; o que resta é escolher a ordem das junções e um algoritmo para cada uma, e para isso o otimizador precisa de números.
+
+\section{Estimando tamanhos}\label{sec:b3:query-optimisation:estimates}
+
+\begin{definition}[Seletividade, estimativa de cardinalidade, histograma de profundidade equalizada]\label{def:b3:query-optimisation:estimates}
+A \emph{seletividade}\index{seletividade} de uma condição sobre uma relação é a fração de suas tuplas que a satisfazem. Uma \emph{estimativa de cardinalidade}\index{estimativa de cardinalidade} é a previsão do otimizador para o número de tuplas que um operador produzirá na saída, calculada a partir de estatísticas armazenadas. Um \emph{histograma de largura equalizada} de uma coluna divide sua faixa de valores em baldes de mesma largura e armazena a contagem de cada balde; um \emph{histograma de profundidade equalizada}\index{histograma de profundidade equalizada} a divide por quantis, de modo que cada balde tenha aproximadamente o mesmo número de tuplas. Dentro de um balde, supõe-se que os valores estejam espalhados uniformemente, e que cada valor distinto tenha a mesma frequência.
+\end{definition}
+
+Sem estatísticas, um otimizador supõe valores uniformes: uma igualdade sobre uma coluna com $V$ valores distintos seleciona $1/V$ das tuplas. Com histogramas, ele se sai melhor onde os valores são assimétricos. A chuva diária da cidade é muito assimétrica: 447 dos 731 dias são secos.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/histogram.py}{17}{37}{Um \omterm{def:b3:query-optimisation:estimates}{histograma de profundidade equalizada} e a estimativa que qualquer histograma dá para um intervalo ou para uma igualdade.}\label{lst:b3:query-optimisation:histogram}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/histogram.txt}{Dois histogramas de 8 baldes sobre os mesmos 731 valores, três condições e duas colunas correlacionadas dos empréstimos.}\label{out:b3:query-optimisation:histogram}
+
+O histograma de largura equalizada coloca 568 dias no seu primeiro balde e os espalha por 2.5\,mm: ele estima 22 dias secos em vez de 447, e 358 dias entre 1 e 3\,mm em vez de 85. O \omterm{def:b3:query-optimisation:estimates}{histograma de profundidade equalizada} dá quatro baldes aos dias secos e fica próximo nos dois casos; ele é pior apenas na cauda longa, onde seu último balde espalha 92 dias de 4.6 a 20.1\,mm. Cada tipo de histograma é bom onde ele coloca muitos baldes.
+
+Condições sobre várias colunas são combinadas supondo independência: a \omterm{def:b3:query-optimisation:estimates}{seletividade} de $c_1 \wedge c_2$ é o produto das delas. Para duas colunas dos empréstimos, isso falha feio: um empréstimo vence 21 dias depois de sair, logo um empréstimo com vencimento antes de março saiu antes de março. O produto prevê 6.4 desses empréstimos; há 40. Para uma junção sobre colunas com $V(R, a)$ e $V(S, b)$ valores distintos, a estimativa padrão supõe que cada valor da coluna com menos valores apareça na outra:
+\[ |R \bowtie_{a = b} S| \approx \frac{|R|\,|S|}{\max(V(R, a), V(S, b))}. \]
+Para uma junção sobre uma chave estrangeira, ela é exata; nas demais, o erro pode ser grande, e os erros se multiplicam ao longo de um plano, pois a estimativa de cada junção se apoia nas estimativas das junções abaixo dela. Yannis Ioannidis e Stavros Christodoulakis estudaram essa propagação de erros através de junções em 1991. % ledger: b3:ioannidis-1991
+
+\section{Buscando um plano}\label{sec:b3:query-optimisation:search}
+
+\begin{definition}[Plano left-deep, ordem interessante, otimizador baseado em custos]\label{def:b3:query-optimisation:search}
+Um \emph{plano left-deep}\index{plano left-deep} junta uma relação armazenada de cada vez: toda junção tem uma relação armazenada como sua entrada da direita. Um \emph{otimizador baseado em custos}\index{otimizador baseado em custos} enumera planos, estima o custo de cada um a partir de estatísticas e guarda o mais barato. Uma \emph{ordem interessante}\index{ordem interessante} é uma ordem de classificação de um resultado intermediário que um operador posterior pode usar, como a ordem sobre uma coluna de junção necessária a uma junção posterior por ordenação e intercalação.
+\end{definition}
+
+Para $n$ relações há $n!$ ordens left-deep e $(2n - 2)!/(n - 1)!$ árvores de junção de qualquer formato (\cref{exo:b3:query-optimisation:8}): 720 e 30\,240 para seis relações. Patricia Selinger e colegas descreveram em 1979 a programação dinâmica que se segue. % ledger: b3:selinger-1979
+O \omterm{def:b3:query-optimisation:search}{plano left-deep} mais barato para um conjunto $S$ de relações termina juntando algum $r \in S$ a um plano para $S \setminus \{r\}$, e esse plano pode muito bem ser o mais barato para $S \setminus \{r\}$: assim, os melhores planos são calculados para conjuntos de tamanho crescente, cada um a partir dos melhores planos dos conjuntos com um elemento a menos. Planos que juntariam duas relações sem condição alguma entre elas, um produto cartesiano, são descartados.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/selinger.py}{17}{46}{Programação dinâmica sobre conjuntos de relações; cada junção tem seu custo calculado como \omterm{def:b3:query-optimisation:joins}{junção por hash} e como \omterm{def:b3:query-optimisation:joins}{junção por ordenação e intercalação}.}\label{lst:b3:query-optimisation:selinger}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/selinger.txt}{Consultas em cadeia e em estrela sobre relações geradas: algumas dezenas de planos com custo calculado em vez de $n!$ ordens.}\label{out:b3:query-optimisation:selinger}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1cm, y=1.1cm, on/.style={draw, fill=omDef!12, inner sep=2pt, rounded corners=2pt}, off/.style={draw=black!35, text=black!45, inner sep=2pt, rounded corners=2pt}]
+  \foreach \s/\x in {1/1.5, 2/3.5, 3/5.5, 4/7.5} { \node[on] (n\s) at (\x, 0) {\s}; }
+  \node[on] (n12) at (2.5, 1.2) {12}; \node[on] (n23) at (4.5, 1.2) {23}; \node[on] (n34) at (6.5, 1.2) {34};
+  \node[on] (n123) at (3.5, 2.4) {123}; \node[on] (n234) at (5.5, 2.4) {234};
+  \node[on] (n1234) at (4.5, 3.6) {1234};
+  \foreach \a/\b in {1/12, 2/12, 2/23, 3/23, 3/34, 4/34, 12/123, 23/123, 23/234, 34/234, 123/1234, 234/1234} { \draw[omDef] (n\a) -- (n\b); }
+  \draw[black!30, dashed] (8.4, -0.3) -- (8.4, 3.9);
+  \node[off] at (9.2, 1.2) {13}; \node[off] at (10.1, 1.2) {14}; \node[off] at (11.0, 1.2) {24};
+  \node[off] at (9.6, 2.4) {124}; \node[off] at (10.7, 2.4) {134};
+  \node[font=\scriptsize, black!55] at (10.1, 3.6) {ignorado};
+\end{tikzpicture}
+\par\smallskip{\small Os conjuntos de relações de uma consulta em cadeia $R_1 - R_2 - R_3 - R_4$. A programação dinâmica preenche os conjuntos sombreados de baixo para cima; os cinzas, à direita, precisariam de um produto cartesiano e são descartados. Cada linha é uma junção que tem seu custo calculado.}
+\end{omfigure}
+
+O programa guarda um plano por conjunto. É aí que entram as ordens interessantes: um plano para $\{R_1, R_2\}$ que custa um pouco mais, mas deixa seu resultado ordenado na próxima coluna de junção, pode tornar o plano inteiro mais barato. Um otimizador pode guardar, para cada conjunto, o plano mais barato para cada \omterm{def:b3:query-optimisation:search}{ordem interessante}, além do mais barato no geral; o \cref{exo:b3:query-optimisation:12} acrescenta isso e encontra uma consulta em que compensa. Otimizadores para muitas relações, em que até os subconjuntos são numerosos demais, recorrem a heurísticas gulosas: junta-se em seguida a relação que dá o menor resultado intermediário.
+
+\section{Lendo os planos do SQLite}\label{sec:b3:query-optimisation:sqlite}
+
+O SQLite implementa cada junção como varreduras aninhadas, e o \code{EXPLAIN QUERY PLAN} imprime uma linha por laço, começando pelo mais externo. % ledger: b3:sqlite-nested
+Seu otimizador escolhe a ordem dos laços e o \omterm{def:b3:query-optimisation:plan}{caminho de acesso} de cada um: uma varredura, uma busca por rowid ou uma busca por meio de um índice. O \code{ANALYZE} coleta estatísticas sobre as tabelas e os índices em tabelas internas que o planejador lê; ele nunca é obrigatório, mas pode mudar os planos. % ledger: b3:sqlite-analyze
+A tabela \code{sqlite_stat1} tem uma linha por índice: o número aproximado de linhas e, depois, o número médio de linhas que compartilham um valor da primeira coluna; uma linha sem índice guarda a contagem de linhas da tabela. % ledger: b3:sqlite-stat1
+
+\omoutput[1-31]{code/bachelor-3/22-query-optimisation/outputs/plans.txt}{O relatório de empréstimos atrasados e uma contagem de empréstimos por pessoa na biblioteca da cidade: cada junção é um laço, e cada laço interno busca por rowid.}\label{out:b3:query-optimisation:plans}
+
+\omoutput[33-77]{code/bachelor-3/22-query-optimisation/outputs/plans.txt}{A mesma contagem depois de um índice sobre \code{loans.member_id}, e depois de \code{ANALYZE}: com as estatísticas, o laço externo passa para os 60 sócios, cada um buscando cerca de 7 empréstimos no índice.}\label{out:b3:query-optimisation:analyze}
+
+Sem estatísticas, o SQLite varre os empréstimos e procura o sócio e a pessoa de cada empréstimo por rowid: os laços internos são junções por laços aninhados indexadas sobre chaves primárias. O índice sobre \code{member_id} inicialmente só troca a varredura dos empréstimos por uma varredura do índice, menor, que cobre a consulta. Assim que o \code{ANALYZE} registra que o índice tem 400 linhas, cerca de 7 por sócio, o planejador inverte a ordem dos laços: 60 sócios do lado de fora, cada um com uma busca no índice. As estatísticas mudam o plano, não o resultado.
+
+\section{Exercícios}\label{sec:b3:query-optimisation:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:1}
+$R$ tem 2\,000 páginas e $S$ tem 300 páginas. Com 52 páginas de buffer, quanto custa uma \omterm{def:b3:query-optimisation:joins}{junção por laços aninhados com blocos} com $R$ no laço externo e com $S$ no laço externo? Qual deve ser a relação externa, em geral?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:2}
+Quantas passagens e quantas operações de E/S de páginas a \omterm{def:b3:query-optimisation:sort}{ordenação externa por intercalação} precisa para 5\,000 páginas com 11 páginas de buffer, e com 101? Qual é o maior arquivo ordenado em duas passagens com 11 páginas?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:3}
+A partir dos histogramas da \cref{out:b3:query-optimisation:histogram}, calcule à mão as duas estimativas do número de dias secos. Qual suposição da \cref{def:b3:query-optimisation:estimates} faz a estimativa do histograma de largura equalizada ser tão baixa?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:4}
+\code{exercises/ex4_plan.sql} lista os livros de mistério com seus empréstimos, antes e depois de um índice sobre \code{loans.book_id}. Preveja os dois planos do SQLite e depois execute-o.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:5}
+\code{exercises/ex5_hash.py} sempre constrói sua tabela de hash sobre a primeira entrada. Seus resultados estão corretos. Faça a junção de uma relação de 20 páginas com uma de 5, com 8 páginas de buffer, e conte suas operações de E/S em comparação com uma junção que constrói sobre a entrada menor. Explique a diferença e corrija-a.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:6}
+Escreva \code{sort_merge_dup}, uma \omterm{def:b3:query-optimisation:joins}{junção por ordenação e intercalação} para colunas de junção com duplicatas dos dois lados, de modo que cada tupla de um grupo de chaves iguais em $R$ encontre cada tupla do grupo correspondente em $S$. Ela é testada contra a \omterm{def:b3:query-optimisation:joins}{junção por laços aninhados} sobre relações aleatórias.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:7}
+Prove que uma projeção pode ser empurrada através de uma junção, $\pi_L(E_1 \bowtie_\theta E_2) = \pi_L(\pi_{L_1}(E_1) \bowtie_\theta \pi_{L_2}(E_2))$, em que $L_i$ é o conjunto das colunas de $E_i$ que ocorrem em $L$ ou em $\theta$. Por que $L_i$ deve conter as colunas de $\theta$?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:8}
+Mostre que existem $n!$ ordens de junção left-deep de $n$ relações e $(2n - 2)!/(n - 1)!$ árvores de junção de qualquer formato, sendo ordenadas as duas entradas de cada junção. Quantas ordens left-deep evitam produtos cartesianos em uma consulta em cadeia de $n$ relações?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:9}
+Estime o número de pares de empréstimos feitos pelo mesmo sócio, uma junção dos empréstimos com eles mesmos sobre \code{member_id}, a partir dos 400 empréstimos e 60 sócios, e depois conte-o nos dados da cidade. Prove que, para uma junção de uma relação com ela mesma sobre uma coluna, a estimativa da \cref{sec:b3:query-optimisation:estimates} nunca é alta demais.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:query-optimisation:10}
+Prove que a \omterm{def:b3:query-optimisation:joins}{junção por hash} de Grace lê e escreve $3(M + N)$ páginas quando cada balde da entrada menor cabe em $B - 2$ páginas, e que, com um hash uniforme, isso vale quando $\min(M, N) \le (B-1)(B-2)$. Quanto custa mais uma rodada de particionamento quando não vale?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:query-optimisation:11}
+Em \code{exercises/ex11_twocol.py}, compare, para quatro pares de meses, o número verdadeiro de empréstimos saídos antes de um mês e com vencimento antes de outro com a estimativa sob independência; depois construa uma estatística de duas colunas que conte os empréstimos por (mês de saída, mês de vencimento) e estime de novo. Quando a estimativa de duas colunas é exata, e quanto custa armazená-la?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:query-optimisation:12}
+Estenda o \code{best_plan} para guardar, para cada conjunto de relações, o plano mais barato para cada ordem de sua saída. Encontre, para quatro relações de 50 tuplas unidas em cadeia sobre uma coluna, o plano que ele agora escolhe e o plano que escolhia antes. Prove que a busca estendida encontra o \omterm{def:b3:query-optimisation:search}{plano left-deep} mais barato sob o modelo de custos.
+\end{exercise}
+
+\section{Problema de fim de semana}\label{sec:b3:query-optimisation:problem}
+
+\begin{problem}[{Problema de fim de semana --- o relatório de livros atrasados}]\label{pb:b3:query-optimisation:1}
+Toda semana a biblioteca imprime os empréstimos em atraso, com o título de cada livro e o nome do tomador: uma junção de quatro tabelas e uma condição, \emph{atrasado}, verdadeira quando um livro foi devolvido depois da data de vencimento ou ainda não foi devolvido. Com dez tuplas por página, as tabelas ocupam 40, 8, 6 e 12 páginas, e há 5 páginas de buffer livres. Este problema planeja o relatório de três maneiras, calcula o custo dos planos por fórmula, executa-os e compara o resultado com a escolha de Selinger e com a do SQLite.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/overdue.py}{21}{43}{Três planos físicos; cada resultado intermediário é escrito e depois lido de volta.}\label{lst:b3:query-optimisation:overdue}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/overdue.txt}{Os três planos contados, e o plano escolhido por \code{selinger.py} com o custo no seu próprio modelo.}\label{out:b3:query-optimisation:overdue}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- A consulta.}
+\begin{enumerate}
+  \item Escreva o relatório em álgebra relacional, com a seleção por último.
+  \item A qual tabela \emph{atrasado} pode ser empurrado, e por qual teorema?
+  \item Por que ele não pode ser empurrado para dentro de livros, membros ou pessoas?
+  \item Desenhe o grafo da consulta, um nó por tabela e uma aresta por condição de junção. Qual é a sua forma?
+  \item Quantas ordens left-deep têm quatro relações, e quantas evitam um produto cartesiano aqui?
+  \item Por que a projeção sobre título, nome e data de vencimento não desce inteira abaixo das junções?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- Custos por fórmula.}
+\begin{enumerate}[resume]
+  \item O plano A junta com laços aninhados por blocos na ordem da consulta e seleciona por último. Calcule suas leituras e escritas, sendo 400 tuplas o resultado de cada junção.
+  \item O plano C seleciona primeiro, escrevendo 109 tuplas, e depois junta por laços aninhados indexados nas três chaves primárias, cujos índices têm altura 1. Calcule suas leituras e escritas.
+  \item O plano B seleciona primeiro e depois junta pessoas com membros, o resultado com os empréstimos atrasados e o resultado com os livros, todas por junções por hash de Grace. Calcule seu custo por fórmula, sendo 60 e 109 tuplas os resultados intermediários.
+  \item Por que o plano C, o plano com índices, é o mais caro aqui?
+  \item Quanto custaria o plano C se as três tabelas pequenas e seus índices permanecessem no \omterm{def:b3:database-storage:buffer}{pool de buffers}?
+  \item Qual plano você escolheria para este banco de dados, e qual escolheria se os empréstimos tivessem um milhão de linhas e 1\,\% deles estivesse atrasado?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- Medido.}
+\begin{enumerate}[resume]
+  \item Confira as leituras e escritas contadas do plano A com as da questão 7.
+  \item Confira as do plano C com as da questão 8.
+  \item O plano B conta 244 operações de E/S de página contra a fórmula da questão 9. De onde vêm as páginas extras?
+  \item Os três planos devolvem as mesmas 109 linhas. Quais teoremas garantem isso?
+  \item Quantas leituras de página o plano A gasta juntando empréstimos que não estão atrasados?
+  \item Como o pipelining, passando as tuplas de junção em junção sem escrevê-las, mudaria os planos A e B?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Os otimizadores.}
+\begin{enumerate}[resume]
+  \item \code{selinger.py} escolhe a ordem do plano B. Por que seu custo no modelo, 162, difere das 244 contadas?
+  \item Por que ele começa por pessoas e membros, e não pelos empréstimos atrasados?
+  \item Qual dos três planos é o do SQLite, na \cref{out:b3:query-optimisation:plans}?
+  \item Por que esse plano é uma boa escolha para o SQLite, embora seja o pior na contagem deste capítulo?
+  \item O que o \code{ANALYZE} informou ao SQLite na \cref{out:b3:query-optimisation:analyze}, e por que o plano mudou?
+  \item Resumindo: quanto custa o plano escolhido em comparação com o plano como escrito, e quantos planos o otimizador examinou?
+\end{enumerate}
+\end{problem}

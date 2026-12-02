@@ -1,0 +1,311 @@
+\chapter{复制与共识}\label{ch:b3:replication-and-consensus}
+
+一台机器上的服务，机器停了，服务也就停了。把副本保存在若干台机器上，服务便能在故障中存活；但这也带来上一章所铺垫的问题：各副本接收请求的次序不同，还会丢失消息，那么客户端看到的是什么？各副本又如何保持一致？本章先说明客户端对一组副本可以期待什么，再计算一次读和一次写各需要触及多少副本；然后证明机器之间的一致在一般情形下是不可能的，并说明真实的协议 \omterm{def:b3:replication-and-consensus:raft}{Raft} 如何仍然达成一致；最后把一个事务提交到多台机器上，并找出它必须等待的情形。
+
+\begin{recall}
+若历史中的操作可以排成一个序列，使该序列是一段正确的顺序历史，并且保持每个操作先于另一个操作的调用而返回时，其先后关系不变，则称该历史是\omterm{def:b3:concurrency:linearisability}{可线性化}的；\omterm{def:b3:concurrency:memory-model}{顺序一致性}只要求每个线程的操作保持其程序次序（\cref{def:b3:concurrency:linearisability,def:b3:concurrency:memory-model}）。\omterm{def:b3:distributed-systems:clocks}{先行发生关系}把由进程次序和消息联系起来的事件排序；进程可能崩溃，消息可能丢失（\cref{def:b3:distributed-systems:clocks,def:b3:distributed-systems:failures}）。\omterm{def:b3:transactions-and-recovery:wal}{预写式日志}在改动本身写入磁盘之前先记录每一次改动，从而使崩溃之后可以恢复（\cref{def:b3:transactions-and-recovery:wal}）。
+\end{recall}
+
+\section{复制与一致性模型}\label{sec:b3:replication-and-consensus:consistency}
+
+\begin{definition}[复制、主备复制、状态机复制]\label{def:b3:replication-and-consensus:replication}
+在若干台机器上保存同一数据的副本，称为\emph{复制}\index{复制}，这些副本称为副本。在\emph{主备复制}\index{主备复制}中，一个副本即主副本接收每个请求，执行它并把结果转发给备份副本；若主副本失效，由某个备份副本接替。在\emph{状态机复制}\index{状态机复制}中，每个副本都是确定性的状态机，从同一状态启动，各副本以相同次序执行相同的命令，因此经过相同的状态。
+\end{definition}
+
+\omterm{def:b3:replication-and-consensus:replication}{状态机复制}把问题化为次序问题：只要每个副本对命令序列的认定一致，确定性便能完成其余的工作。使各副本就该序列达成一致，是第三节和第四节的内容。在此之前，客户端需要知道：当它与可能彼此落后的副本通信时，能期待什么。
+
+\begin{definition}[一致性模型、因果一致性、最终一致性]\label{def:b3:replication-and-consensus:consistency}
+\emph{一致性模型}\index{一致性模型}是一组被允许的历史：即一组客户端对共享寄存器的读与写，以及每次读所返回的值。在\emph{因果一致性}\index{因果一致性}之下，每个客户端所见的全部写入都按照因果次序排列，即\omterm{def:b3:distributed-systems:clocks}{先行发生关系}，其中一次写先于每一个返回该写之值的读；每次读都返回其客户端所见次序中最近的那次写。在\emph{最终一致性}\index{最终一致性}之下，若写入停止，则所有副本最终持有相同的值，因此每个客户端对每个寄存器的读最终都返回同一个值。
+\end{definition}
+
+\omterm{def:b3:concurrency:linearisability}{可线性化}、\omterm{def:b3:concurrency:memory-model}{顺序一致性}与\omterm{def:b3:replication-and-consensus:consistency}{因果一致性}构成一条链，每一个都比前一个弱：\omterm{def:b3:concurrency:linearisability}{可线性化}的历史必是顺序一致的，因为保持实时次序也就保持了每个客户端的次序；顺序一致的历史必是因果一致的，因为同一个全序服务于所有客户端。\omterm{def:b3:replication-and-consensus:consistency}{最终一致性}则属于另一类：它允许写入进行的同时出现任意的读，只要求事后收敛。下面的程序对四个关于寄存器 $x$ 与 $y$（开始时都为 0）的小历史，逐一判断各模型，方法是穷举操作的每一种次序。
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/consistency.py}{36}{65}{若每次读都返回其之前最近一次写的值，则该次序合法；一个模型要求存在一个合法次序，它尊重实时次序，或尊重程序次序，或者对每个客户端单独尊重因果次序。}\label{lst:b3:replication-and-consensus:consistency}
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/consistency.txt}{每个历史区分两个模型：H2 是顺序一致的但不\omterm{def:b3:concurrency:linearisability}{可线性化}，H3 是因果一致的但不是顺序一致的，H4 是最终一致的但不是因果一致的。}\label{out:b3:replication-and-consensus:consistency}
+
+在 H2 中，A 把 $x$ 写为 1 的操作在 B 读到 0 之前已经结束：任何尊重实时次序的排列都无法把该读放在写之前，但 B 按程序次序的两次读，先 0 后 1，恰好能够围绕这次写排列。在 H3 中，A 写 $x$，B 写 $y$，二者同时进行；C 先读到 $x = 1$ 再读到 $y = 0$，而 D 先读到 $y = 1$ 再读到 $x = 0$。C 先看到 $x$ 的变化，D 先看到 $y$ 的变化，因此没有任何单一次序能同时符合二者；然而两次写入是并发的，各客户端可以按自己的方式排列它们。在 H4 中，B 读到 A 写入的 $x$ 之后再写 $y$；C 读到这个 $y$ 之后却读到旧的 $x$，这是任何因果次序都不允许的，但最终两个寄存器都稳定在 1。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, box/.style={draw, rounded corners=6pt, thick}]
+  \draw[box, omDef!35] (0,0) rectangle (11,4.2); \node[anchor=north west] at (0.1,4.15) {最终的};
+  \draw[box, omDef!55] (0.4,0.3) rectangle (8.2,3.6); \node[anchor=north west] at (0.5,3.55) {因果的};
+  \draw[box, omDef!75] (0.8,0.6) rectangle (5.6,3.0); \node[anchor=north west] at (0.9,2.95) {顺序的};
+  \draw[box, omDef] (1.2,0.9) rectangle (3.2,2.4); \node[anchor=north west] at (1.3,2.35) {可线性化的};
+  \node at (2.2,1.4) {H1}; \node at (4.4,1.4) {H2}; \node at (6.9,1.4) {H3}; \node at (9.6,1.4) {H4};
+\end{tikzpicture}
+\par\smallskip{\small 四种模型以及\cref{out:b3:replication-and-consensus:consistency}中的历史，每个历史位于包含它的最小模型之中。外框只计入能够收敛的历史：若两个客户端从不达成一致，即使是因果的历史，也位于外框之外。}
+\end{omfigure}
+
+有些数据根本不需要就次序达成一致。一个页面浏览计数器可以由每个副本各自保存其所收到的增量计数，两个副本合并状态时，对每个副本取较大的计数：合并可以以任何次序进行，任意多次，所有副本最终得到相同的总数。
+
+\begin{definition}[无冲突复制数据类型]\label{def:b3:replication-and-consensus:crdt}
+\emph{无冲突复制数据类型}\index{无冲突复制数据类型}（CRDT）是这样一种数据类型：其副本无需协调即可接受更新，并交换各自的状态；状态以一种可交换、可结合且\omterm{def:b3:file-systems:consistency}{幂等}的运算合并，因此收到相同更新的副本持有相同的状态，与合并的次序无关。
+\end{definition}
+
+这一名称及其系统性研究归于夏皮罗、普雷吉萨、巴克罗与扎维尔斯基，时间为 2011 年。% ledger: b3:crdt-2011
+练习~\ref{exo:b3:replication-and-consensus:12}说明，若改为把计数器保存为一个值，由最近的写者胜出，会出现什么问题。
+
+\section{法定人数}\label{sec:b3:replication-and-consensus:quorums}
+
+\begin{definition}[法定人数、读法定人数、写法定人数]\label{def:b3:replication-and-consensus:quorum}
+在一个由 $N$ 个副本组成的系统中，每个值都附带一个版本号保存；写操作发送给所有副本，并在其中 $W$ 个副本保存成功后即告成功；读操作询问所有副本，并在最先返回的 $R$ 个应答中，返回版本号最高的值。由 $W$ 个副本组成的集合称为\emph{写法定人数}\index{写法定人数}，由 $R$ 个副本组成的集合称为\emph{读法定人数}\index{读法定人数}；\emph{法定人数}\index{法定人数}则是二者之一。
+\end{definition}
+
+吉福德在 1979 年描述了这样一种方案，它不是每个副本只有一票，而是为每个副本分配若干票数。% ledger: b3:gifford-1979
+
+\begin{theorem}[法定人数相交]\label{thm:b3:replication-and-consensus:quorums}
+每个\omterm{def:b3:replication-and-consensus:quorum}{读法定人数}与每个\omterm{def:b3:replication-and-consensus:quorum}{写法定人数}都相交，当且仅当 $R + W > N$。
+\end{theorem}
+
+\begin{proof}
+若 $R + W > N$，则一个\omterm{def:b3:replication-and-consensus:quorum}{读法定人数}与一个\omterm{def:b3:replication-and-consensus:quorum}{写法定人数}合起来共有 $R + W > N$ 个元素（计重复），它们取自 $N$ 个副本，故必有某个副本同时属于两者。若 $R + W \le N$，取前 $W$ 个副本为\omterm{def:b3:replication-and-consensus:quorum}{写法定人数}，后 $R$ 个副本为\omterm{def:b3:replication-and-consensus:quorum}{读法定人数}：二者不相交。
+\end{proof}
+
+因此当 $R + W > N$ 时，一次在某次写成功之后开始的读，至少会触及一个持有该写的副本，并由此得到最高的版本号。仍有一些读看不到尚未完成的写：仅有相交的\omterm{def:b3:replication-and-consensus:quorum}{法定人数}，并不能使历史\omterm{def:b3:concurrency:linearisability}{可线性化}。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small]
+  \foreach \k in {1,...,5} \node[gnode] (r\k) at ({90 - 72*(\k-1)}:1.6) {\k};
+  \begin{scope}[on background layer]
+    \fill[omDef!20, rounded corners=12pt] ($(r1)+(0,0.55)$) -- ($(r2)+(0.55,0.1)$) -- ($(r3)+(0.3,-0.55)$) -- ($(r3)+(-0.45,-0.2)$) -- ($(r1)+(-0.5,0)$) -- cycle;
+  \end{scope}
+  \draw[omThm, very thick, dashed, rounded corners=12pt] ($(r3)+(0.2,-0.6)$) -- ($(r4)+(-0.2,-0.6)$) -- ($(r5)+(-0.6,0.1)$) -- ($(r5)+(0,0.55)$) -- ($(r3)+(0.65,0.3)$) -- cycle;
+  \node[omDef, right=0.6cm of r2] {写法定人数 $\{1, 2, 3\}$};
+  \node[omThm, left=0.6cm of r5] {读法定人数 $\{3, 4, 5\}$};
+\end{tikzpicture}
+\par\smallskip{\small 五个副本，$R = W = 3$。写操作到达了副本 1、2 和 3；读操作所触及的任意三个副本都包含其中之一，此处为副本 3。}
+\end{omfigure}
+
+\omterm{def:b3:replication-and-consensus:quorum}{法定人数}的代价是可用性。若每个副本各自独立地以概率 $p$ 失效，则当可用的副本少于 $W$ 个，即至少 $N - W + 1$ 个失效时，写操作失败：
+\[ P(\text{写不可用}) = \sum_{d = N - W + 1}^{N} \binom{N}{d} p^d (1 - p)^{N - d}, \]
+对读操作同样成立，只需把上式中的阈值换为 $R$。该程序既用这一公式计算，也通过把 $2^N$ 种正常与失效状态的概率相加来计算。
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/quorum.py}{9}{28}{对每一对\omterm{def:b3:replication-and-consensus:quorum}{法定人数}检验相交性，并分别用穷举和二项式尾部计算不可用概率。}\label{lst:b3:replication-and-consensus:quorum}
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/quorum.txt}{当且仅当 $R + W > N$ 时出现相交。取 $p = 0.01$，写入全部五个副本时约有 5\,\% 的时间失败；写入三个副本时，约每 100\,000 次中失败一次。}\label{out:b3:replication-and-consensus:quorum}
+
+提高 $W$ 使读更便宜而写更脆弱，反之亦然：当 $N = 5$、$R = 1$、$W = 5$ 时，一次读只需任意一个副本，而只要有一个副本失效，写便会失败。
+
+\section{共识}\label{sec:b3:replication-and-consensus:consensus}
+
+\begin{definition}[共识问题、部分同步]\label{def:b3:replication-and-consensus:consensus}
+在\emph{共识问题}\index{共识问题}中，$n$ 个进程各自提出一个值，每个进程都必须作出一个决定，并满足：任意两个进程的决定都不相同（一致性）；所作决定的值是由某个进程提出的（有效性）；每个未崩溃的进程最终都作出决定（终止性）。若消息延迟与处理速度的界存在但未知，或仅在某个未知时刻之后才成立，则该系统具有\emph{部分同步}\index{部分同步}。
+\end{definition}
+
+\omterm{def:b3:replication-and-consensus:replication}{状态机复制}需要共识，而且命令序列的每一个位置都需要一次共识。若没有故障，共识很容易：每个进程把自己的值发给所有进程，并决定它所收到的最小值。若只有一个进程崩溃，那么在\omterm{def:b3:distributed-systems:model}{异步系统}中共识便不可能达成。
+
+\begin{theorem}[FLP 不可能性]\label{thm:b3:replication-and-consensus:flp}
+在\omterm{def:b3:distributed-systems:model}{异步系统}中，若至多只有一个进程可能崩溃，则不存在确定性协议能在每一次运行中解决\omterm{def:b3:replication-and-consensus:consensus}{共识问题}。\index{FLP 不可能性}
+\end{theorem}
+
+\admitted
+
+该定理归于费舍尔、林奇与帕特森，时间为 1985 年。% ledger: b3:flp-1985
+其证明表明：每个协议都有一个初始状态，从该状态出发两种决定仍都有可能；并且从任一这样的状态出发，网络总能送达某条消息，使其到达后两种决定仍都有可能，于是一个敌对的调度会把决定无限期地推迟。该定理禁止的是有保证的终止，而非一致性。真实系统以两种方式绕过它：一是始终保证一致性与有效性，只在系统足够长时间地同步运行时才保证终止，这正是\omterm{def:b3:replication-and-consensus:consensus}{部分同步}所许诺的；二是使用随机性，使不终止的情形以概率 0 出现。兰伯特于 1998 年发表的 Paxos，以及下文的 \omterm{def:b3:replication-and-consensus:raft}{Raft}，都走的是第一条路。% ledger: b3:paxos-1998
+
+\section{Raft 协议}\label{sec:b3:replication-and-consensus:raft}
+
+翁加罗与奥斯特豪特设计 \omterm{def:b3:replication-and-consensus:raft}{Raft}，作为一种更易于理解的 Paxos 替代方案；其论文于 2014 年在一次会议上发表。% ledger: b3:raft-2014
+它通过选举一位领导者来解决整个命令序列即日志上的共识，该领导者独自决定命令的次序。
+
+\begin{definition}[Raft、任期、领导者选举、复制日志、日志匹配性质、提交索引]\label{def:b3:replication-and-consensus:raft}
+\emph{Raft}\index{Raft} 是一种在 $N$ 台服务器之间进行\omterm{def:b3:replication-and-consensus:replication}{状态机复制}的协议，每台服务器或为跟随者，或为候选人，或为领导者。时间被划分为若干\emph{任期}\index{任期}，依次编号为 $1, 2, \ldots$；每条消息都携带发送者的任期编号，服务器若见到更大的任期编号，便采纳它并转为跟随者。在\emph{领导者选举}\index{领导者选举}中，若一个跟随者在一段随机超时时间内未收到任何领导者的消息，它便开始新的任期，投票给自己，并请求其他服务器投票；每台服务器在每个任期内至多投一票，且只投给日志至少与自己一样新的候选人（最后一个条目的任期更大，或任期相同且长度不短）；获得多数票的候选人成为领导者。\emph{复制日志}\index{复制日志}是每台服务器的条目序列，每个条目是一条命令，并附有创建该条目的领导者所在的任期。领导者把客户端命令追加到自己的日志中，并向每个跟随者发送其所缺少的条目，同时附上紧接在这些条目之前的那一条的索引与任期；跟随者只有在其日志中含有这一条目时才接受，并替换任何相冲突的条目。\emph{提交索引}\index{提交索引}是已知已提交的最大索引：领导者一旦有多数服务器存有其本任期内的某个条目，便提交该条目，并连同其之前的所有条目一并提交。\emph{日志匹配性质}\index{日志匹配性质}是指：若两份日志中有一个条目的索引与任期相同，则两份日志直到该索引为止完全相同。
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, node distance=3.6cm, every state/.style={minimum size=1.7cm, draw, thick}, >={Stealth}]
+  \node[state, initial, initial text={start}] (f) {跟随者};
+  \node[state, right=of f] (c) {候选人};
+  \node[state, right=of c] (l) {领导者};
+  \path[->, thick]
+    (f) edge[bend left=20] node[above, align=center] {超时：\\ 新任期} (c)
+    (c) edge[loop above] node[above] {超时：新任期} (c)
+    (c) edge node[above] {多数票} (l)
+    (c) edge[bend left=20] node[below, align=center, font=\footnotesize, pos=0.45] {听到领导者消息或 \\ 更大的任期号} (f)
+    (l) edge[bend left=62] node[below] {见到更大的任期号} (f);
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b3:replication-and-consensus:raft}{Raft} 服务器的三种角色。只有跟随者或候选人会在超时时自行转换状态；其余一切转换，包括领导者的每一次转换，都由消息引发。}
+\end{omfigure}
+
+随机超时使某台服务器可能单独超时并在其他服务器开始之前获胜，但这并非必然。五台服务器起初都是跟随者：
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/raft_election.txt}{S3 与 S5 在同一时刻超时，S5 率先获得三票：五台服务器的多数。S5 的第一条心跳到达时，S3 让步。}\label{out:b3:replication-and-consensus:election}
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/raft.py}{79}{87}{投票：每个选举\omterm{def:b3:replication-and-consensus:raft}{任期}至多授予一次，且只授予日志至少与自己一样新的候选人。}\label{lst:b3:replication-and-consensus:vote}
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/raft.py}{122}{140}{跟随者接收条目：除非其日志中含有位于其前、\omterm{def:b3:replication-and-consensus:raft}{任期}正确的条目，否则拒绝；截去冲突的后缀；\omterm{def:b3:replication-and-consensus:replication}{复制}其余条目；并获知\omterm{def:b3:replication-and-consensus:raft}{提交索引}。}\label{lst:b3:replication-and-consensus:append}
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/raft.py}{142}{155}{领导者统计每个条目的副本数，并提交被多数服务器存储、且为其本\omterm{def:b3:replication-and-consensus:raft}{任期}内索引最高的那个条目。}\label{lst:b3:replication-and-consensus:commit}
+
+\begin{theorem}[日志匹配]\label{thm:b3:replication-and-consensus:log-matching}
+在 \omterm{def:b3:replication-and-consensus:raft}{Raft} 的每次运行中，若两份日志含有索引与\omterm{def:b3:replication-and-consensus:raft}{任期}均相同的条目，则两份日志直到该索引为止的所有条目都相同。
+\end{theorem}
+
+\begin{proof}
+用到的事实：每个选举\omterm{def:b3:replication-and-consensus:raft}{任期}至多一位领导者（练习~\ref{exo:b3:replication-and-consensus:10}）；领导者从不删除或改动自己日志中的条目。\emph{同一条目。}\omterm{def:b3:replication-and-consensus:raft}{任期}为 $t$ 的条目只由\omterm{def:b3:replication-and-consensus:raft}{任期}为 $t$ 的领导者创建，该领导者在每个索引处至多创建一个条目，而跟随者只\omterm{def:b3:replication-and-consensus:replication}{复制}条目。因此，索引与\omterm{def:b3:replication-and-consensus:raft}{任期}均相同的两个条目承载相同的命令。\emph{同一前缀，}对运行中被接受的追加消息数目作归纳。空日志显然满足该性质。跟随者的日志只会通过接受索引 $k$ 之后的条目而改变，这些条目所附的\omterm{def:b3:replication-and-consensus:raft}{任期} $t_k$ 为领导者在索引 $k$ 处条目的\omterm{def:b3:replication-and-consensus:raft}{任期}；跟随者仅当其自身在 $k$ 处的条目\omterm{def:b3:replication-and-consensus:raft}{任期}为 $t_k$ 时才接受，因此由归纳假设，其日志直到 $k$ 为止与领导者的日志相同；随后它截去冲突的部分，并\omterm{def:b3:replication-and-consensus:replication}{复制}领导者在 $k$ 之后的条目，于是其日志直到最后一个\omterm{def:b3:replication-and-consensus:replication}{复制}的条目为止，都是领导者日志的前缀，任意两份日志仍满足该性质。领导者的日志只会通过追加一个新索引处的条目而改变，而该条目在此\omterm{def:b3:replication-and-consensus:raft}{任期}内尚未出现在其他任何日志中。
+\end{proof}
+
+提交规则中的条件（条目须属于领导者自己的选举\omterm{def:b3:replication-and-consensus:raft}{任期}）并非细枝末节。若一位领导者仅仅因为多数服务器存有某个较旧的条目便将其提交，那么该条目之后可能被一位由从未存储过它的服务器投票选出的领导者所替换；练习~\ref{exo:b3:replication-and-consensus:5} 重放了这样的一次运行。有了这一规则，已提交的条目便会出现在此后每一位领导者的日志中，这一性质称为领导者完备性：缺少该条目的服务器不可能获得多数票，因为每个多数中都有一台存储了该条目并因而拒绝投票的服务器。练习~\ref{exo:b3:replication-and-consensus:9} 证明了其中针对下一选举\omterm{def:b3:replication-and-consensus:raft}{任期}的第一步。
+
+下一次运行展示了日志的实际工作过程。领导者 S5 在 S2 宕机期间\omterm{def:b3:replication-and-consensus:replication}{复制}了五条命令，随后与其他服务器断开，追加了第六条未送达任何服务器的命令，然后崩溃。
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/raft_replicate.txt}{运行记录。在\omterm{def:b3:replication-and-consensus:raft}{任期} 2 中，三名候选人瓜分了选票；S3 赢得\omterm{def:b3:replication-and-consensus:raft}{任期} 3，并接收了两条等待中的命令。运行结束时打印每份日志，即其在 $t = 113$ 与 $t = 300$ 时的状态。}\label{out:b3:replication-and-consensus:replicate}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, x=1.12cm, y=0.62cm, e/.style={draw, minimum width=1.05cm, minimum height=0.52cm, inner sep=0pt, fill=white}, e3/.style={e, fill=omDef!22}]
+  \node[anchor=west, font=\small] at (-0.6,6.1) {变更之前（$t = 113$）};
+  \foreach \s/\y/\n in {S1/5/5, S2/4/2, S3/3/5, S4/2/5, S5/1/6} {
+    \node[left] at (0,\y) {\s};
+    \foreach \c [count=\i] in {x=1, y=2, x=3, z=4, y=5, x=6} { \ifnum\i>\n\else \node[e] at (\i,\y) {1:\,\c}; \fi }
+  }
+  \node[right, align=left] at (6.6,1) {宕机};
+  \node[anchor=west, font=\small] at (-0.6,-0.2) {变更之后（$t = 300$）};
+  \foreach \s/\y in {S1/-1, S2/-2, S3/-3, S4/-4, S5/-5} {
+    \node[left] at (0,\y) {\s};
+    \foreach \c [count=\i] in {x=1, y=2, x=3, z=4, y=5} \node[e] at (\i,\y) {1:\,\c};
+    \node[e3] at (6,\y) {3:\,z=7}; \node[e3] at (7,\y) {3:\,y=8};
+  }
+  \node[right] at (7.6,-3) {领导者};
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b3:replication-and-consensus:replicate}中的日志，每个条目以“\omterm{def:b3:replication-and-consensus:raft}{任期}：命令”的形式写出。变更之前，S5 的第六个条目只存在于它自己的日志中，而 S2 在宕机期间漏掉了三个条目。变更之后，S3 在\omterm{def:b3:replication-and-consensus:raft}{任期} 3 中的条目替换了 S5 未提交的条目，S2 也已追上。}
+\end{omfigure}
+
+S2 不可能获胜：其日志以索引 2、\omterm{def:b3:replication-and-consensus:raft}{任期} 1 的条目结束，落后于 S1、S3 与 S4 的日志，而它们都会拒绝投票给它。若被隔离的是一位仍在运行的领导者，其新增条目永远不会被提交，因为它无法联系到多数服务器：
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/raft_partition.txt}{S5 与 S1 被切断了与 S2、S3 及 S4 的联系。S5 接受了两条命令却无法提交；多数派选出了 S2，由它提交 y=9。网络恢复后，S5 退位，其两个条目被替换。}\label{out:b3:replication-and-consensus:partition}
+
+S5 的客户端所提交的两条命令虽已被接受，却从未被确认为已提交；客户端须等到提交之后才报告成功，超时后则转而向其他服务器重试，并沿用上一章的请求标识符。最后一个程序将 \omterm{def:b3:replication-and-consensus:raft}{Raft} 运行 1\,000 次，其间随机发生崩溃与重启，并丢失 5\,\% 的消息，且在每次运行中检查三条\omterm{def:b3:concurrency:properties}{安全性质}。
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/raft_check.txt}{一千次带种子的运行：没有任何选举\omterm{def:b3:replication-and-consensus:raft}{任期}出现两位领导者，没有任何两份日志违反\omterm{def:b3:replication-and-consensus:raft}{日志匹配性质}，也没有任何索引被提交为两个不同的条目。}\label{out:b3:replication-and-consensus:check}
+
+一千次随机运行并不能证明什么，但它们能发现程序错误：当崩溃由人工安排时，同样的检查能发现练习~\ref{exo:b3:replication-and-consensus:5} 中有缺陷的提交规则。\omterm{def:b3:replication-and-consensus:raft}{Raft} 在运行中还可以更改其服务器集合：做法是将新配置作为一条日志条目提交，且必须避免旧配置与新配置的两个多数派同时作出决定；细节见 \omterm{def:b3:replication-and-consensus:raft}{Raft} 论文。
+
+\section{原子提交与权衡}\label{sec:b3:replication-and-consensus:commit}
+
+\omterm{def:b3:replication-and-consensus:raft}{Raft} 把一份日志\omterm{def:b3:replication-and-consensus:replication}{复制}到多台服务器。一个事务若改动了分布在不同服务器上的数据，例如两家银行之间的转账，则需要另一种达成一致的机制：每台服务器都提交自己的部分，要么都不提交。
+
+\begin{definition}[两阶段提交、协调者、阻塞式协议]\label{def:b3:replication-and-consensus:2pc}
+在\emph{两阶段提交}\index{两阶段提交}（2PC）中，\emph{协调者}\index{协调者}询问每个参与者能否提交其负责的那部分事务。能够提交的参与者便将其部分与其投票写入自己的日志，并回答“是”；此后它既不能自行提交，也不能自行中止。若所有投票均为“是”，协调者便将提交决定记入日志，否则记入中止决定，并把决定发送给所有参与者。\emph{阻塞式协议}\index{阻塞式协议}是这样一种协议：某一进程发生故障，可能使其他正确的进程在其恢复之前无法完成工作。
+\end{definition}
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/twopc.py}{49}{77}{参与者：投票；若投票为“是”，则等待决定，每隔 20 个时间单位询问一次\omterm{def:b3:replication-and-consensus:2pc}{协调者}及其他参与者。}\label{lst:b3:replication-and-consensus:twopc}
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/twopc.txt}{三次运行。\omterm{def:b3:replication-and-consensus:2pc}{协调者}在记录决定之后、发送决定之前崩溃时，参与者持有各自的锁近 300 个时间单位，并各自询问十四次，直到其重新启动。}\label{out:b3:replication-and-consensus:twopc}
+
+\omterm{def:b3:replication-and-consensus:2pc}{两阶段提交}是一种\omterm{def:b3:replication-and-consensus:2pc}{阻塞式协议}：投票为“是”的参与者须等待决定，若\omterm{def:b3:replication-and-consensus:2pc}{协调者}永久故障，则部分参与者将永远无法了结其事务。 % ledger: b3:2pc-blocking
+参与者之间可以像上面的程序那样相互询问；只有当其中某一方已收到决定或曾投“否”时，这样做才有帮助。练习~\ref{exo:b3:replication-and-consensus:11} 证明：若所有参与者都投了“是”且无人收到决定，则任何询问都无济于事。将\omterm{def:b3:replication-and-consensus:2pc}{协调者}的决定交由部署在多台机器上的\omterm{def:b3:replication-and-consensus:replication}{复制}共识协议处理，便可消除单点故障。
+
+最后一项权衡涉及网络本身。
+
+\begin{definition}[网络分区]\label{def:b3:replication-and-consensus:cap}
+\emph{网络分区}\index{网络分区}是一种网络故障，它将服务器划分为若干组：组内的服务器可以相互通信，组间则不能；组与组之间的每条消息都会丢失。
+\end{definition}
+
+\begin{theorem}[CAP 定理]\label{thm:b3:replication-and-consensus:cap}
+在异步网络中，\omterm{def:b3:replication-and-consensus:replication}{复制}寄存器不可能在每一次出现\omterm{def:b3:replication-and-consensus:cap}{网络分区}的运行中同时做到\omterm{def:b3:concurrency:linearisability}{可线性化}与可用，其中可用指每个发送给未崩溃服务器的请求都收到响应。\index{CAP 定理}
+\end{theorem}
+
+\begin{proof}[证明概要]
+设一个\omterm{def:b3:replication-and-consensus:replication}{复制}寄存器部署在若干服务器上，且自始即因一次分区而被分为两个非空组 $G_1$ 与 $G_2$，其初始值为 $v_0$。一个客户端写入 $v_1$，请求由 $G_1$ 的某台服务器处理；由于可用性，写操作即便没有任何消息到达 $G_2$ 也会完成。随后客户端在 $G_2$ 的某台服务器上读取；由于可用性，读操作会返回。因为 $G_2$ 未收到任何消息，其状态，进而其应答，与写操作从未发生时相同，即 $v_0$。写操作在读操作开始之前已经完成，因此\omterm{def:b3:concurrency:linearisability}{可线性化}要求读出的值为 $v_1$。
+\end{proof}
+
+布鲁尔于 2000 年在一次主题演讲中，将这一权衡作为猜想提出；吉尔伯特与林奇于 2002 年证明了它。 % ledger: b3:brewer-2000, b3:gilbert-lynch-2002
+发生分区时，服务必须作出选择。\omterm{def:b3:replication-and-consensus:raft}{Raft} 选择一致性：少数派一侧停止接受命令。允许每一侧都接受写入、事后再合并的存储系统则选择可用性，并放弃了\omterm{def:b3:concurrency:linearisability}{可线性化}。阿巴迪的 PACELC 补充指出：即使没有分区，\omterm{def:b3:replication-and-consensus:replication}{复制}系统也要在一致性与延迟之间作出权衡，因为等待其他副本需要时间。 % ledger: b3:pacelc
+小镇的银行需要余额保持一致，不论要等待多久；其网站上的页面浏览计数器可以采用\omterm{def:b3:replication-and-consensus:crdt}{无冲突复制数据类型}，并保持可用；图书馆的目录在周末问题中则介于两者之间。
+
+\section{练习}\label{sec:b3:replication-and-consensus:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:replication-and-consensus:1}
+客户端 A 在时刻 0 至 1 向 $x$ 写入 1，随后在时刻 2 至 3 读取 $x$，得到 0。该历史满足\cref{out:b3:replication-and-consensus:consistency}中的四种模型中的哪一种？允许这种历史的存储系统，未能向其客户端提供什么？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:replication-and-consensus:2}
+对 $(N, R, W) = (3, 1, 3)$、$(4, 2, 2)$、$(4, 2, 3)$、$(7, 4, 4)$ 和 $(6, 3, 3)$ 中的每一组，判断每个\omterm{def:b3:replication-and-consensus:quorum}{读法定人数}是否都与每个\omterm{def:b3:replication-and-consensus:quorum}{写法定人数}相交，并求出在读和写仍都能正常进行的前提下，最多可以有几个副本同时失效。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:replication-and-consensus:3}
+五台服务器的日志如下，其中数字为各条目的\omterm{def:b3:replication-and-consensus:raft}{任期}编号：S1：1 1 2；S2：1 1 3 3；S3：1 1；S4：1 1 2 2；S5：1 1 3。五台服务器目前都处于\omterm{def:b3:replication-and-consensus:raft}{任期} 3，且都未在\omterm{def:b3:replication-and-consensus:raft}{任期} 4 中投过票。若五台服务器均正常运行，哪些服务器能赢得\omterm{def:b3:replication-and-consensus:raft}{任期} 4 的选举？每台服务器又能从哪些服务器获得选票？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:replication-and-consensus:4}
+在\cref{out:b3:replication-and-consensus:partition}中，各服务器在 $t = 199$ 时的\omterm{def:b3:replication-and-consensus:raft}{提交索引}分别是多少？为什么 S5 的\omterm{def:b3:replication-and-consensus:raft}{提交索引}不是 3？它在 $t = 260$ 时变为多少？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:5}
+\code{exercises/ex5_figure8.py} 脚本模拟了一次使用 \code{buggy_commit=True} 的运行，其中领导者会提交任何被多数派存储的条目，无论其\omterm{def:b3:replication-and-consensus:raft}{任期}如何。运行该脚本，逐步跟踪日志，并解释为什么索引 2 处的一个条目会以不同的命令被提交两次。证明采用正确规则的运行在\omterm{def:b3:replication-and-consensus:raft}{任期} 4 之前不会在索引 2 处提交任何内容。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:6}
+只增不减的日志会占满磁盘。编写一个类 \code{CompactLog}，将直到某一已\omterm{def:b3:replication-and-consensus:raft}{提交索引}为止的条目替换为它们所产生的状态（一个字典）以及其中最后一个条目的\omterm{def:b3:replication-and-consensus:raft}{任期}。该类须提供：\code{last()}；对快照之后的每个索引提供的 \code{term_at(i)}；\code{append}；供跟随者检查用的 \code{matches(prev, prev_term)}；\code{compact(upto)}；以及供接收领导者快照的跟随者使用的 \code{install(base, base_term, state)}。用一个未压缩的日志对它进行测试。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:7}
+在加权投票中，副本 $i$ 拥有 $v_i$ 票，$V = \sum v_i$，读操作须收集 $r$ 票，写操作须收集 $w$ 票。证明：若 $r + w > V$，则每个\omterm{def:b3:replication-and-consensus:quorum}{读法定人数}都与每个\omterm{def:b3:replication-and-consensus:quorum}{写法定人数}相交；若 $2w > V$，则任意两个\omterm{def:b3:replication-and-consensus:quorum}{写法定人数}相交。通过例子说明，与\cref{thm:b3:replication-and-consensus:quorums}不同，其逆命题可以不成立。为三个副本给出权重，其中一个位于快得多的机器上，使其单独即可承担读服务。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:8}
+取 $N = 5$，$p = 0.01$，计算在 $R = 2, W = 4$ 时读操作和写操作各自不可用的概率，并与 $R = W = 3$ 的情形作比较。对于每次写入对应一千次读取的目录，哪种选择更合适？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:9}
+领导者 $L$（\omterm{def:b3:replication-and-consensus:raft}{任期} $t$）提交了条目 $e$（其\omterm{def:b3:replication-and-consensus:raft}{任期}为 $t$），它位于索引 $i$ 处，且已被多数派存储。证明：日志中缺少 $e$ 的服务器都不可能当选为\omterm{def:b3:replication-and-consensus:raft}{任期} $t + 1$ 的领导者。证明中何处用到了 $e$ 的\omterm{def:b3:replication-and-consensus:raft}{任期}恰为 $L$ 的\omterm{def:b3:replication-and-consensus:raft}{任期}？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:replication-and-consensus:10}
+证明选举安全性：在 \omterm{def:b3:replication-and-consensus:raft}{Raft} 的每次运行中，即使服务器崩溃并重启，每个\omterm{def:b3:replication-and-consensus:raft}{任期}内至多只有一台服务器成为领导者。要使该证明成立，崩溃后必须保留哪一部分状态？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:replication-and-consensus:11}
+证明：在\omterm{def:b3:replication-and-consensus:2pc}{两阶段提交}中，若\omterm{def:b3:replication-and-consensus:2pc}{协调者}在所有参与者都已投赞成票之后、任何参与者收到决定之前崩溃，则无论参与者之间交换何种消息，任一参与者都不可能在不冒与\omterm{def:b3:replication-and-consensus:2pc}{协调者}决定相矛盾的风险的情况下作出决定。三阶段提交增加了一轮，使参与者在任何人据此行动之前先获知决定；请说明它为何依赖于消息延迟的上界。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:replication-and-consensus:12}
+某页面浏览计数器的三个副本各自独立接受递增，并不时合并各自的状态。运行 \code{exercises/ex12_crdt.py}：采用“最后写入者胜”的寄存器时，每个副本将其值加 1 并附上时间戳写入，合并时保留较晚的时间戳。解释为什么 207 次递增显示为 85。证明只增计数器的合并满足交换律、结合律与\omterm{def:b3:file-systems:consistency}{幂等}性，并证明在每个副本都与其他所有副本合并之后，各副本显示的都是已完成的递增次数。
+\end{exercise}
+
+\section{周末问题}\label{sec:b3:replication-and-consensus:problem}
+
+\begin{problem}[{周末问题——三个镇上的存储系统}]\label{pb:b3:replication-and-consensus:1}
+Brenmoor 镇的图书馆与相邻的两个镇 Kelsford 和 Wenmouth 的图书馆共享其目录。目录列出每本书及其是否在架上；读者可以在三个镇中检索目录并预约图书。目录保存在五个副本上：Brenmoor 两个，Kelsford 两个，Wenmouth 一个。每个副本失效的概率为 $p = 0.01$，且彼此相互独立。
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——目录需要什么。}
+\begin{enumerate}
+  \item 读者检索某一书名。哪种\omterm{def:b3:replication-and-consensus:consistency}{一致性模型}足以支持检索？为什么？
+  \item 分处两镇的两名读者同时预约同一本书的最后一本。预约须满足哪种\omterm{def:b3:replication-and-consensus:consistency}{一致性模型}，才能保证只有一人预约成功？
+  \item 读者预约一本书后重新加载页面。为使读者看到这次预约，存储系统至少须保证什么？
+  \item 一名馆员先添加一本书，然后添加一条关于该书的备注。哪种模型能保证：没有人会看到备注而看不到这本书？
+  \item 某本书的预约次数能否用\omterm{def:b3:replication-and-consensus:crdt}{无冲突复制数据类型}的计数器来表示？预约本身呢？
+  \item 对检索和预约，各用一句话概括目录的需求。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——\omterm{def:b3:replication-and-consensus:quorum}{法定人数}。}
+\begin{enumerate}[resume]
+  \item 当 $N = 5$ 时，哪些 $(R, W)$ 的取值能使每个\omterm{def:b3:replication-and-consensus:quorum}{读法定人数}都与每个\omterm{def:b3:replication-and-consensus:quorum}{写法定人数}相交？
+  \item 取 $R = W = 3$。预约刚被确认之后，能否读到过时的预约状态？
+  \item 仅凭\omterm{def:b3:replication-and-consensus:quorum}{法定人数}相交，为什么无法防止两名读者都预约到最后一本？
+  \item 为使读取快速，Brenmoor 镇读者的读操作所访问的副本应位于何处？这样是否足以保证\omterm{def:b3:replication-and-consensus:quorum}{法定人数}相交？
+  \item 取 $R = 1$，$W = 5$，对检索和预约分别有何结果？
+  \item 对于这个目录，你会选择哪种方案？为什么？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——可用性。}
+\begin{enumerate}[resume]
+  \item 当 $N = 5$，$W = 3$ 时，将写操作不可用的概率写成一个和式。
+  \item 计算该概率，并与 $10p^3$ 相比较。
+  \item 对 $W = 5$ 计算该概率，并与 $5p$ 相比较。
+  \item Kelsford 与其他镇之间的链接失效，Kelsford 的两个副本被隔离。当 $W = 3$ 时，哪一侧仍能写入？
+  \item Brenmoor 镇的楼宇发生故障，其两个副本同时失效。为什么第 13 题中的公式不再适用？
+  \item 五个副本应如何分布于三个镇，才能使任一镇整体失效后仍有多数副本可用？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——\omterm{def:b3:replication-and-consensus:raft}{Raft} 还是\omterm{def:b3:replication-and-consensus:quorum}{法定人数}。}
+\begin{enumerate}[resume]
+  \item 若目录采用 \omterm{def:b3:replication-and-consensus:raft}{Raft}，需要多少台服务器正常运行，预约才能继续？
+  \item 在 \omterm{def:b3:replication-and-consensus:raft}{Raft} 中，像\cref{out:b3:replication-and-consensus:partition}中 S5 的命令那样，被隔离的领导者所提出的预约会怎样？
+  \item 与带版本号的\omterm{def:b3:replication-and-consensus:quorum}{法定人数}写入相比，\omterm{def:b3:replication-and-consensus:raft}{Raft} 的预约提供了哪些后者所不具备的保证？
+  \item 每次预约，\omterm{def:b3:replication-and-consensus:raft}{Raft} 在消息与等待上各需付出多少代价？
+  \item \omterm{def:b3:replication-and-consensus:cap}{网络分区}期间，检索与预约中哪一项应保持可用，哪一项应停止？请写出迫使作出该选择的定理名称。
+  \item 小结：分别给出 $W = 3$ 与 $W = 5$ 时，因正常运行的副本过少而拒绝预约的概率。
+\end{enumerate}
+\end{problem}

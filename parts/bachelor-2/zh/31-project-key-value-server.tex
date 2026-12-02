@@ -1,0 +1,436 @@
+% Book 4, Year 2, chapter 31 -- project: a key-value server in Rust.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 31.
+\chapter{项目：键值服务器}\label{ch:b2:project-key-value-server}
+
+本章的服务器在 \code{127.0.0.1:44310} 上监听，并维护一个从字符串键到字符串值的映射。它
+使用基于行的文本协议：客户端发送 \code{SET k v}、\code{GET k}、\code{DEL k}、\code{COUNT} 或
+\code{QUIT}，每行一条，并为每条命令回复一行：\code{OK}、\code{VALUE v}、\code{NOTFOUND}、\code{COUNT n} 或
+\code{ERR}，后接原因。它可同时服务多个客户端，并通过\omterm{def:b2:project-key-value-server:log}{重放}\omterm{def:b2:project-key-value-server:log}{仅追加日志}在重启后恢复数据，
+并以\omterm{def:b2:project-key-value-server:load-test}{负载测试}来度量。它用 Rust 编写，仅使用标准库，分六个里程碑完成，每个里程碑都附带
+其代码、输出和测试；第 3 学年分册将使同一服务器在一台机器丢失后仍能继续服务。
+
+\begin{recall}
+\omterm{def:b2:rust-ownership:ownership}{所有权}、\omterm{def:b2:rust-ownership:borrow}{借用}与生存期（\cref{ch:b2:rust-ownership}）；\code{Result} 与 \code{?}
+运算符（\cref{ch:b2:rust-enums-and-errors}）；特征与\omterm{def:b2:rust-traits-and-generics:trait-object}{特征对象}（\cref{ch:b2:rust-traits-and-generics}）。\omterm{def:b2:threads-and-synchronisation:thread}{线程}、
+互斥锁、读写锁，以及防止死锁的加锁顺序规则
+（\cref{prop:b2:threads-and-synchronisation:order}）。TCP 连接承载的是没有消息边界的字节流，
+因此协议必须对其消息分帧（\cref{sec:b2:sockets:framing}、\cref{sec:b2:transport-layer:tcp}）。CRC-32
+能检测出长度不超过 32 位的每一个\omterm{def:b2:link-layer:burst}{突发错误}（\cref{thm:b2:link-layer:crc-burst}）。第 1 学年分册：哈希表，
+其操作的期望时间为常数。
+\end{recall}
+
+\begin{definition}[键值存储]\label{def:b2:project-key-value-server:kv}
+称\emph{键值存储}\index{键值存储}为一种服务，它维护从键到值的有限映射，并提供
+三种操作：设置某个键的值、获取某个键的值，以及删除某个键。它不提供对
+值的查询、连接和模式；需要这些功能的客户端须借助键自行构建。
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[b/.style={draw, rounded corners=2pt, font=\small, align=center, minimum height=8mm},
+  >={Stealth[length=1.8mm]}]
+\foreach \i in {0, 1, 2} \node[b, minimum width=14mm] (c\i) at (0, -\i*1.05) {客户端 \the\numexpr\i+1\relax};
+\node[b, minimum width=22mm] (l) at (3.2, -1.05) {监听器 \\\scriptsize\code{:44310}};
+\node[b, minimum width=16mm] (q) at (6.4, -1.05) {队列};
+\foreach \i in {0, 1, 2, 3} \node[b, minimum width=16mm, fill=omDef!8] (w\i) at (8.6, 0.3-\i*0.9) {工作者 \i};
+\foreach \i/\y in {0/0.3, 1/-0.6, 2/-1.5} \node[b, minimum width=12mm, fill=omProp!10, font=\scriptsize] (s\i)
+  at (11.2, \y) {分片 \i};
+\node[font=\small] at (11.2, -2.15) {$\vdots$};
+\node[b, minimum width=12mm, fill=omProp!10, font=\scriptsize] (s3) at (11.2, -2.9) {分片 15};
+\node[b, minimum width=12mm, fill=omMeth!12] (log) at (11.2, -4.2) {日志};
+\foreach \i in {0, 1, 2} \draw[<->] (c\i.east) -- (l.west);
+\draw[->] (l) -- node[above=2pt, font=\scriptsize] {接受} (q);
+\foreach \i in {0, 1, 2, 3} \draw[->] (q.east) -- (w\i.west);
+\draw[->, omProp] (w0.east) -- (s0.west); \draw[->, omProp] (w1.east) -- (s2.west); \draw[->, omProp] (w3.east) -- (s3.west);
+\draw[->, omMeth] (s3.south) -- (log.north);
+\draw[->, omMeth] (s2.east) to[bend left=50] (log.east);
+\end{tikzpicture}
+\par\smallskip{\small 里程碑 4 结束时服务器的架构。监听器接受连接，并把它们放入
+队列中；一组固定的工作者各取一个连接，并应答请求。一个请求会锁住保存其键的那个\omterm{def:b2:project-key-value-server:shard}{分片}，
+并在该\omterm{def:b2:project-key-value-server:shard}{分片}的锁保护下，将修改追加到日志中。}
+\end{omfigure}
+
+\section{里程碑 1：协议}\label{sec:b2:project-key-value-server:protocol}
+
+一个请求是一行文本；\omterm{def:b2:application-layer:resolver}{解析器}将其转换为枚举的一个值，或者给出它不是有效请求的原因。键与
+值都是不含空格的单词，因此实参就是该行中的单词。
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/protocol.rs}{22}{43}{\omterm{def:b2:application-layer:resolver}{解析器}：把一行转换为一个
+\code{Command}，或在 \code{Err} 中给出原因}\label{lst:b2:project-key-value-server:parse}
+
+对（首词，实参列表）做 match，先列出合法形式，然后为每条参数个数错误的命令
+各列一个错误；最后一个分支捕获所有未知的词，包括小写的。枚举 \code{Command}
+与 \code{Reply} 都实现了 \code{Display}，使回复可由 \code{writeln!} 原样输出，命令则
+以它来自的那一行的形式\omterm{def:b2:caches:write}{写回}：里程碑 4 的日志将以这种方式保存命令。单元测试检查每条命令，并检查
+11 行格式错误的输入（覆盖每一种错误原因）、一行过长的输入，以及打印一千条随机命令后再解析，
+所得到的仍是同样的命令。
+
+\section{里程碑 2：一次只处理一个连接}\label{sec:b2:project-key-value-server:single}
+
+连接是一个字节流。服务器通过缓冲区读取它，直到下一个换行符，这样无论一个请求
+被拆成了两个 TCP 段，还是两个请求位于同一段中，都能正确处理：分帧依据是换行符。一行
+超过上限的行，或在一行中间结束的字节流，都无法重新同步，此时连接
+在输出一条 \code{ERR} 后关闭。
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{15}{46}{单个连接：读取一行，解析它，
+执行它，应答它}\label{lst:b2:project-key-value-server:handle}
+
+回复经过 \code{BufWriter} 发出，当读取端的缓冲区中没有等待的请求时便\omterm{def:b2:files-pipes-signals:buffering}{刷新}：一次
+\code{write}，客户端等待时不会有回复被滞留在缓冲区中。最简单的服务器
+依次为每个接受的连接调用 \code{handle}：
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{48}{60}{里程碑 2：一次只
+处理一个连接}\label{lst:b2:project-key-value-server:one}
+
+\code{accepted} 使服务器在某次 \code{accept} 失败时继续运行，例如客户端在服务器接受之前重置了连接，
+或负载下\omterm{def:b2:files-pipes-signals:descriptor}{文件描述符}耗尽。若改用 \code{stream?}，则会在第一次此类错误时结束
+整个服务器；而在下面的\omterm{def:b2:project-key-value-server:pool}{线程池}中，它还会关闭队列，让所有工作者都停止工作。
+
+\code{client.rs} 中的客户端负责连接（服务器启动期间反复重试），发送一行并读回一行。演示
+程序在自己进程的一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}中启动接下来各里程碑的服务器，对它运行一段脚本化会话，
+并读回日志：
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/demo.rs}{21}{29}{演示：打开日志，
+由其构建存储，在端口 44310 上提供服务}\label{lst:b2:project-key-value-server:demo}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/demo.txt}{一段脚本会话，随后读回日志：
+共四条记录，一个键。}\label{out:b2:project-key-value-server:demo}
+
+两条 \code{SET}，另一条覆盖已有的值，以及一条删除某个键的 \code{DEL}：共四条记录，因为对不存在的键执行的 \code{DEL}
+不改变任何内容，也不记入日志。\omterm{def:b2:project-key-value-server:log}{重放}之后只剩一个键。一次只处理一个连接时，第二个客户端
+要一直等到第一个客户端发送 \code{QUIT}。连接后保持空闲的客户端，会使服务器
+对所有人都停止服务。
+
+\section{里程碑 3：多个客户端}\label{sec:b2:project-key-value-server:concurrency}
+
+第一种补救办法是让每个连接各自拥有一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}：
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{62}{70}{每个
+连接一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}}\label{lst:b2:project-key-value-server:per-connection}
+
+编译器检查共享：闭包把一个 \code{Arc<Shared>} 移入\omterm{def:b2:threads-and-synchronisation:thread}{线程}，而 \code{Shared} 持有一个
+\code{Box<dyn Store>}，其特征要求 \code{Send + Sync}，因此无法在\omterm{def:b2:threads-and-synchronisation:thread}{线程}间安全共享的存储
+将无法通过编译。每个连接一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}，要为每个客户端付出一个栈和一次创建的代价，而且没有任何机制限制
+\omterm{def:b2:threads-and-synchronisation:thread}{线程}的数目：一万个客户端就会产生一万个\omterm{def:b2:threads-and-synchronisation:thread}{线程}。
+
+\begin{definition}[线程池]\label{def:b2:project-key-value-server:pool}
+称\emph{线程池}\index{线程池}为一组固定的\omterm{def:b2:threads-and-synchronisation:thread}{线程}，这些\omterm{def:b2:threads-and-synchronisation:thread}{线程}即\emph{工作者}，它们从共享的
+队列中取出任务并逐个执行。\omterm{def:b2:database-design:transaction}{提交}任务即把任务放入队列，不会为每个任务创建新\omterm{def:b2:threads-and-synchronisation:thread}{线程}。
+\end{definition}
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{72}{93}{由一个
+通道供料的工作者池}\label{lst:b2:project-key-value-server:pool}
+
+通道的接收端由一把互斥锁保护，因为同一时刻只允许一个工作者从中取任务；守卫是
+调用 \code{recv} 的\omterm{def:b2:predicate-logic:free}{语句}中的一个临时对象，所以锁在处理连接之前即被释放，而不是
+之后。这里一个任务就是一整个连接，因此 $w$ 个工作者同时为 $w$ 个客户端服务，其余的在
+队列中等待：\omterm{def:b2:project-key-value-server:pool}{线程池}限制了资源，代价是第 $(w + 1)$ 个客户端面临空闲客户端问题。\omterm{def:b2:sockets:event-loop}{事件循环}
+（\cref{def:b2:sockets:event-loop}）可以用一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}服务任意多个空闲客户端；第三学年的分册会回到这一内容。
+
+存储本身必须共享。第一个版本把整个映射放在一把 \code{Mutex} 之后；每个请求，来自
+每个工作者，都要获取这一把锁。
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/store.rs}{12}{44}{存储的特征，以及
+在调用者持有的锁下进行的修改}\label{lst:b2:project-key-value-server:store}
+
+\begin{definition}[分片，锁分段]\label{def:b2:project-key-value-server:shard}
+\emph{分片}\index{分片}将一个映射拆分成 $N$ 个部分，这些部分即\emph{分片}，并把每个键放入
+由键的哈希值对 $N$ 取模所得编号的分片中。若每个分片各有一把锁，即\emph{锁分段}\index{锁分段}，则
+落在不同分片上的两个请求可以并行进行。
+\end{definition}
+
+\needspace{16\baselineskip}
+\omcode{code/bachelor-2/31-project-key-value-server/listings/store.rs}{109}{122}{\omterm{def:b2:project-key-value-server:shard}{分片}存储：读锁用于
+\code{GET}，写锁用于 \code{SET} 和 \code{DEL}}\label{lst:b2:project-key-value-server:sharded}
+
+每个\omterm{def:b2:project-key-value-server:shard}{分片}由一把读写锁保护，使同一\omterm{def:b2:project-key-value-server:shard}{分片}上的多个 \code{GET} 也可以一起进行。\code{COUNT}
+依次获取各\omterm{def:b2:project-key-value-server:shard}{分片}的读锁；其结果是在略有先后的时刻取得的计数之和，
+若同时有写入发生，它并非任何单一时刻的精确计数（\cref{exo:b2:project-key-value-server:5}
+考察未加锁的客户端所见的情况）。下一个里程碑中的\omterm{def:b2:project-key-value-server:log}{压缩}先持有每个\omterm{def:b2:project-key-value-server:shard}{分片}，再持有日志，
+即需同时持有多把锁。
+
+\begin{proposition}[锁的顺序]\label{prop:b2:project-key-value-server:lock-order}
+将锁编号：\omterm{def:b2:project-key-value-server:shard}{分片} $i$ 的锁为锁 $i$，其中 $0 \le i < N$，日志的锁为锁 $N$。若每个同时持有多把锁的操作
+都按递增顺序获取它们，如 \code{SET}、\code{DEL}、\omterm{def:b2:project-key-value-server:log}{压缩}，以及
+\cref{exo:b2:project-key-value-server:10} 中的 \code{MSET} 均如此，则服务器不会死锁。
+\end{proposition}
+
+\begin{proof}
+\code{SET} 或 \code{DEL} 先取一把\omterm{def:b2:project-key-value-server:shard}{分片}锁，再取日志锁，顺序递增。\code{COUNT} 每次只持有一把锁。
+\omterm{def:b2:project-key-value-server:log}{压缩}依次获取\omterm{def:b2:project-key-value-server:shard}{分片} $0, 1, \dots, N-1$ 的锁，再获取日志的锁。由\cref{prop:b2:threads-and-synchronisation:order}
+可知，若一组\omterm{def:b2:threads-and-synchronisation:thread}{线程}彼此等待，就会形成一个环，环上每个\omterm{def:b2:threads-and-synchronisation:thread}{线程}所持有的锁，编号都小于它所等待的锁，
+沿着环绕行一周，编号严格递增，又回到最初的那一个，
+这是不可能的。
+\end{proof}
+
+\Cref{exo:b2:project-key-value-server:6} 展示了两个 \code{MSET} 各自按照
+自身键的顺序获取锁时产生的死锁。
+
+\section{里程碑 4：持久化}\label{sec:b2:project-key-value-server:persistence}
+
+内存中的映射会随进程一起消失。服务器在应用每个变更之前，先把它写入文件，并
+在启动时从该文件重建映射。
+
+\begin{definition}[仅追加日志、重放、压缩]\label{def:b2:project-key-value-server:log}
+称\emph{仅追加日志}\index{仅追加日志}为这样一种文件：只能在末尾添加记录。
+对一个变更日志进行\emph{重放}\index{日志重放}，即把其中的记录按顺序作用于空状态；对
+一个日志进行\emph{压缩}\index{日志压缩}，即用一个更短的日志取代它，使其重放所得的状态不变。
+\end{definition}
+
+即使文件在某条记录中间截止，也必须能够再次找到记录，因此每条记录以其长度划定边界，并以
+其 CRC-32 进行校验：
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=2.1em]{15}
+\bitheader{0,3,4,7,8,14} \\
+\bitbox{4}{\scriptsize 长度：7，小端序} & \bitbox{4}{\scriptsize 7 字节的 CRC-32}
+& \bitbox{1}{\scriptsize\code{S}} & \bitbox{1}{\scriptsize\code{E}} & \bitbox{1}{\scriptsize\code{T}}
+& \bitbox{1}{\scriptsize\textvisiblespace} & \bitbox{1}{\scriptsize\code{a}} & \bitbox{1}{\scriptsize\textvisiblespace}
+& \bitbox{1}{\scriptsize\code{1}}
+\end{bytefield}
+\par\smallskip{\small \code{SET a 1} 这条记录逐字节展示：先是四个字节的长度，再是四个字节的 CRC，然后是
+按其打印形式书写的命令本身。一条记录比其命令长 8 字节。}
+\end{omfigure}
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{44}{73}{\omterm{def:b2:project-key-value-server:log}{重放}：逐条应用完整的记录，在
+遇到第一条不完整、已损坏或并非变更的记录时停止}\label{lst:b2:project-key-value-server:replay}
+
+仅靠 CRC 并不够。崩溃之后，文件系统可能在文件末尾留下零字节，而四个字节的
+长度 0 加上四个字节的 CRC 0 会构成一个有效帧，因为零字节的 CRC-32 恰为 0。\omterm{def:b2:application-layer:resolver}{解析器}能够识别这种情况：一个
+空行不是命令。
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{81}{101}{打开：\omterm{def:b2:project-key-value-server:log}{重放}，截去残缺的尾部，然后
+从该处继续追加}\label{lst:b2:project-key-value-server:open}
+
+截去尾部很重要：若不截去，下一条记录会被追加在残缺字节之后，而随后的
+\omterm{def:b2:project-key-value-server:log}{重放}会在残缺字节处停止，新记录也会随之丢失。策略决定何时发送 \code{OK}：在
+\code{sync_data} 之后，记录已在磁盘上；若不调用，记录则仍在操作系统的内存中，机器断电时会丢失，
+但若只是服务器崩溃则不会丢失。
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/crash_demo.rs}{30}{55}{三个损坏的日志，由
+手工制作}\label{lst:b2:project-key-value-server:crash}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/crash_demo.txt}{每次重启都保留最长的
+由完整且未损坏的记录组成的前缀。}\label{out:b2:project-key-value-server:crash}
+
+\begin{omfigure}
+\begin{tikzpicture}[r/.style={draw, minimum height=6mm, font=\scriptsize\ttfamily, inner sep=1pt},
+  >={Stealth[length=1.6mm]}]
+\node[font=\small, anchor=east] at (-0.2, 0) {崩溃之前};
+\node[r, minimum width=17mm, fill=omDef!10] (a) at (0.85, 0) {SET a 1};
+\node[r, minimum width=17mm, fill=omDef!10] (b) at (2.55, 0) {SET b 2};
+\node[r, minimum width=17mm, fill=omDef!10] (c) at (4.25, 0) {SET a 3};
+\node[r, minimum width=12mm, fill=omThm!15, dashed] (t) at (5.7, 0) {SET c};
+\node[font=\scriptsize, text=omThm, anchor=west] at (6.4, 0) {已写入 15 字节中的 11 字节};
+\node[font=\small, anchor=east] at (-0.2, -1.3) {重启之后};
+\node[r, minimum width=17mm, fill=omDef!10] at (0.85, -1.3) {SET a 1};
+\node[r, minimum width=17mm, fill=omDef!10] at (2.55, -1.3) {SET b 2};
+\node[r, minimum width=17mm, fill=omDef!10] (c2) at (4.25, -1.3) {SET a 3};
+\node[r, minimum width=17mm, fill=omMeth!15] at (5.95, -1.3) {SET c 5};
+\node[font=\scriptsize, anchor=west] at (6.9, -1.3) {在截断之后追加};
+\draw[omThm, thick] (5.1, 0.55) -- (5.1, -1.85);
+\node[font=\scriptsize, text=omThm] at (5.1, 0.8) {截断};
+\node[font=\small, anchor=west] at (0, -2.4) {重放：$a = 3$，$b = 2$；随后 $c = 5$；客户端从未收到 \code{OK}，
+即对 \code{SET c 4} 的应答};
+\end{tikzpicture}
+\par\smallskip{\small 追加进行到一半时发生崩溃。重启时\omterm{def:b2:project-key-value-server:log}{重放}三条完整记录，并在它们之后截断文件，
+然后把下一次变更追加在那里。}
+\end{omfigure}
+
+\begin{proposition}[重放]\label{prop:b2:project-key-value-server:replay}
+设日志中含有记录 $r_1, \dots, r_n$，其后接任意不以一条完整且未损坏的记录开头的字节。
+其\omterm{def:b2:project-key-value-server:log}{重放}结果是依次将 $r_1, \dots, r_n$ 作用于空映射所得的映射，
+这正是服务器在第 $n$ 次变更之后所持有的映射。
+\end{proposition}
+
+\begin{proof}
+\Cref{exo:b2:project-key-value-server:8}，对 $n$ 作归纳即可。
+\end{proof}
+
+本命题假设损坏位于末尾。日志中部的一个翻转位，如
+\cref{out:b2:project-key-value-server:crash} 中的第三种情形，同样会使\omterm{def:b2:project-key-value-server:log}{重放}停止，其后完好的记录也随之被丢弃：
+崩溃不会造成那种情况，磁盘故障则可能，正确的做法是报告这一错误。崩溃只会损坏末尾，因为日志只做追加：崩溃所打断的，
+总是正在追加的那条记录，即最后一条，因为它之前的记录在它开始之前就已经完整。POSIX 并不保证
+被信号截断的 \code{write} 要么全部写入、要么完全不写入，因此被杀死的进程可能使最后一条记录
+残缺，机器在操作系统内存与磁盘之间停机时同样可能如此；\omterm{def:b2:project-key-value-server:log}{重放}会在那里停止，
+\code{open} 将其截断。下一个里程碑的杀死测试会在真实运行中检验这一点。
+
+日志随每次变更增长，即使映射并未改变：对同一个键执行一千次 \code{SET}，会为同一个值留下一
+千条记录。\omterm{def:b2:project-key-value-server:log}{压缩}通过改写日志来处理这一点：
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{103}{123}{\omterm{def:b2:project-key-value-server:log}{压缩}：写入新文件，使其持久化，
+重命名覆盖旧文件}\label{lst:b2:project-key-value-server:compact}
+
+\begin{proposition}[压缩]\label{prop:b2:project-key-value-server:compaction}
+若改写期间没有发生任何变更，则\omterm{def:b2:project-key-value-server:log}{压缩}后的日志与其所替代的\omterm{def:b2:project-key-value-server:log}{日志重放}出相同的映射。
+\end{proposition}
+
+\begin{proof}
+\omterm{def:b2:project-key-value-server:log}{压缩}后的日志对映射 $M$ 的每个键值对各含一条 \code{SET k v}，按已排序的顺序排列，且不含 \code{DEL}。\omterm{def:b2:project-key-value-server:log}{重放}时
+每个键值对恰好被插入空映射一次，且任意两条记录的键互不相同，因此顺序无关紧要，结果
+即 $M$。由\cref{prop:b2:project-key-value-server:replay}，旧\omterm{def:b2:project-key-value-server:log}{日志重放}得到其最后一次变更之后所持有的映射，
+即 $M$，因为改写期间没有发生任何变更：存储的 \code{compact} 持有每个\omterm{def:b2:project-key-value-server:shard}{分片}的锁，
+直到新日志就位为止。
+\end{proof}
+
+重命名正是\omterm{def:b2:project-key-value-server:log}{压缩}能够抵御崩溃的原因：\code{rename} 会立即以新文件替换旧名称，
+因此崩溃之后留下的要么是旧日志，要么是新日志，绝不会两者各残缺一半；对目录执行同步，
+使重命名本身持久化。
+
+\section{里程碑 5：负载测试}\label{sec:b2:project-key-value-server:load}
+
+\begin{definition}[负载测试，延迟百分位]\label{def:b2:project-key-value-server:load-test}
+\emph{负载测试}\index{负载测试}对系统施加一组固定且可重复的请求负载，并测量其
+\emph{吞吐率}，即每秒完成的请求数，以及每个请求的延迟。\emph{第 $p$ 百分位
+延迟}\index{第 p 百分位延迟}是这样的延迟：比例为 $p$ 的请求低于它。$p_{50}$ 即
+中位数，$p_{99}$ 则是百分之一的请求所超过的延迟。
+\end{definition}
+
+工作负载是带种子的：每个客户端从以其自身编号为种子的生成器中抽取请求，在一千个键上，九次 \code{GET} 配以
+一次 \code{SET}。该负载运行两次：一次直接对同一进程中的存储、由\omterm{def:b2:threads-and-synchronisation:thread}{线程}发起，
+以单独测量锁的开销，另一次则通过 TCP 进行：
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/load.rs}{66}{88}{通过 TCP 的一次运行：每个客户端为每个请求计时，
+百分位由已排序的时间得出}\label{lst:b2:project-key-value-server:load}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/load.txt}{作者笔记本上的一次运行：进程内、
+通过 TCP，以及同步日志的开销。}\label{out:b2:project-key-value-server:load}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.62\linewidth, height=5cm, xlabel={线程数}, ylabel={每秒百万次操作},
+  xtick={1,2,4,8}, xmode=log, log basis x=2, xticklabels={1,2,4,8}, ymin=0, legend pos=north west,
+  legend style={font=\small}]
+\addplot[mark=*, omThm] table[x=threads, y=one] {code/bachelor-2/31-project-key-value-server/figures/load.dat};
+\addplot[mark=square*, omDef] table[x=threads, y=sharded]
+  {code/bachelor-2/31-project-key-value-server/figures/load.dat};
+\legend{单一锁, 16 个分片}
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b2:project-key-value-server:load} 中的进程内部分，在笔记本上测得。单一锁
+时，\omterm{def:b2:threads-and-synchronisation:thread}{线程}越多，总体工作量反而越少：它们把时间花在彼此交接锁上。使用 16 个\omterm{def:b2:project-key-value-server:shard}{分片}时，
+吞吐率随\omterm{def:b2:threads-and-synchronisation:thread}{线程}数增长，但并非每一步都增长。}
+\end{omfigure}
+
+有三点值得注意。在进程内，单一锁随\omterm{def:b2:threads-and-synchronisation:thread}{线程}增加反而\emph{变慢}：一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}时约每秒 4.5 百万次操作，
+八个\omterm{def:b2:threads-and-synchronisation:thread}{线程}时降至约每秒 1 百万次，而\omterm{def:b2:project-key-value-server:shard}{分片}存储约为每秒 7 百万次；只有一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}时，\omterm{def:b2:project-key-value-server:shard}{分片}要付出代价，
+即哈希以及读写锁代替普通互斥锁。通过 TCP 时，两种存储基本处于彼此的测量噪声之内
+（4 个客户端的那一行是例外，单次运行无法说明其原因）：一次请求的代价约为 100 微秒量级的系统调用与回环，而只持有
+不足一微秒的锁并非瓶颈；吞吐率随客户端数增长，是因为每个客户端都在等待自己的
+往返。最后，当日志需要同步时，其策略压倒一切：\code{sync_data} 对每个 \code{SET} 执行一次，代价是
+数毫秒，而服务器写入的 \code{SET} 数量比把记录交给操作
+系统时少几十倍。在另一台机器上测得的数字会有所不同；这三种形态才是需要留意的。
+
+\begin{inpractice}
+需要同步的服务器可以把同步批量化，这种技术称为\emph{组\omterm{def:b2:database-design:transaction}{提交}}：在一
+毫秒之内到达的变更共用一次 \code{sync}，组内每个客户端都在其之后收到 \code{OK}。\code{SET} 的延迟因此略有增加，而
+吞吐率随之恢复。客户端还可以在读取应答之前连续发送多个请求
+（\cref{exo:b2:project-key-value-server:12}）。
+\end{inpractice}
+
+\omimg{book4/ai/b2-kv-server-rack.jpg}{0.55\linewidth}{一间小型机房。本章中的服务器运行在
+机架上的某台机器中；网线把客户端的请求送进来，磁盘则保存它的日志。}
+
+\section{里程碑 6：测试套件，以及尚余的工作}\label{sec:b2:project-key-value-server:tests}
+
+测试构成一个 Cargo 包，它按路径引入本章的各个模块，另有一个小程序，用来启动
+服务器：它在一个端口上运行，日志文件由其命令行参数给出。
+
+\begin{center}
+\small
+\begin{tabular}{p{0.3\linewidth}p{0.6\linewidth}}
+\hline
+测试 & 检查内容 \\
+\hline
+协议 & 每条命令；十一条格式错误的行，覆盖每一种原因，另有一条过长的行；先打印再解析，可得回原命令 \\
+存储 & 两种存储在 3\,000 个随机请求上都与普通映射一致；8 个\omterm{def:b2:threads-and-synchronisation:thread}{线程}各执行 1\,000 次 \code{SET}，无一丢失 \\
+\omterm{def:b2:project-key-value-server:log}{重放} & 在每个字节处截断的日志，\omterm{def:b2:project-key-value-server:log}{重放}得到的是其最后一条完整记录之后的映射
+（\cref{prop:b2:project-key-value-server:replay}）；一个损坏的字节使\omterm{def:b2:project-key-value-server:log}{重放}停在其所在的记录处 \\
+残尾 & \code{open} 将其截断，并在最后一条完好的记录之后追加 \\
+\omterm{def:b2:project-key-value-server:log}{压缩} & \omterm{def:b2:project-key-value-server:log}{压缩}后的\omterm{def:b2:project-key-value-server:log}{日志重放}出相同的映射，且更短，并可接受追加
+（\cref{prop:b2:project-key-value-server:compaction}） \\
+\code{MSET} & 在 4 个写者与 4 个读者并发时保持\omterm{def:b2:database-design:acid}{原子性}（\cref{exo:b2:project-key-value-server:10}） \\
+端到端 & 在端口 44311 上的一次会话，一个分两次写入的请求，一次保留数据的重启 \\
+杀死 & 服务器在客户端写入时被杀死：每一条已确认的 \code{SET} 都会被\omterm{def:b2:project-key-value-server:log}{重放} \\
+\hline
+\end{tabular}
+\end{center}
+
+杀死测试有意让服务器崩溃：它启动服务器程序，让客户端
+以同步所允许的最快速度发送 \code{SET}，并在 300 毫秒后用一个任何程序都无法捕获的信号杀死服务器。
+然后\omterm{def:b2:project-key-value-server:log}{重放}日志，检查其中恰好包含所有已确认的 \code{SET}，再加上至多一个在途的请求，
+即已写入、但其 \code{OK} 从未发出的那一个。
+
+服务器的局限如下：它只运行在一台机器上，因此磁盘或机器一旦损坏，数据或服务就会丢失；它
+没有身份验证，这只有在它仅监听\omterm{def:b2:sockets:loopback}{回环地址}时才可以接受；它不会让键过期
+（见\cref{exo:b2:project-key-value-server:7}），也不做快照（见\cref{exo:b2:project-key-value-server:9}）；而且
+\code{COUNT} 的结果也不是映射的快照。把日志复制到其他机器上，并在其中某台机器出故障时
+仍能就日志的顺序达成一致，属于第~3~册的项目。
+
+\section{练习}\label{sec:b2:project-key-value-server:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:1}
+预测服务器对 \code{exo_session.rs} 中会话的每一行的回复：\code{SET a 1}、\code{SET b 2}、
+\code{SET a 3}, \code{GET a}, \code{DEL b}, \code{DEL b}, \code{GET b}, \code{COUNT}, \code{SET c 4 5}, \code{SET c 4}
+键前后各有两个空格的写法，接着是 \code{GET c}、\code{DEL}、\code{COUNT}。然后运行它。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:2}
+\code{exo_one_read.rs} 中的服务器把一次 \code{read} 返回的字节当作一个请求。运行它，并解释它打印的每一行
+的含义，以及 \cref{lst:b2:project-key-value-server:handle} 则做了什么不同的事。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:3}
+访问计数器的递增方式是：先用 \code{GET} 读取，再用 \code{SET} 写入其值加一。解释
+\code{exo_incr.rs} 第一部分的结果，然后写出一个原子的 \code{INCR k}，并用八个客户端检验它。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:4}
+键有 4 个字符，值有 6 个字符。给出 $n$ 次 \code{SET} 均匀分布于 $k$ 个键后的日志大小，
+分别在\omterm{def:b2:project-key-value-server:log}{压缩}前和\omterm{def:b2:project-key-value-server:log}{压缩}后，写成 $n$ 与 $k$ 的公式；并用 \code{exo_log_size.rs} 检验。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:5}
+两个客户端不加任何锁地运行：每个客户端先读取 $x$，再写入它读到的值加一，初始时 $x = 0$。列出
+这四个步骤的所有\omterm{def:b2:threads-and-synchronisation:interleaving}{交错执行}方式，求出每种方式下的最终 $x$，并用 \code{exo_interleave.rs} 检验。哪一种结果
+是上一章的\omterm{def:b2:database-design:anomalies}{丢失更新}？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:6}
+\code{MSET a x b y} 必须同时修改位于不同\omterm{def:b2:project-key-value-server:shard}{分片}中的两个键。第一个版本先锁住第一个键所在的\omterm{def:b2:project-key-value-server:shard}{分片}，
+再锁住第二个键所在的\omterm{def:b2:project-key-value-server:shard}{分片}。运行 \code{exo_mset_deadlock.rs}，用等待图解释它输出的前两行，
+并修正加锁的顺序。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:7}
+添加 \code{SETEX k s v}，它设置一个在 $s$ 秒后消失的键。运行 \code{exo_setex.rs}，该程序
+在读取某个键时令其过期，并清扫其他键。日志必须记录什么，才能使重启后已过期的键不会重新出现？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:8}
+证明 \cref{prop:b2:project-key-value-server:replay}。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:9}
+服务器可以不\omterm{def:b2:project-key-value-server:log}{压缩}日志，而改为写出一个\emph{快照}，即把整个映射写成一个文件，并开始一个新的空日志。
+运行 \code{exo_snapshot.rs}。快照与新日志必须按怎样的顺序持久化，以及
+若服务器在写快照时崩溃，恢复时会做什么？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:10}
+为\omterm{def:b2:project-key-value-server:shard}{分片}存储写一个原子的 \code{MSET} 和 \code{MGET}，按递增顺序获取各\omterm{def:b2:project-key-value-server:shard}{分片}的锁，并在负载下测试它们：
+四个写者把两个键设为同一个值，其中一半按相反的顺序给出这两个键，而四个
+读者检查它们从不会看到两个不同的值。使用 \code{exo_mset.rs} 及其模块 \code{mset.rs}。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:11}
+将服务器建模如下：一个请求共耗时 $s$ 微秒，其中耗时 $h$ 用于持有
+其\omterm{def:b2:project-key-value-server:shard}{分片}的锁；存储有 $N$ 个\omterm{def:b2:project-key-value-server:shard}{分片}，接收来自 $c$ 个客户端的请求，每个客户端都在收到回复之后才
+发送下一个请求。给出锁不是瓶颈时的吞吐率，以及单个锁所限制的吞吐率，并与
+\cref{out:b2:project-key-value-server:load} 中的结果进行比较。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:12}
+流水线方式：客户端在一次写入中发送一批 $b$ 个请求，然后读取这 $b$ 个回复。测量
+在 $b = 1, 10, 100, 1000$ 时的吞吐率，用 \code{exo_pipeline.rs} 运行，并解释结果。为什么 \cref{lst:b2:project-key-value-server:handle}
+无需新增任何东西就能支持它？
+\end{exercise}

@@ -1,0 +1,481 @@
+% Book 4, Year 2, chapter 20 -- The application layer: DNS, HTTP and TLS.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 20.
+\chapter{Lapisan Aplikasi: DNS, HTTP dan TLS}\label{ch:b2:application-layer}
+
+Sebuah program meminta halaman di \code{http://www.brenmoor.test/}, seperti yang dilakukan peramban ketika sebuah alamat diketik:
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/visit.txt}{Kunjungan pertama: pencarian nama, koneksi, sebuah
+permintaan, dan sebuah halaman.}\label{out:b2:application-layer:hook}
+
+Tiga protokol ikut bekerja. \emph{Sistem nama} mengubah nama menjadi alamat, TCP membuka koneksi ke alamat itu, dan
+HTTP membawa permintaan serta halaman. Ketiga server itu adalah program buatan bab ini sendiri, yang berjalan di mesin ini:
+server nama mendengarkan pada UDP port 44202 dan server web pada TCP port 44203. Bab ini membangunnya,
+berbicara dengan format yang sungguhan, lalu menambahkan lapisan yang membuat pertukaran itu privat, yaitu TLS, dan menghitung
+berapa biaya kunjungan pertama dalam round trip.
+
+\begin{recall}
+Buku~1: nama seperti \code{library.brenmoor.example} dicari di sistem nama, yang menjawab dengan sebuah
+alamat. Buku~2: sebuah permintaan HTTP menyebut sebuah metode dan sebuah lintasan, dan respons membawa status, header dan badan; sebuah
+koneksi aman memakai kunci dan sertifikat yang telah ditandatangani oleh otoritas tepercaya. \cref{ch:b2:sockets}: \omterm{def:b2:sockets:socket}{socket} dan
+port. \cref{ch:b2:transport-layer}: datagram UDP, handshake TCP, dan aliran byte-nya.
+\end{recall}
+
+\section{Sistem nama}\label{sec:b2:application-layer:dns}
+
+% ledger: b2:test-tld
+% ledger: b2:dns-zone
+\begin{definition}[Nama domain, sistem nama, zona]\label{def:b2:application-layer:dns}
+Yang disebut \emph{nama domain}\index{nama domain} adalah urutan label yang ditulis dari yang paling spesifik ke yang paling umum,
+misalnya \code{www.brenmoor.test}; nama-nama itu membentuk pohon yang akarnya bernama kosong. \emph{sistem nama domain}
+(DNS)\index{sistem nama domain} adalah basis data terdistribusi yang memetakan nama ke data seperti alamat. Basis data ini dibagi menjadi
+\emph{zona}\index{zona (DNS)}: sebuah zona adalah bagian pohon yang datanya dikelola oleh satu organisasi, dan zona itu dapat
+\emph{mendelegasikan} sebuah subpohon ke zona lain.
+\end{definition}
+
+Nama \code{.test} dicadangkan untuk pengujian, jadi tidak ada server sungguhan yang menjawabnya: \omterm{def:b2:application-layer:dns}{zona} kota itu,
+\code{brenmoor.test}, hanya hidup di dalam program bab ini.
+
+\begin{definition}[Resolver, server otoritatif]\label{def:b2:application-layer:resolver}
+Suatu \emph{server otoritatif}\index{server otoritatif} dari \omterm{def:b2:application-layer:dns}{zona} menjawab untuk nama-nama di \omterm{def:b2:application-layer:dns}{zona} itu, dan untuk nama-nama
+di subpohon yang didelegasikan ia menjawab dengan \emph{referral}: nama dan alamat server subpohon tersebut. Sebuah
+\emph{resolver}\index{resolver} mencari data untuk sebuah nama. Dalam \emph{resolusi iteratif}, ia sendiri bertanya kepada server-server itu,
+mengikuti referral dari akar ke bawah; dalam \emph{resolusi rekursif}, ia meminta resolver lain mengerjakan seluruh pekerjaan
+dan hanya mengirimkan jawaban akhir.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, n/.style={draw, rounded corners=2pt, inner sep=2pt, fill=white},
+    q/.style={-{Stealth[length=1.6mm]}, omThm, thick}]
+\node[n] (root) at (4,3.3) {akar (nama kosong)};
+\node[n] (ex) at (2.4,2.2) {\code{example}}; \node[n] (test) at (5.2,2.2) {\code{test}};
+\node[n] (bren) at (5.2,1.1) {\code{brenmoor.test}};
+\node[n] (www) at (2.4,0) {\code{www}}; \node[n] (mail) at (4.0,0) {\code{mail}};
+\node[n] (library) at (5.6,0) {\code{library}}; \node[n] (ns) at (7.2,0) {\code{ns}};
+\draw (root) -- (test); \draw (root) -- (ex); \draw (test) -- (bren);
+\foreach \l in {www, mail, library, ns} {\draw (bren) -- (\l);}
+\draw[omDef, dashed, rounded corners=6pt] (1.7,-0.8) rectangle (7.9,1.45);
+\node[text=omDef, anchor=south east] at (7.85,-0.77) {zona \code{brenmoor.test}};
+\node[n, fill=omDef!12] (res) at (10,2.2) {resolver};
+\draw[q] (res) to[bend right=12] node[above, text=omThm] {1} (root.east);
+\draw[q] (res) -- node[above, text=omThm] {2} (test);
+\draw[q] (res) to[bend left=10] node[above, text=omThm] {3} (bren.east);
+\end{tikzpicture}
+\par\smallskip{\small Sebagian pohon nama. Server-server akar mengarahkan \omterm{def:b2:application-layer:resolver}{resolver} ke server milik \code{test} (kueri 1),
+yang kemudian mengarahkannya ke server milik \code{brenmoor.test} (kueri 2), dan \omterm{def:b2:application-layer:dns}{zona} itulah yang memuat jawabannya (kueri 3).}
+\end{omfigure}
+
+\begin{definition}[Resource record, lifetime record]\label{def:b2:application-layer:record}
+% ledger: b2:dns-types
+% ledger: b2:dns-aaaa
+Sebuah \emph{resource record}\index{resource record} adalah satu fakta tentang sebuah nama: nama itu sendiri, sebuah tipe, sebuah \emph{lifetime} (TTL,
+\omterm{def:b2:network-layer:ttl}{time to live}), dan data. Tipe yang umum adalah A (alamat IPv4, tipe 1), AAAA (\omterm{def:b2:network-layer:ipv6}{alamat IPv6}, 28), NS (server
+nama \omterm{def:b2:application-layer:dns}{zona}, 2), CNAME (nama ini adalah alias dari nama lain, 5), MX (server surat, dengan preferensi, 15) dan
+TXT (teks, 16). \omterm{def:b2:application-layer:resolver}{Resolver} boleh menyimpan record di cache selama lifetime-nya, dalam detik, dan tidak lebih lama dari itu.
+\end{definition}
+
+\begin{method}[Resolusi iteratif]\label{met:b2:application-layer:resolve}
+Untuk mencari record bertipe $t$ bagi sebuah nama: mulai dari server akar. Tanyakan kepada server saat ini tentang nama dan $t$. Jika
+balasannya memuat jawaban, kembalikan jawaban itu (sebuah alias, CNAME, disertai record dari targetnya bila \omterm{def:b2:application-layer:dns}{zona} memuatnya).
+Jika balasan menyatakan bahwa nama itu tidak ada, berhenti. Jika balasannya berupa referral, pilih salah satu server yang disebutkan, dengan alamatnya diambil dari
+record tambahan balasan (yang disebut \emph{glue}), lalu tanyakan kepada server itu.
+\end{method}
+
+\omoutput[1-1,9-23]{code/bachelor-2/20-application-layer/outputs/resolve.txt}{Resolusi iteratif pada jaringan mainan
+yang terdiri atas tiga server, dalam format kabel pada bagian berikutnya: sebuah alias, dan sebuah nama yang tidak ada.}\label{out:b2:application-layer:resolve}
+
+Server-server di \code{zone.py} menjawab dari sebuah daftar record; referral berasal dari record NS yang namanya terletak
+di bawah \omterm{def:b2:application-layer:dns}{zona} server itu sendiri. Setiap pertanyaan memakan satu round trip ke sebuah server, jadi \omterm{def:b2:application-layer:resolver}{resolver} yang tidak menyimpan apa pun
+membayar tiga round trip untuk setiap nama di kota itu.
+
+\subsection{Format pesan}
+
+% ledger: b2:dns-header
+% ledger: b2:dns-port
+% ledger: b2:dns-limits
+Kueri dan jawaban memakai satu format yang sama. Sebuah header 12-byte memuat sebuah pengenal, yang disalin oleh jawaban agar klien
+dapat mencocokkannya dengan pertanyaannya, enam belas bit flag, dan empat penghitung; sesudahnya menyusul pertanyaan, dan tiga daftar
+record: jawaban, otoritas (record NS dari sebuah referral), dan record tambahan (glue). Sebuah pesan dikirim dalam satu
+datagram UDP ke port 53, atau melalui TCP bila melebihi 512 byte.
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=1.55em]{16}
+\bitheader{0,1,4,5,6,7,8,9,11,12,15} \\
+\bitbox{16}{\scriptsize pengenal} \\
+\bitbox{1}{\tiny QR} & \bitbox{4}{\scriptsize opcode} & \bitbox{1}{\tiny AA} & \bitbox{1}{\tiny TC} &
+\bitbox{1}{\tiny RD} & \bitbox{1}{\tiny RA} & \bitbox{3}{\scriptsize Z} & \bitbox{4}{\scriptsize RCODE} \\
+\bitbox{16}{\scriptsize QDCOUNT: pertanyaan} \\
+\bitbox{16}{\scriptsize ANCOUNT: jawaban} \\
+\bitbox{16}{\scriptsize NSCOUNT: record otoritas} \\
+\bitbox{16}{\scriptsize ARCOUNT: record tambahan}
+\end{bytefield}
+\par\smallskip{\small Header DNS, enam field 16-bit. QR bernilai 1 pada jawaban; AA menyatakan bahwa server itu otoritatif;
+TC menyatakan bahwa pesan terpotong; RD menyatakan bahwa rekursi diinginkan, RA menyatakan bahwa rekursi tersedia; RCODE 3 berarti bahwa
+nama itu tidak ada.}
+\end{omfigure}
+
+% ledger: b2:dns-compression
+Sebuah nama ditulis sebagai label-labelnya, masing-masing didahului oleh panjangnya (paling banyak 63), dan diakhiri byte nol, yaitu label kosong
+dari akar. Karena nama-nama dalam satu jawaban berulang memuat sufiks yang sama, sebuah nama boleh diakhiri \emph{pointer}: dua byte
+yang dua bit pertamanya bernilai 1, sedangkan 14 bit sisanya memberikan offset dari awal pesan
+ke sufiks yang telah ditulis sebelumnya.
+
+\omcode{code/bachelor-2/20-application-layer/listings/dns_message.py}{10}{23}{Menulis nama, dengan
+kompresi}\label{lst:b2:application-layer:encode}
+
+\omcode{code/bachelor-2/20-application-layer/listings/dns_message.py}{26}{41}{Membaca nama: pointer harus menunjuk
+ke belakang}\label{lst:b2:application-layer:read}
+
+Pointer bisa menunjuk ke mana saja, termasuk ke dirinya sendiri, dan pembaca yang ceroboh akan berputar tanpa henti pada pesan 14-byte
+dari siapa pun. Pembaca di atas menolak setiap pointer yang tidak mengarah mundur.
+
+\begin{proposition}[Kompresi selalu berhenti]\label{prop:b2:application-layer:compression}
+Jika setiap pointer menunjuk ke offset yang tegas sebelum awal rentang label tempat ia muncul, membaca
+nama dari pesan berpanjang $n$ byte berhenti paling lambat setelah $n$ langkah.
+\end{proposition}
+
+\begin{proof}
+Pembacaan berlangsung per rentang: sebuah rentang dimulai pada posisi nama atau pada target sebuah pointer, lalu bergerak maju
+label demi label hingga menemui byte nol atau pointer. Di dalam sebuah rentang setiap langkah bergerak maju, dan rentang berakhir sebelum
+ujung pesan. Sebuah pointer memulai rentang baru pada offset yang tegas lebih kecil daripada awal rentang saat ini
+sehingga awal rentang-rentang tegas menurun. Setiap byte yang dibaca terletak pada atau sesudah awal rentangnya dan
+sebelum awal rentang sebelumnya (atau ujung pesan untuk rentang pertama), sehingga rentang-rentang itu membaca
+wilayah byte yang tidak saling tumpang tindih, dan total langkah paling banyak $n$.
+\end{proof}
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/dns_message.txt}{Sebuah kueri dan sebuah jawaban, dikodekan lalu didekode
+lagi.}\label{out:b2:application-layer:message}
+
+Dengan kompresi, jawaban memerlukan 84 byte, bukan 143. Pada \omterm{def:b2:sockets:socket}{socket} sungguhan, server \omterm{def:b2:application-layer:dns}{zona} itu menjawab kueri untuk
+salah satu record-nya; nama yang tidak dimilikinya mendapat RCODE 3, ``tidak ada nama'':
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/dns_demo.txt}{Lima kueri ke server brenmoor.test di
+127.0.0.1, port UDP 44200.}\label{out:b2:application-layer:demo}
+
+\subsection{Mise en cache}
+
+\omterm{def:b2:application-layer:resolver}{Resolver} menyimpan jawaban dan referral selama lifetime-nya. Sebuah mesin bertanya kepada satu \omterm{def:b2:application-layer:resolver}{resolver} terdekat secara rekursif; \omterm{def:b2:application-layer:resolver}{resolver} itu
+melakukan resolusi iteratif, dan cache-nya melayani setiap mesin di belakangnya. Keuntungannya bergantung pada seberapa sering sebuah nama
+ditanyakan: jika kueri untuk nama itu tiba secara acak dengan laju $r$ per detik dan record-nya berlaku $T$ detik, pecahan
+kueri yang dijawab dari cache adalah $rT/(1 + rT)$ (lihat \cref{exo:b2:application-layer:8}).
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/resolver_cache.txt}{Pecahan kueri yang dijawab oleh cache,
+disimulasikan terhadap 200\,000 kueri.}\label{out:b2:application-layer:cache}
+
+Nama yang ditanyakan sekali sejam dengan lifetime satu jam tetap menghemat separuh kueri; nama yang sibuk hampir tidak pernah ditanyakan
+ke hulu. Harganya ialah data usang: record yang diubah di \omterm{def:b2:application-layer:dns}{zonanya} dapat disajikan dari cache selama paling lama lifetime lamanya,
+itulah sebabnya \omterm{def:b2:application-layer:dns}{zona} menurunkan lifetime sebuah record beberapa waktu sebelum mengubahnya.
+
+\section{HTTP}\label{sec:b2:application-layer:http}
+
+% ledger: b2:http-ports
+Permintaan HTTP berupa baris-baris teks: sebuah metode, sebuah path, dan sebuah versi, lalu header, baris kosong, dan badan untuk
+metode yang mengirim badan. Respons diawali dengan baris status, lalu header dan badan. Port bawaannya 80, dan
+443 untuk HTTP di atas TLS. Sebuah permintaan yang diketik langsung, lalu dua cara mengambil dua puluh halaman:
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/http_demo.txt}{Sebuah permintaan diketik langsung pada \omterm{def:b2:sockets:socket}{socket}, lalu dua puluh
+permintaan melalui dua pustaka klien.}\label{out:b2:application-layer:http}
+
+\begin{definition}[Koneksi persisten, head-of-line blocking]\label{def:b2:application-layer:persistent}
+% ledger: b2:http-persistent
+Sebuah \emph{koneksi persisten}\index{koneksi persisten} membawa beberapa permintaan dan responsnya, berurutan,
+bukan hanya satu; itu adalah default HTTP/1.1, dan header \code{Connection: close} menyatakan bahwa
+koneksi itu akan ditutup setelah respons. Adapun \emph{head-of-line blocking}\index{head-of-line blocking} ialah penundaan yang dialami sebuah
+respons karena ada yang mendahuluinya pada koneksi yang sama, atau pada \omterm{def:b2:application-layer:streams}{stream} terurut yang sama, belum selesai.
+\end{definition}
+
+Pada \omterm{def:b2:application-layer:persistent}{koneksi persisten}, klien harus tahu di mana setiap badan berakhir, sehingga server mengirim salah satu dari
+header \code{Content-Length} atau, jika ia tidak tahu panjangnya sebelumnya, sebuah badan \emph{chunked}: chunk, masing-masing
+didahului ukurannya dalam heksadesimal, dan sebuah chunk terakhir berukuran 0 (lihat \cref{exo:b2:application-layer:5}). Server di
+Brenmoor membaca permintaan satu demi satu pada setiap koneksi:
+
+\omcode{code/bachelor-2/20-application-layer/listings/http_server.py}{11}{34}{Satu koneksi server web, dari
+permintaan pertama sampai penutupan}\label{lst:b2:application-layer:server}
+
+\code{urllib} meminta penutupan setiap kali, sehingga ia membayar satu handshake TCP untuk setiap halaman; \code{http.client} mempertahankan satu
+koneksi untuk semua dua puluh. Namun, pada koneksi HTTP/1.1, respons kedua tidak bisa dimulai sebelum respons pertama
+selesai. Peramban membuka beberapa koneksi sekaligus untuk mengambil bagian-bagian halaman secara paralel.
+
+\begin{definition}[Multipleksing aliran]\label{def:b2:application-layer:streams}
+% ledger: b2:http2-frame
+Pada HTTP/2, sebuah koneksi membawa \emph{stream}\index{stream (HTTP/2)} bernomor, satu untuk setiap permintaan dan responsnya,
+yang datanya dikirim dalam \emph{\omterm{def:b2:link-layer:frame}{frame}}: setiap \omterm{def:b2:link-layer:frame}{frame} diawali header 9-byte yang memuat panjangnya, tipenya (misalnya DATA 0
+dan HEADERS 1), flag, serta nomor stream-nya. \omterm{def:b2:link-layer:frame}{Frame} dari stream yang berbeda boleh diselang-seling, sehingga respons
+berjalan bersamaan dalam satu koneksi: inilah yang disebut \emph{multipleksing aliran}\index{multipleksing aliran}.
+\end{definition}
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=0.8em]{40}
+\bitheader{0,23,24,31,32,39} \\
+\bitbox{24}{\scriptsize panjang muatan} & \bitbox{8}{\scriptsize tipe} & \bitbox{8}{\scriptsize flag} \\
+\bitbox{1}{\tiny R} & \bitbox{31}{\scriptsize pengenal stream} & \bitbox[]{8}{} 
+\end{bytefield}
+\par\smallskip{\small Header 9-byte dari \omterm{def:b2:link-layer:frame}{frame} HTTP/2 (72 bit, digambar dalam dua baris). Muatannya, secara bawaan paling
+banyak $2^{14}$ byte, menyusul.}
+\end{omfigure}
+
+Multipleksing menghapus \omterm{def:b2:application-layer:persistent}{head-of-line blocking} antarrespons, tetapi tidak di bawahnya: \omterm{def:b2:link-layer:frame}{frame} tetap berjalan dalam satu \omterm{def:b2:application-layer:streams}{stream} byte TCP
+byte, dan segmen TCP yang hilang menahan semua yang di belakangnya sampai dikirim ulang. Model empat halaman dengan 8
+paket masing-masing, dengan round-trip time 50 ms, dan paket kelima hilang:
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/hol_blocking.txt}{Saat setiap halaman selesai, dalam model dengan
+satu paket hilang (\code{hol_blocking.py}).}\label{out:b2:application-layer:hol}
+
+HTTP/1.1 mengambil halaman secara bergiliran, dan kehilangan itu menunda semuanya. HTTP/2 mengambilnya secara paralel, tetapi kehilangan itu
+menunda keempatnya hingga 107 ms, saat salinan paket yang hilang tiba. Dengan HTTP/3, setiap \omterm{def:b2:application-layer:streams}{stream} terurut secara mandiri, dan
+hanya halaman yang kehilangan sebuah paket yang menunggu (lihat \cref{exo:b2:application-layer:10}).
+
+\begin{dated}{2026}
+% ledger: b2:http3
+HTTP/3, didistandardisasi pada Juni 2022, membawa HTTP di atas QUIC (\cref{ch:b2:transport-layer}): \omterm{def:b2:application-layer:streams}{stream-nya} adalah \omterm{def:b2:application-layer:streams}{stream} QUIC
+masing-masing terurut secara mandiri, sehingga kehilangan pada satu \omterm{def:b2:application-layer:streams}{stream} tidak menahan yang lain. Ia dipakai
+bersama HTTP/2 dan HTTP/1.1, yang masih luas dipakai; server mengumumkan bahwa ia memakai HTTP/3 dalam respons HTTP/1.1 atau
+respons HTTP/2.
+\end{dated}
+
+\section{Surat elektronik}\label{sec:b2:application-layer:mail}
+
+% ledger: b2:smtp
+Surel berpindah antarserver melalui SMTP, lewat port TCP 25, dalam dialog baris-baris teks. Untuk mengantarkan surat ke
+\code{clerk@example.net}, sebuah server mencari rekaman MX milik \code{example.net}, lalu mencoba yang
+nilai preferensinya paling rendah lebih dulu, menghubunginya, dan keduanya saling bertukar:
+
+\begin{center}\small
+\begin{tabular}{@{}l l l@{}}
+\textbf{klien} & \textbf{server} & \textbf{makna} \\
+& \code{220 mail.example.net} & siap \\
+\code{EHLO post.example.org} & \code{250} & salam \\
+\code{MAIL FROM:<ada@example.org>} & \code{250} & pengirim \\
+\code{RCPT TO:<clerk@example.net>} & \code{250} & satu penerima (boleh lebih dari satu) \\
+\code{DATA} & \code{354} & kirim surat \\
+surat, lalu satu baris yang hanya berisi \code{.} & \code{250} & diterima \\
+\code{QUIT} & \code{221} & menutup \\
+\end{tabular}
+\end{center}
+
+Kode tiga digit itu untuk program, teks setelahnya untuk manusia; digit pertama menunjukkan apakah perintahnya
+berhasil (2), perlu tindak lanjut (3), atau gagal (4 sementara, 5 permanen). Surat itu sendiri, dengan baris \code{From},
+\code{To} dan \code{Subject} hanyalah data bagi SMTP: tidak ada bagian protokol yang memeriksa bahwa baris \code{From}
+benar, itulah sebabnya sistem surel menambahkan tanda tangan dan pemeriksaannya sendiri.
+
+\section{TLS}\label{sec:b2:application-layer:tls}
+
+Semua yang dibahas sejauh ini melintasi jaringan dalam bentuk terbuka: siapa pun di jalurnya dapat membaca halaman atau mengubahnya. TLS menambahkan
+sebuah lapisan di antara TCP dan aplikasi.
+
+\begin{definition}[Transport Layer Security]\label{def:b2:application-layer:tls}
+% ledger: b2:tls13-record
+\emph{transport layer security} (TLS)\index{transport layer security} adalah lapisan yang berjalan di atas aliran byte yang andal
+seperti TCP, dan memberi aplikasi di atasnya aliran byte yang bersifat privat (terenkripsi), terlindungi dari
+modifikasi, dan terikat pada nama yang terverifikasi. Ia memotong byte aplikasi menjadi \emph{rekaman
+TLS}\index{rekaman TLS}, masing-masing berisi paling banyak $2^{14}$ byte data, dikirim terenkripsi setelah header 5 byte (tipe
+konten, versi, dan panjang).
+\end{definition}
+
+% ledger: b2:tls13-handshake
+Sebelum rekaman data apa pun, sebuah \emph{jabat tangan} menyepakati kunci dan membuktikan identitas server. Pada TLS 1.3, ia membutuhkan satu
+round trip:
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, w/.style={-{Stealth[length=1.8mm]}, thick}]
+\node[font=\small\bfseries] at (0,0.3) {klien}; \node[font=\small\bfseries] at (9,0.3) {server};
+\draw[gray] (0,0) -- (0,-4.2); \draw[gray] (9,0) -- (9,-4.2);
+\draw[w, omDef] (0,-0.3) -- node[above, sloped] {ClientHello (versi, sandi, berbagi kunci)} (9,-0.8);
+\draw[w, omDef] (9,-1.6) -- node[above, sloped, align=center] {ServerHello (berbagi kunci), lalu terenkripsi:\\
+EncryptedExtensions, Certificate, CertificateVerify, Finished} (0,-2.1);
+\draw[w, omDef] (0,-2.5) -- node[above, sloped] {Finished, lalu permintaan HTTP (terenkripsi)} (9,-3.0);
+\draw[w, omThm] (9,-3.4) -- node[above, sloped] {respons (terenkripsi)} (0,-3.9);
+\node[anchor=east, align=right] at (-0.1,-2.1) {kunci diketahui,\\ server terverifikasi};
+\end{tikzpicture}
+\par\smallskip{\small Jabat tangan TLS 1.3 pada \omterm{def:b2:transport-layer:tcp}{koneksi TCP} yang terbuka. Setelah round trip pertama, kedua pihak telah memiliki
+kunci, dan klien telah memeriksa sertifikat server beserta tanda tangannya; permintaan disertai
+Finished milik klien.}
+\end{omfigure}
+
+Sertifikat mengikat kunci publik server ke namanya, dan ditandatangani oleh otoritas yang dipercaya klien;
+matematika kunci dan tanda tangan dibahas dalam buku tahun ketiga. Modul \code{ssl} di Python menyediakan TLS di atas \omterm{def:b2:sockets:socket}{socket}. Sesi
+berikut membuat sertifikat untuk \code{www.brenmoor.test} dengan \code{openssl} (sertifikat yang ditandatangani sendiri, yang
+klien diberi tahu untuk memercayainya), lalu menjalankan sepasang program echo dan klien yang meminta nama lain:
+
+\omoutput[1-7]{code/bachelor-2/20-application-layer/outputs/tls_demo.txt}{TLS pada 127.0.0.1: koneksi terverifikasi,
+lalu sertifikat yang disajikan untuk nama yang salah.}\label{out:b2:application-layer:tls}
+
+Klien kedua menolak koneksi: sertifikatnya valid, tetapi tidak untuk \code{mail.brenmoor.test}. Memeriksa
+nama sama pentingnya dengan memeriksa tanda tangan; klien yang melewatkannya akan menerima server mana pun yang memegang
+sertifikat apa pun.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, b/.style={draw, minimum height=8mm, inner sep=2pt, align=center}]
+\node[b, minimum width=16mm, anchor=west] (ip) at (0,0) {header IP\\ alamat};
+\node[b, minimum width=16mm, anchor=west] (tcp) at (ip.east) {header TCP\\ port};
+\node[b, minimum width=16mm, anchor=west] (tls) at (tcp.east) {rekaman TLS\\ header};
+\node[b, minimum width=50mm, anchor=west, fill=omDef!20] (data) at (tls.east) {permintaan atau respons HTTP,\\
+tipe konten, tag autentikasi};
+\draw[decorate, decoration={brace, amplitude=4pt, mirror}] (ip.south west) -- node[below=4pt] {terlihat oleh setiap router
+di sepanjang jalur} (tls.south east);
+\draw[decorate, decoration={brace, amplitude=4pt}] (data.north west) -- node[above=4pt] {terenkripsi: hanya kedua
+ujung yang membacanya} (data.north east);
+\end{tikzpicture}
+\par\smallskip{\small Sebuah paket dari koneksi TLS. TLS menyembunyikan isi dan melindunginya dari perubahan, tetapi tidak
+menyembunyikan siapa berbicara dengan siapa, kapan, atau berapa banyak.}
+\end{omfigure}
+
+Hal yang tidak disembunyikan TLS juga penting. Alamat dan port terlihat oleh setiap \omterm{def:b2:network-layer:routing}{router}, begitu pula ukuran dan
+waktu rekaman. Pencarian nama sebelum koneksi biasanya melintas dalam bentuk terbuka, dan ClientHello
+biasanya membawa nama situs dalam bentuk terbuka, agar server yang menampung beberapa situs dapat memilih sertifikat yang tepat.
+
+\subsection{Biaya kunjungan pertama}
+
+Setiap protokol dalam bab ini menunggu jawaban sebelum yang berikutnya dapat dimulai, sehingga kunjungan pertama berupa rangkaian round
+trip.
+
+\begin{proposition}[Round trip dalam sebuah kunjungan]\label{prop:b2:application-layer:round-trips}
+Misalkan sebuah halaman cukup kecil untuk tiba dalam satu round trip, dan misalkan RTT adalah round-trip time ke server. Kunjungan pertama
+melalui HTTPS, dengan TCP dan TLS 1.3, membutuhkan waktu pencarian nama ditambah $3\,\mathrm{RTT}$. Kunjungan pada koneksi baru
+dengan nama yang sudah tersimpan dalam cache mesin memakan $3\,\mathrm{RTT}$, dan permintaan pada koneksi yang sudah terbuka
+membutuhkan $1\,\mathrm{RTT}$.
+\end{proposition}
+
+\begin{proof}
+Klien tidak dapat terhubung sebelum mengetahui alamatnya. Handshake TCP memakan satu round trip, dan klien baru boleh
+mengirim setelah SYN+ACK tiba (ACK terakhirnya ikut dalam ClientHello). Klien hanya dapat mengirim permintaan setelah
+Finished dari server tiba, satu round trip lagi. Respons kembali satu round trip setelah permintaan keluar. Setiap
+penantian ini adalah satu round trip penuh, dan tidak satu pun dapat tumpang tindih dengan berikutnya, sehingga memberi $3\,\mathrm{RTT}$; pada koneksi terbuka
+hanya yang terakhir yang tersisa.
+\end{proof}
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/budget.txt}{Anggaran dengan round trip 80 ms ke
+server, 10 ms ke \omterm{def:b2:application-layer:resolver}{resolver}, dan 40 ms dari \omterm{def:b2:application-layer:resolver}{resolver} ke setiap name server.}\label{out:b2:application-layer:budget}
+
+Kunjungan pertama dingin menghabiskan 130 ms dari total 370 untuk nama, itulah sebabnya \omterm{def:b2:application-layer:resolver}{resolver} menyimpan cache, dan sisanya
+untuk handshake. Itu pula sebabnya peramban membiarkan koneksi terbuka, dan mengapa TLS 1.3 memangkas handshake menjadi satu round trip.
+
+\begin{inpractice}
+Membuka sebuah halaman biasanya lebih mahal daripada ini: halaman itu menyebut puluhan sumber daya lain (gambar, lembar gaya,
+skrip), sering kali berada di server lain, masing-masing dengan nama sendiri untuk dicari dan koneksinya sendiri. Memperpendek rantai
+round trip (\omterm{def:b2:application-layer:persistent}{koneksi persisten}, cache dekat pengguna, lebih sedikit server per halaman) sering kali menghemat waktu lebih banyak
+daripada tautan yang lebih cepat.
+\end{inpractice}
+
+\omimg{book4/ai/b2-application-layer-datacentre-aisle.jpg}{0.6\linewidth}{Lorong server di pusat data. Situs sibuk
+menjalankan banyak salinan server-nya di beberapa gedung serupa, dan sistem nama dapat mengarahkan setiap pengguna ke
+yang terdekat. Ilustrasi buatan AI.}
+
+\section{Latihan}\label{sec:b2:application-layer:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:application-layer:1}
+Decode header DNS \code{2a 17 85 83 00 01 00 00 00 00 00 00}: apakah itu pertanyaan atau jawaban, flag apa yang diatur,
+dan apa yang dikatakannya tentang nama yang ditanyakan?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:application-layer:2}
+Sebuah pesan memuat, mulai dari offset 12, byte \code{03 77 77 77 c0 0c}. Apa yang dilakukan pembaca yang mengikuti setiap pointer
+dengan itu? Batasi jumlah pointer yang harus diikuti pembaca dalam pesan sepanjang $n$ byte, dengan atau tanpa aturan
+pada \cref{prop:b2:application-layer:compression}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:application-layer:3}
+Tulis, byte demi byte, sebuah kueri dengan identifier \code{0b0e} yang meminta record AAAA dari \code{www.brenmoor.test},
+dengan rekursi diinginkan.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:application-layer:4}
+Sebuah mesin meminta \omterm{def:b2:application-layer:resolver}{resolver-nya} untuk \code{mail.brenmoor.test}. Berapa banyak kueri yang dikirim \omterm{def:b2:application-layer:resolver}{resolver} jika cache-nya
+kosong, jika menyimpan referral ke \code{brenmoor.test}, dan jika menyimpan jawabannya? Berapa round trip yang harus ditunggu
+mesin dalam setiap kasus?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:5}
+Tulis \code{dechunk(data)} yang men-decode badan chunked, mengembalikannya beserta jumlah byte yang dipakai, serta memunculkan sebuah
+error jika pengodean terpotong sebelum selesai.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:6}
+Server ini mengumumkan 12 byte dan mengirim 10. Apa yang dilakukan klien, dan mengapa?
+\omcode{code/bachelor-2/20-application-layer/listings/exo_content_length.py}{9}{13}{Panjang yang salah}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:7}
+Versi pertama server menjawab satu permintaan per koneksi dan hanya mengenal \code{GET}. Tulis perubahan yang
+membiarkan koneksi tetap terbuka kecuali klien meminta penutupan atau memakai HTTP/1.0, dan yang menjawab \code{HEAD}, yaitu
+yang mengirim header \code{GET} tanpa badan.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:8}
+Kueri untuk sebuah nama datang sebagai proses Poisson dengan laju $r$, dan sebuah \omterm{def:b2:application-layer:resolver}{resolver} menyimpan jawaban di cache selama $T$ detik setelah
+setiap kueri yang dikirimnya ke hulu. Tunjukkan bahwa pecahan kueri yang dijawab dari cache adalah $rT/(1 + rT)$.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:9}
+Tulis sebuah \omterm{def:b2:application-layer:resolver}{resolver} yang melakukan resolusi iteratif, menyimpan jawaban dan referral selama lifetime-nya, dan memulai setiap
+resolusi dari \omterm{def:b2:application-layer:dns}{zona} terdekat yang server-nya diketahuinya.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:application-layer:10}
+Pada model dari \cref{out:b2:application-layer:hol}, paket keluar satu per milidetik mulai dari 25 ms, dan salinan paket yang hilang
+tiba $3 \times 25$ ms setelah paket ketiga di belakangnya keluar. Hitung kapan setiap halaman selesai dengan HTTP/2
+dan dengan HTTP/3, serta jelaskan mengapa HTTP/1.1 paling lambat.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:application-layer:11}
+Tulis sepasang echo TLS di 127.0.0.1: server memakai sertifikat dan kunci dari berkas, dan klien hanya memercayai
+sertifikat itu, serta memeriksa nama server.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:application-layer:12}
+Ukur, setelah handshake, berapa byte yang dikirim TLS untuk pesan dari 1 byte hingga 100\,000 byte, dan jelaskan asal
+byte tambahan per record. Berapa pecahan lalu lintas yang berupa overhead untuk pesan 1, 100, dan 16\,384 byte?
+\end{exercise}
+
+\section{Soal: Brenmoor daring}\label{sec:b2:application-layer:problem}
+
+\begin{problem}[{Soal akhir pekan --- Brenmoor daring}]\label{pb:b2:application-layer:1}
+Kota itu menghadirkan server nama, \omterm{def:b2:application-layer:resolver}{resolver}, dan situs web-nya secara daring, dan ingin tahu berapa biaya kunjungan pertama.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian I --- Zona dan server-nya.}\par\nopagebreak
+\begin{enumerate}
+\item Daftarkan record \omterm{def:b2:application-layer:dns}{zona} kota di \code{zone.py} menurut tipenya, dan sebutkan kegunaan masing-masing.
+\item Mengapa \omterm{def:b2:application-layer:dns}{zona} \code{test} harus menyimpan alamat \code{ns.brenmoor.test}, padahal nama itu berada di
+se trouve dans \code{brenmoor.test}?
+\item Pada \cref{out:b2:application-layer:demo}, mengapa jawaban untuk kueri MX lebih panjang daripada kuerinya hanya 21
+byte?
+\item Sebuah record dari \code{library} adalah CNAME. Apa yang dikirim server untuk record A-nya, dan mengapa dalam satu jawaban?
+\item Apa yang RCODE 3 sampaikan kepada \omterm{def:b2:application-layer:resolver}{resolver} yang tidak disampaikan jawaban kosong dengan RCODE 0?
+\item Mengapa server menolak nama yang pointer-nya tidak kembali, alih-alih mengikutinya?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian II --- Resolver dengan cache.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Berapa kueri yang dikirim \omterm{def:b2:application-layer:resolver}{resolver} kosong untuk \code{www}, lalu untuk \code{mail}, lalu untuk \code{www} lagi
+dalam satu jam?
+\item Setelah tiga hari tanpa kueri, berapa yang dikirim untuk \code{www}?
+\item Situs kota diminta 1000 kali sehari. Dengan lifetime 3600 s, berapa pecahan pencarian yang mencapai
+server kota?
+\item Kota itu memindahkan server web-nya. Berapa lama sebagian pengguna masih dapat mencapai alamat lama, dan bagaimana kota itu
+dapat memperpendeknya?
+\item Mengapa \omterm{def:b2:application-layer:resolver}{resolver} memakai lifetime terpendek dari sebuah himpunan record untuk seluruh himpunan itu?
+\item Mengapa mesin meminta kepada \omterm{def:b2:application-layer:resolver}{resolver} secara rekursif, alih-alih melakukan resolusi iteratif sendiri?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian III --- Server web dengan koneksi persisten.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Pada \cref{out:b2:application-layer:http}, berapa handshake TCP yang ditanggung masing-masing klien?
+\item Dengan round trip 80 ms, berapa waktu yang dihemat \omterm{def:b2:application-layer:persistent}{koneksi persisten} selama dua puluh halaman?
+\item Bagaimana server mengetahui di mana permintaan berakhir, dan klien mengetahui di mana respons berakhir?
+\item Mengapa server tidak dapat menjawab permintaan kedua pada sebuah koneksi sebelum permintaan pertama?
+\item Pada \cref{out:b2:application-layer:hol}, halaman mana yang terkena penundaan akibat kehilangan paket dengan HTTP/2, dan seberapa besar?
+\item Mengapa HTTP/3 memerlukan transport selain TCP untuk menghindari penundaan itu?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian IV --- Biaya pemuatan halaman pertama.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Menurut \cref{prop:b2:application-layer:round-trips}, berapa lama kunjungan pertama yang dingin memakan waktu
+dalam \cref{out:b2:application-layer:budget}, dan berapa bagiannya untuk nama?
+\item Berapa lama kunjungan ulang pada koneksi baru, dan pada koneksi yang sudah terbuka?
+\item Berapa round trip yang akan ditambahkan handshake TLS yang memakan dua round trip pada setiap koneksi baru?
+\item Sebuah halaman membutuhkan 30 sumber daya dari 3 server. Dengan satu koneksi per server yang tetap terbuka, berapa handshake yang
+ditanggung halaman itu?
+\item Apa yang disembunyikan TLS pada kunjungan seperti itu, dan apa yang masih dapat dipelajari oleh pengamat jaringan?
+\item Nyatakan hasilnya: anggaran round trip sebuah kunjungan pertama (pencarian nama, koneksi, handshake, permintaan) dan sebuah
+kunjungan ulang.
+\end{enumerate}
+\end{problem}

@@ -1,0 +1,518 @@
+% Book 4, Year 2, chapter 13 -- Processes and system calls.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 13.
+\chapter{进程与系统调用}\label{ch:b2:processes-and-system-calls}
+
+在本章结尾，一个由六十行 C 语言写成的 shell 将运行这段脚本：
+
+\omoutput[1-10]{code/bachelor-2/13-processes-and-system-calls/outputs/minish.txt}{本章的 shell，
+\code{minish}，读取文件中的最前几条命令。}\label{out:b2:processes-and-system-calls:hook}
+
+在 shell 中输入 \code{echo hello from a child process}，看起来只是一个动作，实际上至少涉及两个程序：
+一个是持续运行的 shell，另一个是 \code{echo}，它运行、打印并结束。必须有人启动 \code{echo}，把它的参数交给它，
+等待它结束，并得知它是否成功。两个程序都无法单独完成这些事：启动程序、为它分配内存、
+向屏幕输出，都是操作系统内核的工作。本章讨论的是
+程序借以向内核请求服务的那道窄门，以及创建和运行进程的少数几个请求。
+这里所讲的都是 Linux 及其他类 Unix 系统；用来观察这些请求的工具 \code{strace}
+只存在于 Linux 上。
+
+\begin{recall}
+第~2~册：程序是由指令组成的文件，\emph{进程}是正在运行的程序，拥有自己的内存、
+上次运行时寄存器的值、它已打开的文件，以及操作系统分配的一个编号，即它的
+\emph{进程标识符}；操作系统让多个进程共享处理器。第~2~册：
+\emph{内核}是操作系统中全面掌控硬件运行的那一部分，程序
+通过\emph{系统调用}向它请求服务。第~3~册第~8~章：shell 读入一条命令行，把它切分成
+单词，并运行第一个单词所指的程序，其余单词作为\emph{命令行参数}；命令结束时
+会给出一个\emph{退出状态}，0 表示成功；\emph{环境变量}是传给每个
+程序的名–值对。第~3~册：C 进程的内存包含代码、全局数据、堆和栈。
+在\cref{ch:b2:assembly-and-calling-convention}中，\code{ecall} 把控制权交给运行环境，
+请求号放在 \code{a7} 中。
+\end{recall}
+
+\section{系统调用}\label{sec:b2:processes-and-system-calls:syscall}
+
+\begin{definition}[用户模式、内核模式]\label{def:b2:processes-and-system-calls:modes}
+处理器运行在\emph{用户模式}\index{用户模式}或\emph{内核模式}\index{内核模式}中。在用户模式下，
+驱动设备、修改内存映射或使机器停止的指令会被拒绝，只有
+分配给进程的内存可以访问。在内核模式下一切都被允许。操作系统内核运行在
+内核模式下，其他程序都运行在用户模式下。
+\end{definition}
+
+\begin{remark}[系统调用是怎样发出的]\label{def:b2:processes-and-system-calls:syscall}\index{系统调用}
+在机器层面，第~2~册中的系统调用是\omterm{def:b2:processes-and-system-calls:modes}{用户模式}程序向内核发出的请求。程序把
+请求号和参数放入寄存器，然后执行一条特殊指令（RISC-V 上为 \code{ecall}，
+x86-64 上为 \code{syscall}），处理器因此切换到\omterm{def:b2:processes-and-system-calls:modes}{内核模式}，并跳转到内核中一个固定的入口点；
+内核检查请求、完成工作、把结果放入寄存器，并返回\omterm{def:b2:processes-and-system-calls:modes}{用户模式}，
+回到该指令之后的位置。
+\end{remark}
+
+C 库把每个系统调用包装成一个同名函数：\code{write(fd, buffer, n)} 请求内核把
+$n$ 个字节写入编号为 \code{fd} 的已打开文件，描述符 1 是标准输出。\code{printf} 是一种
+不同的函数，即\emph{库调用}：它在程序自己的内存中格式化文本，并把它保存在
+缓冲区中，之后在缓冲区满、终端遇到换行或程序结束时才调用 \code{write}。
+
+\omcode{code/bachelor-2/13-processes-and-system-calls/listings/hello_write.c}{5}{10}{一行经过 C 库，
+另一行直接进入内核}
+
+\omoutput{code/bachelor-2/13-processes-and-system-calls/outputs/strace_hello.txt}{程序本身，然后是它的
+\code{write} 与 \code{exit_group} 系统调用，即 \code{strace} 报告的样子。}\label{out:b2:processes-and-system-calls:strace}
+
+“库”那一行排在第二。在终端上，\code{printf} 本会在换行处刷新它；这里输出
+不是终端，所以这一行在缓冲区中等到 \code{main} 返回；而 \code{write} 则
+立即进入内核。\code{strace} 运行一个程序，并打印它的每个系统调用及其参数和结果：两次
+\code{write}，分别为 14 字节和 15 字节，以及 \code{exit_group}，即结束进程的调用，它没有结果，因为
+它从不返回。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, box/.style={draw, rounded corners=2pt, align=center, fill=omDef!10,
+  minimum height=8mm, inner sep=3pt}, w/.style={-{Stealth[length=2mm]}}]
+\fill[omThm!8] (-0.6,-0.8) rectangle (11.4,-3.0);
+\node[anchor=west, font=\scriptsize\bfseries] at (-0.5,1.05) {用户模式};
+\node[anchor=west, font=\scriptsize\bfseries] at (-0.5,-2.75) {内核模式};
+\draw[dashed] (-0.6,-0.8) -- (11.4,-0.8);
+\node[box] (p) at (1.2,0.3) {\code{main}};
+\node[box] (lib) at (4.6,0.3) {C 库 \\ \code{write()}};
+\node[box] (ent) at (4.6,-1.9) {入口点：\\ 检查请求};
+\node[box] (fs) at (8.6,-1.9) {文件层：\\ 描述符 1};
+\node[box] (dev) at (8.6,0.3) {终端、文件 \\ 或管道};
+\draw[w] (p) -- node[above, font=\scriptsize] {调用} (lib);
+\draw[w] ([xshift=4mm]lib.south) -- node[pos=0.25, right, font=\scriptsize, align=left] {请求号存放在 \\ 寄存器中，
+\code{syscall}} ([xshift=4mm]ent.north);
+\draw[w] (ent) -- (fs);
+\draw[w] (fs) -- node[pos=0.78, right, font=\scriptsize] {字节} (dev);
+\draw[w, omThm] ([xshift=-4mm]ent.north) -- node[pos=0.75, left, font=\scriptsize, align=right] {结果放在寄存器中，\\
+返回用户模式} ([xshift=-4mm]lib.south);
+\end{tikzpicture}
+\par\smallskip{\small 一次 \code{write} 的路径。程序调用一个普通的库函数，该函数执行
+系统调用指令；处理器在固定的入口点切换到\omterm{def:b2:processes-and-system-calls:modes}{内核模式}，内核在那里检查
+描述符和缓冲区，然后再完成工作。结果以寄存器的形式返回，回到\omterm{def:b2:processes-and-system-calls:modes}{用户模式}。}
+\end{omfigure}
+
+这种穿越并非没有代价：处理器要切换模式、保存和恢复状态，内核还要检查每一个
+参数。一次测量把普通函数的调用与最便宜的系统调用 \code{getppid} 进行比较，后者
+只读取内核保存的一个数：
+
+\omcode{code/bachelor-2/13-processes-and-system-calls/listings/syscall_cost.c}{25}{32}{每种调用各
+两百万次}
+
+\omoutput{code/bachelor-2/13-processes-and-system-calls/outputs/syscall_cost.txt}{作者笔记本电脑上的一次运行，
+以 \code{-O2} 编译。}\label{out:b2:processes-and-system-calls:cost}
+
+在这里一次系统调用约相当于两百次函数调用。这就是 \code{printf} 设置缓冲区的原因：一个程序
+若输出一千行，每行都用一次 \code{write}，
+就会产生一千次穿越，而不是三次（见\cref{exo:b2:processes-and-system-calls:11}）。
+
+\section{创建进程：fork}\label{sec:b2:processes-and-system-calls:fork}
+
+\begin{remark}[内核为进程保存什么]\label{def:b2:processes-and-system-calls:process}\index{进程}\index{进程标识符}
+对内核而言，第~2~册中的进程是一个正在运行的程序，连同内核为它保存的资源：它的内存、
+不运行时的寄存器、打开的文件，还有它的工作目录和环境。进程
+标识符（PID）是一个正整数，在同时存活的进程中唯一；一个已结束进程释放的编号
+可以再分配给之后的进程。
+\end{remark}
+
+\begin{definition}[父结点、子结点、进程树]\label{def:b2:processes-and-system-calls:tree}
+创建其他进程的进程是其\emph{父结点}\index{父结点}，被创建的进程则是其
+\emph{子结点}\index{子结点}。除第一个进程外，每个进程都由另一个进程创建，因此所有进程构成一棵
+\emph{进程树}\index{进程树}，以内核启动的第一个进程为根。
+\end{definition}
+
+% ledger: b2:fork-returns
+\begin{definition}[fork]\label{def:b2:processes-and-system-calls:fork}
+\emph{fork}\index{fork}通过复制调用者来创建一个新进程。系统调用 \code{fork()} 创建一个
+子进程，其内存是父进程的副本，打开的文件和工作目录与父进程相同，两个进程都从
+\code{fork} 的返回处继续执行。它在子进程中返回 0，在父进程中返回子进程的 PID，
+失败时则在父进程中返回 $-1$，且不产生子进程。
+\end{definition}
+
+一次调用，两次返回：代码要知道自己在哪个进程里运行，唯一的办法是看
+\code{fork} 返回的值。副本是真实的：子进程中改变的变量，在父进程中仍保留原值。
+
+\omcode{code/bachelor-2/13-processes-and-system-calls/listings/fork_basic.c}{8}{24}{两个进程，同一个程序}
+
+\omoutput{code/bachelor-2/13-processes-and-system-calls/outputs/fork_basic.txt}{每个进程都通过
+\code{fork} 的返回值得知自己的角色。}
+
+程序只打印关系，从不打印数值本身，因为 PID 每次运行都会变化。
+\code{waitpid}是\cref{sec:b2:processes-and-system-calls:wait}的主题，它使父进程等待，直到
+子进程结束，从而确定两行输出的先后顺序。Linux 并不在 \omterm{def:b2:processes-and-system-calls:fork}{fork} 的那一刻复制内存：
+两个进程共享这些内存页，并标记为只读，只有其中一个进程写入某一页时，该页才会被复制。
+程序察觉不到这一差别；若 \omterm{def:b2:processes-and-system-calls:fork}{fork} 之后立即执行 \code{exec}，则几乎不复制任何内容。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, mem/.style={draw, minimum width=3.6cm, minimum height=6mm, fill=omDef!8},
+  w/.style={-{Stealth[length=2mm]}}]
+\node[mem] (pa) at (0,1.3) {代码};
+\node[mem] (pb) at (0,0.7) {\code{books = 10}};
+\node[mem] (pc) at (0,0.1) {栈：\code{r} $=$ 子进程的 PID};
+\node[mem] (ca) at (6.5,1.3) {代码};
+\node[mem] (cb) at (6.5,0.7) {\code{books = 20}};
+\node[mem] (cc) at (6.5,0.1) {栈：\code{r} $= 0$};
+\node[above=2pt of pa, font=\small\bfseries] {父结点};
+\node[above=2pt of ca, font=\small\bfseries] {子结点};
+\draw[w, dashed] (pa.east) -- node[above, font=\scriptsize] {由 \code{fork} 复制} (ca.west);
+\draw[w, dashed] (pb.east) -- (cb.west);
+\draw[w, dashed] (pc.east) -- (cc.west);
+\node[font=\scriptsize, align=center] at (3.25,-0.75) {复制之后，每个进程只修改自己的内存};
+\end{tikzpicture}
+\par\smallskip{\small \code{fork_basic.c} 的一次 \omterm{def:b2:processes-and-system-calls:fork}{fork}。两个地址空间起初相同，只是
+\code{fork} 返回的值不同；子进程中的赋值 \code{books = 20} 不会影响父进程。}
+\end{omfigure}
+
+一个进程多次调用 \code{fork}，其子进程也这样做，便会形成一棵树。
+在 \code{fork_tree.c} 中，每个进程以 \code{p} 加上它作为子进程时所经历的各次 \omterm{def:b2:processes-and-system-calls:fork}{fork} 的索引来命名自己，
+父进程等待每个子进程，使每棵子树都在下一次 \omterm{def:b2:processes-and-system-calls:fork}{fork} 之前结束：
+
+\omcode{code/bachelor-2/13-processes-and-system-calls/listings/fork_tree.c}{7}{23}{连续三次
+\omterm{def:b2:processes-and-system-calls:fork}{fork}}
+
+\omoutput{code/bachelor-2/13-processes-and-system-calls/outputs/fork_tree.txt}{八个进程；每个进程在
+其子进程之后打印。}\label{out:b2:processes-and-system-calls:tree}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, level distance=11mm, sibling distance=24mm,
+  every node/.style={draw, rounded corners=2pt, fill=omDef!10, inner sep=2pt, minimum width=9mm},
+  level 2/.style={sibling distance=13mm}, level 3/.style={sibling distance=10mm}]
+\node {\code{p}}
+  child {node {\code{p0}}
+    child {node {\code{p01}} child {node {\code{p012}}}}
+    child {node {\code{p02}}}}
+  child {node {\code{p1}} child {node {\code{p12}}}}
+  child {node {\code{p2}}};
+\end{tikzpicture}
+\par\smallskip{\small \code{fork_tree.c} 的\omterm{def:b2:processes-and-system-calls:tree}{进程树}：边从\omterm{def:b2:processes-and-system-calls:tree}{父结点}指向\omterm{def:b2:processes-and-system-calls:tree}{子结点}。索引为
+$i$ 的 \omterm{def:b2:processes-and-system-calls:fork}{fork} 由当时存活的每个进程执行，使进程数翻倍。}
+\end{omfigure}
+
+\begin{proposition}[fork 的计数]\label{prop:b2:processes-and-system-calls:fork-count}
+若一个进程连续执行 $n$ 次 \code{fork} 调用，且每个新建的进程都从同一位置继续，
+并执行剩下的调用，则结束时共存在 $2^n$ 个进程（包括第一个进程）。
+\end{proposition}
+
+证明见\cref{exo:b2:processes-and-system-calls:8}。当 $n = 3$ 时，输出共八行，
+每个进程的深度，即它作为子进程经历的 \omterm{def:b2:processes-and-system-calls:fork}{fork} 次数，取值为 $d$ 的进程共有 $\binom{3}{d}$ 个。
+
+\section{运行程序：exec}\label{sec:b2:processes-and-system-calls:exec}
+
+\omterm{def:b2:processes-and-system-calls:fork}{fork} 复制的是同一个程序。要运行另一个程序，进程就要替换自己的程序。
+
+% ledger: b2:exec-no-return
+\begin{definition}[exec、参数向量]\label{def:b2:processes-and-system-calls:exec}
+\emph{exec}\index{exec}用从文件中读取的新程序替换调用进程的程序：代码、
+数据、堆和栈被丢弃并重建，新程序从头开始运行，且仍处于同一进程中，
+PID、打开的文件和工作目录均保持不变。其参数以\emph{参数向量}\index{参数向量}给出，
+是一个以空指针结尾的字符串数组，按约定其第 0 个元素为程序名；
+它成为 \code{argv}，即新程序 \code{main} 的参数。exec 成功时不会返回；若返回，则说明执行失败。
+\end{definition}
+
+C 语言库为同一个系统调用 \code{execve(path, argv, envp)} 提供了若干封装函数：\code{execvp} 在
+\code{PATH} 变量中列出的目录里查找程序，并保留环境；\code{execlp} 逐个接收
+参数；\code{execve} 本身接收完整路径和新环境。
+
+\omcode{code/bachelor-2/13-processes-and-system-calls/listings/exec_demo.c}{8}{28}{三次 \omterm{def:b2:processes-and-system-calls:exec}{exec}：两次在子进程中，
+随后一次在进程自身中}
+
+\omoutput{code/bachelor-2/13-processes-and-system-calls/outputs/exec_demo.txt}{除第一行外，每一行都来自
+另一个程序。}
+
+\code{echo} 把 \code{"two words"} 当作一个参数接收：没有 shell 将它切开，\omterm{def:b2:processes-and-system-calls:exec}{参数向量}按原样传递。\code{env}，
+用含两个变量的环境启动，恰好打印这两个变量。最后一次 \omterm{def:b2:processes-and-system-calls:exec}{exec} 将 \code{exec_demo} 本身替换为
+\code{printf}，因此它后面的那一行永远不会打印，进程的退出状态是 \code{printf} 的。
+\code{fflush} 放在开头同样是出于这个原因：\omterm{def:b2:processes-and-system-calls:exec}{exec} 会丢弃旧程序的内存，包括缓冲区在内，
+若某行仍在 \code{printf} 的缓冲区中等待输出，它就会丢失。
+
+\section{等待子进程}\label{sec:b2:processes-and-system-calls:wait}
+
+% ledger: b2:waitpid-macros
+\begin{definition}[等待子进程]\label{def:b2:processes-and-system-calls:wait}
+进程通过 \code{waitpid(pid, &status, 0)} 来\emph{等待子进程}\index{等待子进程}，该调用会阻塞，
+直到该子进程结束，并返回其 PID；\code{wait(&status)} 对任意子进程的作用相同。整数
+\code{status} 记录子进程的结束方式：\code{WIFEXITED(status)} 在子进程从
+\code{main} 返回或调用 \code{exit} 而结束时为真，此时 \code{WEXITSTATUS(status)} 为其退出状态的低 8 位；
+\code{WIFSIGNALED(status)} 在其被信号杀死时为真，\code{WTERMSIG(status)} 为该信号的编号。
+\end{definition}
+
+\omcode{code/bachelor-2/13-processes-and-system-calls/listings/wait_status.c}{10}{17}{读取状态}
+
+\omoutput{code/bachelor-2/13-processes-and-system-calls/outputs/wait_status.txt}{四个子进程，四种
+结束方式。}\label{out:b2:processes-and-system-calls:status}
+
+信号在\cref{ch:b2:files-pipes-signals}中讨论；这里只需知道 \code{raise(SIGTERM)} 会向
+进程发送“终止”信号，编号为 15，其默认效果是结束该进程。\code{exit(300)} 得到 44，即 300 的低
+8 位：退出状态是 0 到 255 之间的数。shell 将信号 $n$ 导致的死亡报告为状态
+$128 + n$，这样一个数便同时涵盖两种情形。
+
+子进程在结束与父进程执行等待之间，处于一种特殊状态：其程序、内存和文件都已不复存在，但
+内核必须保留其状态，直到父进程来取走它。
+
+% ledger: b2:proc-state-z
+\begin{definition}[僵尸进程、孤儿进程]\label{def:b2:processes-and-system-calls:zombie}
+已结束而其父进程尚未等待它的进程，称为\emph{僵尸进程}\index{僵尸进程}：仅在
+内核进程表中保留其条目，记有 PID 与状态。\emph{孤儿进程}\index{孤儿进程}是指
+父进程先于它结束的进程；内核为其指定一个新的父进程，即第一个进程，或
+一个请求收养孤儿进程的进程，该父进程在孤儿结束时等待它。
+\end{definition}
+
+在 Linux 上，内核把每个进程呈现为一个目录 \code{/proc/<pid>}，其中的文件 \code{status} 有一行
+\code{State:} 行，其中 \code{Z} 表示\omterm{def:b2:processes-and-system-calls:zombie}{僵尸进程}。\code{zombie.c} 对已结束的子进程，
+在等待它之前与之后各读取一次该字母，然后制造一个\omterm{def:b2:processes-and-system-calls:zombie}{孤儿进程}：中间进程启动一个孙进程并立即结束，孙进程
+观察自己的父进程发生的变化。
+
+\omcode{code/bachelor-2/13-processes-and-system-calls/listings/zombie.c}{30}{36}{子进程已结束，尚未
+等待}
+
+\omoutput{code/bachelor-2/13-processes-and-system-calls/outputs/zombie.txt}{一个\omterm{def:b2:processes-and-system-calls:zombie}{僵尸进程}，随后不见踪影；一个\omterm{def:b2:processes-and-system-calls:zombie}{孤儿进程}，
+已被收养。}
+
+等待之后，\code{/proc} 中便不再有该进程的条目，程序以字母 \code{-} 表示这一点。长期运行而从不等待的
+父进程会积累许多\omterm{def:b2:processes-and-system-calls:zombie}{僵尸进程}，每个都占着一个 PID；PID 是有限资源
+（见\cref{exo:b2:processes-and-system-calls:2}）。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, node distance=2.6cm, every state/.style={minimum size=13mm, fill=omDef!10,
+  inner sep=1pt}, >={Stealth[length=2mm]}]
+\node[state, initial, initial text={\code{fork}}] (ready) {就绪};
+\node[state, right=of ready] (run) {运行};
+\node[state, below=1.6cm of run] (blk) {阻塞};
+\node[state, right=of run, fill=omThm!15] (z) {僵尸进程};
+\node[right=1.6cm of z, font=\small] (gone) {消失};
+\path[->] (ready) edge[bend left] node[above, font=\scriptsize] {被调度} (run)
+  (run) edge[bend left] node[below, font=\scriptsize] {被抢占} (ready)
+  (run) edge node[right, font=\scriptsize] {等待（\code{read}，\code{waitpid}）} (blk)
+  (blk) edge[bend left=20] node[below left, font=\scriptsize] {事件} (ready)
+  (run) edge node[above, font=\scriptsize] {\code{exit}，信号} (z)
+  (z) edge node[above, font=\scriptsize, align=center] {父进程 \\ 等待} (gone);
+\end{tikzpicture}
+\par\smallskip{\small 进程的各个状态，包括僵尸状态。第~2~册中的就绪、运行和阻塞状态
+仍然保留；结束会导致进入僵尸状态，只有父进程执行等待才会将该进程移除。}
+\end{omfigure}
+
+\section{一个最小的 shell}\label{sec:b2:processes-and-system-calls:shell}
+
+四个调用便是 shell 所需的全部，再加一个概念。
+
+\begin{definition}[内建命令]\label{def:b2:processes-and-system-calls:builtin}
+一个\emph{内建命令}\index{内建命令}是指由 shell 在自己的进程中直接执行
+而非在子进程中运行程序的命令。
+\end{definition}
+
+shell 的主循环：
+
+\begin{method}[shell 的主循环]\label{met:b2:processes-and-system-calls:shell-loop}
+重复执行，直到输入结束或命令为 \code{exit}：
+\begin{enumerate}
+\item 显示提示符，读入一行；
+\item 将其切分为单词；空行则跳过；
+\item 若第一个单词指明一个\omterm{def:b2:processes-and-system-calls:builtin}{内建命令}，则在 shell 自身中执行它；
+\item 否则执行 \omterm{def:b2:processes-and-system-calls:fork}{fork}；在子进程中，以这些单词为\omterm{def:b2:processes-and-system-calls:exec}{参数向量}，\omterm{def:b2:processes-and-system-calls:exec}{exec} 第一个单词所指的程序，且
+若 \omterm{def:b2:processes-and-system-calls:exec}{exec} 失败，则报告错误，并以状态 127 结束子进程；
+\item 在父进程中，\omterm{def:b2:processes-and-system-calls:wait}{等待子进程}，并保存其状态，以供下一次 \code{$?} 读取。
+\end{enumerate}
+\end{method}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, node distance=7mm and 9mm, b/.style={draw, rounded corners=2pt, fill=omDef!10,
+  align=center, minimum height=7mm, inner sep=3pt}, d/.style={draw, diamond, aspect=2.2, fill=omProp!12, inner
+  sep=1pt, align=center}, w/.style={-{Stealth[length=2mm]}}]
+\node[b] (read) {显示提示符，读入一行};
+\node[b, right=of read] (split) {切分为单词};
+\node[d, right=of split] (bi) {内建命令？};
+\node[b, below=of bi] (fork) {\code{fork}};
+\node[b, below left=7mm and 4mm of fork] (child) {子进程：\code{execvp}\\ 或 \code{_exit(127)}};
+\node[b, below right=7mm and 4mm of fork] (parent) {父进程：\code{waitpid}，\\ 保存其状态};
+\node[b, above=of bi] (run) {在 shell 中直接执行 \\ （\code{cd}，\code{exit}）};
+\draw[w] (read) -- (split); \draw[w] (split) -- (bi);
+\draw[w] (bi) -- node[right, font=\scriptsize] {否} (fork);
+\draw[w] (bi) -- node[right, font=\scriptsize] {是} (run);
+\draw[w] (fork) -- (child); \draw[w] (fork) -- (parent);
+\draw[w] (parent.south) -- ++(0,-0.4) -| (read.south);
+\draw[w] (run.west) -| (read.north);
+\end{tikzpicture}
+\par\smallskip{\small \cref{met:b2:processes-and-system-calls:shell-loop}中的循环。只有父进程
+会再次进入循环；子进程要么变成该命令，要么结束。}
+\end{omfigure}
+
+切分部分单独放在一个文件中，以便单独测试。它在原地按空白切开该行，并使
+\omterm{def:b2:processes-and-system-calls:exec}{参数向量}中的每个元素指向该行中的一个单词；\code{$?} 这个词则变为最后的状态。
+
+\omcode{code/bachelor-2/13-processes-and-system-calls/listings/minish_parse.c}{7}{20}{把一行切分为
+单词}\label{lst:b2:processes-and-system-calls:split}
+
+\omcode{code/bachelor-2/13-processes-and-system-calls/listings/minish.c}{11}{27}{外部命令：\omterm{def:b2:processes-and-system-calls:fork}{fork}、\omterm{def:b2:processes-and-system-calls:exec}{exec}、
+等待}\label{lst:b2:processes-and-system-calls:run}
+
+\omcode{code/bachelor-2/13-processes-and-system-calls/listings/minish.c}{38}{58}{循环}
+
+\omterm{def:b2:processes-and-system-calls:exec}{exec} 失败后的 \code{_exit(127)} 必不可少。没有它，子进程就会从 \code{run} 返回到 shell 的
+循环，此后两个 shell 读取同样的输入（见\cref{exo:b2:processes-and-system-calls:6}）。这里用的是
+\code{_exit} 而非 \code{exit}，以免子进程刷新父进程缓冲区的副本。下面是
+钩子脚本的结尾：
+
+\omoutput[11-24]{code/bachelor-2/13-processes-and-system-calls/outputs/minish.txt}{脚本的其余
+部分：退出状态、\omterm{def:b2:caches:cache}{缺失}的命令，以及失败的 \code{cd}。}
+
+为什么 \code{cd} 和 \code{exit} 要内建？\code{exit} 必须结束 shell 本身，而不是子进程。对 \code{cd} 而言，原因在于
+一个关于进程的命题。
+
+\begin{proposition}[子进程无法改变父进程]\label{prop:b2:processes-and-system-calls:cd-builtin}
+进程在 \code{fork} 之后更改工作目录，对其父进程的工作目录
+没有影响。因此，改变 shell 自身目录的 \code{cd} 必须内建。
+\end{proposition}
+
+\begin{proof}
+工作目录是每个进程状态的一部分，而 \code{fork} 会复制这一状态（见\cref{def:b2:processes-and-system-calls:fork}）。
+\code{chdir} 只改变调用它的进程的工作目录；父进程中的那份副本是另一个
+值，子进程的任何调用都不会触及它。若 \code{cd} 是一个程序，shell 就要 \omterm{def:b2:processes-and-system-calls:fork}{fork} 出一个子进程，这个子进程
+在 \omterm{def:b2:processes-and-system-calls:exec}{exec} 之后改变自身的目录然后结束，shell 则仍停留在原处。
+\end{proof}
+
+\omcode{code/bachelor-2/13-processes-and-system-calls/listings/cd_child.c}{12}{20}{子进程
+改变目录}
+
+\omoutput{code/bachelor-2/13-processes-and-system-calls/outputs/cd_child.txt}{其父进程则不然。}
+
+同一命题也解释了，为什么以程序方式运行的脚本 \code{./setup.sh} 无法改变
+启动它的 shell 的目录：该脚本运行在一个子 shell 中。
+
+\begin{inpractice}[真实的 shell]
+真实的 shell 还提供引用、变量、重定向与管道（下一章的内容）、在后台
+运行的作业，以及数十个\omterm{def:b2:processes-and-system-calls:builtin}{内建命令}：\code{export}、\code{source} 和 \code{umask} 必须
+出于\cref{prop:b2:processes-and-system-calls:cd-builtin}的原因内建，其余如 \code{echo} 则仅为提高速度。它的核心仍然是
+\cref{met:b2:processes-and-system-calls:shell-loop}中的循环。进程也是服务器隔离工作的方式：
+为每项任务 \omterm{def:b2:processes-and-system-calls:fork}{fork} 一个工作进程的 Web 服务器，由内核保证其工作进程无法破坏其他进程的内存。
+\end{inpractice}
+
+\section{练习}\label{sec:b2:processes-and-system-calls:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:processes-and-system-calls:1}
+这个程序打印多少行？画出它的\omterm{def:b2:processes-and-system-calls:tree}{进程树}。
+\omcode{code/bachelor-2/13-processes-and-system-calls/listings/exo_count.c}{5}{11}{两次 \omterm{def:b2:processes-and-system-calls:fork}{fork}，一次
+\code{printf}}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:processes-and-system-calls:2}
+该父进程从不\omterm{def:b2:processes-and-system-calls:wait}{等待子进程}。说明其输出，每个子进程还剩下什么，以及它何时消失。
+\omcode{code/bachelor-2/13-processes-and-system-calls/listings/exo_nowait.c}{26}{36}{三个子进程，没有
+\code{wait}}
+\omoutput{code/bachelor-2/13-processes-and-system-calls/outputs/exo_nowait.txt}{从 \code{/proc} 中统计。}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:processes-and-system-calls:3}
+编写 \code{runit}，一个程序，运行其自身命令行上给出的命令，并以该命令的
+退出状态（按 shell 的方式报告）退出：\code{runit false} 以 1 退出，\code{runit sh -c 'kill $$'} 以 143 退出，
+\omterm{def:b2:caches:cache}{缺失}的命令则以 127 退出。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:processes-and-system-calls:4}
+一个循环 \code{for (int i = 0; i < n; i++) fork();} 在一个进程中运行，且无人等待。
+循环共创建多少个进程？\code{fork} 一共被调用多少次？最终的进程中有多少个没有子进程？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:processes-and-system-calls:5}
+字母以怎样的顺序打印？另一次运行时可能出现其他顺序吗？
+\omcode{code/bachelor-2/13-processes-and-system-calls/listings/exo_order.c}{12}{35}{三个进程
+打印的字母}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:processes-and-system-calls:6}
+该程序运行三条命令，但 \omterm{def:b2:processes-and-system-calls:exec}{exec} 失败后没有紧跟 \code{_exit}。说明其输出的每一行。
+\omcode{code/bachelor-2/13-processes-and-system-calls/listings/exo_noexit.c}{6}{22}{缺少
+\code{_exit}}
+\omoutput{code/bachelor-2/13-processes-and-system-calls/outputs/exo_noexit.txt}{多出一个 \code{done}。}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:processes-and-system-calls:7}
+编写 \code{xargs_lite n command [argument...]}，它从标准输入读取单词，每次至多取 $n$ 个单词，
+连同命令的实参一起运行该命令，直到单词取完为止，并以其遇到的
+最大退出状态结束。\code{printf 'a b c d e' | xargs_lite 2 echo X} 会打印 \code{X a b}、\code{X c d}、\code{X e}。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:processes-and-system-calls:8}
+对 $n$ 用归纳法证明\cref{prop:b2:processes-and-system-calls:fork-count}。在
+\code{fork_tree.c} 中，做 $n$ 次 \omterm{def:b2:processes-and-system-calls:fork}{fork} 时，共有多少个进程会打印？其中深度为 $d$ 的有多少个？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:processes-and-system-calls:9}
+编写一个内建的 \code{cd}，它同时能理解 \code{cd -}，即“回到上一个目录”，并打印
+它返回的目录。为什么上一个目录必须保存在 shell 中？何时必须更新它？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:processes-and-system-calls:10}
+添加 \code{&&} 与 \code{||} 两个运算符，并使 \code{minish} 支持它们：在 \code{a && b} 中，\code{b} 仅当 \code{a} 成功时才运行；
+在 \code{a || b} 中，仅当前者失败时才运行后者；两者优先级相同，从左到右连接，与通常的
+shell 一样。编写 \code{run_list(argv, run)}，它接受一行的单词以及运行单条命令的函数，并
+返回最后一次运行的命令的退出状态。\code{false && x || true} 会运行哪些命令？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:processes-and-system-calls:11}
+\code{lines.c} 通过 \code{printf} 打印 $n$ 行编号行，每行 10 字节，分别使用与不使用 \code{printf} 缓冲区两种方式。
+数出两种模式下 $n = 1000$ 时其 \code{write} 系统调用的次数，解释这两个次数，并预测
+$n = 10\,000$ 时的次数。若输出到终端，会有什么变化？
+\omoutput{code/bachelor-2/13-processes-and-system-calls/outputs/count_writes.txt}{每个 \code{write} 对应 \code{strace}
+输出中的一行。}
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:processes-and-system-calls:12}
+编写 \code{ptree} 程序：它启动两个子进程，其中第一个再启动两个子进程，为它们命名，并
+从 \code{/proc} 读出自身的\omterm{def:b2:processes-and-system-calls:tree}{进程树}，像 \code{pstree} 那样缩进打印，然后停止所有子进程。在 Linux 上，
+\code{/proc/<pid>/task/<pid>/children} 列出进程子进程的 PID，\code{/proc/<pid>/comm} 保存其
+名字。使每次运行的输出都相同。
+\end{exercise}
+
+\section{问题：构建小型 shell}\label{sec:b2:processes-and-system-calls:problem}
+
+\begin{problem}[{周末问题——构建小型 shell}]\label{pb:b2:processes-and-system-calls:1}
+本题逐步重建 \code{minish}，然后统计它运行一条命令时进行的系统调用。
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——解析。}\par\nopagebreak
+\begin{enumerate}
+\item \code{split} 对由两个空格、\code{echo}、三个空格、\code{two}、一个制表符、
+\code{word} 和一个换行符组成的一行会产生什么？\omterm{def:b2:processes-and-system-calls:exec}{参数向量}中的字符串存放在哪里？
+\item \omterm{def:b2:processes-and-system-calls:exec}{参数向量}为什么必须以空指针结尾？
+\item \code{echo $? $?} 这一行在 \code{false} 之后会怎样？\code{echo x$?} 呢？
+\item \code{strtok} 把它的位置保存在一个被隐藏的静态变量中。为什么这在 \code{minish} 中无害，而在
+递归函数中则不然？
+\item 输入一行 2000 个字符。缓冲区为 1024 的 \code{fgets} 会做什么，
+然后 shell 会运行什么？
+\item 给出一条 \code{minish} 与真实 shell 切分方式不同的命令行。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分 --- \omterm{def:b2:processes-and-system-calls:fork}{fork}、\omterm{def:b2:processes-and-system-calls:exec}{exec} 与等待。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 在 \code{run} 中，哪些行在父进程中运行，哪些在子进程中运行，哪些在两者中都运行？
+\item shell 为什么要在 \omterm{def:b2:processes-and-system-calls:fork}{fork} 之前调用 \code{fflush}？描述 \code{minish} 在一个没有
+该调用的脚本上的输出。
+\item 若 \code{execvp} 成功，子进程做什么？失败时又做什么，为什么用 \code{_exit} 而不是
+\code{return}？
+\item \code{execvp} 在哪里查找 \code{echo}？若该行是 \code{/usr/bin/echo hi}，会有什么变化？
+\item shell 为什么要等待后才打印下一个提示符？若不等待，脚本的输出会是什么样子？
+\item 在 \code{minish} 运行钩子脚本期间，最多同时存在多少个进程？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分 --- 状态与\omterm{def:b2:processes-and-system-calls:builtin}{内建命令}。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 解释钩子脚本中 \code{echo $?} 打印的四个状态。
+\item 对于被信号 9 杀死的命令，\code{run} 返回什么状态？为什么要加 128？
+\item 输入结束时，\code{minish} 返回什么？读到 \code{exit} 时呢？读到 \code{exit 300} 时呢？
+\item 为什么 \code{exit} 是\omterm{def:b2:processes-and-system-calls:builtin}{内建命令}？利用\cref{prop:b2:processes-and-system-calls:cd-builtin}说明为什么 \code{cd} 是\omterm{def:b2:processes-and-system-calls:builtin}{内建命令}。
+\item \code{pwd} 不是 \code{minish} 的\omterm{def:b2:processes-and-system-calls:builtin}{内建命令}，却能打印 \code{cd} 所选的目录。为什么？
+\item 举出一个可以内建也可以不内建、结果相同的命令，以及一个不能这样做的命令。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——一条命令的系统调用。}\par\nopagebreak
+\omoutput{code/bachelor-2/13-processes-and-system-calls/outputs/budget.txt}{\code{minish} 运行
+\code{echo hi} 时的系统调用，由 \code{strace -f -c} 统计，并列出失败的调用；随后是两个
+基准。}\label{out:b2:processes-and-system-calls:budget}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item \code{echo hi} 经 \code{minish} 运行时，比 shell 自身的 41 次系统调用多出多少次？其中
+有多少次是 \code{echo} 自己发出的？
+\item 剩下的 6 次调用中，跟踪显示有 5 次由 shell 发出，1 次由子进程在 \omterm{def:b2:processes-and-system-calls:exec}{exec} 之前发出。
+根据 \code{run} 和循环的代码找出 shell 的 5 次调用。\code{fork} 与 \code{waitpid}
+在表中分别以什么名字出现？
+\item 为什么有 2 次 \code{execve} 调用？\code{PATH} 更长时，为什么会有更多次？
+\item 单独运行 \code{echo} 为打印 3 字节要发出 115 次调用，其中大多数是 \code{openat}、\code{mmap}、
+\code{newfstatat}、\code{close}。它在能够打印之前在做什么？
+\item 利用\cref{out:b2:processes-and-system-calls:cost}，估算这 162 次调用的时间，设每次调用的代价与
+\code{getppid} 的代价相同。这就是该命令的运行时间吗？
+\item 写出一条外部命令的系统调用开销预算。
+\end{enumerate}
+\end{problem}

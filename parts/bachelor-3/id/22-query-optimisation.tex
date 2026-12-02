@@ -1,0 +1,273 @@
+\chapter{Pemrosesan dan Optimisasi Kueri}\label{ch:b3:query-optimisation}
+
+Kueri SQL menyatakan baris apa yang diinginkan, tidak pernah bagaimana menemukannya. Di antara keduanya berdiri optimizer, yang mengubah kueri menjadi pohon algoritma dan, di antara banyak pohon yang ekuivalen, memilih satu yang diperkirakan murah. Bab ini membangun kedua bagian tersebut di atas berkas halaman dari \cref{ch:b3:database-storage}: sebuah eksekutor yang setiap operatornya menghitung setiap halaman yang dibaca dan ditulis, lima cara untuk menggabungkan dua tabel beserta biaya persisnya, penulisan ulang aljabar yang menjaga makna kueri sekaligus memperkecil hasil antara, statistik yang memperkirakan berapa banyak baris yang dihasilkan setiap langkah, dan pemrograman dinamis yang mencari urutan join. Laporan pinjaman terlambat dari perpustakaan dibuat dengan tangan, oleh program, dan oleh SQLite, lalu ketiganya dibandingkan.
+
+\begin{recall}
+Aljabar relasional membangun kueri dari seleksi $\sigma$, proyeksi $\pi$, penamaan ulang, perkalian dan join $\bowtie$, yang masing-masing memetakan relasi menjadi sebuah relasi; equi-join $R \bowtie_{a = b} S$ menyimpan pasangan tupel dengan $r.a = s.b$ (volume Tahun~1). Pengurutan berbasis perbandingan membutuhkan $\Omega(n \log n)$ perbandingan; tabel hash menemukan sebuah kunci dalam waktu konstan yang diharapkan; pemrograman dinamis menyelesaikan suatu masalah dari solusi submasalahnya, masing-masing dihitung sekali (volume Tahun~1). Sebuah B+ tree dengan tinggi $h$ menemukan sebuah kunci dalam $h$ pembacaan halaman (\cref{thm:b3:database-storage:height}).
+\end{recall}
+
+\section{Operator, pengurutan dan join}\label{sec:b3:query-optimisation:operators}
+
+\begin{definition}[Rencana kueri, operator fisik, jalur akses]\label{def:b3:query-optimisation:plan}
+Sebuah \emph{query plan}\index{query plan} adalah pohon yang daunnya membaca relasi tersimpan dan simpul internalnya adalah \emph{operator fisik}\index{operator fisik}: algoritma yang mengimplementasikan operator relasional, seperti \omterm{def:b3:query-optimisation:joins}{join loop bersarang berbasis blok} atau pengurutan eksternal, masing-masing dengan biaya dalam pembacaan dan penulisan halaman. \emph{Jalur akses}\index{jalur akses} adalah cara membaca tupel dari satu relasi tersimpan: pemindaian penuh, atau pencarian melalui indeks.
+\end{definition}
+
+Eksekutor pada bab ini mengikuti model iterator: setiap operator adalah generator Python yang menarik tupel dari anak-anaknya satu per satu, sehingga sebuah rencana berjalan tanpa menyimpan apa yang lewat di antara operator yang beralur (pipelined). Ini adalah model sistem Volcano karya Goetz Graefe tahun 1994, dan surveinya tahun 1993 menjelaskannya bersama teknik evaluasi kueri lainnya. % ledger: b3:volcano-1994, b3:graefe-1993
+Sebuah relasi adalah daftar halaman yang masing-masing berisi sepuluh tupel, dan setiap pembacaan atau penulisan halaman melewati \code{Disk} yang menghitungnya.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/exec.py}{29}{47}{Pemindaian, seleksi dan proyeksi sebagai generator; \code{materialise} menuliskan stream sebagai halaman.}\label{lst:b3:query-optimisation:exec}
+
+Relasi yang lebih besar dari memori tidak dapat diurutkan dengan \code{sorted}. Dengan $B$ halaman memori, relasi itu diurutkan dalam beberapa tahap pada berkasnya.
+
+\begin{definition}[Pengurutan gabung eksternal]\label{def:b3:query-optimisation:sort}
+\emph{External merge sort}\index{external merge sort} mengurutkan berkas dengan $N$ halaman menggunakan $B$ halaman buffer. Tahap 0 membaca $B$ halaman sekaligus, mengurutkannya di memori, dan menuliskannya sebagai \emph{run} terurut, sehingga diperoleh $\lceil N/B \rceil$ run. Setiap tahap berikutnya menggabungkan kelompok yang berisi $B - 1$ run menjadi satu, dengan membaca tiap run melalui satu halaman buffer dan menulis melalui halaman buffer yang tersisa, sampai hanya satu run yang tersisa.
+\end{definition}
+
+\begin{theorem}[Biaya external merge sort]\label{thm:b3:query-optimisation:sort}
+\omterm{def:b3:query-optimisation:sort}{External merge sort} atas $N > B$ halaman melakukan $1 + \lceil \log_{B-1} \lceil N/B \rceil \rceil$ tahap dan $2N(1 + \lceil \log_{B-1} \lceil N/B \rceil \rceil)$ pembacaan dan penulisan halaman.
+\end{theorem}
+
+\begin{proof}
+Tahap 0 menyisakan $r_0 = \lceil N/B \rceil$ run. Satu tahap penggabungan mengubah $r$ run menjadi $\lceil r/(B-1) \rceil$, sehingga setelah $k$ tahap penggabungan terdapat $\lceil r_0 / (B-1)^k \rceil$ run (pembulatan ke atas dapat digabung: $\lceil \lceil x \rceil / m \rceil = \lceil x/m \rceil$ untuk bilangan bulat $m$). Tepat satu run tersisa ketika $(B-1)^k \ge r_0$, sehingga $k$ terkecil yang memenuhi adalah $\lceil \log_{B-1} r_0 \rceil$. Setiap tahap membaca setiap halaman sekali dan menulis setiap halaman sekali: $2N$ per tahap.
+\end{proof}
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/sort_ext.py}{12}{28}{\omterm{def:b3:query-optimisation:sort}{External merge sort}: run berukuran $B$ halaman, lalu penggabungan $(B-1)$-jalur dengan \code{heapq.merge}.}\label{lst:b3:query-optimisation:sort}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/sort_ext.txt}{I/O terhitung sama dengan rumus untuk setiap ukuran. Dengan 100 halaman buffer, 10\,000 halaman diurutkan dalam tiga tahap; dengan 3, dalam tiga belas.}\label{out:b3:query-optimisation:sort}
+
+Basis logaritma mencerminkan apa yang diberikan memori: dengan $B = 100$, dua tahap mengurutkan berkas mana pun hingga $100 \times 99 = 9\,900$ halaman, dan tiga tahap hampir satu juta halaman. Sebagian besar pengurutan nyata membutuhkan dua tahap.
+
+\begin{definition}[Join loop bersarang, berbasis blok, berindeks, sort--merge dan hash join]\label{def:b3:query-optimisation:joins}
+Misalkan $R$ memiliki $M$ halaman dan $|R|$ tupel, $S$ memiliki $N$ halaman, dan $B$ halaman buffer tersedia. \emph{Join loop bersarang}\index{join loop bersarang} memindai $S$ sekali untuk setiap tupel dari $R$: $M + |R| N$ pembacaan halaman. \emph{Join loop bersarang berbasis blok}\index{join loop bersarang berbasis blok} memuat $B - 2$ halaman dari $R$ sekaligus dan memindai $S$ sekali per blok: $M + \lceil M/(B-2) \rceil N$. \emph{Join loop bersarang berindeks}\index{join loop bersarang berindeks} mencari indeks pada kolom join $S$ untuk setiap tupel dari $R$: $M + |R|(h + 1)$ untuk indeks dengan tinggi $h$ dan satu tupel yang cocok. \emph{Sort--merge join}\index{sort--merge join} mengurutkan kedua masukan pada kolom join dan menggabungkannya: kedua pengurutan ditambah $M + N$. \emph{Hash join}\index{hash join} membangun tabel hash pada masukan yang lebih kecil dan memeriksanya dengan masukan lainnya: $M + N$ jika yang lebih kecil muat dalam $B - 2$ halaman; jika tidak, varian Grace terlebih dahulu mempartisi kedua masukan menjadi $B - 1$ bucket di disk berdasarkan hash kolom join, lalu menggabungkan bucket demi bucket: $3(M + N)$.
+\end{definition}
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/joins.py}{18}{33}{Kedua loop bersarang: sekali per tupel, atau sekali per blok berisi $B - 2$ halaman.}\label{lst:b3:query-optimisation:nested}
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/joins.py}{59}{94}{Sort--merge dan \omterm{def:b3:query-optimisation:joins}{hash join}. Penggabungan maju hanya pada $S$, karena kolom $S$ adalah kunci.}\label{lst:b3:query-optimisation:merge-hash}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/join_demo.txt}{Kelima join dari 10\,000 pinjaman dengan 1\,000 buku, 12 halaman buffer. Setiap biaya terhitung sama dengan rumusnya, kecuali Grace \omterm{def:b3:query-optimisation:joins}{hash join}, yang 22 berkas bucket-nya berakhir pada halaman yang terisi sebagian.}\label{out:b3:query-optimisation:joins}
+
+Nested loop tupel-demi-tupel membutuhkan sejuta pembacaan halaman, sedangkan \omterm{def:b3:query-optimisation:joins}{hash join} membutuhkan 3\,328; sekitar tiga ratus kali lebih banyak untuk 10\,000 baris yang sama. Nested loop berbasis blok membaginya dengan jumlah tupel per halaman dan ukuran blok. Nested loop berindeks membayar $h + 1 = 3$ pembacaan per pinjaman, yang kalah di sini karena setiap pinjaman cocok; ia menang ketika hanya sedikit tupel dari $R$ yang ikut serta, setelah kondisi yang selektif. \omterm{def:b3:query-optimisation:joins}{Sort--merge join} membayar dua pengurutan, tetapi hasilnya tetap terurut pada kolom join, yang dapat dimanfaatkan operator berikutnya.
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.72\linewidth, height=6cm, xlabel={$M$, jumlah halaman $R$}, ylabel={I/O halaman}, ymode=log, xmin=100, xmax=1000, legend pos=outer north east, legend cell align=left, legend style={font=\small}]
+    \addplot[omThm, thick, mark=triangle*] table[x=M, y=inl] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{nested loop indeks}
+    \addplot[omDef, thick, mark=square*] table[x=M, y=bnl] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{nested loop blok}
+    \addplot[omThm, thick, dashed, mark=o] table[x=M, y=sm] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{urut--gabung}
+    \addplot[omDef, thick, dashed, mark=*] table[x=M, y=hash] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{hash (Grace)}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small I/O halaman terhitung dari empat join ketika $R$ tumbuh dari 100 hingga 1\,000 halaman, $S$ tetap 100 halaman, 12 halaman buffer. Nested loop tupel-demi-tupel berada di luar grafik: 100\,100 sudah pada $M = 100$.}
+\end{omfigure}
+
+\section{Penulisan ulang aljabar}\label{sec:b3:query-optimisation:rewriting}
+
+Kueri yang sama memiliki banyak pohon aljabar. Hukum-hukum pada volume Tahun~1 menyatakan pohon mana yang sama: konjungsi kondisi adalah kaskade seleksi, $\sigma_{c_1 \wedge c_2}(E) = \sigma_{c_1}(\sigma_{c_2}(E))$; join bersifat komutatif dan asosiatif, hingga urutan kolom; dan seleksi dapat bergerak melewati join.
+
+\begin{theorem}[Mendorong seleksi melewati sebuah join]\label{thm:b3:query-optimisation:push}
+Jika kondisi $c$ hanya memakai kolom dari $E_1$, maka $\sigma_c(E_1 \bowtie_\theta E_2) = \sigma_c(E_1) \bowtie_\theta E_2$.
+\end{theorem}
+
+\begin{proof}
+Tupel di ruas kiri adalah pasangan $(t_1, t_2)$ dengan $t_1 \in E_1$, $t_2 \in E_2$, $\theta(t_1, t_2)$ bernilai benar dan $c(t_1, t_2)$ bernilai benar. Karena $c$ hanya membaca kolom dari $E_1$, $c(t_1, t_2) = c(t_1)$, sehingga syaratnya adalah $t_1 \in E_1$ dan $c(t_1)$, yaitu $t_1 \in \sigma_c(E_1)$, bersama dengan $t_2 \in E_2$ dan $\theta(t_1, t_2)$: tepat tupel-tupel di ruas kanan.
+\end{proof}
+
+Penulisan ulang tidak pernah mengubah hasil dan hampir selalu memperkecilnya lebih awal: seleksi yang didorong ke bawah menyaring sebelum join, bukan sesudahnya. \code{rewrite.py} mendorong setiap seleksi sejauh mungkin ke bawah sesuai kolomnya, lalu menjalankan kedua pohon pada tabel-tabel kota.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/rewrite.py}{25}{39}{Dorong seleksi ke sisi join yang memuat semua kolom yang dibacanya.}\label{lst:b3:query-optimisation:push}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/rewrite.txt}{Pinjaman terlambat misterius, dalam bentuk asli dan bentuk penulisan ulang: 11 baris yang sama, dengan 1\,331 baris hasil antara yang berkurang menjadi 162.}\label{out:b3:query-optimisation:rewrite}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, level distance=0.95cm, every node/.style={inner sep=2pt}, sibling distance=1.9cm]
+  \node at (0, 0) {$\pi$}
+    child {node {$\sigma_{\mathit{myst}}$}
+      child {node {$\sigma_{\mathit{late}}$}
+        child {node {$\bowtie$}
+          child {node {$\bowtie$}
+            child {node {$\bowtie$}
+              child {node {pinjaman}}
+              child {node {buku}}}
+            child {node {anggota}}}
+          child {node {orang}}}}};
+  \draw[->, thick, omDef] (2.6, -2.6) -- node[above, font=\scriptsize] {dorong} (3.8, -2.6);
+  \begin{scope}[xshift=7.2cm, sibling distance=2.3cm]
+  \node at (0, 0) {$\pi$}
+    child {node {$\bowtie$}
+      child {node {$\bowtie$}
+        child {node {$\bowtie$}
+          child {node {$\sigma_{\mathit{late}}$} child {node {pinjaman}}}
+          child {node {$\sigma_{\mathit{myst}}$} child {node {buku}}}}
+        child {node {anggota}}}
+      child {node {orang}}};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Kedua pohon dari \cref{out:b3:query-optimisation:rewrite}. Di kiri, setiap join membawa semua 400 pinjaman dan kondisinya membuang 389 di antaranya pada akhirnya; di kanan, join pertama hanya memiliki 11 baris.}
+\end{omfigure}
+
+Proyeksi juga dapat didorong ke bawah dengan cara yang sama, asalkan setiap proyeksi tetap menyimpan kolom yang dibutuhkan oleh join dan seleksi berikutnya. Rencana yang dibangun dari aturan-aturan ini saja, dengan seleksi dan proyeksi serendah mungkin, sudah baik; yang tersisa adalah memilih urutan join dan algoritma untuk tiap join, dan untuk itu optimizer memerlukan angka.
+
+\section{Menaksir ukuran}\label{sec:b3:query-optimisation:estimates}
+
+\begin{definition}[Selektivitas, estimasi kardinalitas, histogram equi-depth]\label{def:b3:query-optimisation:estimates}
+\emph{Selektivitas}\index{selektivitas} suatu kondisi pada sebuah relasi adalah pecahan dari tuple-tuplenya yang memenuhi kondisi tersebut. \emph{Estimasi kardinalitas}\index{estimasi kardinalitas} adalah prediksi optimizer terhadap jumlah tuple yang akan dikeluarkan oleh suatu operator, dihitung dari statistik yang tersimpan. Sebuah \emph{histogram equi-width} dari suatu kolom membagi \omterm{def:b3:lexical-analysis:scanner}{rentangnya} menjadi bucket dengan lebar yang sama dan menyimpan jumlah tiap bucket; \emph{histogram equi-depth}\index{histogram equi-depth} membaginya berdasarkan kuantil, sehingga setiap bucket memuat kira-kira jumlah tuple yang sama. Di dalam sebuah bucket, nilai-nilai diasumsikan tersebar merata, dan setiap nilai berbeda memiliki frekuensi yang sama.
+\end{definition}
+
+Tanpa statistik, optimizer mengasumsikan nilai-nilai yang seragam: sebuah persamaan pada kolom dengan $V$ nilai berbeda memilih $1/V$ dari tuple-tuplenya. Dengan histogram, hasilnya lebih baik pada nilai yang miring. Curah hujan harian di kota itu sangat miring: 447 dari 731 hari tidak hujan.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/histogram.py}{17}{37}{\omterm{def:b3:query-optimisation:estimates}{Histogram equi-depth}, dan taksiran yang diberikan histogram mana pun untuk sebuah \omterm{def:b3:lexical-analysis:scanner}{rentang} atau sebuah persamaan.}\label{lst:b3:query-optimisation:histogram}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/histogram.txt}{Dua histogram dengan 8 bucket pada 731 nilai yang sama, tiga kondisi, dan dua kolom berkorelasi dari pinjaman.}\label{out:b3:query-optimisation:histogram}
+
+Histogram equi-width menempatkan 568 hari di bucket pertamanya dan menyebarkannya pada \omterm{def:b3:lexical-analysis:scanner}{rentang} 2.5\,mm: ia menaksir 22 hari tidak hujan, bukan 447, dan 358 hari antara 1 dan 3\,mm, bukan 85. \omterm{def:b3:query-optimisation:estimates}{Histogram equi-depth} memberi empat bucket kepada hari-hari tanpa hujan dan hasilnya dekat pada keduanya; ia lebih buruk hanya di ekor panjangnya, tempat bucket terakhirnya menyebarkan 92 hari dari 4.6 sampai 20.1\,mm. Setiap jenis histogram baik di tempat ia menempatkan banyak bucket.
+
+Kondisi pada beberapa kolom digabungkan dengan mengasumsikan independensi: \omterm{def:b3:query-optimisation:estimates}{selektivitas} $c_1 \wedge c_2$ adalah hasil kali \omterm{def:b3:query-optimisation:estimates}{selektivitas} keduanya. Untuk dua kolom pada pinjaman, asumsi ini gagal total: sebuah pinjaman jatuh tempo 21 hari setelah dikeluarkan, sehingga pinjaman yang jatuh tempo sebelum Maret dikeluarkan sebelum Maret. Hasil kali memprediksi 6.4 pinjaman seperti itu; ada 40. Untuk join pada kolom dengan $V(R, a)$ dan $V(S, b)$ nilai berbeda, taksiran standar mengasumsikan setiap nilai pada kolom dengan nilai yang lebih sedikit muncul di kolom lainnya:
+\[ |R \bowtie_{a = b} S| \approx \frac{|R|\,|S|}{\max(V(R, a), V(S, b))}. \]
+Untuk join pada foreign key taksirannya tepat; untuk yang lain kesalahannya bisa besar, dan kesalahan itu berlipat ganda sepanjang rencana, karena taksiran tiap join dibangun di atas taksiran di bawahnya. Yannis Ioannidis dan Stavros Christodoulakis mempelajari perambatan kesalahan melalui join ini pada 1991. % ledger: b3:ioannidis-1991
+
+\section{Mencari rencana}\label{sec:b3:query-optimisation:search}
+
+\begin{definition}[Rencana left-deep, urutan menarik, optimizer berbasis biaya]\label{def:b3:query-optimisation:search}
+\emph{Rencana left-deep}\index{rencana left-deep} menggabungkan satu relasi tersimpan pada satu waktu: setiap join memiliki relasi tersimpan sebagai masukan kanannya. \emph{Optimizer berbasis biaya}\index{optimizer berbasis biaya} menghitung banyak rencana, memperkirakan biaya tiap rencana dari statistik, dan menyimpan yang termurah. \emph{Urutan menarik}\index{urutan menarik} adalah urutan terurut dari hasil antara yang dapat dipakai operator berikutnya, seperti urutan pada kolom join yang dibutuhkan oleh \omterm{def:b3:query-optimisation:joins}{sort--merge join} berikutnya.
+\end{definition}
+
+Untuk $n$ relasi ada $n!$ urutan left-deep dan $(2n - 2)!/(n - 1)!$ pohon join dengan bentuk apa pun (\cref{exo:b3:query-optimisation:8}): 720 dan 30\,240 untuk enam relasi. Patricia Selinger dan rekan-rekannya memaparkan pada 1979 pemrograman dinamis yang dibahas berikut ini. % ledger: b3:selinger-1979
+\omterm{def:b3:query-optimisation:search}{Rencana left-deep} termurah untuk himpunan $S$ dari relasi berakhir dengan menggabungkan suatu $r \in S$ ke rencana untuk $S \setminus \{r\}$, dan rencana itu boleh jadi rencana termurah untuk $S \setminus \{r\}$: maka rencana terbaik dihitung untuk himpunan dengan ukuran yang makin besar, masing-masing dari rencana terbaik himpunan yang satu tingkat lebih kecil. Rencana yang akan menggabungkan dua relasi tanpa kondisi di antara keduanya, yaitu perkalian kartesius, dilewati.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/selinger.py}{17}{46}{Pemrograman dinamis atas himpunan relasi; tiap join dihitung biayanya sebagai \omterm{def:b3:query-optimisation:joins}{hash join} dan sebagai \omterm{def:b3:query-optimisation:joins}{sort--merge join}.}\label{lst:b3:query-optimisation:selinger}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/selinger.txt}{Kueri rantai dan bintang pada relasi yang dibangkitkan: beberapa lusin rencana dihitung biayanya, bukan $n!$ urutan.}\label{out:b3:query-optimisation:selinger}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1cm, y=1.1cm, on/.style={draw, fill=omDef!12, inner sep=2pt, rounded corners=2pt}, off/.style={draw=black!35, text=black!45, inner sep=2pt, rounded corners=2pt}]
+  \foreach \s/\x in {1/1.5, 2/3.5, 3/5.5, 4/7.5} { \node[on] (n\s) at (\x, 0) {\s}; }
+  \node[on] (n12) at (2.5, 1.2) {12}; \node[on] (n23) at (4.5, 1.2) {23}; \node[on] (n34) at (6.5, 1.2) {34};
+  \node[on] (n123) at (3.5, 2.4) {123}; \node[on] (n234) at (5.5, 2.4) {234};
+  \node[on] (n1234) at (4.5, 3.6) {1234};
+  \foreach \a/\b in {1/12, 2/12, 2/23, 3/23, 3/34, 4/34, 12/123, 23/123, 23/234, 34/234, 123/1234, 234/1234} { \draw[omDef] (n\a) -- (n\b); }
+  \draw[black!30, dashed] (8.4, -0.3) -- (8.4, 3.9);
+  \node[off] at (9.2, 1.2) {13}; \node[off] at (10.1, 1.2) {14}; \node[off] at (11.0, 1.2) {24};
+  \node[off] at (9.6, 2.4) {124}; \node[off] at (10.7, 2.4) {134};
+  \node[font=\scriptsize, black!55] at (10.1, 3.6) {dilewati};
+\end{tikzpicture}
+\par\smallskip{\small Himpunan relasi dari kueri rantai $R_1 - R_2 - R_3 - R_4$. Pemrograman dinamis mengisi himpunan yang diarsir dari bawah ke atas; yang abu-abu, di sebelah kanan, memerlukan perkalian kartesius dan dilewati. Setiap garis adalah sebuah join yang dihitung biayanya.}
+\end{omfigure}
+
+Program menyimpan satu rencana per himpunan. Di sinilah \omterm{def:b3:query-optimisation:search}{urutan menarik} masuk: rencana untuk $\{R_1, R_2\}$ yang biayanya sedikit lebih mahal tetapi membuat hasilnya terurut pada kolom join berikutnya dapat membuat seluruh rencana lebih murah. Optimizer dapat menyimpan, untuk tiap himpunan, rencana termurah untuk setiap \omterm{def:b3:query-optimisation:search}{urutan menarik} sekaligus rencana termurah secara keseluruhan; \cref{exo:b3:query-optimisation:12} menambahkan ini dan mencari kueri yang membuatnya berguna. Optimizer untuk banyak relasi, ketika bahkan himpunan bagiannya terlalu banyak, beralih ke heuristik serakah: gabungkan dahulu relasi yang menghasilkan hasil antara terkecil.
+
+\section{Membaca rencana SQLite}\label{sec:b3:query-optimisation:sqlite}
+
+SQLite mengimplementasikan setiap join sebagai pemindaian bersarang, dan \code{EXPLAIN QUERY PLAN} mencetak satu baris per perulangan, dimulai dari yang terluar. % ledger: b3:sqlite-nested
+Optimizer-nya memilih urutan perulangan dan \omterm{def:b3:query-optimisation:plan}{jalur akses} masing-masing: pemindaian, pencarian berdasarkan rowid, atau pencarian melalui indeks. \code{ANALYZE} mengumpulkan statistik tabel dan indeks ke dalam tabel internal yang dibaca planner; perintah ini tidak pernah wajib, tetapi dapat mengubah rencana. % ledger: b3:sqlite-analyze
+Tabel \code{sqlite_stat1} memiliki satu baris per indeks: perkiraan jumlah baris, lalu rata-rata jumlah baris yang berbagi nilai pada kolom pertama; baris tanpa indeks menyimpan jumlah baris tabel. % ledger: b3:sqlite-stat1
+
+\omoutput[1-31]{code/bachelor-3/22-query-optimisation/outputs/plans.txt}{Laporan pinjaman terlambat dan jumlah pinjaman per orang di perpustakaan kota: setiap join adalah sebuah perulangan, dan tiap perulangan dalam mencari berdasarkan rowid.}\label{out:b3:query-optimisation:plans}
+
+\omoutput[33-77]{code/bachelor-3/22-query-optimisation/outputs/plans.txt}{Hitungan yang sama setelah indeks pada \code{loans.member_id}, lalu setelah \code{ANALYZE}: dengan statistik, perulangan luar berpindah ke 60 anggota, masing-masing mencari sekitar 7 pinjaman dalam indeks.}\label{out:b3:query-optimisation:analyze}
+
+Tanpa statistik, SQLite memindai pinjaman dan mencari anggota serta orang tiap pinjaman berdasarkan rowid: perulangan dalam adalah \omterm{def:b3:query-optimisation:joins}{join loop bersarang berindeks} pada kunci primer. Indeks pada \code{member_id} pertama-tama hanya mengubah pemindaian pinjaman menjadi pemindaian indeks yang lebih kecil, yang sudah \omterm{def:b3:database-storage:index}{mencakup} kueri. Setelah \code{ANALYZE} mencatat bahwa indeks memuat 400 baris, sekitar 7 per anggota, planner membalik perulangannya: 60 anggota di luar, masing-masing dengan pencarian indeks. Statistik mengubah rencananya, bukan hasilnya.
+
+\section{Latihan}\label{sec:b3:query-optimisation:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:1}
+$R$ memiliki 2\,000 halaman dan $S$ 300 halaman. Dengan 52 halaman buffer, berapa biaya \omterm{def:b3:query-optimisation:joins}{join loop bersarang berbasis blok} jika $R$ di luar, dan jika $S$ di luar? Relasi mana yang sebaiknya menjadi relasi luar secara umum?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:2}
+Berapa banyak pass dan I/O halaman yang diperlukan \omterm{def:b3:query-optimisation:sort}{external merge sort} untuk 5\,000 halaman dengan 11 halaman buffer, dan dengan 101? Berapa berkas terbesar yang dapat diurutkan dalam dua pass dengan 11 halaman?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:3}
+Dari histogram pada \cref{out:b3:query-optimisation:histogram}, hitung dengan tangan kedua taksiran jumlah hari tidak hujan. Asumsi mana pada \cref{def:b3:query-optimisation:estimates} yang membuat taksiran equi-width begitu rendah?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:4}
+\code{exercises/ex4_plan.sql} mendaftar buku misterius beserta pinjamannya, sebelum dan sesudah indeks pada \code{loans.book_id}. Prediksi kedua rencana SQLite, lalu jalankan.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:5}
+\code{exercises/ex5_hash.py} selalu membangun tabel hash-nya pada masukan pertamanya. Hasilnya benar. Gabungkan relasi 20 halaman dengan relasi 5 halaman, dengan 8 halaman buffer, lalu hitung I/O-nya dibandingkan join yang membangun pada masukan yang lebih kecil. Jelaskan selisihnya, dan perbaiki.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:6}
+Tulis \code{sort_merge_dup}, sebuah \omterm{def:b3:query-optimisation:joins}{sort--merge join} untuk kolom join dengan duplikat di kedua sisi, dengan setiap tuple dari grup kunci yang sama di $R$ bertemu setiap tuple dari grup yang cocok di $S$. Program ini diuji terhadap nested loop pada relasi acak.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:7}
+Buktikan bahwa proyeksi dapat didorong melewati join, $\pi_L(E_1 \bowtie_\theta E_2) = \pi_L(\pi_{L_1}(E_1) \bowtie_\theta \pi_{L_2}(E_2))$, dengan $L_i$ himpunan kolom dari $E_i$ yang muncul di $L$ atau di $\theta$. Mengapa $L_i$ harus memuat kolom-kolom dari $\theta$?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:8}
+Tunjukkan bahwa ada $n!$ urutan join left-deep dari $n$ relasi dan $(2n - 2)!/(n - 1)!$ pohon join dengan bentuk apa pun, dengan kedua masukan setiap join terurut. Berapa banyak urutan left-deep yang menghindari perkalian kartesius pada kueri rantai dengan $n$ relasi?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:9}
+Perkirakan jumlah pasangan pinjaman yang dibuat oleh anggota yang sama, yaitu join dari pinjaman dengan dirinya sendiri pada \code{member_id}, dari 400 pinjaman dan 60 anggota, lalu hitung pada data kota itu. Buktikan bahwa untuk join sebuah relasi dengan dirinya sendiri pada satu kolom, taksiran pada \cref{sec:b3:query-optimisation:estimates} tidak pernah terlalu tinggi.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:query-optimisation:10}
+Buktikan bahwa Grace \omterm{def:b3:query-optimisation:joins}{hash join} membaca dan menulis $3(M + N)$ halaman ketika setiap bucket dari masukan yang lebih kecil muat dalam $B - 2$ halaman, dan bahwa dengan hash yang merata ini berlaku ketika $\min(M, N) \le (B-1)(B-2)$. Berapa biaya satu putaran partisi tambahan ketika syarat itu tidak terpenuhi?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:query-optimisation:11}
+Dalam \code{exercises/ex11_twocol.py}, bandingkan untuk empat pasang bulan jumlah pinjaman yang sebenarnya dikeluarkan sebelum satu bulan dan jatuh tempo sebelum bulan lain dengan taksiran di bawah independensi, lalu bangun statistik dua kolom yang menghitung pinjaman per (bulan keluar, bulan jatuh tempo) dan taksir lagi. Kapan taksiran dua kolom tepat, dan berapa biaya penyimpanannya?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:query-optimisation:12}
+Perluas \code{best_plan} untuk menyimpan, untuk setiap himpunan relasi, rencana termurah untuk setiap urutan keluarannya. Carilah, untuk empat relasi berisi 50 tuple yang di-join secara rantai pada satu kolom, rencana yang kini dipilihnya dan rencana yang dipilih sebelumnya. Buktikan bahwa pencarian yang diperluas menemukan \omterm{def:b3:query-optimisation:search}{rencana left-deep} termurah di bawah model biaya tersebut.
+\end{exercise}
+
+\section{Soal akhir pekan}\label{sec:b3:query-optimisation:problem}
+
+\begin{problem}[{Soal akhir pekan --- Laporan buku yang terlambat dikembalikan}]\label{pb:b3:query-optimisation:1}
+Setiap minggu perpustakaan mencetak pinjaman yang terlambat, dengan judul setiap buku dan nama peminjamnya: sebuah join dari empat tabel dan satu kondisi, \emph{late}, yang bernilai benar ketika sebuah buku dikembalikan setelah tanggal jatuh temponya atau masih belum dikembalikan. Dengan sepuluh tuple per halaman, tabel-tabel tersebut memiliki 40, 8, 6, dan 12 halaman, dan 5 halaman buffer tersedia. Soal ini merencanakan laporan dengan tiga cara, menghitung biaya rencana-rencana itu dengan formula, menjalankannya, dan membandingkan hasilnya dengan pilihan Selinger dan pilihan SQLite.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/overdue.py}{21}{43}{Tiga rencana fisik; setiap hasil antara dituliskan lalu dibaca kembali.}\label{lst:b3:query-optimisation:overdue}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/overdue.txt}{Ketiga rencana yang dihitung, dan rencana yang dipilih oleh \code{selinger.py} beserta biayanya dalam modelnya sendiri.}\label{out:b3:query-optimisation:overdue}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian I --- Kueri.}
+\begin{enumerate}
+  \item Tulis laporan dalam aljabar relasional, dengan seleksi di bagian akhir.
+  \item Ke tabel mana \emph{late} dapat didorong, dan berdasarkan teorema apa?
+  \item Mengapa ia tidak dapat didorong ke dalam tabel buku, anggota, atau orang?
+  \item Gambarlah graf kueri, dengan satu simpul untuk setiap tabel dan satu sisi untuk setiap kondisi join. Seperti apa bentuknya?
+  \item Berapa banyak urutan left-deep yang dimiliki empat relasi, dan berapa yang menghindari perkalian kartesius di sini?
+  \item Mengapa proyeksi pada judul, nama, dan tanggal jatuh tempo tidak diturunkan ke bawah join secara utuh?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian II --- Biaya dengan formula.}
+\begin{enumerate}[resume]
+  \item Rencana A melakukan join dengan \omterm{def:b3:query-optimisation:joins}{join loop bersarang berbasis blok} sesuai urutan kueri dan melakukan seleksi di bagian akhir. Hitunglah jumlah pembacaan dan penulisannya, dengan setiap hasil join memiliki 400 tuple.
+  \item Rencana C melakukan seleksi lebih dulu, menulis 109 tuple, lalu melakukan join dengan loop bersarang berindeks pada ketiga kunci primer, yang indeksnya memiliki tinggi 1. Hitunglah jumlah pembacaan dan penulisannya.
+  \item Rencana B melakukan seleksi lebih dulu, lalu melakukan join orang dengan anggota, hasilnya dengan pinjaman yang terlambat, dan yang itu dengan buku, semuanya dengan Grace \omterm{def:b3:query-optimisation:joins}{hash join}. Hitunglah biayanya dengan formula, dengan hasil antara masing-masing memiliki 60 dan 109 tuple.
+  \item Mengapa rencana C, rencana dengan indeks, menjadi yang paling mahal di sini?
+  \item Berapa biaya rencana C jika ketiga tabel kecil beserta indeksnya tetap berada di \omterm{def:b3:database-storage:buffer}{kumpulan buffer}?
+  \item Rencana mana yang akan kamu pilih untuk basis data ini, dan mana jika pinjaman memiliki satu juta baris dan 1\,\% di antaranya terlambat?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian III --- Hasil pengukuran.}
+\begin{enumerate}[resume]
+  \item Periksa jumlah pembacaan dan penulisan rencana A yang terhitung terhadap soal 7.
+  \item Periksa milik rencana C terhadap soal 8.
+  \item Rencana B menghitung 244 I/O halaman, berbeda dari formula soal 9. Dari mana halaman tambahan itu berasal?
+  \item Ketiga rencana mengembalikan 109 baris yang sama. Teorema mana yang menjaminnya?
+  \item Berapa banyak pembacaan halaman yang dihabiskan rencana A untuk men-join pinjaman yang tidak terlambat?
+  \item Bagaimana pipelining, yaitu meneruskan tuple dari join ke join tanpa menuliskannya, akan mengubah rencana A dan B?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian IV --- Optimizer.}
+\begin{enumerate}[resume]
+  \item \code{selinger.py} memilih urutan rencana B. Mengapa biaya model 162-nya berbeda dari 244 yang terhitung?
+  \item Mengapa ia mulai dari orang dan anggota, bukan dari pinjaman yang terlambat?
+  \item Yang mana dari ketiga rencana itu rencana SQLite, pada \cref{out:b3:query-optimisation:plans}?
+  \item Mengapa rencana itu pilihan yang baik bagi SQLite, padahal ia yang terburuk dalam hitungan bab ini?
+  \item Apa yang diberitahukan \code{ANALYZE} kepada SQLite pada \cref{out:b3:query-optimisation:analyze}, dan mengapa rencananya berubah?
+  \item Simpulkannya: berapa biaya rencana yang dipilih dibandingkan rencana seperti yang ditulis, dan berapa banyak rencana yang diperiksa optimizer?
+\end{enumerate}
+\end{problem}

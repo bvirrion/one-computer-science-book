@@ -1,0 +1,329 @@
+\chapter{Sintaxis abstracta y análisis semántico}\label{ch:b3:semantic-analysis}
+
+El analizador acepta \code{var flag = count + true;} sin rechistar: es una sentencia bien formada. También acepta una llamada a una función que no existe, una variable usada tres líneas antes de declararla, y una función \code{int} que olvida devolver un valor. Una gramática no puede verlas, porque cada una depende de algo escrito en otro lugar del programa: una declaración, un tipo, el resto de una función. Este capítulo añade la fase que sí las ve. Asocia cada uso de un nombre con su declaración, asigna un tipo a cada expresión, comprueba las reglas del lenguaje e informa de lo que está mal de forma que el programador pueda actuar sobre ello. Además escribe el intérprete que dice qué significa un programa Moor correcto, contra el que se probará toda fase posterior del compilador.
+
+\section{Lo que debe llevar el árbol}\label{sec:b3:semantic-analysis:tree}
+
+\begin{recall}
+Una tabla de hash asocia claves con valores en tiempo constante esperado por operación (libro del primer año). El \omterm{def:b3:top-down-parsing:ast}{árbol de sintaxis abstracta} de Moor (capítulo~\ref{ch:b3:top-down-parsing}) tiene un nodo por construcción y un \omterm{def:b3:lexical-analysis:scanner}{intervalo} por nodo; está congelado. Los tipos de Moor son \code{int} y \code{bool}, como en los lenguajes de los libros de los primeros años.
+\end{recall}
+
+Las fases posteriores al analizador necesitan datos que el árbol no contiene: a qué declaración se refiere un nombre, el tipo de cada expresión, más adelante el lugar de cada variable en memoria. Hay dos maneras de añadirlos. Un compilador puede añadir campos a los nodos, rellenados a medida que se ejecutan las fases (\emph{anotación en el árbol}). O puede conservar el árbol tal como lo construyó el analizador y guardar cada dato en una \emph{tabla auxiliar}, un mapa de un identificador de nodo al dato. El árbol de Moor está congelado, así que este libro toma la segunda vía, y necesita identificadores de nodo. Los \omterm{def:b3:lexical-analysis:scanner}{intervalos} los proporcionan gratis: dos usos de nombres nunca empiezan en el mismo byte del código fuente, así que el desplazamiento en bytes donde empieza un uso de un nombre, o una sentencia declarante, lo identifica. Las tablas auxiliares se indexan solo con esos identificadores: un nodo general necesitaría más, ya que una expresión como \code{a + b} empieza en el mismo byte que su operando izquierdo \code{a}. Una tabla auxiliar también mantiene las fases independientes: el comprobador de tipos lee la tabla del resolutor y escribe la suya, y una fase posterior puede descartar una tabla que ya no necesita.
+
+\begin{definition}[Intérprete por recorrido de árbol]\label{def:b3:semantic-analysis:interpreter}
+Un \emph{intérprete por recorrido de árbol}\index{interprete por recorrido de árbol@intérprete por recorrido de árbol} ejecuta un programa evaluando directamente su \omterm{def:b3:top-down-parsing:ast}{árbol de sintaxis abstracta}, nodo a nodo, con una función recursiva por cada tipo de nodo.
+\end{definition}
+
+El intérprete \code{interp.rs} son unas pocas funciones recursivas sobre el árbol: \code{stmt} ejecuta una sentencia, \code{expr} evalúa una expresión, \code{call} apila un marco de ámbitos de bloque para la función llamada. Es lento, y es la referencia: el compilador de los capítulos~\ref{ch:b3:code-generation} y~\ref{ch:b3:program-optimisation} es correcto cuando, en cada programa, su código RISC-V imprime lo que imprime el intérprete. Eso hace que cada detalle del intérprete sea una decisión sobre el lenguaje. Los enteros tienen 32 bits y dan la vuelta al desbordarse, y la división sigue a la máquina a la que apunta el compilador (véase el \cref{lst:b3:semantic-analysis:arith}): un cociente entre cero es $-1$ y el resto es el dividendo, de modo que los programas compilados e interpretados coinciden incluso ahí.
+
+\omcode{code/bachelor-3/04-semantic-analysis/listings/interp.rs}{200}{221}{Los operadores binarios de Moor, tal como los calcula el intérprete: aritmética de 32 bits con desbordamiento, y la división de RISC-V. \code{&&} y \code{||} nunca llegan a esta función: evalúan su operando derecho solo cuando es necesario.}\label{lst:b3:semantic-analysis:arith}
+
+\omoutput{code/bachelor-3/04-semantic-analysis/outputs/interp_demo.txt}{El intérprete ejecuta \code{sieve.moor}: los primos menores que 50, y \code{main} devuelve su cantidad, que se convierte en el código de salida.}\label{out:b3:semantic-analysis:interp}
+
+\section{Ámbitos y tablas de símbolos}\label{sec:b3:semantic-analysis:scopes}
+
+\begin{definition}[Ámbito léxico, ocultación, ámbito dinámico]\label{def:b3:semantic-analysis:scope}
+Con \emph{ámbito léxico}\index{ambito léxico@ámbito léxico} (o ámbito estático), una declaración es visible en la región del texto del programa a la que pertenece: en Moor, desde la declaración hasta el final de su bloque, incluidos los bloques interiores. Una declaración en un bloque interior \emph{oculta}\index{ocultación} una declaración del mismo nombre en un bloque que la contiene: dentro del bloque interior, el nombre se refiere a la declaración interior. Con \emph{ámbito dinámico}\index{ambito dinámico@ámbito dinámico}, un nombre se refiere a la declaración más reciente que sigue activa cuando se ejecuta el código, lo que depende de la cadena de llamadas y no del texto.
+\end{definition}
+
+La diferencia se aprecia en dos funciones. Con \texttt{var x:\ int = 1;} al principio de un programa, \code{fn show() { print(x); }} y \code{fn main() { var x = 2; show(); }}, Moor imprime 1: la \code{x} de \code{show} es la que puede ver el texto de \code{show}. Con \omterm{def:b3:semantic-analysis:scope}{ámbito dinámico} imprimiría 2, la \code{x} de quien llama. Algunos lenguajes antiguos y algunos lenguajes de shell y de macros usan \omterm{def:b3:semantic-analysis:scope}{ámbito dinámico}; hace que el significado de una función dependa de quién la llama, y no puede comprobarse antes de que el programa se ejecute.
+
+\begin{definition}[Tabla de símbolos]\label{def:b3:semantic-analysis:symbol-table}
+Una \emph{tabla de símbolos}\index{tabla de símbolos} asocia los nombres visibles en un punto del programa con sus declaraciones. Para la estructura de bloques admite cuatro operaciones: abrir un ámbito, cerrarlo (olvidando lo que declaró), declarar un nombre en el ámbito más interior y buscar un nombre, obteniendo la declaración más interior.
+\end{definition}
+
+La tabla más sencilla que hace esto es una pila de tablas de hash (en el \cref{lst:b3:semantic-analysis:scope}). Abrir un bloque apila una tabla de hash vacía, cerrarlo desapila la tabla, y la búsqueda recorre desde la cima. La \omterm{def:b3:semantic-analysis:scope}{ocultación} es automática, ya que la tabla interior se busca primero, y al cerrar un bloque se recupera la declaración exterior porque nunca se eliminó. Declarar un nombre dos veces en el mismo bloque se rechaza, y se devuelve la primera declaración para que el mensaje pueda señalarla. El contador de sondeos sobre la tabla se usará para comparar tablas.
+
+\omcode{code/bachelor-3/04-semantic-analysis/listings/scope.rs}{24}{43}{Declaración en el ámbito más interior, y búsqueda desde la cima de la pila.}\label{lst:b3:semantic-analysis:scope}
+
+La \cref{out:b3:semantic-analysis:trace} muestra la pila después de cada declaración de \code{ok.moor} (en el \cref{lst:b3:semantic-analysis:ok}). La primera tabla de hash contiene las funciones predefinidas y los elementos del programa; después, cada función abre una tabla para sus parámetros y una por bloque. La figura siguiente dibuja la pila en tres puntos de \code{main}.
+
+\omcode{code/bachelor-3/04-semantic-analysis/listings/ok.moor}{1}{21}{Un programa cuyos nombres hay que resolver: una variable global, dos funciones que se llaman mutuamente antes de que se declare la segunda, y una \code{x} \omterm{def:b3:semantic-analysis:scope}{oculta}.}\label{lst:b3:semantic-analysis:ok}
+
+\omoutput{code/bachelor-3/04-semantic-analysis/outputs/scope_trace.txt}{La pila de ámbitos tras cada declaración, del más exterior al más interior, con los nombres de cada ámbito ordenados. El ámbito de los parámetros de \code{main} está vacío.}\label{out:b3:semantic-analysis:trace}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, >=Stealth,
+  fr/.style={draw, minimum width=30mm, minimum height=5mm, fill=omDef!6, font=\ttfamily\scriptsize}]
+  \foreach \col/\lab/\items in {0/{después de la línea 15}/{x:15}, 1/{en la línea 18}/{x:15,x:17}, 2/{en la línea 20}/{x:15}} {
+    \node[fr] at (\col*3.6, 0) {globales, predefinidas};
+    \node[fr] at (\col*3.6, 0.55) {parámetros de main};
+    \foreach \it [count=\k from 2] in \items
+      \node[fr, fill=omMeth!10] at (\col*3.6, \k*0.55) {\it};
+    \node[font=\small] at (\col*3.6, -0.6) {\lab};
+  }
+  \node[font=\scriptsize, anchor=west, text=omThm] at (5.15,1.65) {$\leftarrow$ búsqueda de \texttt{x}};
+\end{tikzpicture}
+\par\smallskip{\small La \omterm{def:b3:semantic-analysis:symbol-table}{tabla de símbolos} de \code{main} en tres puntos, con la cima de la pila hacia arriba; \texttt{x:15} es la \code{x} declarada en la línea 15. En la línea 18 la búsqueda de \code{x} encuentra la interior, declarada en la línea 17; en la línea 20 el bloque interior ya ha sido desapilado y la \code{x} exterior vuelve a ser visible.}
+\end{omfigure}
+
+Una pila de tablas no es la única opción. Una sola lista de pares (nombre, declaración) con una marca por bloque es más sencilla, y la búsqueda la recorre desde el extremo más reciente. Una sola tabla de hash que lleve de cada nombre a la pila de sus declaraciones visibles hace que cada búsqueda cueste un solo sondeo, a cambio de una salida más cuidadosa (ejercicio~\ref{exo:b3:semantic-analysis:5}). Una tabla persistente, que nunca se modifica in situ sino que se copia a lo largo de un camino por cada inserción, hace gratuito salir de un bloque, ya que el ámbito exterior es simplemente la versión antigua (ejercicio~\ref{exo:b3:semantic-analysis:11}). El problema de fin de semana calcula lo que cuesta cada una.
+
+\section{Resolución de nombres}\label{sec:b3:semantic-analysis:resolution}
+
+\begin{definition}[Resolución de nombres, ocurrencia ligadora]\label{def:b3:semantic-analysis:resolution}
+Una \emph{ocurrencia ligadora}\index{ocurrencia ligadora} de un nombre es el lugar donde se declara: un parámetro, un \code{var}, una función o una variable global. La \emph{resolución de nombres}\index{resolución de nombres} asocia cada ocurrencia distinta, cada uso, con la ocurrencia ligadora a la que se refiere según las reglas de ámbito, o informa de que no hay ninguna.
+\end{definition}
+
+Las funciones de Moor son visibles en todas partes, de modo que \code{even} puede llamar a \code{odd} antes de que \code{odd} se declare. Por eso el resolutor hace dos pasadas (en el \cref{lst:b3:semantic-analysis:passes}). La primera declara cada elemento del programa en el ámbito más exterior; la segunda recorre el cuerpo de cada función con un ámbito para sus parámetros y uno por bloque. Cada declaración recibe un número, y dos tablas auxiliares asocian cada uso, y cada nodo declarante, con ese número.
+
+\omcode{code/bachelor-3/04-semantic-analysis/listings/resolve.rs}{54}{84}{Las dos pasadas. \code{later} enumera las declaraciones locales de la función, para un mensaje mejor cuando un nombre se usa antes de su declaración.}\label{lst:b3:semantic-analysis:passes}
+
+El \cref{lst:b3:semantic-analysis:use} trata un uso y una declaración local. El orden de las dos líneas para \code{var} es una regla del lenguaje: el inicializador se resuelve antes de declarar el nombre, de modo que en \code{var x = x + 1;} la \code{x} de la derecha se refiere a una declaración exterior, o es un error si no existe ninguna. Cuando una búsqueda falla, el resolutor busca una declaración del mismo nombre más adelante en la función: si la hay, lo más probable es que el programador haya puesto las sentencias en un orden incorrecto, y el mensaje lo dice.
+
+\omcode{code/bachelor-3/04-semantic-analysis/listings/resolve.rs}{104}{135}{Un uso: encontrado, usado antes de su declaración, o no declarado. Un bloque abre y cierra un ámbito; un \code{var} resuelve primero su inicializador.}\label{lst:b3:semantic-analysis:use}
+
+La \cref{out:b3:semantic-analysis:check} enumera la resolución de \code{ok.moor}: trece usos, cada uno con la clase y el lugar de su declaración y, para las variables, el tipo que le dio el comprobador de la sección siguiente. Las dos \code{x} de las líneas 18 y 20 remiten a declaraciones distintas; la figura siguiente dibuja las ligaduras de \code{even}.
+
+\omoutput{code/bachelor-3/04-semantic-analysis/outputs/check_demo.txt}{Cada uso en \code{ok.moor} y la declaración a la que está ligado, por línea y columna.}\label{out:b3:semantic-analysis:check}
+
+\begin{omfigure}
+\frenchspacing
+\begin{tikzpicture}[font=\small, level distance=9mm, >=Stealth,
+  every node/.style={inner sep=1.5pt}, tk/.style={font=\ttfamily\small},
+  decl/.style={draw=omDef, fill=omDef!10, rounded corners=1pt, font=\ttfamily\small},
+  use/.style={draw=omThm, rounded corners=1pt, font=\ttfamily\small}]
+  \node[decl] (fn) {fn even}
+    child[sibling distance=22mm] {node[decl] (n) {n: int}}
+    child[sibling distance=34mm] {node {bloque}
+      child[sibling distance=30mm] {node {if}
+        child[sibling distance=15mm] {node {==}
+          child[sibling distance=9mm] {node[use] (u1) {n}}
+          child[sibling distance=9mm] {node[tk] {0}}}
+        child[sibling distance=15mm] {node {return true}}}
+      child[sibling distance=30mm] {node {return}
+        child {node[use] (call) {llamada odd}
+          child {node {$-$}
+            child[sibling distance=9mm] {node[use] (u2) {n}}
+            child[sibling distance=9mm] {node[tk] {1}}}}}};
+  \node[decl] (odd) at (6.6,0) {fn odd};
+  \draw[->, omThm, densely dashed] (u1) to[out=150, in=250] (n);
+  \draw[->, omThm, densely dashed] (u2.west) to[out=170, in=280] (n);
+  \draw[->, omThm, densely dashed] (call.east) to[out=20, in=270] (odd);
+\end{tikzpicture}
+\par\smallskip{\small El árbol de \code{even} con la resolución dibujada como flechas desde cada uso (rojo) hasta su declaración (azul). Las flechas no forman parte del árbol: son las entradas de la tabla auxiliar \code{uses}. \code{odd} se declara después de \code{even}, y se encuentra porque la primera pasada la declaró.}
+\end{omfigure}
+
+\section{Comprobación de tipos}\label{sec:b3:semantic-analysis:types}
+
+\begin{definition}[Semántica estática, comprobación de tipos]\label{def:b3:semantic-analysis:static-semantics}
+La \emph{semántica estática}\index{semántica estática} de un lenguaje es el conjunto de reglas que un programa debe cumplir además de su gramática, comprobadas antes de ejecutarlo: que todo nombre esté declarado, que cada operador se aplique a operandos de los tipos adecuados, que cada función devuelva un valor en todos los caminos de ejecución. La \emph{comprobación de tipos}\index{comprobación de tipos} es la parte que asigna un tipo a cada expresión de un programa y comprueba que cada construcción recibe operandos de los tipos que requiere.
+\end{definition}
+
+Cada requisito se escribe como una regla de tipado, una inferencia: si se cumplen las premisas situadas encima de la línea, se cumple la conclusión situada debajo de ella. Una premisa o conclusión $\Gamma \vdash e : \tau$ se lee «con las variables de $\Gamma$ en sus tipos, la expresión $e$ tiene tipo $\tau$»; el capítulo~\ref{ch:b3:type-systems} precisa estas nociones.
+
+Las reglas de Moor para las expresiones son breves. Algunas de ellas:
+\begin{mathpar}
+\inferrule{\Gamma(x) = \tau}{\Gamma \vdash x : \tau}
+\and
+\inferrule{\Gamma \vdash e_1 : \mathsf{int} \\ \Gamma \vdash e_2 : \mathsf{int}}{\Gamma \vdash e_1 + e_2 : \mathsf{int}}
+\and
+\inferrule{\Gamma \vdash e_1 : \mathsf{int} \\ \Gamma \vdash e_2 : \mathsf{int}}{\Gamma \vdash e_1 < e_2 : \mathsf{bool}}
+\and
+\inferrule{\Gamma \vdash e_1 : \tau \\ \Gamma \vdash e_2 : \tau \\ \tau \in \{\mathsf{int}, \mathsf{bool}\}}{\Gamma \vdash e_1 == e_2 : \mathsf{bool}}
+\and
+\inferrule{\Gamma \vdash e_1 : \mathsf{bool} \\ \Gamma \vdash e_2 : \mathsf{bool}}{\Gamma \vdash e_1\ \&\&\ e_2 : \mathsf{bool}}
+\and
+\inferrule{\Gamma(f) = (\tau_1, \dots, \tau_n) \to \tau \\ \Gamma \vdash e_i : \tau_i \ (1 \le i \le n)}{\Gamma \vdash f(e_1, \dots, e_n) : \tau}
+\end{mathpar}
+Las sentencias tienen un juicio propio, $\Gamma \vdash s \dashv \Gamma'$: la sentencia es correcta en $\Gamma$, y $\Gamma'$ es el contexto posterior a ella, que un \code{var} amplía. Si $\rho$ es el tipo result de la función que la contiene:
+\begin{mathpar}
+\inferrule{\Gamma \vdash e : \tau}{\Gamma \vdash \mathtt{var}\ x = e; \dashv \Gamma, x{:}\tau}
+\and
+\inferrule{\Gamma(x) = \tau \\ \Gamma \vdash e : \tau}{\Gamma \vdash x = e; \dashv \Gamma}
+\and
+\inferrule{\Gamma \vdash e : \mathsf{bool} \\ \Gamma \vdash B_1 \\ \Gamma \vdash B_2}{\Gamma \vdash \mathtt{if}\ e\ B_1\ \mathtt{else}\ B_2 \dashv \Gamma}
+\and
+\inferrule{\Gamma \vdash e : \rho}{\Gamma \vdash \mathtt{return}\ e; \dashv \Gamma}
+\end{mathpar}
+Un programa está bien tipado si existe una derivación para el cuerpo de cada función; la figura siguiente muestra una para una sentencia. El verificador no construye ninguna derivación: calcula el tipo de cada expresión de abajo hacia arriba, y cada regla se convierte en una comprobación. El \cref{lst:b3:semantic-analysis:binary} recoge los operadores binarios: primero los tipos de los operandos y después el requisito del operador. La función auxiliar \code{expect} informa de un tipo que no es el requerido, salvo que sea \code{Error}, el tipo de una expresión ya notificada (la \cref{sec:b3:semantic-analysis:messages}).
+
+\begin{omfigure}
+\begin{tikzpicture}
+\node {\small$\inferrule*[right=if]
+  {\inferrule*[right=$<$]{\inferrule*{\Gamma(\mathtt{x}) = \mathsf{int}}{\Gamma \vdash \mathtt{x} : \mathsf{int}} \\ \inferrule*{\Gamma(\mathtt{limit}) = \mathsf{int}}{\Gamma \vdash \mathtt{limit} : \mathsf{int}}}{\Gamma \vdash \mathtt{x < limit} : \mathsf{bool}}
+   \\
+   \inferrule*[right=assign]{\Gamma(\mathtt{y}) = \mathsf{int} \\ \inferrule*[right=$+$]{\Gamma \vdash \mathtt{x} : \mathsf{int} \\ \Gamma \vdash \mathtt{1} : \mathsf{int}}{\Gamma \vdash \mathtt{x + 1} : \mathsf{int}}}{\Gamma \vdash \mathtt{\{\ y = x + 1;\ \}}}}
+  {\Gamma \vdash \mathtt{if\ x < limit\ \{\ y = x + 1;\ \}} \dashv \Gamma}$};
+\end{tikzpicture}
+\par\smallskip{\small Una derivación de tipado para una sentencia, con $\Gamma = \mathtt{x}{:}\mathsf{int}, \mathtt{y}{:}\mathsf{int}, \mathtt{limit}{:}\mathsf{int}$. Las hojas buscan nombres en $\Gamma$; cada línea es una regla. Un \code{if} sin \code{else} tiene la misma regla sin $B_2$.}
+\end{omfigure}
+
+\omcode{code/bachelor-3/04-semantic-analysis/listings/typecheck.rs}{202}{224}{Las reglas de tipado de los operadores binarios, en código. La igualdad acepta dos operandos del mismo tipo, \code{int} o \code{bool}.}\label{lst:b3:semantic-analysis:binary}
+
+Una regla trata de caminos, no de tipos: una función con tipo result debe devolver un valor en todos los caminos de ejecución, o quien la llama leería un valor que nunca se produjo. El verificador lo decide sobre el árbol (el \cref{lst:b3:semantic-analysis:returns}): un bloque devuelve un valor si lo devuelve una de sus sentencias, y un \code{if} solo lo devuelve si lo devuelven ambas ramas. Un \code{while} nunca cuenta, ni siquiera \code{while true}: la comprobación es conservadora, y puede rechazar una función que siempre devuelve un valor, pero nunca acepta una que pueda llegar al final sin devolverlo (el ejercicio~\ref{exo:b3:semantic-analysis:7}).
+
+\omcode{code/bachelor-3/04-semantic-analysis/listings/typecheck.rs}{255}{262}{Devolución en todos los caminos, decidida sobre el árbol.}\label{lst:b3:semantic-analysis:returns}
+
+¿Qué aporta el verificador? La aritmética del intérprete, en el \cref{lst:b3:semantic-analysis:arith}, lee sus operandos como enteros sin comprobarlos; si le llegara un \code{bool}, el intérprete se detendría con un error interno, y el código compilado sumaría un 0 o un 1 sin avisar. El verificador descarta esa posibilidad.
+
+\begin{theorem}[Un programa de Moor bien tipado nunca suma un booleano]\label{thm:b3:semantic-analysis:sound}
+En un programa Moor bien tipado, siempre que el intérprete evalúe $e_1 + e_2$, ambos operandos se evalúan a enteros. Lo mismo se cumple para todo operador aritmético y de comparación, y los operandos de \code{&&}, \code{||} y \code{!} se evalúan a booleanos.
+\end{theorem}
+
+\begin{proof}
+Lo probamos para funciones sin llamadas; las llamadas se tratan en el ejercicio~\ref{exo:b3:semantic-analysis:10}. Digamos que un entorno \emph{concuerda} con $\Gamma$ si cada variable $x$ de $\Gamma$ contiene un valor de tipo $\Gamma(x)$, y los elementos de los arreglos son enteros. \emph{Afirmación}: si $\Gamma \vdash e : \tau$, el entorno concuerda con $\Gamma$, y la evaluación de $e$ termina sin error en tiempo de ejecución, su valor tiene tipo $\tau$. Por inducción sobre $e$, siguiendo la evaluación, que evalúa primero las subexpresiones. Un literal tiene su tipo. Una variable tiene tipo $\Gamma(x)$ por la regla, y contiene un valor de ese tipo por la concordancia. Un elemento de arreglo es un entero por la concordancia. Para $e_1 + e_2$, la regla da $\Gamma \vdash e_i : \mathsf{int}$, así que por hipótesis de inducción ambos valores son enteros, que es el enunciado del teorema para este nodo, y su suma modular es un entero. Los demás operadores son iguales, con los tipos de sus reglas; para \code{&&} y \code{||} el operando derecho puede no evaluarse, lo que no cambia nada.
+
+\emph{La concordancia se mantiene en cada sentencia.} Un \code{var x = e;} añade $x{:}\tau$ a $\Gamma$, y $x$ recibe el valor de $e$, de tipo $\tau$ por la afirmación. Una asignación $x = e$ exige $\Gamma \vdash e : \Gamma(x)$. Una asignación a un arreglo exige un valor entero. Salir de un bloque elimina los mismos nombres del entorno y de $\Gamma$. Por inducción sobre el número de sentencias ejecutadas, el entorno concuerda siempre con el $\Gamma$ actual, así que la afirmación se aplica a toda expresión evaluada, y con ella el teorema.
+\end{proof}
+
+El teorema es un caso pequeño de seguridad de tipos, que el capítulo~\ref{ch:b3:type-systems} enuncia y demuestra para un lenguaje completo, con las reglas formalizadas.
+
+\section{Mensajes de error útiles}\label{sec:b3:semantic-analysis:messages}
+
+Un verificador que se detiene en el primer error obliga al programador a compilar una vez por cada error. Uno que sigue adelante debe evitar la trampa contraria: cuando \code{zz} no está declarada, la expresión \code{(zz + 1) * 2 < 3 && true} podría producir un mensaje en cada nivel del árbol, cada uno consecuencia del primero. Los usuarios aprenden a leer solo el primer mensaje, y los demás son ruido.
+
+\begin{definition}[Tipo error]\label{def:b3:semantic-analysis:error-type}
+Un \emph{tipo error}\index{tipo error} es un tipo que se asigna a una expresión ya notificada como incorrecta. Toda regla lo acepta en lugar de cualquier tipo, sin mensaje, y un operador cuyo operando lo tiene se lo asigna a su propio resultado cuando el tipo result depende del operando.
+\end{definition}
+
+Con el \omterm{def:b3:semantic-analysis:error-type}{tipo error}, cada causa produce un solo mensaje. \code{zz} lo notifica una vez el resolutor; su tipo es \code{Error}; \code{zz + 1} no se notifica, y tiene tipo \code{int} porque \code{+} siempre da un entero; el resto de la expresión se comprueba con normalidad. La figura siguiente compara los dos comportamientos. Las demás reglas de los buenos mensajes son igual de sencillas: señalar el lugar correcto, con una marca bajo la columna; decir qué se esperaba y qué se encontró; añadir una nota que apunte al otro lugar implicado, como la primera declaración de un nombre declarado dos veces; e informar de todos los errores, en el orden del código fuente. La \cref{out:b3:semantic-analysis:errors} es la salida del \omterm{def:b3:lexical-analysis:phases}{front end} sobre \code{errors.moor}: cuatro errores, dos con nota.
+
+\omcode{code/bachelor-3/04-semantic-analysis/listings/errors.moor}{1}{11}{Cuatro errores.}\label{lst:b3:semantic-analysis:errors}
+
+\omoutput{code/bachelor-3/04-semantic-analysis/outputs/errors_demo.txt}{Los cuatro mensajes, en el orden del código fuente, cada uno con su línea y su marca; la segunda declaración de \code{count} y el uso anticipado de \code{total} apuntan a la otra línea implicada.}\label{out:b3:semantic-analysis:errors}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, level distance=8.5mm, sibling distance=13mm,
+  every node/.style={inner sep=1.5pt},
+  bad/.style={draw=omSafe, fill=omSafe!12, rounded corners=1pt},
+  err/.style={draw=omRecall, fill=omRecall!10, rounded corners=1pt}]
+  \begin{scope}
+  \node[bad] {\&\&}
+    child {node[bad] {<}
+      child {node[bad] {*} child {node[bad] {+} child {node[bad] {zz}} child {node {1}}} child {node {2}}}
+      child {node {3}}}
+    child {node {true}};
+  \node at (0,-4.2) {sin tipo error: 5 mensajes};
+  \end{scope}
+  \begin{scope}[xshift=7.2cm]
+  \node {\&\&}
+    child {node {<}
+      child {node {*} child {node {+} child {node[bad] {zz : Error}} child {node {1}}} child {node {2}}}
+      child {node {3}}}
+    child {node {true}};
+  \node at (0,-4.2) {con tipo error: 1 mensaje};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small La expresión \texttt{(zz + 1) * 2 < 3 \&\& true} con \code{zz} sin declarar. Si un nombre desconocido detuviera todas las reglas situadas por encima, cada operador se quejaría de un operando al que no puede asignar tipo (en rojo). Con el \omterm{def:b3:semantic-analysis:error-type}{tipo error}, solo se notifica la causa; \code{+} sigue dando un \code{int}, y el resto del árbol se comprueba con normalidad.}
+\end{omfigure}
+
+\begin{inpractice}[Los mensajes los leen personas con prisa]
+Los mejores compiladores dedican tanto código a los mensajes como a las comprobaciones. Un mensaje nombra la construcción tal como la escribió el programador (\code{'+'}, no \code{BinOp::Add}), y su primera línea debería bastar. El orden importa: ordenar por posición hace que el primer mensaje sea la causa más temprana, y las pruebas deberían fijar el texto exacto de los mensajes, como hacen las de este capítulo, para que un cambio en la redacción sea una decisión y no un accidente.
+\end{inpractice}
+
+\begin{history}[Bloques]
+El informe sobre ALGOL 60 se publicó en mayo de 1960 y definió el bloque: una secuencia de sentencias encabezada por declaraciones que solo son válidas dentro de él, y que pueden ocultar declaraciones de los mismos nombres fuera de él. % ledger: b3:algol60-1960
+La estructura de bloques y el \omterm{def:b3:semantic-analysis:scope}{ámbito léxico}, tal como aparecen en este capítulo, llegaron de aquel informe a la mayoría de los lenguajes posteriores.
+\end{history}
+
+\section{Ejercicios}\label{sec:b3:semantic-analysis:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:semantic-analysis:1}
+En el programa siguiente, indíquese a qué declaración se refiere cada uso de \code{n} y de \code{m} en las líneas 3, 5, 6 y 8, y determínese qué imprime.
+\begin{center}\small\ttfamily\frenchspacing\begin{tabular}{rl}
+1 & var n: int = 1;\\
+2 & fn f(n: int) -> int \{\\
+3 & \quad var m = n;\\
+4 & \quad \{\\
+5 & \quad\quad var n = m + 1;\\
+6 & \quad\quad m = n;\\
+7 & \quad \}\\
+8 & \quad return n + m;\\
+9 & \}\\
+10 & fn main() \{ print(f(5)); \}
+\end{tabular}\end{center}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:semantic-analysis:2}
+Enumérense los mensajes que el comprobador emite para este programa, en orden, y explíquese por qué no hay más:
+\begin{center}\small\ttfamily\frenchspacing fn f(a: int) -> bool \{ return a; \}\\ fn main() \{ var b = f(1) + 2; if 3 \{ print(true); \} while f(0) == 1 \{ \} \}\end{center}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:semantic-analysis:3}
+Escríbase la regla de tipado de \code{while}, al estilo de la regla de \code{if}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:semantic-analysis:4}
+Con \texttt{var x:\ int = 1;}, \code{fn show() { print(x); }} y \code{fn main() { var x = 2; show(); }}, ¿qué imprime el programa con \omterm{def:b3:semantic-analysis:scope}{ámbito léxico} y con \omterm{def:b3:semantic-analysis:scope}{ámbito dinámico}? ¿Cuál de los dos podría comprobar un compilador en busca de nombres no declarados antes de que el programa se ejecute?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:semantic-analysis:5}
+El \cref{lst:b3:semantic-analysis:flat} mantiene toda la \omterm{def:b3:semantic-analysis:symbol-table}{tabla de símbolos} en un solo mapa de hash, y cada bloque, la lista de los nombres que declaró, la cual se elimina al terminar el bloque. La \cref{out:b3:semantic-analysis:flat} muestra qué sale mal. Explíquese y corríjase la estructura de modo que cada búsqueda siga costando una única sonda.
+\omcode{code/bachelor-3/04-semantic-analysis/listings/scope_bug.rs}{14}{22}{Declaración y cierre de un bloque en la tabla de un solo mapa.}\label{lst:b3:semantic-analysis:flat}
+\omoutput{code/bachelor-3/04-semantic-analysis/outputs/scope_bug.txt}{Una \code{x} declarada en la línea 15 y \omterm{def:b3:semantic-analysis:scope}{oculta} en la línea 17.}\label{out:b3:semantic-analysis:flat}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:semantic-analysis:6}
+Escríbase \code{unused(p, r)} en \code{exercises/ex6_unused.rs}: una advertencia por cada variable local o parámetro que nunca se lea. Asignar a una variable no la lee. Pruébese con \code{exercises/ex6.moor}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:semantic-analysis:7}
+Demuéstrese que la comprobación del \cref{lst:b3:semantic-analysis:returns} es correcta: si \code{returns(B)} se cumple, toda ejecución de $B$ que termina sin un error en tiempo de ejecución termina con un \code{return}, nunca al llegar al final de $B$. Dése una función que la comprobación rechaza aunque siempre devuelve un valor.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:semantic-analysis:8}
+Un uso se encuentra dentro de $d$ bloques anidados de una función, contando el cuerpo como el primero. Con la pila de mapas del resolutor, ¿cuántas sondas de mapa cuesta su búsqueda si el nombre es una variable local del bloque más interno, un parámetro, un global o no declarado?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:semantic-analysis:9}
+Predígase, línea por línea, lo que imprime el intérprete para \code{exercises/ex9.moor}, y su código de salida:
+\begin{center}\small\ttfamily\frenchspacing fn f(n: int) -> int \{\\ if n <= 1 \{ print(n); return n; \}\\ var a = f(n - 1); print(n); return a + f(n - 2); \}\\ fn main() -> int \{ return f(4); \}\end{center}
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:semantic-analysis:10}
+Extiéndase la demostración del \cref{thm:b3:semantic-analysis:sound} a programas con llamadas: muéstrese que una llamada $f(e_1, \dots, e_n)$ de tipo $\tau$ que retorna produce un valor de tipo $\tau$. ¿Qué se necesita de la comprobación de retorno en todos los caminos, y de la regla de \code{return}?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:semantic-analysis:11}
+Impleméntense ámbitos persistentes en \code{exercises/ex11_persistent.rs}: un ámbito es un árbol de búsqueda equilibrado e inmutable, y declarar un nombre construye un árbol nuevo que comparte todo salvo un camino con el anterior. Entrar en un bloque conserva la raíz anterior; salir de él vuelve a esa raíz. Cuéntense los nodos asignados por declaración y las comparaciones por búsqueda, y compárense con la pila de mapas.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:semantic-analysis:12}
+Extiéndase Moor con declaraciones locales sin inicializador, \texttt{var x:\ int;}, y diséñense reglas que prohíban leer una variable antes de que se le haya asignado un valor: calcúlese, para cada punto de una función, el conjunto de variables \emph{definitivamente asignadas} en ese punto. Dense las reglas para la asignación, \code{if} con y sin \code{else}, \code{while} y \code{return}, y demuéstrese que son correctas: una variable del conjunto se ha asignado en todos los caminos hasta ese punto.
+\end{exercise}
+
+\section{Problema de fin de semana}\label{sec:b3:semantic-analysis:problem}
+
+\begin{problem}[{Problema de fin de semana --- El script del registro parroquial}]\label{pb:b3:semantic-analysis:1}
+La parroquia de Brenmoor lleva sus libros de registro como registros anidados, y un programa de un empleado los escribe como scripts de Moor generados: $d$ bloques anidados, $m$ declaraciones en cada uno, y cada declaración \code{var v}$_{i,j}$\code{ = reg + }$j$\code{;} lee el registro \code{reg}, declarado primero en el bloque más externo. Algunos scripts tienen 1\,000 bloques de profundidad. El archivo \code{exercises/pb_register.rs} los escribe (\code{script(d, m, None)}) y los resuelve con tres \omterm{def:b3:semantic-analysis:symbol-table}{tablas de símbolos}, contando el trabajo. Escríbase $n = dm$.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- Ámbitos a mano.}
+\begin{enumerate}
+\item Escríbase el script para $d = m = 2$ y dibújese la pila de mapas tras cada declaración.
+\item ¿A qué declaración se refiere cada uso de \code{reg}? ¿Por qué debe encontrarse desde cada bloque?
+\item Si el segundo bloque declarara primero su propio \code{reg}, ¿qué usos cambiarían su ligadura?
+\item En un bloque que ya ve una \code{v}, ¿qué \code{v} lee \code{var v = v + 1;}?
+\item ¿Cambiaría alguna respuesta si Moor usara \omterm{def:b3:semantic-analysis:scope}{ámbito dinámico}? ¿Por qué no, para este script?
+\item ¿Cuántas declaraciones y cuántos usos tiene un script, en función de $d$ y $m$?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- Tres tablas.}
+\begin{enumerate}[resume]
+\item Con una lista de pares (nombre, declaración) buscada desde el extremo más reciente, ¿cuántas comparaciones de nombres cuesta la búsqueda de \code{reg} en la $k$-ésima declaración del script?
+\item Dedúzcase el total para todo el script. ¿Depende de $d$?
+\item Con la pila de mapas del resolutor, ¿cuántas sondas cuesta la búsqueda de \code{reg} en la profundidad $i$? Dedúzcase el total.
+\item Con un único mapa de cada nombre a la pila de sus declaraciones (ejercicio~\ref{exo:b3:semantic-analysis:5}), ¿cuánto cuesta una búsqueda? ¿Cuánto cuesta salir de un bloque?
+\item ¿Cuánta memoria usa cada tabla en el punto más profundo del script?
+\item Para $d = 1$, compárense los tres totales.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- Contados.}
+\begin{enumerate}[resume]
+\item Para $n = 10\,000$, realícense los recuentos para $d = 1$, 10, 100 y 1\,000, y rellénese una tabla con los tres totales.
+\item Explíquese, a partir de la pregunta 8, por qué no cambia la columna de la lista.
+\item ¿Cuál es la razón entre la lista y la pila de mapas para $d = 1\,000$? ¿Y para $d = 1$?
+\item Los programas reales rara vez tienen más de diez bloques de profundidad, y la mayoría de los usos se refieren a nombres declarados cerca. ¿Qué tabla elegiría para el compilador de Moor, y por qué muchos compiladores usan, no obstante, una pila de mapas?
+\item Los recuentos son de sondas, no de tiempo. ¿Por qué una sonda en un mapa hash es de «tiempo constante» solo en esperanza?
+\item ¿Por qué el libro cuenta operaciones en lugar de medir su tiempo?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Errores contados.}
+\begin{enumerate}[resume]
+\item El empleado escribe mal \code{reg} como \code{rge} en el bloque 3 de un script con $d = 5$, $m = 4$. ¿Cuántos mensajes da el \omterm{def:b3:lexical-analysis:phases}{front end}?
+\item ¿Por qué no hay ningún mensaje sobre el \code{+} en el que aparece cada nombre mal escrito?
+\item Si a un nombre no declarado se le diera el tipo \code{int} en lugar del \omterm{def:b3:semantic-analysis:error-type}{tipo error}, ¿cambiaría el recuento para este script? Dé una sentencia para la que sí cambiaría.
+\item ¿Cómo cambiaría el resolutor para dar un mensaje por cada nombre mal escrito en una función, y cuántos recibiría entonces este script?
+\item Resúmanse los costos de las tres tablas en scripts de $n$ declaraciones y profundidad $d$, y dígase cuál de ellas hace que la resolución sea lineal en el tamaño del script.
+\end{enumerate}
+\end{problem}

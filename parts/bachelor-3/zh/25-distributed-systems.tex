@@ -1,0 +1,317 @@
+\chapter{分布式系统：时间、故障与远程调用}\label{ch:b3:distributed-systems}
+
+前一章的线程共享同一块内存和同一个时钟。通过网络相连的机器则两者都不共享：每台机器有自己的内存和时钟，它们只能通过消息彼此了解，而消息可能迟到、失序，或者根本不到。本章构造一个此类机器的小型模拟器，证明当消息可能丢失时，两台机器甚至无法就何时行动达成一致；让一台机器调用另一台机器上的函数，并统计这一调用实际执行了多少次；用能反映因果关系的计数器取代缺失的共享时钟；最后为整个银行拍下一张快照，其中没有一分钱丢失，尽管没有任何分行停下来让人拍照。
+
+\begin{recall}
+TCP 连接承载一个字节流，只要连接存在，字节就按序传递且不丢失；套接字是程序在连接一端的端点，服务器在某个地址（如 127.0.0.1，即机器本身）的某个端口上接受连接（第~2~册）。偏序的严格形式是一种反自反、可传递的关系：两个元素可以互不可比较。深度优先搜索或广度优先搜索会到达连通图的每个顶点（第~1~册）。
+\end{recall}
+
+\section{没有共享时钟，也没有共享内存}\label{sec:b3:distributed-systems:model}
+
+\begin{definition}[分布式系统、同步系统、异步系统]\label{def:b3:distributed-systems:model}
+\emph{分布式系统}\index{分布式系统}是一组进程，它们没有共享内存，也没有共享时钟，仅通过信道发送消息来通信。每个进程执行一串\emph{事件}：一个本地步骤、一次消息发送，或一次消息接收。在\emph{同步系统}\index{同步系统}中，消息传送所用的时间以及进程之间的相对速度都有已知上界。在\emph{异步系统}\index{异步系统}中则没有这种上界：消息在有限但无界的时间之后到达，进程可以任意慢。
+\end{definition}
+
+两者的区别在出错时最为明显。在\omterm{def:b3:distributed-systems:model}{同步系统}中，若进程等待应答的时间超过上界，它便知道对方已经故障。在\omterm{def:b3:distributed-systems:model}{异步系统}中则一无所知：应答可能仍在途中。真实网络介于两者之间。大多数消息在几毫秒内到达，但并无固定上界作保证；若程序假定存在这样的上界，它总有一天会做出错误的判断。
+
+在真实网络上做实验很难重复：每次运行的延迟都不相同。本章的程序改为在模拟器上运行。每个进程都是一个对象，它对自己的启动、消息和计时器作出反应；模拟器维护一个按时间排序的未来事件队列，并从一个固定种子的随机数生成器中抽取每次延迟和每次丢失，因此每次运行的结果都相同。
+
+\omcode{code/bachelor-3/25-distributed-systems/listings/netsim.py}{53}{62}{发送消息：消息可能丢失；否则它会在随机延迟后送达，若信道先进先出，则绝不会先于同一信道上较早的消息送达。}\label{lst:b3:distributed-systems:send}
+
+\omcode{code/bachelor-3/25-distributed-systems/listings/netsim.py}{87}{103}{事件循环：取出最早的事件，将其交给一个未崩溃的进程，并记录所有内容。}\label{lst:b3:distributed-systems:run}
+
+模拟器没有供进程读取的全局时间：\code{net.now} 只用来给事件排序，若某个进程读取了它，那就是作弊。本章其余部分及下一章的协议都建立在此之上。
+
+\section{故障}\label{sec:b3:distributed-systems:failures}
+
+\begin{definition}[崩溃故障、遗漏故障、拜占庭故障、故障检测器]\label{def:b3:distributed-systems:failures}
+若进程停止运行、不再执行任何步骤，则称其发生\emph{崩溃故障}\index{崩溃故障}；它之后可能恢复，并利用其存于磁盘上的内容。\emph{遗漏故障}\index{遗漏故障}是指消息已发出却从未被接收，即被网络丢失，或被已满的缓冲区丢弃。\emph{拜占庭故障}\index{拜占庭故障}是指任意行为：进程发送错误的值，对不同进程发送不同的值，或发送本不该发出的消息。\emph{故障检测器}\index{故障检测器}是一个组件，它告诉每个进程，哪些其他进程被怀疑已经崩溃。
+\end{definition}
+
+在\omterm{def:b3:distributed-systems:failures}{崩溃故障}与\omterm{def:b3:distributed-systems:failures}{拜占庭故障}之间还有时序故障：进程或消息本身正确，但速度慢于\omterm{def:b3:distributed-systems:model}{同步系统}所承诺的上界。每一类都包含前一类：崩溃的进程会遗漏它本应发出的每一条消息，而拜占庭进程可以表现得像已经崩溃一样。协议总是针对某一种指明的故障类型设计，能够抵御崩溃的协议，面对单个拜占庭进程可能束手无策。
+
+\omterm{def:b3:distributed-systems:failures}{故障检测器}通常基于超时机制构建：每个进程每秒发送一条心跳消息，若某进程五秒内未收到任何消息，则怀疑它。在\omterm{def:b3:distributed-systems:model}{异步系统}中，这样的检测器会在两个方向上出错：它会怀疑一个只是慢的进程，也会在超时到期之前一直信任一个已经崩溃的进程。下一章将说明利用这种检测器仍能做些什么；本章则说明，当消息可能丢失时，有些事情根本无法做到。
+
+\begin{definition}[两将军问题]\label{def:b3:distributed-systems:generals}
+在\emph{两将军问题}\index{两将军问题}中，两位将军分别驻扎在山谷两侧的山丘上，只有共同进攻才能取胜。他们通过信使通信，信使须穿过山谷，并可能被俘获。将军 A 计划在黎明时进攻。协议告诉每位将军应派出哪些信使，并依据其收到的信使决定是否进攻。若在每次运行中两位将军做出相同的决定（一致性），且在没有任何信使被俘获的运行中两位将军都进攻（计划不会被简单地放弃），则称该协议解决了此问题。
+\end{definition}
+
+\omterm{def:b3:distributed-systems:generals}{两将军问题}最早由阿库尤努卢、埃卡南达姆和胡伯于 1975 年提出并证明其不可解，当时以两伙匪徒代替将军；吉姆·格雷于 1978 年为其取了现在的名字。 % ledger: b3:akkoyunlu-1975, b3:gray-1978
+
+\begin{theorem}[两将军定理]\label{thm:b3:distributed-systems:generals}
+在每次运行中仅发送有限多个信使，且收不到计划信息的将军不进攻的协议中，没有任何一个能解决\omterm{def:b3:distributed-systems:generals}{两将军问题}。
+\end{theorem}
+
+\begin{proof}
+假设某协议可以解决该问题。设 $R$ 为没有信使被俘获的运行；它共有有限多次投递，记为 $d$ 次，且两位将军都进攻。构造运行 $R_d = R, R_{d-1}, \ldots, R_0$：运行 $R_{j-1}$ 是 $R_j$ 的变体，其中最后一次投递的信使 $m$ 被俘获，同时在 $m$ 到达的时刻或之后发出的所有信使也被俘获。$R_j$ 中其他的每一次投递都发生在该时刻之前，所投递的信使也都是在此之前发出的，因此 $R_{j-1}$ 保留了它们全部，共有 $j - 1$ 次投递；并且直到该时刻为止，两位将军在两个运行中收到的信使也完全相同。我们对 $j$ 做逆向归纳，证明两位将军在 $R_j$ 中都进攻。$R_d$ 显然成立。假设对 $R_j$（$j \ge 1$）成立，设 $m$ 为 $R_j$ 中最后投递的信使，由将军 $X$ 发出。在 $R_j$ 中，$X$ 在 $m$ 到达之后不再收到任何信使，因为 $m$ 是最后一次投递；在 $R_{j-1}$ 中，$X$ 收到的信使与此完全相同。将军的决定只取决于其收到的信使，因此 $X$ 在两个运行中做出相同的决定：它在 $R_{j-1}$ 中进攻。由一致性，另一位将军也进攻。于是在 $R_0$ 中两位将军都进攻；但在 $R_0$ 中没有任何信使到达任何人，因此将军 B 从未听到计划，也不进攻。这一矛盾证明了该定理。
+\end{proof}
+
+证明没有用到信使的数目：对确认再加确认，只会使运行链条变长。下面的程序以蛮力法检验该定理，所考察的是信使来回穿梭的协议，每个信使回应前一个，信使数目至多为 $k$。此时，将军的全部知识就是他收到的信使数目，因此协议是一对表格，将该数目映射为决定；每一对表格都可以用来对每次运行进行检验。
+
+\omcode{code/bachelor-3/25-distributed-systems/listings/generals.py}{11}{32}{信使数为 $k$ 的穿梭协议的运行：每个首个被俘获的信使对应一次运行；并对每一对决定表在这些运行上进行检验。}\label{lst:b3:distributed-systems:generals}
+
+\omoutput{code/bachelor-3/25-distributed-systems/outputs/generals.txt}{在穿梭协议的所有协议中，有一个始终达成一致：永不进攻。在每个信使都送达时，也没有任何协议进攻。}\label{out:b3:distributed-systems:generals}
+
+TCP 也逃不出该定理。其结束握手可能使一方无法确定其最后的确认是否到达，协议于是只好等待一段时间后放弃。真实系统所做的，是削弱问题：它们接受一个较小的不一致概率，或者接受可能永远等待的协议，或者二者兼而有之。
+
+\section{远程过程调用}\label{sec:b3:distributed-systems:rpc}
+
+\begin{definition}[远程过程调用、桩、编组、幂等操作、至多一次语义与至少一次语义]\label{def:b3:distributed-systems:rpc}
+\emph{远程过程调用}\index{远程过程调用}（RPC）在另一个进程中运行一个函数，通常位于另一台机器上，就像调用本地函数一样。调用者调用一个\emph{桩}\index{桩}，即一个与之具有相同签名的本地函数；桩把函数名及其实参转换为一条消息，发送出去，等待应答，并返回其结果；在服务器端，另一个桩做相反的工作。把值转换为可以传输的字节序列称为\emph{编组}\index{编组}，其逆过程为解组。若一个操作运行两次与运行一次的效果相同，则称它为\emph{幂等操作}\index{幂等操作}。一次调用具有\emph{至少一次语义}\index{至少一次语义}，是指当调用者收到应答时，该函数已运行一次或多次；具有\emph{至多一次语义}\index{至多一次语义}，是指对于一次调用，该函数绝不会运行两次。
+\end{definition}
+
+一般认为该术语出自布鲁斯·杰·纳尔逊 1981 年的博士论文，而伯雷尔与纳尔逊于 1984 年发表的论文描述了 Xerox PARC 上的一种实现。 % ledger: b3:nelson-1981, b3:birrell-nelson-1984
+本地调用要么返回，要么抛出异常；远程调用则多出第三种结果：沉默。若没有收到应答，调用者无法判断究竟是请求丢失了、服务器是在运行函数之前还是之后崩溃的，还是应答丢失了。重试只能应对第一种情况，对其余情况则有害：函数可能被运行两次。读取余额是\omterm{def:b3:file-systems:consistency}{幂等}的，可以放心地重试；而给余额加 10 就不是\omterm{def:b3:file-systems:consistency}{幂等}的了。
+
+镇上的银行基于 TCP 办理存款业务。每个请求及其应答各占一行 JSON，且每个请求都携带一个标识符、客户端名称和一个计数器。服务器若记住每个标识符所对应的应答，便可以直接从内存中作答。
+
+\omcode{code/bachelor-3/25-distributed-systems/listings/rpc_server.py}{24}{36}{服务器端：解组请求；若请求不是服务器记得的重复请求，则运行它，然后\omterm{def:b3:distributed-systems:rpc}{编组}应答。}\label{lst:b3:distributed-systems:server}
+
+\omcode{code/bachelor-3/25-distributed-systems/listings/rpc_client.py}{21}{40}{客户端桩：任何方法名都会变成一次调用，该调用发送一个带有新标识符的请求，若半秒内没有应答，则重试。}\label{lst:b3:distributed-systems:stub}
+
+为了按需使某个应答丢失，演示程序在客户端与服务器之间设置了一个代理，位于 127.0.0.1:45102，它转发所有内容，只有第二个应答除外。客户端存入三笔，每笔 10。
+
+\omoutput{code/bachelor-3/25-distributed-systems/outputs/rpc_demo.txt}{经由一个会丢失第二个应答的代理进行的三次存款。\omterm{def:b3:distributed-systems:rpc}{至少一次语义}的服务器会把重试的存款运行两次；\omterm{def:b3:distributed-systems:rpc}{至多一次语义}的服务器则从其记忆中回答这次重试。}\label{out:b3:distributed-systems:rpc}
+
+客户端的重试在两种情形下完全相同。对于第一个服务器，第二次存款运行了两次，客户端被告知两次存款后余额为 30；对于第二个服务器，服务器识别出 \code{c-2}，返回其先前发出的应答 20，存款只运行一次。至多一次并不等同于恰好一次：若服务器崩溃并丢失了其应答记忆，重试会再次运行；若服务器再也没有恢复，调用者便永远无法得知存款是否成功。练习~\ref{exo:b3:distributed-systems:12} 将记忆存到磁盘上，并找出仍会出现的问题。
+
+\section{逻辑时钟}\label{sec:b3:distributed-systems:clocks}
+
+各机器的时钟会逐渐互相偏离，而任何消息都无法精确地校正它们，因为消息本身的延迟是未知的。莱斯利·兰伯特于 1978 年指出，大多数程序所需要的并不是时间本身，而是知道哪些事件可能影响了哪些事件。 % ledger: b3:lamport-1978
+
+\begin{definition}[先行发生关系、并发事件、Lamport 时钟、向量时钟]\label{def:b3:distributed-systems:clocks}
+一次运行中事件之间的\emph{先行发生关系}\index{先行发生关系} $\to$，是使得 $e \to f$ 在以下情形之一时成立的最小传递关系：$e$ 在同一进程中先于 $f$；或 $e$ 发出的消息被 $f$ 接收。两个不同的事件称为\emph{并发事件}\index{并发事件}，记作 $e \parallel f$，当且仅当既非 $e \to f$，也非 $f \to e$。\emph{Lamport 时钟}\index{Lamport 时钟}是每个进程中的一个计数器：每个事件发生前，进程将其加 1；消息携带发送方的计数器；接收时，先将计数器设为自身值与消息值中的较大者。事件之后的值 $L(e)$ 即为其时间戳。\emph{向量时钟}\index{向量时钟}在 $n$ 个进程中各保存一个由 $n$ 个计数器组成的向量：每个事件发生前，进程 $i$ 将向量的第 $i$ 个分量加 1；消息携带发送方的向量；接收时，先对自身向量与消息向量取逐分量最大值。事件之后的向量记为 $V(e)$。对于向量，$u \le v$ 表示 $u_k \le v_k$ 对每个 $k$ 成立，$u < v$ 表示 $u \le v$ 且 $u \ne v$。
+\end{definition}
+
+\omterm{def:b3:distributed-systems:clocks}{先行发生关系}是反自反的：由于消息总是在发出之后才被接收，一次运行中不可能出现环。它是事件上的严格偏序，其中互不可比较的事件正是\omterm{def:b3:distributed-systems:clocks}{并发事件}：没有任何消息链将它们相连，因此两者都不可能影响对方。记录在 \code{lamport.py} 中的这次运行有三个进程、十一个事件和四条消息。
+
+\omcode{code/bachelor-3/25-distributed-systems/listings/lamport.py}{21}{30}{在一次已记录的运行上重放 \omterm{def:b3:distributed-systems:clocks}{Lamport 时钟}：每个事件使计数器递增，接收消息时跳至其所携带时间戳之后。}\label{lst:b3:distributed-systems:lamport}
+
+\omoutput{code/bachelor-3/25-distributed-systems/outputs/lamport.txt}{该运行的时间戳。凡按\omterm{def:b3:distributed-systems:clocks}{先行发生关系}有序的事件对，其时间戳都递增；另有十对事件的时间戳也递增，尽管二者之间并无任何联系。}\label{out:b3:distributed-systems:lamport}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1.1cm, y=1.05cm, ev/.style={circle, fill=black, inner sep=1.6pt}, msg/.style={-{Stealth}, thick, omDef}]
+  \foreach \y/\p in {2/P1, 1/P2, 0/P3} {\draw[->, black!40] (0,\y) -- (9.2,\y); \node[left] at (0,\y) {\p};}
+  \foreach \n/\x/\y/\t in {a1/0.5/2/1, a2/1.5/2/2, a3/6.4/2/7, a4/7.2/2/8, b1/2.5/1/3, b2/3.3/1/4, b3/4.2/1/5, b4/5.2/1/6, c1/0.8/0/1, c2/4.5/0/5, c3/8.4/0/9} {\node[ev] (\n) at (\x,\y) {};}
+  \foreach \n/\t in {a1/1, a2/2, a3/7, a4/8} \node[above=2pt] at (\n) {\n:\,\t};
+  \foreach \n/\t/\w in {b1/3/below, b2/4/above, b3/5/above, b4/6/below} \node[\w=2pt] at (\n) {\n:\,\t};
+  \foreach \n/\t in {c1/1, c2/5, c3/9} \node[below=2pt] at (\n) {\n:\,\t};
+  \draw[msg] (a2) -- node[pos=0.35, left] {m1} (b1);
+  \draw[msg] (b2) -- node[pos=0.35, left] {m2} (c2);
+  \draw[msg] (b4) -- node[pos=0.65, left] {m3} (a3);
+  \draw[msg] (a4) -- node[pos=0.25, right] {m4} (c3);
+\end{tikzpicture}
+\par\smallskip{\small 这是 \code{lamport.py} 运行过程的时空图：时间沿各进程的横线向右推进，每条箭头表示一条消息。每个事件旁标出其 Lamport 时间戳。c1 的时间戳小于 a2，但没有任何消息链能从其中一个通向另一个。}
+\end{omfigure}
+
+\begin{theorem}[时钟条件]\label{thm:b3:distributed-systems:clock-condition}
+若 $e \to f$，则 $L(e) < L(f)$。
+\end{theorem}
+
+\begin{proof}
+由于 $\to$ 是两种直接情形的传递闭包，且 $<$ 具有传递性，只需验证这两种情形。若 $e$ 在同一进程中紧接在 $f$ 之前，则 $e$ 之后该进程的计数器为 $L(e)$，而在 $f$ 之前它至少为 $L(e)$：进程加 1，可能在接收时先将其提高，故 $L(f) \ge L(e) + 1$。同一进程中相隔更远的事件，由归纳法即得。若 $e$ 发送的消息被 $f$ 接收，则该消息携带 $L(e)$，接收方在加 1 之前将计数器设为至少 $L(e)$，故 $L(f) \ge L(e) + 1$。
+\end{proof}
+
+逆命题不成立，\cref{out:b3:distributed-systems:lamport}中列出了十对破坏它的事件对：$L(\mathrm{c1}) = 1 < L(\mathrm{a2}) = 2$，但 c1 与 a2 是并发的。Lamport 时间戳只能说明 $e$ 没有发生在 $f$ 之后，而绝不能说明它先发生。\omterm{def:b3:distributed-systems:clocks}{向量时钟}消除了这一缺口，代价是每条消息携带 $n$ 个计数器；通常引用科林·菲奇与弗里德曼·马特恩二人于 1988 年发表的工作，尽管此思想曾被多次独立发现。 % ledger: b3:fidge-mattern-1988
+
+\omcode{code/bachelor-3/25-distributed-systems/listings/vclock.py}{10}{27}{\omterm{def:b3:distributed-systems:clocks}{向量时钟}：接收时取各分量的最大值，再将该事件计入本进程自身的分量。比较两个向量，即逐分量比较。}\label{lst:b3:distributed-systems:vclock}
+
+\omoutput{code/bachelor-3/25-distributed-systems/outputs/vclock.txt}{同一运行中的向量。比较它们可精确得到\omterm{def:b3:distributed-systems:clocks}{先行发生关系}，其中十二对事件是并发的。}\label{out:b3:distributed-systems:vclock}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1.1cm, y=1.15cm, ev/.style={circle, fill=black, inner sep=1.6pt}, msg/.style={-{Stealth}, thick, omDef}, hi/.style={circle, draw=omThm, very thick, inner sep=3pt}]
+  \foreach \y/\p in {2/P1, 1/P2, 0/P3} {\draw[->, black!40] (0,\y) -- (9.2,\y); \node[left] at (0,\y) {\p};}
+  \foreach \n/\x/\y in {a1/0.5/2, a2/1.5/2, a3/6.4/2, a4/7.2/2, b1/2.5/1, b2/3.3/1, b3/4.2/1, b4/5.2/1, c1/0.8/0, c2/4.5/0, c3/8.4/0} {\node[ev] (\n) at (\x,\y) {};}
+  \foreach \n/\v in {a1/100, a2/200, a3/340, a4/440} \node[above=2pt, font=\footnotesize] at (\n) {(\v)};
+  \foreach \n/\v/\w in {b1/210/below, b2/220/above, b3/230/above, b4/240/below} \node[\w=2pt, font=\footnotesize] at (\n) {(\v)};
+  \foreach \n/\v in {c1/001, c2/222, c3/443} \node[below=2pt, font=\footnotesize] at (\n) {(\v)};
+  \node[hi] at (c2) {}; \node[hi] at (b3) {};
+  \draw[msg] (a2) -- (b1);
+  \draw[msg] (b2) -- (c2);
+  \draw[msg] (b4) -- (a3);
+  \draw[msg] (a4) -- (c3);
+\end{tikzpicture}
+\par\smallskip{\small 同一运行的\omterm{def:b3:distributed-systems:clocks}{向量时钟}，每个向量写为其三个分量，例如 (220) 表示 $[2, 2, 0]$。圈出的事件 c2 $= [2, 2, 2]$ 与 b3 $= [2, 3, 0]$ 是并发的：每个向量都有某个分量大于另一个向量的对应分量。}
+\end{omfigure}
+
+\begin{theorem}[向量时钟刻画先行发生关系]\label{thm:b3:distributed-systems:vector}
+对运行中任意两个事件，$e \to f$ 当且仅当 $V(e) < V(f)$。
+\end{theorem}
+
+\begin{proof}
+所用事实：$\to$ 的定义与更新规则。\emph{引理。}对每个事件 $f$ 与每个进程 $k$，$V(f)_k$ 是进程 $k$ 中满足 $\to f$ 或等于 $f$ 的事件个数。沿运行过程归纳：进程 $k$ 自身的分量计数其自身事件，每个事件计入一次。在接收时，先于 $f$ 的事件，即先于或等于 $f$ 所在进程前一事件的事件，与先于或等于发送事件的事件的并集；它们按进程计数恰为两个向量，又因每个进程的过去是其事件的一个前缀，并集的计数即为两者的最大值。然后将 $f$ 自身计入其自身分量。引理由此得证。
+
+（$\Rightarrow$）若 $e \to f$，则每个先于或等于 $e$ 的事件都先于 $f$，由引理得 $V(e) \le V(f)$。两者不相等：设 $j$ 为 $f$ 所在的进程，$f$ 计入 $V(f)_j$，而不计入 $V(e)_j$，因为若 $f \to e$，则将与 $e \to f$ 构成环。（$\Leftarrow$）设 $V(e) < V(f)$。设 $i$ 为 $e$ 所在的进程，$e$ 是其第 $c$ 个事件，于是进程 $i$ 的分量 $V(e)_i = c$。则 $V(f)_i \ge c$：至少有 $c$ 个属于进程 $i$ 的事件先于或等于 $f$，又因它们构成一个前缀，第 $c$ 个事件即 $e$ 先于或等于 $f$。它不可能就是 $f$ 本身，因为 $V(e) \ne V(f)$，故 $e \to f$。
+\end{proof}
+
+即使网络对消息重新排序，进程也可以借助向量，按照因果先后的顺序投递消息。
+
+\begin{definition}[因果有序投递]\label{def:b3:distributed-systems:causal}
+若广播协议满足\emph{因果有序投递}\index{因果有序投递}，则当 $m$ 的广播先行发生于 $m'$ 的广播时，每个进程都先投递 $m$，后投递 $m'$。
+\end{definition}
+
+规则并不复杂。每个进程保存一个向量 $v$，其第 $k$ 个分量统计它已投递的进程 $k$ 的广播数；每个进程为自己的每次广播打上时间戳，时间戳为其在自身分量上加 1 后的向量。来自进程 $j$、时间戳为 $w$ 的消息，当 $w_j = v_j + 1$（即 $j$ 的下一次广播）且 $w_k \le v_k$ 对每个其他 $k$ 均成立（即发送方在发送时已投递的每次广播）时，即可投递。在此之前，它在缓冲区中等待。若没有这一规则，回复可能先于它所回答的问题到达第三个进程；练习~\ref{exo:b3:distributed-systems:6} 在模拟器上实现了它。
+
+\section{一致快照}\label{sec:b3:distributed-systems:snapshots}
+
+周末问题中的银行有五个分行，它们彼此转账。审计员希望得到一个总额：同一时刻所有分行的余额加上在途的资金。由于不存在共享时钟，并不存在可供询问的时刻；若依次询问各分行，所得余额就来自不同的时刻，而一笔转账可能在两端都未被计入，或在两端都被计入。
+
+\begin{definition}[割、一致割集、全局快照、信道状态]\label{def:b3:distributed-systems:cuts}
+运行的一个\emph{割}\index{割}是其事件的一个集合，它与每个事件一同包含同一进程中所有更早的事件：即各进程事件的一个前缀。若它还与每个事件一同包含所有先行发生于该事件的事件，则称其为\emph{一致割集}\index{一致割集}；等价地，不存在在割内接收而在割外发送的消息。信道在某割处的\emph{信道状态}\index{信道状态}，是在割内发送、在割外接收的消息序列，即在途消息。\emph{全局快照}\index{全局快照}是在某一一致割集处每个进程的状态，连同每个信道的状态。
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1.1cm, y=1.4cm, ev/.style={circle, fill=black, inner sep=1.6pt}, msg/.style={-{Stealth}, thick, omDef}]
+  \foreach \y/\p in {2/P1, 1/P2, 0/P3} {\draw[->, black!40] (0,\y) -- (9.2,\y); \node[left] at (0,\y) {\p};}
+  \foreach \n/\x/\y in {a1/0.5/2, a2/1.5/2, a3/6.4/2, a4/7.2/2, b1/2.5/1, b2/3.3/1, b3/4.2/1, b4/5.2/1, c1/0.8/0, c2/4.5/0, c3/8.4/0} {\node[ev] (\n) at (\x,\y) {}; }
+  \foreach \n in {a1, a2, a3, a4} \node[above=2pt] at (\n) {\n};
+  \foreach \n/\w in {b1/below left, b2/below left, b3/above right, b4/below right} \node[\w=0pt and 1pt] at (\n) {\n};
+  \foreach \n in {c1, c2, c3} \node[below=2pt] at (\n) {\n};
+  \draw[msg] (a2) -- (b1);
+  \draw[msg] (b2) -- (c2);
+  \draw[msg] (b4) -- (a3);
+  \draw[msg] (a4) -- (c3);
+  \draw[omThm, very thick] (2.0,2.45) -- (2.0,2) -- (3.95,1) -- (3.0,0) -- (3.0,-0.45) node[below] {$C_1$};
+  \draw[omProp, very thick, dashed] (1.0,2.45) -- (1.0,2) -- (3.6,1) -- (5.0,0) -- (5.0,-0.45) node[below] {$C_2$};
+\end{tikzpicture}
+\par\smallskip{\small 同一运行的两个割，每个割包含其线左侧的事件。$C_1$ 是一致的：m2 从割内穿越到割外，处于在途状态。$C_2$ 不是一致的：b1 在割内，但发送了 b1 所接收消息的 a2 位于割外。}
+\end{omfigure}
+
+\omterm{def:b3:distributed-systems:cuts}{一致割集}是系统可能曾经处于的一种状态：其中的事件可以按某种尊重 $\to$ 的次序重放，运行也本可在此暂停。Chandy 与 Lamport 于 1985 年发表的算法在系统运行时记录这样一个\omterm{def:b3:distributed-systems:cuts}{一致割集}，其假设有两条：信道为 FIFO 的，且不丢失任何消息。 % ledger: b3:chandy-lamport-1985
+
+\begin{definition}[Chandy--Lamport 算法]\label{def:b3:distributed-systems:chandy-lamport}
+在\emph{Chandy--Lamport 算法}\index{Chandy--Lamport 算法}中，进程通过记录自身状态，并在每条输出信道上发送一条称为标记的特殊消息，来开始一次快照。当进程在某信道上收到标记时：若它尚未记录自身状态，则记录其状态，将标记到达的信道记为空，并在每条输出信道上发送标记，同时开始记录其余每条输入信道；若它已记录过自身状态，则停止记录该信道，该信道的状态即为自其记录自身状态以来在其上收到的消息。当每个进程都在每条输入信道上收到过标记时，快照完成。
+\end{definition}
+
+\begin{theorem}[Chandy 与 Lamport]\label{thm:b3:distributed-systems:chandy-lamport}
+在不丢失任何消息的 FIFO 信道上，且各进程之间的信道将每个进程与其他所有进程相连时，该算法终止；所记录的进程状态位于一个\omterm{def:b3:distributed-systems:cuts}{一致割集}上，且每条信道记录的状态即为其在该割集处的\omterm{def:b3:distributed-systems:cuts}{信道状态}。
+\end{theorem}
+
+\begin{proof}
+所用事实：FIFO 次序；图的搜索。\emph{终止。}发起者先行记录。记录状态的进程在每条输出信道上发送一个标记，且标记不会丢失，因此已记录进程的每个邻居都会收到标记，并至迟在那时记录；由于每个进程都可从发起者到达，沿发起者出发的搜索归纳可知每个进程都会记录。随后每个进程在每条输入信道上各收到一个标记，从而关闭其记录。\emph{一致性。}设割包含各进程在其记录之前的事件。假设消息 $m$ 从 $p$ 发往 $q$，它在割内被接收、在割外被发送：$q$ 在记录之前接收了 $m$，而 $p$ 在记录之后发送了 $m$。$p$ 记录时，它向 $q$ 发送了一个先于 $m$ 的标记；由 FIFO，$q$ 先收到标记、后收到 $m$，而 $q$ 至迟在收到标记时已记录，故在接收 $m$ 之前已记录，矛盾。\emph{信道。}$q$ 记录来自 $p$ 的信道的时间段，为其自身记录时刻与 $p$ 的标记到达时刻之间（若标记使 $q$ 记录，则该时间段为空）。在该时间段内接收的消息是在割外接收的，而它先于标记到达，由 FIFO 知它先于标记发送，故在割内发送：即为在途消息。反之，在途消息在 $p$ 的标记之前发送，因此先于标记到达，并在 $q$ 记录之后接收：它落在该时间段内。
+\end{proof}
+
+对银行而言，该定理说明的更多：快照中的资金总额即为银行的总额。在\omterm{def:b3:distributed-systems:cuts}{一致割集}处，若一笔转账在割内发送，则它要么在割内被接收，并计入接收分行的余额，要么未被接收，并计入信道；在割外发送的转账则不计入任何地方，因为它尚未从发送方扣除，且不可能在割内被接收。每一单位资金恰好被计入一次。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1.45cm, y=1.35cm, rec/.style={rectangle, fill=omThm, inner sep=2.6pt}, msg/.style={-{Stealth}, thick, omDef}, mk/.style={-{Stealth}, thick, dashed, omProp}]
+  \foreach \y/\p in {2/B1, 1/B2, 0/B3} {\draw[->, black!40] (0,\y) -- (6.6,\y); \node[left] at (0,\y) {\p};}
+  \fill[omThm!25] (1,1.94) rectangle (5,2.06);
+  \node[rec] (r1) at (1,2) {}; \node[above left=1pt and 0pt] at (r1) {400};
+  \node[rec] (r2) at (3,1) {}; \node[below left=1pt and 0pt] at (r2) {250};
+  \node[rec] (r3) at (4,0) {}; \node[below=2pt] at (r3) {380};
+  \draw[mk] (r1) -- (3,1);
+  \draw[mk] (r1) -- (4,0);
+  \draw[mk] (r2) -- (5,2);
+  \draw[mk] (r2) -- (4.6,0);
+  \draw[mk] (r3) -- (5.6,2);
+  \draw[mk] (r3) -- (6,1);
+  \draw[msg] (2.2,1) -- node[pos=0.6, right=1pt] {30} (3.6,2);
+  \draw[msg] (0.4,2) -- node[pos=0.3, left] {20} (2.4,0);
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b3:distributed-systems:chandy-lamport}{Chandy--Lamport 算法}在三个分行上的运行。B1 先开始；方块表示各分行记录其余额的时刻，余额标于其旁，标记以虚线表示。转账 20 在 B1 记录之前发出、并在 B3 记录之前收到，故计入 B3 的记录余额。转账 30 在 B2 记录之前离开 B2，并在阴影区间内到达 B1，该区间位于 B1 记录之后、B2 的标记之前：它即为从 B2 到 B1 的信道的记录状态。}
+\end{omfigure}
+
+银行程序在其五个分行之间进行 1\,000 笔金额随机的转账，并每隔五个时间单位开始一次快照，共 100 次，由各分行轮流发起。与此同时，一个朴素的审计员在相同时刻向各分行询问余额，并将答案相加。
+
+\omcode{code/bachelor-3/25-distributed-systems/listings/snapshot.py}{33}{57}{分行实现该算法的部分：记录状态并发送标记；收到转账时，将其计入每个仍在记录该信道的快照；收到标记时，若尚未记录则先记录，并关闭该信道。}\label{lst:b3:distributed-systems:snapshot}
+
+\omoutput{code/bachelor-3/25-distributed-systems/outputs/snapshot.txt}{每个 Chandy--Lamport 快照的总额都等于银行的 5\,000，打印出的三个快照中在途资金分别为 225、245 和 211，而每个朴素快照都偏少。}\label{out:b3:distributed-systems:snapshot}
+
+朴素审计员可能在两个方向上出错：一笔转账若离开了已被询问的分行，却到达了之后才被询问的分行，就会被计两次；一笔转账若离开了之后才被询问的分行，却到达了较早被询问的分行，则会被漏计。这里，审计员从未看到的在途资金，数额超过了这两种误差。快照对于了解某分行在某一时刻的余额毫无用处，因为它描述的状态可能从未同时存在过；但快照正适用于\emph{稳定性质}：一旦成立便永远成立，例如“每个分行都空闲且没有转账在途”，或\omterm{def:b3:concurrency:deadlock}{死锁}，即每个进程都在等待下一个进程的环。练习~\ref{exo:b3:distributed-systems:11}证明：若某稳定性质在快照开始时成立，则快照能看到它。
+
+\section{练习}\label{sec:b3:distributed-systems:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:distributed-systems:1}
+三个进程运行七个事件，顺序如下：x1，P1 向 P2 发送 n1；y1，P2 的一个局部步骤；z1，P3 向 P1 发送 n3；y2，P2 接收 n1；y3，P2 向 P3 发送 n2；x2，P1 接收 n3；z2，P3 接收 n2。画出时空图，求出每个事件的 Lamport 时间戳。找出两个时间戳相等的事件，以及一对时间戳递增却不满足 $\to$ 关系的事件。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:distributed-systems:2}
+给出练习~\ref{exo:b3:distributed-systems:1}中运行的\omterm{def:b3:distributed-systems:clocks}{向量时钟}。对下列每一对，说明其中一个是否先于另一个发生，或二者是否并发：（x1，z2）、（x2，z2）、（z1，x2）、（y1，x2）。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:distributed-systems:3}
+\code{lamport.py} 运行的一个割由它在 P1、P2 与 P3 上所含的事件数给出。在 $(2, 2, 1)$、$(1, 1, 1)$、$(3, 3, 2)$ 与 $(4, 4, 2)$ 中，哪些是一致的？对每个一致的割，哪些消息在途中？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:distributed-systems:4}
+将\cref{out:b3:distributed-systems:rpc}中的代理改为丢失第二条和第三条应答。对每个服务器，预测会执行多少次存款、最终余额是多少，以及客户端在每次调用时各被告知什么。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:distributed-systems:5}
+\code{vector_clocks_buggy}（位于 \code{exercises/ex5_vclock_bug.py}）在接收时合并向量，但不在该处将自身的分量加 1。找出 \code{lamport.py} 运行中被它赋予相同向量的两个事件，解释随后 \cref{lst:b3:distributed-systems:vclock} 中的比较为何失效，并修正它。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:distributed-systems:6}
+在 \code{netsim} 上实现因果广播，采用\cref{def:b3:distributed-systems:causal}之后给出的投递规则，信道可能对消息重排序。P1 广播三条消息；P2 一投递第一条消息便立即应答。在 200 个种子上检查：P3 从不在问题之前投递应答；并检查去掉该规则后，它有时确实会这样做。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:distributed-systems:7}
+将一次运行中的事件按其 Lamport 时间戳排序，时间戳相同时以进程编号打破平局。证明这是事件上的一个全序，并且它是 $\to$ 的扩展：若 $e \to f$，则 $e$ 排在前面。为什么每个进程都能以相同方式算出这一排序是有用的？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:distributed-systems:8}
+设 $e$ 与 $f$ 为两个不同的事件，$i$ 为 $e$ 所在的进程。证明：$e \to f$ 当且仅当 $V(e)_i \le V(f)_i$。需要比较多少个整数，而不是 $n$ 个？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:distributed-systems:9}
+在 $n$ 个进程中，若信道将每个进程与其他每个进程相连，则一次 Chandy--Lamport 快照发送多少个标记？在由 $c$ 条单向信道相连的进程中呢？检查\cref{out:b3:distributed-systems:snapshot}所打印的计数。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:distributed-systems:10}
+用两个进程说明：当信道可能对消息重排序时，\omterm{def:b3:distributed-systems:chandy-lamport}{Chandy--Lamport 算法}可能记录不一致的割。\code{exercises/ex10_nonfifo.py} 给出了修复：每笔转账都携带其发送方已记录的快照集合；若进程收到一笔带有其尚未记录的快照标签的转账，则在应用该转账之前先行记录；每个标记则携带其所在信道上、发送方记录之前已发送的转账数。证明修复后的算法记录的是一致割以及正确的\omterm{def:b3:distributed-systems:cuts}{信道状态}，并运行该文件。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:distributed-systems:11}
+设 $S$ 为 Chandy--Lamport 快照所记录的全局状态，$S_0$ 为快照开始时的状态，$S_1$ 为快照完成时的状态。证明：可以将运行中的事件重新排序，并保持 $\to$ 关系，得到一次依次经过 $S_0$、$S$ 到 $S_1$ 的运行。由此推出：若某稳定性质在 $S_0$ 中成立，则它在 $S$ 中成立；若它在 $S$ 中成立，则它在 $S_1$ 中成立。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:distributed-systems:12}
+\code{exercises/ex12_exactly_once.py} 把余额与每个请求的应答保存在一个 SQLite 文件中，使应答的记忆在崩溃后仍然保留，并可以在执行存款之前、执行存款之后或保存应答之后崩溃。分别在存款与应答各自为一个事务、以及二者同属一个事务的两种情形下运行它，并解释每种情形的计数结果。第二种版本是否给出恰好一次语义？说明仍然会失败的情况。
+\end{exercise}
+
+\section{周末问题}\label{sec:b3:distributed-systems:problem}
+
+\begin{problem}[{周末问题——Brenmoor 储蓄银行的五个分行}]\label{pb:b3:distributed-systems:1}
+Brenmoor 储蓄银行有五个分行，分别为 B1 至 B5，每个分行的初始余额均为 1\,000。它们全天彼此转账，银行的总额 5\,000 始终不变。审计员希望在转账仍在进行时，获得全部资金在同一时刻的一张快照。\Cref{lst:b3:distributed-systems:snapshot}与\cref{out:b3:distributed-systems:snapshot}分别是银行的程序和它一天的运行结果。
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——转账即消息。}
+\begin{enumerate}
+  \item 银行系统中的进程、消息和信道各是什么？在模拟器中，它是同步的还是异步的？
+  \item 在快照 0 时，五个分行记录的余额之和是多少？其余的钱在哪里？
+  \item 一笔转账在时刻 10 离开其分行，并在时刻 14 到达。在时刻 12，它计入哪一个余额？
+  \item 为什么模拟器在转账发出时，就将其从发送方的余额中扣除？
+  \item 若信道会丢失消息，银行的总额会怎样？这属于哪一类故障？
+  \item 银行能否通过重试，使转账在有损信道上变得可靠？此时接收方必须怎样做，才能避免将同一笔款项重复入账？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——时钟。}
+\begin{enumerate}[resume]
+  \item 将 \code{lamport.py} 的运行看作三个分行与四笔转账。P2 的哪些事件先于 c3 发生？
+  \item 在 c2 收到的一笔转账，可能是由 P2 的哪些事件引起的？
+  \item 给出 P3 各事件的 Lamport 时间戳，并举出一对事件：时间戳能为它们排定次序，但二者之间没有任何关联。
+  \item 利用 \cref{out:b3:distributed-systems:vclock} 中的向量，判断 b3 是否先于 a4 发生。
+  \item 该运行中有多少对事件是并发的，又有多少对是有先后关系的？
+  \item 审计员能否仅凭 Lamport 时间戳，挑选出每个分行各一个、且彼此一致的一组状态？请说明理由。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——一天之中的快照。}
+\begin{enumerate}[resume]
+  \item 这一天的运行共发送了多少个标记？每次快照各发送多少个？
+  \item 标记的数量与转账的数量相比如何？为什么？
+  \item 在快照 50 时，在途的资金是什么？总额是多少？
+  \item 朴素快照的总额至少偏少多少，至多偏少多少？
+  \item 为什么 Chandy--Lamport 快照的总额都不偏少？
+  \item 举一个情形，说明朴素审计员会把同一笔转账计算两次。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——快照能说明什么。}
+\begin{enumerate}[resume]
+  \item 快照 99 记录 B2 的余额为 1\,529。B2 在快照 99 开始时是否持有 1\,529？它是否可能在其他分行各自持有所记余额的情况下，自己从未持有过这一数额？
+  \item “总额为 5\,000”是稳定性质吗？“B2 的余额超过 1\,000”呢？
+  \item 一天结束时，每个分行都停止发送。哪一种稳定性质描述了这一结束状态？重复进行的快照又如何检测到它？
+  \item 在相互等待对方消息的进程系统中，为什么\omterm{def:b3:concurrency:deadlock}{死锁}是稳定性质？
+  \item 一次快照会给银行带来多少消息代价？它会阻止任何转账吗？
+  \item 总结：这一天的运行对两种审计方式说明了什么？定理的哪一条假设造成了二者的差别？
+\end{enumerate}
+\end{problem}

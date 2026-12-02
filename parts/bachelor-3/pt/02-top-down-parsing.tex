@@ -1,0 +1,316 @@
+\chapter{Análise sintática descendente}\label{ch:b3:top-down-parsing}
+
+O \omterm{def:b3:lexical-analysis:scanner}{analisador léxico} entrega \code{x = x * ;} como seis tokens bem formados. Algo precisa agora perceber que uma multiplicação perdeu seu operando direito, indicá-lo na coluna correta e prosseguir para encontrar o próximo erro, em vez de parar no primeiro. Esse mesmo algo deve ler \code{1 - 2 - 3} como $(1 - 2) - 3$ e não $1 - (2 - 3)$, que diferem por 4, e \code{a + b * c} com o produto dentro da soma. Este capítulo constrói o analisador sintático de Moor: uma gramática, os conjuntos que indicam a um analisador qual regra usar olhando para um único token, a tabela que esses conjuntos preenchem, e o analisador descendente escrito à mão que os compiladores de produção usam, com uma função por regra e um laço para os operadores. Sua saída é uma árvore, congelada aqui para o resto do livro.
+
+\section{Uma gramática para Moor}\label{sec:b3:top-down-parsing:grammar}
+
+\begin{recall}
+Uma gramática livre de contexto tem terminais, não-terminais, um símbolo inicial e produções $A \to \alpha$. Uma derivação reescreve um não-terminal por vez; uma derivação mais à esquerda reescreve sempre o mais à esquerda. Uma árvore de derivação registra uma derivação sem sua ordem; uma gramática é ambígua quando alguma palavra tem duas árvores de derivação. Um autômato com pilha é um autômato finito com uma pilha, e reconhece exatamente as linguagens livres de contexto (volume do segundo ano, \emph{Context-Free Grammars and Pushdown Automata}). Os enums do Rust com dados são tipos soma, e \code{match} os desmonta (volume do segundo ano).
+\end{recall}
+
+Um analisador sintático lê tokens e os verifica contra uma gramática. Eis uma pequena para somas e produtos, com \code{id} representando qualquer identificador:
+\[
+E \to E + T \mid T \qquad T \to T * F \mid F \qquad F \to (\,E\,) \mid \mathit{id}.
+\]
+Sua árvore de derivação para \code{a + b * c} tem oito nós internos, um por regra usada. A maioria deles não carrega nada de que as fases seguintes precisam: que $b$ foi derivado por $F$ e $T$ diz apenas que ele é um operando. O que o compilador precisa é a estrutura: uma soma cujo operando direito é um produto.
+
+\begin{definition}[Árvore sintática abstrata]\label{def:b3:top-down-parsing:ast}
+A \emph{árvore sintática abstrata}\index{árvore sintática abstrata} (AST) de um programa é uma árvore cujos nós são as construções da linguagem (uma adição, uma chamada, uma instrução \code{if}), cada um com seus operandos como filhos e sua extensão. Ela omite o que a gramática precisou apenas para ser não ambígua ou fácil de analisar: parênteses, separadores, as cadeias de não-terminais que codificam a precedência.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, level distance=8mm,
+  every node/.style={inner sep=1.5pt},
+  nt/.style={text=omDef!80!black}, tk/.style={font=\ttfamily\small}]
+  \begin{scope}
+  \node[nt] {$E$}
+    child {node[nt] {$E$} child {node[nt] {$T$} child {node[nt] {$F$} child {node[tk] {a}}}}}
+    child {node[tk] {+}}
+    child {node[nt] {$T$}
+      child {node[nt] {$T$} child {node[nt] {$F$} child {node[tk] {b}}}}
+      child {node[tk] {*}}
+      child {node[nt] {$F$} child {node[tk] {c}}}};
+  \node[font=\scriptsize] at (0,-4.3) {árvore de derivação: 8 nós internos};
+  \end{scope}
+  \begin{scope}[xshift=6.2cm, level distance=10mm, sibling distance=14mm]
+  \node[draw, circle, minimum size=6mm] {$+$}
+    child {node[tk] {a}}
+    child {node[draw, circle, minimum size=6mm] {$*$}
+      child {node[tk] {b}}
+      child {node[tk] {c}}};
+  \node[font=\scriptsize] at (0,-4.3) {árvore sintática abstrata: 2 nós};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small A árvore de derivação e a \omterm{def:b3:top-down-parsing:ast}{árvore sintática abstrata} de \code{a + b * c}. A AST mantém os operadores e seus operandos e descarta os não-terminais que apenas codificavam a precedência.}
+\end{omfigure}
+
+A AST de Moor é a \cref{lst:b3:top-down-parsing:ast}. Uma expressão é uma categoria e uma extensão; uma instrução também. Uma chamada nomeia sua função e um índice nomeia seu vetor: Moor não tem valores de função nem valores de vetor, de modo que o objeto chamado ou indexado é sempre um nome. O restante do arquivo (blocos, funções, as declarações de um programa, e um impressor que escreve uma expressão como uma S-expressão, como \code{(+ a (* b c))}) segue o mesmo padrão. Todo capítulo posterior da Parte I lê esta árvore, e nenhum a altera.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/ast.rs}{15}{43}{As expressões e instruções da AST de Moor. Congelada.}\label{lst:b3:top-down-parsing:ast}
+
+\section{Anulável, conjuntos PRIMEIRO e SEGUINTE}\label{sec:b3:top-down-parsing:first-follow}
+
+Um analisador sintático descendente constrói a árvore a partir da raiz. Diante de um não-terminal $A$ e do próximo token $a$, ele deve escolher uma produção de $A$. Três conjuntos, calculados uma única vez a partir da gramática, indicam quais produções podem, possivelmente, começar com $a$.
+
+\begin{definition}[Anulável, conjunto PRIMEIRO, conjunto SEGUINTE]\label{def:b3:top-down-parsing:first-follow}
+Seja $G$ uma gramática e $\alpha$ uma cadeia de terminais e não-terminais. $\alpha$ é \emph{anulável}\index{anulável} se $\alpha \Rightarrow^* \varepsilon$. O \emph{conjunto PRIMEIRO}\index{conjunto PRIMEIRO} $\mathrm{FIRST}(\alpha)$ é o conjunto dos terminais $a$ tais que $\alpha \Rightarrow^* a\beta$ para algum $\beta$. Para um não-terminal $A$, o \emph{conjunto SEGUINTE}\index{conjunto SEGUINTE} $\mathrm{FOLLOW}(A)$ é o conjunto dos terminais $a$ tais que $S \Rightarrow^* \beta A a \gamma$ para alguns $\beta, \gamma$, onde $S$ é o símbolo inicial; ele contém o marcador de fim \$ se $S \Rightarrow^* \beta A$.
+\end{definition}
+
+As definições quantificam sobre todas as derivações, que são infinitas em número. Em vez disso, os conjuntos são calculados como a menor solução de equações lidas das produções. Para cada produção $A \to X_1 \dots X_n$:
+\begin{itemize}
+\item $A$ é \omterm{def:b3:top-down-parsing:first-follow}{anulável} se cada $X_i$ for;
+\item $\mathrm{FIRST}(A) \supseteq \mathrm{FIRST}(X_i)$ sempre que $X_1 \dots X_{i-1}$ for \omterm{def:b3:top-down-parsing:first-follow}{anulável} (e $\mathrm{FIRST}(a) = \{a\}$ para um terminal);
+\item para cada não-terminal $X_i$, $\mathrm{FOLLOW}(X_i)$ contém $\mathrm{FIRST}(X_{i+1} \dots X_n)$, e também $\mathrm{FOLLOW}(A)$ se $X_{i+1} \dots X_n$ for \omterm{def:b3:top-down-parsing:first-follow}{anulável}.
+\end{itemize}
+
+\begin{method}[Conjuntos por iteração]\label{met:b3:top-down-parsing:iterate}
+Comece com todos os conjuntos vazios e nenhum não-terminal \omterm{def:b3:top-down-parsing:first-follow}{anulável}, e $\$ \in \mathrm{FOLLOW}(S)$. Percorra as produções, aplicando cada inclusão acima e fazendo os conjuntos crescerem; repita até que uma passagem inteira não mude nada. Calcule primeiro os anuláveis e o PRIMEIRO, depois o SEGUINTE, que precisa deles.
+\end{method}
+
+Cada passagem só pode acrescentar elementos, e os conjuntos são limitados pelo número de terminais, portanto a iteração termina; o que ela calcula é a menor solução, aquela que as definições descrevem (exercício~\ref{exo:b3:top-down-parsing:7}). O capítulo~8 reencontra esse padrão, como um ponto fixo de equações de fluxo de dados. A \cref{lst:b3:top-down-parsing:compute} é o método sobre uma gramática lida de um arquivo de texto.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/grammar.rs}{68}{106}{\omterm{def:b3:top-down-parsing:first-follow}{Anulável}, PRIMEIRO e SEGUINTE como menores pontos fixos. \code{first_seq} calcula o PRIMEIRO de uma sequência e indica se ela é \omterm{def:b3:top-down-parsing:first-follow}{anulável}.}\label{lst:b3:top-down-parsing:compute}
+
+A gramática de somas e produtos acima não pode ser analisada de forma descendente como está, por um motivo que a próxima seção explica. Aqui ela é reescrita numa equivalente que pode, e seus conjuntos.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/expr.grammar}{1}{6}{Somas e produtos, sem \omterm{def:b3:top-down-parsing:left-recursion}{recursão à esquerda}: $E'$ é ``o resto de uma soma''.}\label{lst:b3:top-down-parsing:exprgrammar}
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/first_follow.txt}{Anuláveis, PRIMEIRO e SEGUINTE da \cref{lst:b3:top-down-parsing:exprgrammar}.}\label{out:b3:top-down-parsing:sets}
+
+Leia os \omterm{def:b3:top-down-parsing:first-follow}{conjuntos SEGUINTE} como ``o que pode vir depois''. Um produto $T$ pode ser seguido de \code{+} (mais uma soma), de \code{)} (o fim de uma soma entre parênteses) ou do fim da entrada. Um fator $F$ pode, além disso, ser seguido de \code{*}.
+
+\section{Gramáticas LL(1)}\label{sec:b3:top-down-parsing:ll1}
+
+\begin{definition}[Gramática LL(1), tabela de análise preditiva]\label{def:b3:top-down-parsing:ll1}
+A \emph{tabela de análise preditiva}\index{tabela de análise preditiva} de uma gramática tem uma linha por não-terminal e uma coluna por terminal (e \$). A produção $A \to \alpha$ é colocada na célula $[A, a]$ para cada $a \in \mathrm{FIRST}(\alpha)$ e, se $\alpha$ for \omterm{def:b3:top-down-parsing:first-follow}{anulável}, para cada $a \in \mathrm{FOLLOW}(A)$. Uma gramática é uma \emph{gramática LL(1)}\index{gramática LL(1)} se nenhuma célula de sua tabela contiver duas produções.
+\end{definition}
+
+O nome indica como essa gramática é analisada: da esquerda para a direita, construindo uma derivação mais à esquerda, com 1 token de antecipação. Equivalentemente, para quaisquer duas produções $A \to \alpha \mid \beta$: $\mathrm{FIRST}(\alpha)$ e $\mathrm{FIRST}(\beta)$ são disjuntos, no máximo um deles é \omterm{def:b3:top-down-parsing:first-follow}{anulável}, e se $\beta$ for \omterm{def:b3:top-down-parsing:first-follow}{anulável} então $\mathrm{FIRST}(\alpha)$ e $\mathrm{FOLLOW}(A)$ são disjuntos.
+
+\begin{method}[O analisador preditivo]\label{met:b3:top-down-parsing:predictive}
+Mantém-se uma pilha de símbolos da gramática, inicialmente \$ abaixo do símbolo inicial, e a entrada seguida de \$. Repetem-se estes passos: se o topo for um terminal, ele deve ser igual ao próximo token da entrada; desempilha-se e avança-se. Se o topo for um não-terminal $A$ e o próximo token for $a$, consulta-se $[A, a]$: se a célula estiver vazia, relata-se um erro; caso contrário, desempilha-se $A$ e empilha-se o lado direito da produção, com seu primeiro símbolo no topo. Aceita-se quando a pilha e a entrada estiverem reduzidas a \$.
+\end{method}
+
+Este é um autômato com pilha cujas transições são lidas da tabela. A \cref{out:b3:top-down-parsing:driver} executa-o sobre \code{id + id * id}, e a figura logo depois desenha as primeiras pilhas.
+
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/ll1_driver.txt}{O analisador preditivo da \cref{lst:b3:top-down-parsing:exprgrammar} sobre \code{id + id * id}: cada linha mostra a pilha, a entrada que resta e o que a tabela indicou.}\label{out:b3:top-down-parsing:driver}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=12mm,
+  cel/.style={draw, minimum width=9mm, minimum height=4.5mm, inner sep=0pt, fill=omDef!6}]
+  \foreach \col/\items/\lab in {0/{\$,E}/start, 1/{\$,E',T}/{$E \to T E'$}, 2/{\$,E',T',F}/{$T \to F T'$},
+                                3/{\$,E',T',id}/{$F \to id$}, 4/{\$,E',T'}/{ler id}, 5/{\$,E'}/{$T' \to \varepsilon$},
+                                6/{\$,E',T,+}/{$E' \to + T E'$}, 7/{\$,E',T}/{ler +}} {
+    \foreach \s [count=\k from 0] in \items
+      \node[cel] at (\col*1.05, \k*0.5) {\s};
+    \node[anchor=north, align=center, text width=11mm] at (\col*1.05, -0.4) {\lab};
+  }
+\end{tikzpicture}
+\par\smallskip{\small As oito primeiras pilhas do analisador preditivo, de baixo para cima: cada coluna é a pilha depois da ação escrita sob ela. Prever uma produção substitui um não-terminal pelo seu lado direito; o casamento desempilha um terminal.}
+\end{omfigure}
+
+\begin{theorem}[A análise preditiva está correta para gramáticas LL(1)]\label{thm:b3:top-down-parsing:ll1}
+Se $G$ é LL(1), o analisador preditivo aceita uma palavra $w$ se e somente se $w \in L(G)$, e então as produções que ele prevê, em ordem, são as da derivação mais à esquerda de $w$.
+\end{theorem}
+
+\begin{proof}
+Em cada passo, a pilha, lida de cima para baixo, é uma forma sentencial $\gamma$ tal que $S \Rightarrow^*_{\mathrm{lm}} u\gamma$, onde $u$ é a entrada já emparelhada: isso vale no início ($u = \varepsilon$, $\gamma = S$), e cada previsão ou emparelhamento o mantém. Assim, uma palavra aceita é derivada pelas produções previstas, da mais à esquerda para a mais à direita. Reciprocamente, seja $w \in L(G)$ com derivação mais à esquerda $D$. Suponha que o analisador tenha seguido $D$ até aqui e que $D$ reescreva a seguir o não-terminal do topo $A$ por $A \to \alpha$, com $a$ o próximo token. Ou $\alpha$ deriva uma palavra começando por $a$, de modo que $a \in \mathrm{FIRST}(\alpha)$, ou $\alpha$ deriva $\varepsilon$ em $D$ e $a$ vem do que segue $A$, de modo que $a \in \mathrm{FOLLOW}(A)$ e $\alpha$ é \omterm{def:b3:top-down-parsing:first-follow}{anulável}. De qualquer forma, $A \to \alpha$ está na célula $[A, a]$, e é a única ali porque $G$ é LL(1): o analisador prevê a produção de $D$. Por indução, ele segue $D$ até o fim e aceita.
+\end{proof}
+
+Duas características das gramáticas colocam duas produções em uma mesma célula. A primeira é aquela que tornou inutilizável $E \to E + T$.
+
+\begin{definition}[Recursão à esquerda, fatoração à esquerda]\label{def:b3:top-down-parsing:left-recursion}
+Uma gramática tem \emph{recursão à esquerda}\index{recursão à esquerda} se algum não-terminal $A$ deriva $A\alpha$ em um ou mais passos. \emph{Fatoração à esquerda}\index{fatoração à esquerda} substitui as produções $A \to \beta\gamma_1 \mid \beta\gamma_2$ que compartilham um prefixo $\beta$ por $A \to \beta A'$ e $A' \to \gamma_1 \mid \gamma_2$, com um novo não-terminal $A'$.
+\end{definition}
+
+Uma produção recursiva à esquerda $A \to A\alpha \mid \beta$ coloca as duas produções em toda célula de $\mathrm{FIRST}(\beta)$: o que começa um $\beta$ também começa um $A\alpha$. A reescrita padrão a substitui por $A \to \beta A'$ e $A' \to \alpha A' \mid \varepsilon$, que gera as mesmas palavras, $\beta\alpha^*$, pela esquerda; a \cref{lst:b3:top-down-parsing:exprgrammar} é essa reescrita aplicada duas vezes. A \omterm{def:b3:top-down-parsing:left-recursion}{fatoração à esquerda} trata o segundo problema. Uma instrução de Moor pode ser \code{x = e;} ou uma expressão \code{e;}, e ambas podem começar com um identificador. A \cref{out:b3:top-down-parsing:table} mostra a tabela de uma gramática pequena com exatamente esse conflito, antes e depois de fatorar o \code{id} comum.
+
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/ll1_table.txt}{A tabela de \code{S -> id = E ; | E ;} (um conflito) e de sua forma fatorada à esquerda, que é LL(1).}\label{out:b3:top-down-parsing:table}
+
+Toda a linguagem Moor pode ser escrita como uma \omterm{def:b3:top-down-parsing:ll1}{gramática LL(1)}: \code{moor.grammar}, nas listagens deste capítulo, faz isso com 37 não-terminais, e sua tabela de 278 células não tem conflito (os testes verificam). Mas a fatoração necessária para as instruções se espalha por todos os níveis de precedência: depois que \code{x} foi lido como início de uma instrução de expressão, a gramática precisa de um não-terminal para ``o resto de uma expressão cujo primeiro operando era um nome'', que é a cauda de um produto, depois de uma soma, de uma comparação, e assim por diante até \code{||}. Ninguém escreve um analisador a partir dessa gramática à mão. O analisador da próxima seção lê mais um token adiante.
+
+\begin{history}[LL e Pratt]
+Philip Lewis e Richard Stearns definiram as gramáticas LL($k$) em julho de 1968, em um artigo sobre tradução dirigida pela sintaxe. % ledger: b3:lewis-stearns-1968
+Vaughan Pratt apresentou ``top down operator precedence'' no primeiro simpósio Principles of Programming Languages, em 1973: um analisador no qual cada token carrega sua própria \omterm{def:b3:top-down-parsing:precedence}{potência de ligação}, o método que este capítulo chama de \omterm{def:b3:top-down-parsing:precedence}{escalada de precedência}. % ledger: b3:pratt-1973
+\end{history}
+
+\section{Descida recursiva}\label{sec:b3:top-down-parsing:descent}
+
+\begin{definition}[Descida recursiva]\label{def:b3:top-down-parsing:descent}
+Um analisador por \emph{descida recursiva}\index{descida recursiva} tem uma função por não-terminal. A função de $A$ olha o próximo token (ou os próximos), escolhe uma produção de $A$ e percorre o seu lado direito: consome cada terminal e chama a função de cada não-terminal. A pilha de chamadas do programa faz o papel da pilha do analisador.
+\end{definition}
+
+A função para uma definição de função em Moor é a \cref{lst:b3:top-down-parsing:func}: ela segue a produção \code{fn id ( params ) [-> type] block} símbolo por símbolo, com um laço onde a gramática tem uma repetição.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/parser.rs}{164}{188}{\omterm{def:b3:top-down-parsing:descent}{Descida recursiva} para uma definição de função: cada linha é um símbolo da produção.}\label{lst:b3:top-down-parsing:func}
+
+Quando Moor não é LL(1) como está escrita, o analisador olha dois tokens adiante. Um identificador seguido de \code{=} inicia uma atribuição; qualquer outra coisa inicia uma expressão. Uma atribuição a um elemento de vetor, \code{a[i] = e;}, é encontrada de outra forma: o analisador lê uma expressão e, se um \code{=} segue, verifica se a expressão que leu era um elemento. Esse ``analisa, depois verifica o alvo'' é como a maioria dos analisadores escritos à mão trata a atribuição, e dá uma mensagem melhor para \code{f(x) = 1;} do que uma gramática conseguiria.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/parser.rs}{282}{306}{O fim da função de instrução: olhar à frente de dois tokens para \code{x = e;} e a verificação do alvo de uma atribuição.}\label{lst:b3:top-down-parsing:stmt}
+
+Expressões são onde o layout clássico da \omterm{def:b3:top-down-parsing:descent}{descida recursiva} desperdiça chamadas. Com uma função por nível de precedência, como sugere a gramática de somas e produtos, um único número em uma condição de Moor passa por oito chamadas: \code{||}, \texttt{\&\&}, igualdade, comparação, soma, produto, prefixo e primário, cada uma sem encontrar operador próprio e retornando. A \omterm{def:b3:top-down-parsing:precedence}{escalada de precedência} substitui todos os níveis por uma função e uma tabela.
+
+\begin{definition}[Potência de ligação, escalada de precedência]\label{def:b3:top-down-parsing:precedence}
+A \emph{potência de ligação}\index{potência de ligação} de um operador binário é um inteiro positivo, maior para operadores que ligam mais firmemente: em Moor, 1 para \code{||}, 2 para \texttt{\&\&}, 3 para \code{==} e \code{!=}, 4 para as comparações, 5 para \code{+} e \code{-}, 6 para \code{*}, \code{/} e \texttt{\%}. A \emph{escalada de precedência}\index{escalada de precedência} analisa uma expressão cujos operadores têm todos potência de ligação ao menos $m$ da seguinte forma: analisa um operando; então, enquanto o próximo token for um operador de potência $p \ge m$, consome-o, analisa o operando da direita como uma expressão de potência mínima $p + 1$, e combina.
+\end{definition}
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/parser.rs}{332}{356}{\omterm{def:b3:top-down-parsing:precedence}{Escalada de precedência} e os operadores prefixos. \code{bp + 1} torna todo operador binário associativo à esquerda.}\label{lst:b3:top-down-parsing:climb}
+
+\begin{theorem}[A escalada de precedência respeita a tabela]\label{thm:b3:top-down-parsing:climb}
+Na árvore que \code{expr_bp(1)} constrói a partir de operandos e operadores binários, todo nó de operador de potência $p$ tem um filho esquerdo de potência ao menos $p$ e um filho direito de potência maior que $p$ (um operando conta como potência $\infty$). Assim, operadores de potência mais alta ficam mais profundos, e operadores de mesma potência se agrupam à esquerda.
+\end{theorem}
+
+\begin{proof}
+Uma chamada \texttt{expr\_bp($m$)} retorna uma árvore cujos operadores têm todos potência ao menos $m$: ela só combina operadores com $p \ge m$, e seus operandos da direita vêm de chamadas com mínimo $p + 1 > m$; isso é uma indução na profundidade das chamadas. Agora tome um nó construído pelo laço para um operador de potência $p$. Seu filho direito veio de \texttt{expr\_bp($p + 1$)}, então sua raiz tem potência ao menos $p + 1$. Seu filho esquerdo é a árvore construída até aqui na mesma chamada: ou o primeiro operando, ou um nó para um operador $q$ combinado antes no mesmo laço. Quando o laço combinou $q$, o operando direito de $q$ parou no nosso operador, logo $p < q + 1$, isto é, $q \ge p$.
+\end{proof}
+
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/prec_demo.txt}{Árvores construídas pela \omterm{def:b3:top-down-parsing:precedence}{escalada de precedência}. A última expressão é recusada: Moor indexa apenas um nome, não o resultado de uma chamada.}\label{out:b3:top-down-parsing:prec}
+
+A figura abaixo compara as chamadas dos dois layouts sobre \code{a + b * c}. A \omterm{def:b3:top-down-parsing:precedence}{escalada de precedência} faz uma chamada por operando e uma chamada pelo lado direito de cada operador; o analisador em camadas faz uma chamada por nível para cada operando, tenha ou não aparecido um operador daquele nível.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, level distance=6.5mm, sibling distance=9mm,
+  every node/.style={inner sep=1pt}]
+  \node {ou} child {node {e} child {node {igual} child {node {comp} child {node {soma}
+      child[sibling distance=22mm] {node {prod} child {node {prefixo} child {node {prim a}}}}
+      child[sibling distance=22mm] {node {prod.}
+         child[sibling distance=13mm] {node {prefixo} child {node {prim b}}}
+         child[sibling distance=13mm] {node {prefixo} child {node {prim c}}}}}}}};
+  \node[font=\small] at (0,-5.4) {descida em camadas: 13 chamadas};
+  \begin{scope}[xshift=7cm]
+  \node {expr(1)}
+    child[sibling distance=24mm] {node {prefixo} child {node {prim a}}}
+    child[sibling distance=24mm] {node {expr(6)}
+      child[sibling distance=16mm] {node {prefixo} child {node {prim b}}}
+      child[sibling distance=16mm] {node {expr(7)} child {node {prefixo} child {node {prim c}}}}};
+  \node[font=\small] at (0,-5.4) {escalada de precedência: 9 chamadas};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Árvores de chamadas para \code{a + b * c}. À esquerda: uma função por nível de \code{||}, \texttt{\&\&}, igualdade, comparação, soma, produto, depois os operadores prefixos e o primário. À direita: o analisador da \cref{lst:b3:top-down-parsing:climb}, em que o lado direito de \code{+} é analisado com potência mínima 6 e o de \code{*} com 7.}
+\end{omfigure}
+
+A \cref{out:b3:top-down-parsing:fib} executa o analisador completo sobre o programa de Fibonacci e imprime sua árvore, uma instrução por linha.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/fib.moor}{2}{10}{\texttt{fib.moor}.}\label{lst:b3:top-down-parsing:fib}
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/parse_demo.txt}{A \omterm{def:b3:top-down-parsing:ast}{árvore sintática abstrata} de \texttt{fib.moor}.}\label{out:b3:top-down-parsing:fib}
+
+\section{Recuperação de erros}\label{sec:b3:top-down-parsing:recovery}
+
+Um analisador que para no primeiro erro obriga o usuário a corrigir um erro por compilação. Um analisador que segue cegamente relata uma cascata de erros que são, todos, o primeiro disfarçado. O compromisso habitual é barato e funciona bem.
+
+\begin{definition}[Recuperação em modo pânico, token de sincronização]\label{def:b3:top-down-parsing:recovery}
+Na \emph{recuperação em modo pânico}\index{recuperação em modo pânico}, um analisador que encontra um erro o registra e então descarta tokens até alcançar um \emph{token de sincronização}\index{token de sincronização}: um token depois do qual a análise pode prosseguir em um estado conhecido. Em seguida, ela retoma a partir da função que trata esse estado.
+\end{definition}
+
+Em Moor, uma instrução termina em \code{;}, e \code{var}, \code{if}, \code{while}, \code{return} e \texttt{\}} começam ou terminam uma: esses são os \omterm{def:b3:top-down-parsing:recovery}{tokens de sincronização} para instruções. Uma função de instrução que falha devolve um marcador de erro para a função de bloco, que chama a \cref{lst:b3:top-down-parsing:sync} e então tenta a próxima instrução. No nível mais alto, \code{fn}, \code{var} e \code{array} desempenham o mesmo papel.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/parser.rs}{236}{251}{Modo pânico: avança até o fim da instrução, ou até o início da próxima.}\label{lst:b3:top-down-parsing:sync}
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/errors.moor}{1}{6}{Três erros de sintaxe.}\label{lst:b3:top-down-parsing:errors}
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/recover.txt}{Todos os três são relatados, cada um uma vez, e a árvore é construída para o restante.}\label{out:b3:top-down-parsing:recover}
+
+O terceiro erro mostra um limite: o ponto e vírgula que falta está depois de \code{print(x)}, mas o analisador só pode perceber isso no \texttt{\}} que segue. Um erro é sempre relatado onde o analisador primeiro considera a entrada impossível, o que pode ser depois do erro original. O modo pânico também perde o que quer que uma região descartada continha, de modo que um erro dentro de uma região descartada fica sem ser relatado até a próxima compilação.
+
+\begin{inpractice}[Mensagens de erro fazem parte da linguagem]
+As mensagens da \cref{out:b3:top-down-parsing:recover} dizem o que se esperava e o que se encontrou, e apontam para uma coluna. Isso é a maior parte do que um programador precisa. Analisadores de produção acrescentam duas coisas: uma sugestão de como corrigir, quando ela é provável (``falta \code{;}?''), e o cuidado de relatar um erro uma única vez, mesmo quando várias funções o percebem. Ambas são mais fáceis em um analisador escrito à mão do que em um gerado automaticamente, e essa é a principal razão pela qual a maioria dos compiladores de linguagens amplamente usadas analisa por \omterm{def:b3:top-down-parsing:descent}{descida recursiva}.
+\end{inpractice}
+
+\section{Exercícios}\label{sec:b3:top-down-parsing:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:top-down-parsing:1}
+Calcule os não-terminais anuláveis e os \omterm{def:b3:top-down-parsing:first-follow}{conjuntos PRIMEIRO} para a gramática $S \to A\,B\,c \mid d$, $A \to a\,A \mid \varepsilon$, $B \to b \mid \varepsilon$.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:top-down-parsing:2}
+Escreva a expressão-S que o analisador deste capítulo constrói para \texttt{a - -b * c \% d || !e}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:top-down-parsing:3}
+A gramática $S \to A\,a \mid b$, $A \to a \mid \varepsilon$ é LL(1)? Preencha sua tabela e diga qual célula decide. Descreva a linguagem que ela gera e dê uma \omterm{def:b3:top-down-parsing:ll1}{gramática LL(1)} para ela.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:top-down-parsing:4}
+Remova a \omterm{def:b3:top-down-parsing:left-recursion}{recursão à esquerda} de $L \to L\,,\,\mathit{id} \mid \mathit{id}$ (uma lista separada por vírgulas) e escreva a função de \omterm{def:b3:top-down-parsing:descent}{descida recursiva} para o resultado como um laço.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:5}
+\Cref{lst:b3:top-down-parsing:minus} é uma calculadora para números de um dígito. Três das suas cinco respostas em \cref{out:b3:top-down-parsing:minus} estão erradas. Encontre o bug, explique as respostas erradas e corrija-o.
+\omcode{code/bachelor-3/02-top-down-parsing/listings/minus_bug.rs}{10}{30}{Uma calculadora por \omterm{def:b3:top-down-parsing:precedence}{escalada de precedência}.}\label{lst:b3:top-down-parsing:minus}
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/minus_bug.txt}{Suas respostas.}\label{out:b3:top-down-parsing:minus}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:6}
+Acrescente a \code{moor.grammar} um laço \texttt{for i = a to b \{ \dots\ \}}, com um \code{step c} opcional antes do bloco, e verifique com as ferramentas do capítulo que a gramática continua LL(1). Depois diga como um analisador pode construir esse laço apenas a partir dos nós da AST já existentes, e qual escolha o projetista da linguagem precisa fazer sobre \code{b}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:7}
+Prove que \cref{met:b3:top-down-parsing:iterate} termina, após no máximo $|N|\,(|T| + 1) + 1$ passagens para FOLLOW, em que $N$ e $T$ são os conjuntos de não-terminais e terminais, e que os conjuntos que ele calcula são os menores que satisfazem as inclusões. Depois prove que a menor solução é o FOLLOW da definição.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:8}
+Preveja as mensagens, com linha e coluna, do analisador sobre este arquivo (linhas numeradas a partir de 1), e diga o que o modo pânico descarta após cada uma:
+\omcode{code/bachelor-3/02-top-down-parsing/exercises/ex8.moor}{1}{5}{Um arquivo com erros.}\label{lst:b3:top-down-parsing:ex8}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:9}
+Conte as chamadas que o analisador da \cref{lst:b3:top-down-parsing:climb} faz (de \code{expr_bp}, \code{prefix} e \code{primary}) sobre uma cadeia de $n$ operandos unidos por \code{+}, e as chamadas que um analisador recursivo em camadas faz (uma função por nível, como na figura das árvores de chamadas). Faça o mesmo para uma cadeia de produtos.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:top-down-parsing:10}
+Prove que uma \omterm{def:b3:top-down-parsing:ll1}{gramática LL(1)} é não ambígua. A recíproca é verdadeira?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:top-down-parsing:11}
+Mostre que a gramática $S \to A \mid B$, $A \to a\,A\,b \mid c$, $B \to a\,B\,b\,b \mid d$ não é LL($k$) para nenhum $k$: nenhum número fixo de tokens de antecipação permite a um analisador descendente escolher entre $A$ e $B$. Dê um analisador que reconheça a linguagem dela lendo a entrada uma única vez, e diga por que ele não é descendente no sentido deste capítulo.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:top-down-parsing:12}
+Algumas linguagens permitem ao programador declarar novos operadores com uma precedência e uma associatividade. Escreva um analisador por \omterm{def:b3:top-down-parsing:precedence}{escalada de precedência} cuja tabela de operadores é dada em tempo de execução: cada operador tem uma \omterm{def:b3:top-down-parsing:precedence}{potência de ligação} e é associativo à esquerda, associativo à direita ou não associativo (\code{a == b == c} é então um erro). Teste-o com uma tabela que tenha uma potência associativa à direita e um construtor de lista \code{::}.
+\end{exercise}
+
+\section{Problema de fim de semana}\label{sec:b3:top-down-parsing:problem}
+
+\begin{problem}[{Problema de fim de semana --- a fórmula de multas da biblioteca}]\label{pb:b3:top-down-parsing:1}
+A biblioteca de Brenmoor calcula a multa por atraso com uma fórmula digitada por um atendente, por exemplo
+\begin{center}\small\ttfamily max(0, days - 14) * rate + 2 \textasciicircum{} late \textasciicircum{} 2 * (items > 3)\\ + 10 * (lost or damaged and items >= 1)\end{center}
+As fórmulas têm números, nomes, chamadas \texttt{max(\dots)} e \texttt{min(\dots)}, parênteses e sete níveis de operadores binários, do menos para o mais forte: \code{or}; \code{and}; \code{==} \code{!=}; \code{<} \code{<=} \code{>} \code{>=}; \code{+} \code{-}; \code{*} \code{/}; e \texttt{\textasciicircum}, a potência, que é associativa à direita. O arquivo \code{exercises/pb_fines.rs} analisa fórmulas de duas maneiras e conta as chamadas; raciocine sobre cada resposta antes de executá-lo.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- A gramática.}
+\begin{enumerate}
+\item Escreva uma gramática para fórmulas com um não-terminal por nível, no estilo $E \to E + T \mid T$. Quais produções são recursivas à esquerda, qual é recursiva à direita, e por quê?
+\item Remova a \omterm{def:b3:top-down-parsing:left-recursion}{recursão à esquerda}, como na \cref{lst:b3:top-down-parsing:exprgrammar}. Quantos não-terminais o resultado tem?
+\item O nível da potência é $P \to U\,\textasciicircum\,P \mid U$. Fatore-o à esquerda.
+\item Um nome pode ser seguido de \code{(} para uma chamada. Escreva as produções da primária de modo que a gramática continue LL(1).
+\item Desenhe a \omterm{def:b3:top-down-parsing:ast}{árvore sintática abstrata} de \texttt{2 \textasciicircum{} late \textasciicircum{} 2 * (items > 3)}.
+\item Qual é o valor da fórmula de exemplo para days 20, rate 3, late 1, items 4, lost 0 e damaged 1 (\code{and} e \code{or} dão 1 ou 0)?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- Conjuntos e tabela.}
+\begin{enumerate}[resume]
+\item Calcule PRIMEIRO da primária e de cada não-terminal de nível. Por que todos são iguais?
+\item Calcule SEGUINTE da primária e do não-terminal ``resto de uma soma''.
+\item Preencha a linha do não-terminal ``resto de uma soma'' na tabela. Em quais colunas está a sua produção-$\varepsilon$?
+\item Verifique que a gramática é LL(1) com \code{grammar.rs}.
+\item O atendente pede o menos unário \code{-x}. Acrescente-o no nível certo e verifique que a gramática continua LL(1).
+\item Uma cadeia de comparações \code{a < b < c} seria analisada? O que ela significa com 0 e 1 como valores-verdade, e a gramática deve permiti-la?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- Descida recursiva, contada.}
+\begin{enumerate}[resume]
+\item O analisador em camadas tem uma função por nível mais uma para a primária: $p + 1 = 8$ funções. Mostre que a função do nível $k$ (a partir de 0, o menos forte) é chamada $1 + \sum_{j < k} o_j$ vezes em uma fórmula sem parênteses, chamadas ou potências, em que $o_j$ é o número de operadores do nível $j$.
+\item Deduza o número de chamadas em uma cadeia de $n$ operandos unidos por \code{or}, por \code{+} e por \texttt{\textasciicircum}.
+\item Qual cadeia é o pior caso para um $n$ fixo, e quantas chamadas ela exige com $p$ níveis?
+\item Como são contados os parênteses e os argumentos de uma chamada?
+\item Conte as chamadas na fórmula de exemplo e confira com o programa.
+\item Para onde vai o tempo: quantas dessas chamadas não encontram nenhum operador de seu próprio nível?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Escalada de precedência.}
+\begin{enumerate}[resume]
+\item Dê as \omterm{def:b3:top-down-parsing:precedence}{potências de ligação} que fazem a \omterm{def:b3:top-down-parsing:precedence}{escalada de precedência} construir as mesmas árvores, e diga o que a potência associativa à direita muda na chamada recursiva.
+\item Mostre que a \omterm{def:b3:top-down-parsing:precedence}{escalada de precedência} faz exatamente duas chamadas por primária: uma para analisar a primária e uma para analisar uma expressão que começa por ela, ou a fórmula inteira.
+\item Conte as suas chamadas nas três cadeias da questão 14 e na fórmula de exemplo.
+\item O programa analisa 2\,000 fórmulas aleatórias das duas maneiras. O que ele deve verificar, e por que isso basta para confiar nas contagens?
+\item Acrescentando um oitavo nível à linguagem: quanto custa a cada analisador, por primária?
+\item Enuncie o resultado: chamadas de cada analisador sobre uma cadeia de $n$ operandos no nível menos forte com $p$ níveis, e sobre a fórmula de exemplo.
+\end{enumerate}
+\end{problem}

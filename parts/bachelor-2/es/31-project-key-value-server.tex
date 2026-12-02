@@ -1,0 +1,436 @@
+% Book 4, Year 2, chapter 31 -- project: a key-value server in Rust.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 31.
+\chapter{Proyecto: un servidor clave--valor}\label{ch:b2:project-key-value-server}
+
+El servidor de este capítulo escucha en \code{127.0.0.1:44310} y mantiene un diccionario que asocia claves de cadena de caracteres con valores de cadena de caracteres. Utiliza
+un protocolo de texto basado en líneas: un cliente envía \code{SET k v}, \code{GET k}, \code{DEL k}, \code{COUNT} o
+\code{QUIT}, una por línea, y recibe una línea por cada una, \code{OK}, \code{VALUE v}, \code{NOTFOUND}, \code{COUNT n} o
+\code{ERR} seguido de un motivo. Atiende a muchos clientes a la vez, sobrevive a un reinicio reproduciendo un \omterm{def:b2:project-key-value-server:log}{registro de solo adición},
+y se mide bajo una \omterm{def:b2:project-key-value-server:load-test}{prueba de carga}. Está escrito en Rust usando solo la biblioteca estándar, en seis hitos, cada uno con
+su código, su salida y sus pruebas; el volumen del tercer año hará que el mismo servidor sobreviva a la pérdida de una máquina.
+
+\begin{recall}
+\omterm{def:b2:rust-ownership:ownership}{Propiedad}, \omterm{def:b2:rust-ownership:borrow}{préstamos} y \omterm{def:b2:network-layer:ttl}{tiempos de vida} (el \cref{ch:b2:rust-ownership}); \code{Result} y el operador \code{?}
+(el \cref{ch:b2:rust-enums-and-errors}); \omterm{def:b2:rust-traits-and-generics:trait}{traits} y \omterm{def:b2:rust-traits-and-generics:trait-object}{objetos rasgo} (el \cref{ch:b2:rust-traits-and-generics}). \omterm{def:b2:threads-and-synchronisation:thread}{Hilos},
+mutexes, cerrojos de lectores--escritores y la regla de orden de cerrojos que previene el interbloqueo
+(la \cref{prop:b2:threads-and-synchronisation:order}). Una \omterm{def:b2:transport-layer:tcp}{conexión TCP} transporta un flujo de bytes sin límites de mensaje,
+por lo que un protocolo debe delimitar sus mensajes (la \cref{sec:b2:sockets:framing}, la \cref{sec:b2:transport-layer:tcp}). El CRC-32
+detecta toda \omterm{def:b2:link-layer:burst}{ráfaga} de errores de hasta 32 bits de longitud (el \cref{thm:b2:link-layer:crc-burst}). El volumen del primer año: tablas de hash,
+cuyas operaciones toman tiempo constante esperado.
+\end{recall}
+
+\begin{definition}[Almacén clave--valor]\label{def:b2:project-key-value-server:kv}
+Un \emph{almacén clave--valor}\index{almacén clave--valor} es un servicio que mantiene un diccionario finito de claves a valores y ofrece
+tres operaciones sobre él: asignar el valor de una clave, obtener el valor de una clave y eliminar una clave. No ofrece ninguna consulta sobre los
+valores, ni join ni esquema: un cliente que los necesite los construye a partir de claves.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[b/.style={draw, rounded corners=2pt, font=\small, align=center, minimum height=8mm},
+  >={Stealth[length=1.8mm]}]
+\foreach \i in {0, 1, 2} \node[b, minimum width=14mm] (c\i) at (0, -\i*1.05) {cliente \the\numexpr\i+1\relax};
+\node[b, minimum width=22mm] (l) at (3.2, -1.05) {oyente\\\scriptsize\code{:44310}};
+\node[b, minimum width=16mm] (q) at (6.4, -1.05) {cola};
+\foreach \i in {0, 1, 2, 3} \node[b, minimum width=16mm, fill=omDef!8] (w\i) at (8.6, 0.3-\i*0.9) {trabajador \i};
+\foreach \i/\y in {0/0.3, 1/-0.6, 2/-1.5} \node[b, minimum width=12mm, fill=omProp!10, font=\scriptsize] (s\i)
+  at (11.2, \y) {fragmento \i};
+\node[font=\small] at (11.2, -2.15) {$\vdots$};
+\node[b, minimum width=12mm, fill=omProp!10, font=\scriptsize] (s3) at (11.2, -2.9) {fragmento 15};
+\node[b, minimum width=12mm, fill=omMeth!12] (log) at (11.2, -4.2) {registro};
+\foreach \i in {0, 1, 2} \draw[<->] (c\i.east) -- (l.west);
+\draw[->] (l) -- node[above=2pt, font=\scriptsize] {acepta} (q);
+\foreach \i in {0, 1, 2, 3} \draw[->] (q.east) -- (w\i.west);
+\draw[->, omProp] (w0.east) -- (s0.west); \draw[->, omProp] (w1.east) -- (s2.west); \draw[->, omProp] (w3.east) -- (s3.west);
+\draw[->, omMeth] (s3.south) -- (log.north);
+\draw[->, omMeth] (s2.east) to[bend left=50] (log.east);
+\end{tikzpicture}
+\par\smallskip{\small La arquitectura del servidor al final del hito 4. El oyente acepta conexiones y las coloca
+en una cola; un conjunto fijo de trabajadores toma cada una, una por trabajador, y responde a las peticiones. Una petición bloquea el único fragmento que contiene
+su clave; un cambio se añade al registro bajo el cerrojo de ese fragmento.}
+\end{omfigure}
+
+\section{Hito 1: el protocolo}\label{sec:b2:project-key-value-server:protocol}
+
+Una petición es una línea de texto; el analizador la convierte en un valor de un tipo enumerado o en el motivo por el que no lo es. Las claves y
+valores son palabras sin espacios, así que los argumentos son las palabras de la línea.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/protocol.rs}{22}{43}{El analizador: de una línea a un
+\code{Command}, o el motivo en un \code{Err}}\label{lst:b2:project-key-value-server:parse}
+
+La sentencia match sobre el par (primera palabra, lista de argumentos) enumera primero las formas \omterm{def:b2:predicate-logic:consequence}{válidas}, después un error por cada comando con el
+número incorrecto de argumentos; la última rama recoge toda palabra desconocida, incluidas las escritas en minúsculas. Los tipos enumerados \code{Command}
+y \code{Reply} implementan \code{Display}, de modo que una respuesta se imprime con \code{writeln!} tal cual, y un comando se escribe de nuevo
+como la línea de la que procede: el registro del hito 4 almacenará los comandos de ese modo. Las pruebas unitarias comprueban cada comando y
+once líneas mal formadas que cubren todos los motivos de error, y una línea que es demasiado larga, y que imprimir mil comandos aleatorios y luego analizarlos devuelve los
+mismos comandos.
+
+\section{Hito 2: un cliente a la vez}\label{sec:b2:project-key-value-server:single}
+
+Una conexión es un flujo de bytes. El servidor la lee a través de un búfer, hasta el siguiente salto de línea, de modo que una petición
+dividida en dos segmentos TCP, o dos peticiones en un mismo segmento, se atienden ambas: el delimitador es el salto de línea. Una línea
+más larga que el límite, o un flujo que termina a mitad de una línea, no puede resincronizarse, y la conexión se
+cierra tras un \code{ERR}.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{15}{46}{Una conexión: leer una línea, analizarla,
+aplicarla y responderla}\label{lst:b2:project-key-value-server:handle}
+
+Las respuestas pasan por un \code{BufWriter} y se vacían cuando ninguna petición espera en el búfer del lector: una
+\code{write} por cada \omterm{def:b2:link-layer:burst}{ráfaga} de peticiones, y ninguna respuesta queda pendiente mientras el cliente la espera. El servidor más sencillo llama a
+\code{handle} para cada conexión aceptada, una tras otra:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{48}{60}{Hito 2: una conexión a
+la vez}\label{lst:b2:project-key-value-server:one}
+
+\code{accepted} mantiene el servidor en marcha cuando falla un \code{accept}, como ocurre cuando un cliente restablece la conexión
+antes de que el servidor la tome, o cuando no queda ningún \omterm{def:b2:files-pipes-signals:descriptor}{descriptor de archivo} bajo carga: escribir \code{stream?} en su lugar terminaría el
+servidor completo ante el primer error de ese tipo, y en el \omterm{def:b2:project-key-value-server:pool}{grupo de hilos} que sigue cerraría también la cola y enviaría a casa a cada trabajador.
+
+El cliente de \code{client.rs} se conecta (reintentando mientras arranca el servidor), envía una línea y lee una línea de respuesta. El
+programa de demostración arranca el servidor de los hitos siguientes en un \omterm{def:b2:threads-and-synchronisation:thread}{hilo} de su propio proceso, ejecuta una sesión guionizada
+contra él, y lee después el registro:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/demo.rs}{21}{29}{La demostración: abrir el registro, construir
+el almacén a partir de él, atender en el puerto 44310}\label{lst:b2:project-key-value-server:demo}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/demo.txt}{Una sesión guionizada, y después el registro leído:
+cuatro registros, una sola clave.}\label{out:b2:project-key-value-server:demo}
+
+Dos \code{SET}, otro que reemplaza un valor, y un \code{DEL} que elimina una clave: cuatro registros, ya que un \code{DEL}
+de una clave inexistente no cambia nada y no se registra. Reproducirlos deja una sola clave. Con una conexión a la vez, un
+segundo cliente espera hasta que el primero envía \code{QUIT}: un cliente que se conecta y permanece inactivo detiene el servidor para
+todos.
+
+\section{Hito 3: muchos clientes}\label{sec:b2:project-key-value-server:concurrency}
+
+El primer remedio da a cada conexión un \omterm{def:b2:threads-and-synchronisation:thread}{hilo} propio:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{62}{70}{Un \omterm{def:b2:threads-and-synchronisation:thread}{hilo} por
+conexión}\label{lst:b2:project-key-value-server:per-connection}
+
+El compilador comprueba la compartición: la clausura mueve un \code{Arc<Shared>} al \omterm{def:b2:threads-and-synchronisation:thread}{hilo}, y \code{Shared} contiene un
+\code{Box<dyn Store>} cuyo \omterm{def:b2:rust-traits-and-generics:trait}{trait} exige \code{Send + Sync}, de modo que un almacén que no pudiera compartirse de forma segura entre
+\omterm{def:b2:threads-and-synchronisation:thread}{hilos} no compilaría. Un \omterm{def:b2:threads-and-synchronisation:thread}{hilo} por conexión cuesta una pila y una creación por cliente, y nada limita el
+número de \omterm{def:b2:threads-and-synchronisation:thread}{hilos}: diez mil clientes crean diez mil \omterm{def:b2:threads-and-synchronisation:thread}{hilos}.
+
+\begin{definition}[Grupo de hilos]\label{def:b2:project-key-value-server:pool}
+Un \emph{grupo de hilos}\index{grupo de hilos} es un conjunto fijo de \omterm{def:b2:threads-and-synchronisation:thread}{hilos}, los \emph{trabajadores}, que toman tareas de una
+cola compartida y las ejecutan una tras otra. Enviar una tarea la coloca en la cola; no se crea ningún \omterm{def:b2:threads-and-synchronisation:thread}{hilo} por tarea.
+\end{definition}
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{72}{93}{Un grupo de trabajadores alimentado por un
+canal}\label{lst:b2:project-key-value-server:pool}
+
+El extremo receptor del canal está protegido por un mutex, ya que un trabajador a la vez puede tomar de él; la guarda es un
+temporal de la sentencia que llama a \code{recv}, de modo que el cerrojo se libera antes de atender la conexión, no
+después. Aquí una tarea es una conexión completa, así que un grupo de $w$ trabajadores atiende a $w$ clientes a la vez y los demás esperan en la
+cola: el grupo acota los recursos, al precio del problema del cliente inactivo para el $(w + 1)$-ésimo cliente. Un \omterm{def:b2:sockets:event-loop}{bucle de eventos}
+(la \cref{def:b2:sockets:event-loop}) atiende a un número cualquiera de clientes inactivos con un solo \omterm{def:b2:threads-and-synchronisation:thread}{hilo}; el volumen del tercer año vuelve a él.
+
+El propio almacén debe compartirse. La primera versión pone todo el mapa detrás de un \code{Mutex}; cada petición, desde
+cada trabajador, toma ese único cerrojo.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/store.rs}{12}{44}{El \omterm{def:b2:rust-traits-and-generics:trait}{trait} del almacén, y un cambio hecho
+bajo un cerrojo que retiene el llamador}\label{lst:b2:project-key-value-server:store}
+
+\begin{definition}[Particionado horizontal, bloqueo por bandas]\label{def:b2:project-key-value-server:shard}
+El \emph{particionado horizontal}\index{particionado horizontal} divide un mapa en $N$ partes, los \emph{fragmentos}, y pone cada clave en el fragmento numerado
+por un hash de la clave módulo $N$. Con un cerrojo por fragmento, el \emph{bloqueo por bandas}\index{bloqueo por bandas}, dos peticiones sobre claves
+de fragmentos distintos proceden en paralelo.
+\end{definition}
+
+\needspace{16\baselineskip}
+\omcode{code/bachelor-2/31-project-key-value-server/listings/store.rs}{109}{122}{El almacén particionado: un cerrojo de lectura para
+\code{GET}, un cerrojo de escritura para \code{SET} y \code{DEL}}\label{lst:b2:project-key-value-server:sharded}
+
+Cada fragmento está protegido por un cerrojo de lectura--escritura, de modo que muchos \code{GET} sobre un mismo fragmento también proceden juntos. \code{COUNT}
+toma los cerrojos de lectura de los \omterm{def:b2:project-key-value-server:shard}{fragmentos} uno a uno; su respuesta es una suma de recuentos tomados en instantes ligeramente distintos, lo que
+no es el recuento exacto en ningún instante concreto si hay escrituras mientras tanto (el \cref{exo:b2:project-key-value-server:5} examina
+lo que ve un cliente sin cerrojo). La compactación, en el siguiente hito, retiene todos los \omterm{def:b2:project-key-value-server:shard}{fragmentos} y después el registro: varios cerrojos a
+la vez.
+
+\begin{proposition}[Orden de los cerrojos]\label{prop:b2:project-key-value-server:lock-order}
+Se numeran los cerrojos: el fragmento $i$ es el cerrojo $i$ para $0 \le i < N$, y el registro es el cerrojo $N$. Si cada operación que retiene varios
+de ellos los adquiere en orden creciente, como \code{SET}, \code{DEL}, la compactación y el \code{MSET}
+del \cref{exo:b2:project-key-value-server:10} lo hacen, el servidor no puede entrar en interbloqueo.
+\end{proposition}
+
+\begin{proof}
+Un \code{SET} o un \code{DEL} toma un cerrojo de fragmento y luego el del registro: orden creciente. \code{COUNT} retiene un solo cerrojo a la vez.
+La compactación toma los \omterm{def:b2:project-key-value-server:shard}{fragmentos} en el orden $0, 1, \dots, N-1$, y después el registro. Por la \cref{prop:b2:threads-and-synchronisation:order},
+un conjunto de \omterm{def:b2:threads-and-synchronisation:thread}{hilos} que esperan unos a otros formaría un círculo, en el que cada \omterm{def:b2:threads-and-synchronisation:thread}{hilo} retiene un cerrojo con un número menor que
+aquel por el que espera; siguiendo el círculo, los números crecerían estrictamente a lo largo de todo el recorrido y volverían al
+primero, lo cual es imposible.
+\end{proof}
+
+El \cref{exo:b2:project-key-value-server:6} muestra el interbloqueo que producen dos \code{MSET} cuando cada uno toma los cerrojos en
+el orden de sus propias claves.
+
+\section{Hito 4: persistencia}\label{sec:b2:project-key-value-server:persistence}
+
+Un mapa en memoria desaparece con el proceso. El servidor escribe cada cambio en un archivo antes de aplicarlo, y
+reconstruye el mapa a partir de ese archivo cuando arranca.
+
+\begin{definition}[Registro de solo adición, reproducción, compactación]\label{def:b2:project-key-value-server:log}
+Un \emph{registro de solo adición}\index{registro de solo adición} es un archivo al que solo se añaden registros al final. Para
+\emph{reproducir}\index{reproducción de registro} un registro de cambios es aplicar sus registros en orden a un estado vacío. Para
+\emph{compactar}\index{compactación (registro)} un registro es sustituirlo por otro más corto cuya reproducción dé el mismo estado.
+\end{definition}
+
+Un registro debe poder volver a localizarse incluso si el archivo termina a mitad de uno, así que se delimita por su longitud y se verifica mediante
+su CRC-32:
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=2.1em]{15}
+\bitheader{0,3,4,7,8,14} \\
+\bitbox{4}{\scriptsize longitud: 7, little-endian} & \bitbox{4}{\scriptsize CRC-32 de los 7 bytes}
+& \bitbox{1}{\scriptsize\code{S}} & \bitbox{1}{\scriptsize\code{E}} & \bitbox{1}{\scriptsize\code{T}}
+& \bitbox{1}{\scriptsize\textvisiblespace} & \bitbox{1}{\scriptsize\code{a}} & \bitbox{1}{\scriptsize\textvisiblespace}
+& \bitbox{1}{\scriptsize\code{1}}
+\end{bytefield}
+\par\smallskip{\small El registro de \code{SET a 1}, byte a byte: cuatro bytes de longitud, cuatro de CRC, y después el comando tal como
+se imprime. Un registro ocupa 8 bytes más que su comando.}
+\end{omfigure}
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{44}{73}{Reproducción: se aplica cada registro completo y se detiene
+en el primero que esté incompleto, dañado o no sea un cambio}\label{lst:b2:project-key-value-server:replay}
+
+El CRC por sí solo no bastaría. Un sistema de archivos puede dejar ceros al final de un archivo tras una caída, y cuatro bytes de
+longitud 0 seguidos de cuatro bytes de CRC 0 forman una trama \omterm{def:b2:predicate-logic:consequence}{válida}, ya que el CRC-32 de ningún byte es 0. El analizador lo detecta: una
+línea vacía no es un comando.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{81}{101}{Apertura: se reproduce, se corta el final truncado, se añade
+desde ahí}\label{lst:b2:project-key-value-server:open}
+
+Cortar el final truncado importa: sin ello, el siguiente registro se añadiría tras los bytes truncados, y la siguiente
+reproducción se detendría en los bytes truncados y perdería también el registro nuevo. La política decide cuándo se envía \code{OK}: tras
+\code{sync_data}, el registro está en el disco; sin él, está en la memoria del sistema operativo y se pierde si la máquina
+pierde la alimentación, aunque no si solo se cae el servidor.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/crash_demo.rs}{30}{55}{Tres registros dañados, preparados
+a mano}\label{lst:b2:project-key-value-server:crash}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/crash_demo.txt}{Cada reinicio conserva el prefijo más largo de
+registros completos e íntegros.}\label{out:b2:project-key-value-server:crash}
+
+\begin{omfigure}
+\begin{tikzpicture}[r/.style={draw, minimum height=6mm, font=\scriptsize\ttfamily, inner sep=1pt},
+  >={Stealth[length=1.6mm]}]
+\node[font=\small, anchor=east] at (-0.2, 0) {antes de la caída};
+\node[r, minimum width=17mm, fill=omDef!10] (a) at (0.85, 0) {SET a 1};
+\node[r, minimum width=17mm, fill=omDef!10] (b) at (2.55, 0) {SET b 2};
+\node[r, minimum width=17mm, fill=omDef!10] (c) at (4.25, 0) {SET a 3};
+\node[r, minimum width=12mm, fill=omThm!15, dashed] (t) at (5.7, 0) {SET c};
+\node[font=\scriptsize, text=omThm, anchor=west] at (6.4, 0) {11 de 15 bytes escritos};
+\node[font=\small, anchor=east] at (-0.2, -1.3) {después del reinicio};
+\node[r, minimum width=17mm, fill=omDef!10] at (0.85, -1.3) {SET a 1};
+\node[r, minimum width=17mm, fill=omDef!10] at (2.55, -1.3) {SET b 2};
+\node[r, minimum width=17mm, fill=omDef!10] (c2) at (4.25, -1.3) {SET a 3};
+\node[r, minimum width=17mm, fill=omMeth!15] at (5.95, -1.3) {SET c 5};
+\node[font=\scriptsize, anchor=west] at (6.9, -1.3) {añadido tras el corte};
+\draw[omThm, thick] (5.1, 0.55) -- (5.1, -1.85);
+\node[font=\scriptsize, text=omThm] at (5.1, 0.8) {corte};
+\node[font=\small, anchor=west] at (0, -2.4) {reproducción: $a = 3$, $b = 2$; luego $c = 5$; el cliente nunca recibió \code{OK} para
+\code{SET c 4}};
+\end{tikzpicture}
+\par\smallskip{\small Una caída a mitad de una adición. El reinicio reproduce los tres registros completos, corta el archivo
+tras ellos, y el siguiente cambio se añade ahí.}
+\end{omfigure}
+
+\begin{proposition}[Reproducción]\label{prop:b2:project-key-value-server:replay}
+Sea un log que contiene los registros $r_1, \dots, r_n$ seguidos de cualesquiera bytes que no empiecen por un registro completo e íntegro.
+Su reproducción es el mapa que se obtiene aplicando $r_1, \dots, r_n$ en orden al mapa vacío, el que tenía el servidor
+tras su $n$-ésimo cambio.
+\end{proposition}
+
+\begin{proof}
+Se demuestra en el \cref{exo:b2:project-key-value-server:8}, por inducción sobre $n$.
+\end{proof}
+
+La proposición supone que el daño está al final. Un bit volteado en medio del log, como en el tercer caso de
+la \cref{out:b2:project-key-value-server:crash}, también detiene la reproducción, y los registros íntegros posteriores se descartan junto con ella:
+una caída no puede causar eso, pero un disco defectuoso sí, y el comportamiento honesto es informarlo. Una caída solo daña el final porque al log solo se le añade contenido: lo que interrumpe una caída es
+el registro que se estaba añadiendo, el último, ya que los anteriores estaban completos antes de empezar. POSIX no
+promete que un \code{write} interrumpido por una señal sea todo o nada, así que un proceso terminado por la fuerza puede dejar ese último registro
+incompleto, y también puede hacerlo la máquina al detenerse entre la memoria del sistema operativo y el disco; la reproducción se detiene ahí y
+\code{open} lo corta. La prueba kill del siguiente hito comprueba esto en ejecuciones reales.
+
+El log crece con cada cambio, aunque el mapa no crezca: mil \code{SET} de una misma clave dejan mil
+registros para un solo valor. La compactación lo reescribe:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{103}{123}{Compactación: un archivo nuevo, hecho duradero,
+renombrado sobre el antiguo}\label{lst:b2:project-key-value-server:compact}
+
+\begin{proposition}[Compactación]\label{prop:b2:project-key-value-server:compaction}
+Si no se produce ningún cambio durante la reescritura, el log compactado se reproduce en el mismo mapa que el log al que sustituye.
+\end{proposition}
+
+\begin{proof}
+El log compactado contiene un \code{SET k v} por cada par del mapa $M$, ordenados por clave, y ningún \code{DEL}. Al reproducirlo
+inserta cada par una vez en un mapa vacío, y no hay dos registros con la misma clave, así que el orden no importa y el
+resultado es $M$. Por la \cref{prop:b2:project-key-value-server:replay}, el log antiguo se reproduce en el mapa que tenía tras su último
+cambio, que es $M$, pues no se produce ningún cambio durante la reescritura: el \code{compact} del almacén mantiene el cerrojo de cada fragmento
+hasta que el nuevo log esté en su lugar.
+\end{proof}
+
+El renombrado es lo que hace segura la compactación frente a una caída: \code{rename} sustituye de una vez el nombre antiguo por el archivo nuevo,
+así que una caída deja el log antiguo o el nuevo, nunca una mitad de cada uno; sincronizar el directorio hace que el propio renombrado
+sea duradero.
+
+\section{Hito 5: la prueba de carga}\label{sec:b2:project-key-value-server:load}
+
+\begin{definition}[Prueba de carga, percentil de latencia]\label{def:b2:project-key-value-server:load-test}
+Una \emph{prueba de carga}\index{prueba de carga} ejecuta una carga de trabajo fija y reproducible de peticiones contra un sistema y mide su
+\emph{rendimiento}, las peticiones completadas por segundo, y la latencia de cada petición. El \emph{percentil $p$-ésimo
+de latencia}\index{percentil de latencia} es la latencia por debajo de la cual se sitúa una fracción $p$ de las peticiones: $p_{50}$ es la
+mediana, $p_{99}$ la latencia que supera una de cada cien peticiones.
+\end{definition}
+
+La carga de trabajo tiene semilla: cada cliente toma sus peticiones de un generador iniciado con su propio número, nueve \code{GET}s por
+cada \code{SET} sobre mil claves. Se ejecuta dos veces: una contra el almacén directamente desde \omterm{def:b2:threads-and-synchronisation:thread}{hilos} del mismo proceso,
+para medir solo los cerrojos, y otra vez a través de TCP:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/load.rs}{66}{88}{Una ejecución sobre TCP: cada cliente cronometra cada
+petición; los percentiles salen de los tiempos ordenados}\label{lst:b2:project-key-value-server:load}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/load.txt}{Una ejecución en el portátil del autor: en proceso, sobre
+TCP, y el costo de sincronizar el log.}\label{out:b2:project-key-value-server:load}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.62\linewidth, height=5cm, xlabel={hilos}, ylabel={millones de operaciones por segundo},
+  xtick={1,2,4,8}, xmode=log, log basis x=2, xticklabels={1,2,4,8}, ymin=0, legend pos=north west,
+  legend style={font=\small}]
+\addplot[mark=*, omThm] table[x=threads, y=one] {code/bachelor-2/31-project-key-value-server/figures/load.dat};
+\addplot[mark=square*, omDef] table[x=threads, y=sharded]
+  {code/bachelor-2/31-project-key-value-server/figures/load.dat};
+\legend{un cerrojo, 16 fragmentos}
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small La parte en proceso de la \cref{out:b2:project-key-value-server:load}, medida en un portátil. Con un
+cerrojo, más \omterm{def:b2:threads-and-synchronisation:thread}{hilos} hacen menos trabajo en total: pasan el tiempo pasándose el cerrojo unos a otros. Con 16 \omterm{def:b2:project-key-value-server:shard}{fragmentos}, el
+rendimiento crece con los \omterm{def:b2:threads-and-synchronisation:thread}{hilos}, aunque no en todos los pasos.}
+\end{omfigure}
+
+Tres cosas destacan. En proceso, un cerrojo se vuelve \emph{más lento} a medida que se añaden \omterm{def:b2:threads-and-synchronisation:thread}{hilos}, de unos 4.5 millones de operaciones
+por segundo con un \omterm{def:b2:threads-and-synchronisation:thread}{hilo} a unos 1 millón con ocho, mientras que el almacén fragmentado alcanza unos 7 millones; con un único
+\omterm{def:b2:threads-and-synchronisation:thread}{hilo}, los \omterm{def:b2:project-key-value-server:shard}{fragmentos} cuestan algo: una función de hash y un cerrojo de lectura--escritura en lugar de un mutex simple. Sobre TCP los dos almacenes están casi dentro del ruido
+de medición entre sí (la fila de 4 clientes es la \omterm{def:b2:cpp-classes-raii:exception}{excepción}, y una sola ejecución no dice por qué): una petición cuesta del orden de 100 microsegundos de llamadas al sistema y de bucle invertido, y un cerrojo retenido durante una
+fracción de microsegundo no es el cuello de botella; el rendimiento crece con los clientes porque cada uno espera su propia
+ida y vuelta. Y la política del log domina todo cuando sincroniza: un \code{sync_data} por \code{SET} cuesta
+milisegundos, y el servidor escribe algunas decenas de veces menos \code{SET}s que cuando deja los registros al
+sistema operativo. Las mediciones en otra máquina dan otros números; estas tres formas son lo que conviene buscar.
+
+\begin{inpractice}
+Un servidor que debe sincronizar puede agrupar las sincronizaciones, una técnica llamada \emph{\omterm{def:b2:database-design:transaction}{commit} en grupo}: los cambios que llegan
+dentro de un milisegundo comparten un \code{sync}, y cada cliente del grupo recibe \code{OK} después. La latencia de un \code{SET} aumenta un poco, y el
+rendimiento se recupera. Los clientes también envían varias peticiones antes de leer las respuestas
+(véase el \cref{exo:b2:project-key-value-server:12}).
+\end{inpractice}
+
+\omimg{book4/ai/b2-kv-server-rack.jpg}{0.55\linewidth}{Una pequeña sala de máquinas. Un servidor como el de este capítulo funciona en una de
+las máquinas del bastidor; los cables de red llevan las peticiones de los clientes, y los discos guardan su log.}
+
+\section{Hito 6: el conjunto de pruebas, y lo que queda}\label{sec:b2:project-key-value-server:tests}
+
+Las pruebas forman un crate de Cargo que incluye los módulos del capítulo por sus rutas, y un pequeño programa que arranca el
+servidor en un puerto y un log pasado en la línea de comandos.
+
+\begin{center}
+\small
+\begin{tabular}{p{0.3\linewidth}p{0.6\linewidth}}
+\hline
+prueba & qué comprueba \\
+\hline
+protocolo & cada comando; once líneas mal formadas que cubren todas las causas, y una demasiado larga; imprimir y luego analizar devuelve el comando \\
+almacenes & ambos almacenes coinciden con un mapa simple en 3\,000 peticiones aleatorias; 8 \omterm{def:b2:threads-and-synchronisation:thread}{hilos} de 1\,000 \code{SET}s no pierden ninguno \\
+reproducción & un log cortado en cada byte se reproduce en el mapa tras su último registro completo
+(la \cref{prop:b2:project-key-value-server:replay}); un byte dañado detiene la reproducción en su registro \\
+cola truncada & \code{open} la corta y añade después del último registro íntegro \\
+compactación & el log compactado se reproduce en el mismo mapa, es más corto y admite adiciones
+(la \cref{prop:b2:project-key-value-server:compaction}) \\
+\code{MSET} & atómico con 4 escritores y 4 lectores (el \cref{exo:b2:project-key-value-server:10}) \\
+de extremo a extremo & una sesión en el puerto 44311, una petición en dos escrituras, un reinicio que conserva los datos \\
+terminación & el servidor terminado mientras un cliente escribe: cada \code{SET} confirmado se reproduce \\
+\hline
+\end{tabular}
+\end{center}
+
+La prueba de terminación hace caer el servidor a propósito: arranca el programa del servidor y deja que un cliente envíe
+\code{SET}s lo más rápido que permitan las sincronizaciones, y termina el servidor a los 300 milisegundos con una señal que ningún programa puede
+capturar. Después reproduce el log y comprueba que contiene exactamente los \code{SET} confirmados, más como mucho el que estaba en
+vuelo, que se escribió pero cuyo \code{OK} nunca salió.
+
+Lo que no hace el servidor: se ejecuta en una sola máquina, así que un disco averiado o una máquina averiada hacen perder los datos o el servicio; el
+servidor no tiene autenticación, algo aceptable solo porque escucha en la \omterm{def:b2:sockets:loopback}{dirección de bucle invertido}; no caduca las claves
+(el \cref{exo:b2:project-key-value-server:7}) ni toma instantáneas (el \cref{exo:b2:project-key-value-server:9}); y un
+\code{COUNT} no es una instantánea del mapa. Replicar el log en otras máquinas, y acordar su orden cuando una de ellas falla, es el proyecto
+del volumen del tercer año.
+
+\section{Ejercicios}\label{sec:b2:project-key-value-server:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:1}
+Prevéase la respuesta del servidor a cada línea de la sesión de \code{exo_session.rs}: \code{SET a 1}, \code{SET b 2},
+\code{SET a 3}, \code{GET a}, \code{DEL b}, \code{DEL b}, \code{GET b}, \code{COUNT}, \code{SET c 4 5}, \code{SET c 4}
+escrito con dos espacios antes y después de la clave, \code{GET c}, \code{DEL}, \code{COUNT}. Después, ejecútese.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:2}
+El servidor de \code{exo_one_read.rs} trata los bytes que devuelve una \code{read} como una sola petición. Ejecútese; explíquese cada
+línea que imprime, y qué hace en cambio el \cref{lst:b2:project-key-value-server:handle}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:3}
+Un contador de visitas se incrementa con \code{GET} y después con \code{SET} del valor más uno. Explíquese el resultado de la primera
+parte de \code{exo_incr.rs}, escríbase después un \code{INCR k} atómico y compruébese con ocho clientes.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:4}
+Las claves miden 4 caracteres y los valores, 6. Indíquese el tamaño del log tras $n$ \code{SET}s repartidos uniformemente entre $k$ claves, antes
+y después de la compactación, como fórmulas en $n$ y $k$; compruébense con \code{exo_log_size.rs}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:5}
+Dos clientes se ejecutan sin ningún cerrojo: cada uno lee $x$ y escribe después el valor que leyó más uno, partiendo de $x = 0$. Enumérense
+las intercalaciones de los cuatro pasos, indíquese la $x$ final de cada una y compruébese con \code{exo_interleave.rs}. ¿Cuál de los resultados
+es la \omterm{def:b2:database-design:anomalies}{actualización perdida} del capítulo anterior?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:6}
+Un \code{MSET a x b y} debe cambiar a la vez dos claves en \omterm{def:b2:project-key-value-server:shard}{fragmentos} distintos. Una primera versión bloquea el fragmento de su primera
+clave y luego el de la segunda. Ejecútese \code{exo_mset_deadlock.rs}, explíquense con un grafo de espera las dos primeras líneas que imprime,
+y corríjase el orden.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:7}
+Añádase \code{SETEX k s v}, que establece una clave que desaparece $s$ segundos después. Ejecútese \code{exo_setex.rs}, que hace caducar una clave
+cuando se lee y barre las demás. ¿Qué debe registrar el log para que un reinicio no devuelva una clave caducada?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:8}
+Demuéstrese la \cref{prop:b2:project-key-value-server:replay}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:9}
+En lugar de \omterm{def:b2:project-key-value-server:log}{compactar}, el servidor puede escribir una \emph{instantánea}, es decir, todo el mapa como un archivo, y empezar un log nuevo y vacío.
+Ejecútese \code{exo_snapshot.rs}. ¿En qué orden deben volverse persistentes la instantánea y el log nuevo, y qué hace la recuperación
+si el servidor se cae mientras escribe la instantánea?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:10}
+Escríbanse un \code{MSET} y un \code{MGET} atómicos para el almacén particionado en \omterm{def:b2:project-key-value-server:shard}{fragmentos}, tomando los cerrojos de los \omterm{def:b2:project-key-value-server:shard}{fragmentos} en orden creciente, y pruébense
+bajo carga: cuatro escritores establecen dos claves al mismo valor, la mitad de ellos nombrando las claves en el orden contrario, y cuatro
+lectores comprueban que nunca ven dos valores distintos. Úsense \code{exo_mset.rs} y su módulo \code{mset.rs}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:11}
+Modélese el servidor así: una petición cuesta $s$ microsegundos en total, de los cuales un tiempo $h$ se pasa manteniendo el
+cerrojo de su fragmento; el almacén tiene $N$ \omterm{def:b2:project-key-value-server:shard}{fragmentos} y recibe peticiones de $c$ clientes que esperan cada uno la respuesta antes de
+enviar la siguiente. Indíquese el rendimiento cuando el cerrojo no es el cuello de botella, y el rendimiento máximo que impone un único cerrojo, y
+compárese con la \cref{out:b2:project-key-value-server:load}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:12}
+Pipelining: un cliente envía un lote de $b$ peticiones en una sola escritura y luego lee las $b$ respuestas. Mídase el rendimiento para
+$b = 1, 10, 100, 1000$ con \code{exo_pipeline.rs}, y explíquese el resultado. ¿Por qué el \cref{lst:b2:project-key-value-server:handle}
+no necesitó nada nuevo para admitirlo?
+\end{exercise}

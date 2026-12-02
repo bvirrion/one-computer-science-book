@@ -1,0 +1,304 @@
+% Book 5, Year 3, chapter 32 -- project: a replicated key-value store in Rust.
+% Provenance (never printed): sources/book5/BRIEFS.md, chapter 32.
+\chapter{परियोजना: एक प्रतिकृत की-मान भंडार}\label{ch:b3:project-replicated-store}
+
+वर्ष~2 के खंड का की-मान सर्वर अपना मानचित्र एक ही मशीन पर रखता है: जब वह मशीन रुकती है, तो सेवा रुक जाती है, और जब उसकी डिस्क खराब होती है, तो डेटा भी उसके साथ नष्ट हो जाता है। यह अध्याय उसी प्रकार का सर्वर फिर से बनाता है, Rust में और केवल मानक लाइब्रेरी के साथ, और उसे तीन प्रतिकृतियों के रूप में चलाता है जो \omterm{def:b3:replication-and-consensus:raft}{Raft} के माध्यम से हर लेखन पर सहमत होती हैं। यह किसी एक प्रतिकृति के क्रैश, डिस्क पर लेखन के बीच में होने वाले क्रैश, और लिखते क्लाइंटों के बीच मारे गए लीडर को सहन करता है; इसके बाद क्लाइंटों के संचालनों के रिकॉर्ड किए गए इतिहास की \omterm{def:b3:concurrency:linearisability}{रैखिकीकरणीयता} की जाँच होती है। कार्य छह माइलस्टोन में होता है, जिनमें से हर एक का अपना कोड, आउटपुट और परीक्षण है, और यह एक माप पर समाप्त होता है।
+
+\begin{recall}
+\omterm{def:b3:replication-and-consensus:raft}{Raft} (\cref{def:b3:replication-and-consensus:raft}): \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल}, लीडर चुनाव, \omterm{def:b3:replication-and-consensus:raft}{प्रतिकृत लॉग}, अपने ही \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} की प्रविष्टियों के लिए कमिट नियम, लॉग मिलान (\cref{thm:b3:replication-and-consensus:log-matching}) और लीडर पूर्णता। \omterm{def:b3:concurrency:linearisability}{रैखिकीकरणीयता} और ब्रूट फोर्स जाँचकर्ता जो हर अनुमत क्रम आज़माता है (\cref{def:b3:concurrency:linearisability})। \omterm{def:b3:transactions-and-recovery:wal}{राइट-अहेड लॉग}, जिसके रिकॉर्ड उन परिवर्तनों से पहले डिस्क तक पहुँचते हैं जिन पर वे निर्भर हैं (\cref{def:b3:transactions-and-recovery:wal})। \cref{def:b3:distributed-systems:failures} की क्रैश विफलताएँ। वर्ष~2 के खंड से: TCP पर लाइन-आधारित की-मान प्रोटोकॉल, जिसे अपने संदेशों को फ़्रेम करना होता है क्योंकि TCP बाइट्स की स्ट्रीम ढोता है; Rust में थ्रेड और चैनल; CRC-32, जो 32 बिट तक लंबी हर बर्स्ट त्रुटि पहचानता है।
+\end{recall}
+
+\textbf{विनिर्देश।} भंडार कुंजियों से मानों तक एक मानचित्र रखता है, दोनों ही बिना स्पेस वाले शब्द। क्लाइंट किसी प्रतिकृति से TCP कनेक्शन खोलता है और प्रति पंक्ति एक कमांड भेजता है, \code{SET key value}, \code{GET key} या \code{DEL key}, और हर एक के लिए एक पंक्ति प्राप्त करता है: \code{OK}, \code{VALUE v}, \code{NOTFOUND}, कारण सहित \code{ERR}, या \code{REDIRECT n} जब प्रतिकृति $n$ से पूछा जाना चाहिए। दो और कमांड, \code{STATUS} और \code{DUMP}, परीक्षण के लिए किसी प्रतिकृति की भूमिका और उसका पूरा मानचित्र बताते हैं। तीनों प्रतिकृतियाँ \code{127.0.0.1:24321} से \code{24323} पर सुनती हैं। हर लेखन \omterm{def:b3:replication-and-consensus:raft}{Raft} लीडर से होकर जाता है और तभी स्वीकार होता है जब वह कमिट हो जाए, इसलिए लेखन \omterm{def:b3:concurrency:linearisability}{रैखिकीकरणीय} हैं; पढ़ने का उत्तर लीडर अपने मानचित्र से देता है। हर प्रतिकृति अपनी \omterm{def:b3:replication-and-consensus:raft}{Raft} स्थिति पर कार्रवाई करने से पहले उसे \omterm{def:b3:transactions-and-recovery:wal}{राइट-अहेड लॉग} पर फ़ोर्स करती है, इसलिए लेखन के किसी भी बाइट पर क्रैश के बाद फिर से शुरू होने वाली प्रतिकृति अपनी स्वीकार की हुई हर चीज़ पुनः प्राप्त करती है। कोई भी एक प्रतिकृति किसी भी समय क्रैश हो सकती है; भंडार उत्तर देना जारी रखता है, और वह प्रतिकृति लौटने पर पीछे छूटा हुआ सब पकड़ लेती है।
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >={Stealth[length=1.8mm]},
+  b/.style={draw, rounded corners=2pt, align=center, minimum height=13mm, minimum width=34mm},
+  w/.style={draw, font=\scriptsize, fill=omMeth!12, minimum width=20mm, minimum height=5mm}]
+\node[b, fill=omDef!8] (n1) at (0,0) {नोड 1, लीडर\\[-1pt]{\scriptsize\code{127.0.0.1:24321}}\\[-1pt]{\scriptsize Raft, मानचित्र, थ्रेड}};
+\node[b] (n2) at (7,1.6) {नोड 2, फ़ॉलोअर\\[-1pt]{\scriptsize\code{127.0.0.1:24322}}};
+\node[b] (n3) at (7,-1.6) {नोड 3, फ़ॉलोअर\\[-1pt]{\scriptsize\code{127.0.0.1:24323}}};
+\foreach \n in {1,2,3} \node[w, below=1.5mm of n\n] (w\n) {\texttt{node\n/wal.log}};
+\foreach \n in {1,2,3} \draw[->, omMeth] (n\n) -- (w\n);
+\node[draw, rounded corners=2pt, minimum width=15mm, minimum height=9mm] (c) at (-4.4,0) {क्लाइंट};
+\draw[->] ([yshift=1.8mm]c.east) -- node[above, font=\scriptsize] {\code{SET k v}} ([yshift=1.8mm]n1.west);
+\draw[<-] ([yshift=-1.8mm]c.east) -- node[below, font=\scriptsize] {\code{OK}} ([yshift=-1.8mm]n1.west);
+\draw[->, omProp] ([yshift=1.2mm]n1.east) -- node[above, sloped, font=\scriptsize] {\code{APPEND}} ([yshift=1.2mm]n2.west);
+\draw[<-, omProp] ([yshift=-1.2mm]n1.east) -- node[below, sloped, font=\scriptsize] {\code{APPENDED}} ([yshift=-1.2mm]n2.west);
+\draw[->, omProp] ([yshift=1.2mm]n1.east) -- node[above, sloped, font=\scriptsize] {\code{APPEND}} ([yshift=1.2mm]n3.west);
+\draw[<-, omProp] ([yshift=-1.2mm]n1.east) -- node[below, sloped, font=\scriptsize] {\code{APPENDED}} ([yshift=-1.2mm]n3.west);
+\draw[->, dashed] (c.south) to[bend right=22] node[below, font=\scriptsize, pos=0.6] {\code{GET k} नोड 3 को: \code{REDIRECT 1}} (n3.south west);
+\end{tikzpicture}
+\par\smallskip{\small काम करता हुआ भंडार। क्लाइंट लीडर को लिखता है, जो कमांड को अपने लॉग में जोड़ता है, उसे अपनी लॉग फ़ाइल पर फ़ोर्स करता है, और दोनों फ़ॉलोअरों को भेजता है; हर फ़ॉलोअर उसे अपनी फ़ाइल पर फ़ोर्स करता है और उत्तर देता है। किसी एक फ़ॉलोअर के उत्तर से प्रविष्टि बहुमत की डिस्कों पर आ जाती है, और लीडर उसे अपने मानचित्र पर लागू करके \code{OK} लौटाता है। क्लाइंट द्वारा पूछे गए फ़ॉलोअर से वह क्लाइंट को लीडर के पास भेज देता है।}
+\end{omfigure}
+
+कोड एक Cargo crate है, \code{store}, लगभग 1\,400 पंक्तियों का, आठ मॉड्यूलों में: \code{protocol} (क्लाइंट प्रोटोकॉल), \code{wal} (लॉग फ़ाइल), \code{raft} (सहमति एल्गोरिदम), \code{sim} (\code{raft} के परीक्षण के लिए एक सिम्युलेटेड नेटवर्क), \code{node} (एक प्रतिकृति एक प्रोसेस के रूप में), \code{client}, \code{lincheck} (\omterm{def:b3:concurrency:linearisability}{रैखिकीकरणीयता} जाँचकर्ता) और \code{main} (कमांड लाइन)। एक बाइनरी, \code{store}, \code{store node 2} से एक प्रतिकृति चलाती है और अपने अन्य सबकमांडों के साथ क्लाइंट और उपकरण का काम करती है।
+
+\section{माइलस्टोन 1: एक नोड और उसका प्रोटोकॉल}\label{sec:b3:project-replicated-store:protocol}
+
+एक कमांड टेक्स्ट की एक पंक्ति है: स्पेस से अलग किए गए शब्द, जिनके अंत में एक न्यूलाइन होती है। न्यूलाइन ही फ़्रेमिंग है: TCP एक पंक्ति को कई टुकड़ों में, या कई पंक्तियों को एक टुकड़े में दे सकता है, और सर्वर तब तक बाइट्स पढ़ता है जब तक उसके पास पूरी पंक्ति न हो, उसके बाद ही वह कुछ पार्स करता है। पार्सर एक पंक्ति को कमांड में बदलता है, या उस कारण में जिससे वह कमांड नहीं है; वह कारण \code{ERR} के बाद क्लाइंट को लौटा दिया जाता है।
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/protocol.rs}{26}{47}{पार्सर। कुंजी में \code{=} नहीं हो सकता, क्योंकि \code{DUMP} अपने जोड़े \code{key=value} के रूप में छापता है; 1\,024 बाइट से लंबी पंक्ति को विभाजित करने से पहले अस्वीकार किया जाता है।}\label{lst:b3:project-replicated-store:parse}
+
+हर कनेक्शन को अपनी एक थ्रेड सेवा देती है, जो पंक्तियाँ पढ़ती है, उन्हें पार्स करती है, और हर वैध कमांड को उत्तर प्राप्त करने के लिए एक चैनल के साथ प्रतिकृति के मुख्य लूप को सौंपती है। थ्रेड कभी मानचित्र को नहीं छूती; केवल मुख्य लूप छूता है, इसलिए मानचित्र को किसी लॉक की ज़रूरत नहीं होती। उसी पोर्ट पर अन्य प्रतिकृतियों के संदेश भी आते हैं: जिस कनेक्शन की पहली पंक्ति \code{PEER n} है, वह प्रतिकृति $n$ से आता है, और उसके बाद \omterm{def:b3:replication-and-consensus:raft}{Raft} संदेश ले जाता है।
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{87}{118}{एक कनेक्शन। \code{read_line} केवल न्यूलाइन पर या स्ट्रीम के अंत पर लौटता है; क्लाइंट की पंक्ति एक इवेंट के रूप में मुख्य लूप को जाती है, और थ्रेड अपने चैनल पर उत्तर की प्रतीक्षा करती है।}\label{lst:b3:project-replicated-store:serve}
+
+एक प्रतिकृति का क्लस्टर भी पहले से एक \omterm{def:b3:replication-and-consensus:raft}{Raft} क्लस्टर है: उसका बहुमत एक है, इसलिए उसका चुनाव टाइमआउट समाप्त होते ही वह स्वयं को चुन लेती है, और प्रविष्टि उसकी अपनी लॉग फ़ाइल में आते ही उसे कमिट कर देती है। नीचे का सत्र ऐसी एक प्रतिकृति शुरू करता है और उससे दो बार बात करता है: पहले शेल द्वारा खोले गए कच्चे TCP कनेक्शन से, फिर \code{store send} क्लाइंट से।
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m1_session.txt}{एक अकेली प्रतिकृति। एक साथ लिखी गई छह पंक्तियों के छह उत्तर क्रम से लौटते हैं, जिनमें से दो त्रुटियाँ हैं। प्रतिकृति का लॉग दिखाता है कि उसे शुरू में एक खाली लॉग फ़ाइल मिली और उसने \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल}~1 में नेतृत्व किया।}\label{out:b3:project-replicated-store:m1}
+
+\code{store send} का क्लाइंट एक कनेक्शन खोलता है, कमांड लिखता है, एक पंक्ति पढ़ता है, और बताता है कि किस प्रतिकृति ने उत्तर दिया। जब उत्तर \code{REDIRECT n} होता है, तो वह बारी-बारी से प्रतिकृति $n$ से पूछता है, अधिकतम चार बार; आउटपुट फिर हर उस प्रतिकृति को दिखाता है जिससे होकर वह गुज़रा। इस माइलस्टोन के परीक्षण हर कमांड और हर उत्तर को छापते हैं और उन्हें वापस पार्स करते हैं, तथा गलत पंक्तियों के त्रुटि संदेश की जाँच करते हैं।
+
+\section{माइलस्टोन 2: राइट-अहेड लॉग}\label{sec:b3:project-replicated-store:wal}
+
+\omterm{def:b3:replication-and-consensus:raft}{Raft} तीन चीज़ें क्रैश के पार रखता है: वर्तमान \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल}, उस \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} में जिस सर्वर को उसने वोट दिया, और उसका लॉग; \omterm{def:b3:replication-and-consensus:raft}{Raft} पेपर माँग करता है कि सर्वर किसी भी संदेश का उत्तर देने से पहले इन्हें स्थिर स्टोरेज पर अपडेट कर दे। % ledger: b3:raft-persist
+भंडार इन्हें हर प्रतिकृति की एक फ़ाइल, \code{wal.log}, में जोड़े गए रिकॉर्ड के रूप में लिखता है। एक वोट रिकॉर्ड में एक \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} और एक वोट होता है; एक प्रविष्टि रिकॉर्ड में एक इंडेक्स, एक \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} और एक कमांड होता है। हर रिकॉर्ड अपने पेलोड की लंबाई और पेलोड का CRC-32, दोनों 4-बाइट लिटिल-एंडियन पूर्णांकों के रूप में, से शुरू होता है।
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=4.6mm, y=1cm,
+  f/.style={draw, minimum height=9mm, inner sep=1pt, align=center, anchor=south west}]
+\foreach \x/\n/\top/\val in {0/4/length/13, 4/4/CRC-32/{\tiny 0x85028524}, 8/1/V/{}, 9/8/election term/1, 17/4/voted for/1} {
+  \node[f, minimum width=\n*4.6mm, fill=omDef!8] at (\x,1.3) {\top\\\val};
+  \node[anchor=north] at (\x+\n/2,1.3) {\n};
+}
+\node[anchor=east, align=right, font=\small] at (-0.3,1.75) {वोट\\[-2pt]{\scriptsize 21 बाइट, पता 0 पर}};
+\foreach \x/\n/\top/\val in {0/4/length/21, 4/4/CRC-32/{\tiny 0xDA839FBB}, 8/1/E/{}, 9/8/index/1, 17/8/election term/1, 25/4/command/\code{NOOP}} {
+  \node[f, minimum width=\n*4.6mm, fill=omMeth!10] at (\x,-0.2) {\top\\\val};
+  \node[anchor=north] at (\x+\n/2,-0.2) {\n};
+}
+\node[anchor=east, align=right, font=\small] at (-0.3,0.25) {प्रविष्टि\\[-2pt]{\scriptsize 29 बाइट, पता 21 पर}};
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b3:project-replicated-store:m2} की लॉग फ़ाइल के पहले दो रिकॉर्ड, हर फ़ील्ड का आकार बाइट में। लंबाई केवल पेलोड गिनती है, अक्षर से शुरू होकर; चेकसम उन्हीं बाइट्स पर परिकलित होता है। प्रविष्टि की कमांड पेलोड का शेष भाग लेती है, इसलिए उसकी लंबाई पेलोड की लंबाई से 17 घटाकर होती है।}
+\end{omfigure}
+
+\omcodes{code/bachelor-3/32-project-replicated-store/listings/store/src/wal.rs}{28-47,68-86}{एक रिकॉर्ड का एन्कोडिंग, और एक पूरी फ़ाइल का डिकोडिंग। डिकोडिंग उस पहले रिकॉर्ड पर रुकती है जो अधूरा हो या जिसका चेकसम विफल होता है, और अच्छे भाग की लंबाई लौटाती है।}\label{lst:b3:project-replicated-store:decode}
+
+लॉग फ़ाइल में जोड़ के बीच में क्रैश हो तो फ़ाइल के अंत में एक कटा हुआ रिकॉर्ड रह जाता है: उसका हेडर, उसके पेलोड का कुछ भाग, या कुछ भी नहीं। अकेला लंबाई फ़ील्ड उस स्थिति को नहीं पकड़ पाता जिसमें रिकॉर्ड का पेलोड पूरा हो पर उसकी बाइट्स वे न हों जो लिखी गई थीं, जैसे किसी \omterm{def:b3:file-systems:disk}{सेक्टर} के केवल आंशिक रूप से लिखे जाने के बाद; चेकसम उसे पकड़ लेता है (अभ्यास~\ref{exo:b3:project-replicated-store:5} डिकोडर को दूसरी दिशा से तोड़ता है)।
+
+\begin{proposition}[कटे लॉग का रीप्ले]\label{prop:b3:project-replicated-store:replay}
+मान लीजिए लॉग फ़ाइल $e_1 e_2 \cdots e_n$ है, जो रिकॉर्डों $r_1, \ldots, r_n$ की एन्कोडिंग है, और $P$ उसका कोई उपसर्ग है, जिसकी लंबाई $L$ है। तब \code{decode_all} $P$ पर $r_1, \ldots, r_k$ और लंबाई $|e_1 \cdots e_k|$ लौटाता है, जहाँ $k$ वह सबसे बड़ी संख्या है जिसके लिए $|e_1 \cdots e_k| \leq L$।
+\end{proposition}
+
+\begin{proof}
+प्रयुक्त तथ्य: \code{decode_payload} \code{encode} के पेलोड भाग को उलटता है; अपरिवर्तित पेलोड का चेकसम मेल खाता है। $j \leq k$ पर आगमन द्वारा, $j$ चरणों के बाद डिकोडर ने $r_1, \ldots, r_j$ लौटाए हैं और वह ऑफ़सेट $|e_1 \cdots e_j|$ पर खड़ा है: $j < k$ के लिए रिकॉर्ड $e_{j+1}$ पूरी तरह $P$ के भीतर है, इसलिए उसका हेडर और उसका पेलोड पूरे पढ़े जाते हैं, उसका चेकसम मेल खाता है, और उसका पेलोड $r_{j+1}$ में डिकोड होता है। ऑफ़सेट $|e_1 \cdots e_k|$ पर या तो 8 से कम बाइट बचती हैं, और हेडर नहीं पढ़ा जा सकता, या $e_{k+1}$ का हेडर तो है पर उसके पेलोड की $len$ बाइट्स $P$ में पूरी नहीं हैं, क्योंकि $e_{k+1}$, $P$ के भीतर समाप्त नहीं होता; दोनों स्थितियों में लूप रुक जाता है।
+\end{proof}
+
+शुरू होने पर \code{Wal::open} फ़ाइल पढ़ता है, अच्छे रिकॉर्ड रखता है, और फ़ाइल को अंतिम अच्छे रिकॉर्ड के अंत पर काट देता है, ताकि अगला रिकॉर्ड कटी बाइट्स के बाद नहीं, ठीक उसके बाद जुड़े, जहाँ कोई रीप्ले कभी नहीं पहुँचता। एक जोड़ एक \code{write_all} है, जिसमें चरण के सभी रिकॉर्ड होते हैं, और उसके बाद \code{sync_all}, जो तभी लौटता है जब फ़ाइल का डेटा और मेटाडेटा डिस्क तक भेजे जा चुके हों। % ledger: b3:rust-sync-all
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/wal.rs}{92}{117}{लॉग फ़ाइल खोलना, और उसमें जोड़ना: एक चरण के सभी रिकॉर्डों के लिए एक लेखन और एक फ़ोर्स्ड फ़्लश।}\label{lst:b3:project-replicated-store:wal}
+
+सत्र दो बार लिखता है, लॉग फ़ाइल की शुरुआत हेक्साडेसिमल में दिखाता है, प्रतिकृति को रोकता है, और फ़ाइल के अंतिम 5 बाइट काट देता है। असली क्रैश केवल वह रिकॉर्ड काट सकता है जिसका \code{sync_all} नहीं लौटा था, यानी वह रिकॉर्ड जिसका क्लाइंट को \code{OK} कभी नहीं मिला; सत्र एक स्वीकार किए गए रिकॉर्ड को केवल इसलिए काटता है क्योंकि शेल किसी प्रोसेस को लेखन के बीच में माँग पर क्रैश नहीं करा सकता।
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m2_session.txt}{दो लेखनों के बाद लॉग फ़ाइल: एक वोट, लीडर की खाली प्रविष्टि \code{NOOP}, फिर दोनों लेखन, 21, 29, 40 और 42 बाइट, कुल 132। 127 बाइट पर काटने पर फ़ाइल तीन रिकॉर्ड पर रीप्ले होती है; प्रतिकृति उसे 90 बाइट पर काटती है, \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल}~2 जीतती है और एक वोट तथा एक नई खाली प्रविष्टि जोड़ती है: $90 + 21 + 29 = 140$। कटा हुआ लेखन गायब है और पहले वाला वापस पढ़ा जाता है।}\label{out:b3:project-replicated-store:m2}
+
+इस माइलस्टोन के परीक्षण छह रिकॉर्ड की फ़ाइल को उसके हर बाइट पर काटते हैं और जाँचते हैं कि \code{Wal::open} कटने से पहले के पूरे रिकॉर्ड ठीक-ठीक लौटाता है, फ़ाइल को उनकी लंबाई पर छोड़ता है, और उनके बाद एक नया रिकॉर्ड स्वीकार करता है; वे फ़ाइल के हर बाइट को बारी-बारी से पलटते हैं और जाँचते हैं कि रीप्ले उस रिकॉर्ड पर रुकता है जिसमें वह बाइट है; और वे CRC-32 को उसके मानक जाँच-मान \code{0xCBF43926} से मिलाते हैं, जो ASCII स्ट्रिंग \code{123456789} का मान है।
+
+\section{माइलस्टोन 3: Raft को एक प्योर स्टेट मशीन के रूप में}\label{sec:b3:project-replicated-store:raft}
+
+एक \omterm{def:b3:replication-and-consensus:raft}{Raft} नोड तीन चीज़ों पर प्रतिक्रिया करता है: समय बीतना, एक संदेश आना, और क्लाइंट की कमांड। \code{raft.rs} में हर एक एक मेथड कॉल है, \code{tick}, \code{receive} और \code{propose}, और इनमें से कोई भी घड़ी, सॉकेट या फ़ाइल नहीं पढ़ता। हर एक एक \code{Output} भरता है, जिसमें वह बताता है कि नोड को आगे क्या करना है: लॉग फ़ाइल पर फ़ोर्स करने वाले रिकॉर्ड, भेजने वाले संदेश, और नए कमिट हुई प्रविष्टियाँ, जिन्हें लागू करना है। क्रम अनुबंध का हिस्सा है: पहले रिकॉर्ड, फिर संदेश। चूँकि मॉड्यूल और कुछ नहीं करता, वह बिना बदले परीक्षण के भीतर, एक सिम्युलेटेड नेटवर्क पर, या किसी असली नेटवर्क पर चल रही प्रोसेस के भीतर चल सकता है।
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{151}{188}{समय। एक फ़ॉलोअर या कैंडिडेट जिसका टाइमर समाप्त होता है, एक नए \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} में चुनाव शुरू करता है, दूसरों से वोट माँगने से पहले अपने लिए दिए गए वोट को स्थायी करते हुए; लीडर हर \code{HEARTBEAT} टिक पर अपने अपेंड भेजता है। नया लीडर तुरंत एक खाली प्रविष्टि प्रस्तावित करता है।}\label{lst:b3:project-replicated-store:tick}
+
+खाली प्रविष्टि \code{NOOP} \omterm{def:b3:replication-and-consensus:raft}{Raft} पेपर का वह उपाय है: नया लीडर नहीं जानता कि उसके लॉग की कौन-सी प्रविष्टियाँ कमिट हैं, और कमिट नियम उसे केवल अपने \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} की प्रविष्टियाँ कमिट करने देता है, इसलिए वह एक खाली प्रविष्टि कमिट करता है और उसके साथ पहले की प्रविष्टियाँ भी। % ledger: b3:raft-noop
+वोट \cref{ch:b3:replication-and-consensus} में बताए गए चुनाव-प्रतिबंध का पालन करता है: एक कैंडिडेट को तभी वोट मिलता है जब उसका लॉग मतदाता के लॉग जितना ही या उससे अधिक अद्यतन हो, पहले अंतिम प्रविष्टि के \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} से, और फिर लंबाई से तुलना करके।
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{236}{255}{वोट का अनुरोध। बड़े \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} वाला संदेश नोड को उस \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} में पहले ही फ़ॉलोअर बना चुका होता है। उत्तर भेजने से पहले वोट स्थायी किया जाता है।}\label{lst:b3:project-replicated-store:vote}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{309}{345}{एक फ़ॉलोअर प्रविष्टियाँ प्राप्त करता है, पुराने \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} के किसी भी संदेश को अस्वीकार करने के बाद। वह अस्वीकार करता है जब \code{prev_index} पर उसके पास लीडर के \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} वाली कोई प्रविष्टि नहीं होती, और उसका उत्तर लीडर को बताता है कि अगली बार कहाँ कोशिश करे; अन्यथा वह टकराने वाला प्रत्यय हटाता है और नई प्रविष्टियाँ जोड़ता है।}\label{lst:b3:project-replicated-store:append}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{347}{358}{लीडर का कमिट नियम, फ़ॉलोअर के हर सफल उत्तर के बाद आज़माया जाता है।}\label{lst:b3:project-replicated-store:commit}
+
+असली प्रोसेसों पर इस कोड का परीक्षण कुछ ही बग खोज पाएगा: असली नेटवर्क कुछ ही संदेश खोते हैं, और क्रैश तब होते हैं जब परीक्षक तय करता है। \code{sim.rs} का सिम्युलेटर एक ही प्रोसेस में तीन नोड चलाता है, अपने एक अलग नेटवर्क पर। समय टिकों में आगे बढ़ता है। कोई संदेश भेजे जाने के 1 से 3 टिक बाद पहुँचता है, या दी गई संभावना के साथ खो जाता है; हर टिक पर हर नोड दी गई संभावना के साथ क्रैश होता है, 20 से 59 टिक तक बंद रहता है, और केवल उन रिकॉर्डों से पुनः आरंभ होता है जिन्हें उसने अपनी सिम्युलेटेड डिस्क पर स्थायी किया था, और कुछ नहीं। लीडर हर 2 टिक पर एक नई कमांड प्रस्तावित करता है। हर यादृच्छिक चुनाव एक ही जनरेटर से आता है, जिसका सीड रन की संख्या है, इसलिए जो रन विफल होता है उसे ठीक वैसे ही रीप्ले किया जा सकता है।
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/sim.rs}{173}{210}{सिम्युलेटर का एक टिक: पुनः आरंभ, फिर क्रैश, फिर हर चालू नोड का टिक और लीडर का अगला कमांड। क्रैश नोड की डिस्क रखता है और बाकी सब कुछ खो देता है।}\label{lst:b3:project-replicated-store:sim}
+
+हर चरण के बाद सिम्युलेटर \omterm{def:b3:replication-and-consensus:raft}{Raft} के सुरक्षा गुणों की जाँच करता है। चुनाव सुरक्षा: किसी भी चुनाव \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} में दो लीडर नहीं होते। लीडर पूर्णता: जो नोड लीडर बनता है, उसके पास हर वह प्रविष्टि होती है जो कहीं भी लागू हो चुकी है। स्टेट मशीन सुरक्षा: किसी इंडेक्स पर कभी भी दो अलग प्रविष्टियाँ लागू नहीं होतीं। रन के अंत में, लॉग मिलान: जो दो लॉग किसी इंडेक्स पर चुनाव \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} में सहमत हैं, वे उस तक की हर चीज़ पर सहमत हैं।
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m3_session.txt}{एक रन, घटना-दर-घटना बताया गया, और एक हज़ार रन, जिनमें 5\,\% संदेश खो गए और प्रति नोड और टिक क्रैश की संभावना 0.2\,\% थी: 2\,217 क्रैश, 1\,699 चुनाव, 182\,137 कमिट की गई प्रविष्टियाँ, और कोई गुण नहीं टूटा।}\label{out:b3:project-replicated-store:m3}
+
+एक रन में कोई उल्लंघन न होना अगले रन के बारे में कुछ सिद्ध नहीं करता, परंतु सिम्युलेटर टूटे कार्यान्वयन को पकड़ लेता है। इसमें दो दोष चालू किए जा सकते हैं, और क्रैश अधिक बार होने दिए गए हैं, प्रति नोड और टिक 0.5\,\%: एक नोड जो पुनः आरंभ पर अपने वोट के रिकॉर्ड खो देता है, और एक क्रैश जो नोड के अंतिम चरण के रिकॉर्ड खो देता है, मानो नोड ने अपना लॉग स्थायी करने से पहले ही अपने संदेश भेज दिए हों। 2\,000 रनों में पहला 107 में और दूसरा 18 में सुरक्षा तोड़ता है, जबकि सही कोड किसी में भी नहीं तोड़ता (अभ्यास~\ref{exo:b3:project-replicated-store:11} देखिए)।
+
+\section{पड़ाव 4: तीन प्रोसेस}\label{sec:b3:project-replicated-store:network}
+
+एक रेप्लिका तीन प्रकार के थ्रेड वाली एक प्रोसेस है। लिस्नर कनेक्शन स्वीकार करता है और हर कनेक्शन के लिए एक थ्रेड शुरू करता है (\cref{lst:b3:project-replicated-store:serve})। हर अन्य रेप्लिका के लिए एक सेंडर थ्रेड उससे जुड़े कनेक्शन का स्वामी होता है: वह चैनल पर \omterm{def:b3:replication-and-consensus:raft}{Raft} संदेश प्राप्त करता है, उन्हें लिखता है, और कनेक्शन टूटने पर फिर से जुड़ता है; जो संदेश लिखा नहीं जा सकता वह छोड़ दिया जाता है, जिसे \omterm{def:b3:replication-and-consensus:raft}{Raft} सहन कर लेता है, क्योंकि लीडर अपने अगले हार्टबीट पर फिर से भेज देता है। मुख्य लूप बाकी सब कुछ संभालता है: \omterm{def:b3:replication-and-consensus:raft}{Raft} नोड, मैप और लॉग फ़ाइल। हर इनपुट एक चैनल पर घटना के रूप में उस तक पहुँचता है, इसलिए वह एक समय में एक इनपुट संभालता है और उसे लॉक की ज़रूरत नहीं होती।
+
+\omterm{def:b3:replication-and-consensus:raft}{Raft} संदेश पाठ की पंक्तियों के रूप में चलते हैं, जैसे क्लाइंट कमांड चलते हैं:
+
+\begin{center}
+\small
+\begin{tabular}{p{0.45\linewidth}p{0.45\linewidth}}
+\hline
+पंक्ति & संदेश \\
+\hline
+\texttt{VOTE?\ t last\_index last\_term} & चुनाव \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} $t$ में वोट का अनुरोध \\
+\code{VOTE t g} & उत्तर, यदि स्वीकृत हो तो $g = 1$ \\
+\code{APPEND t prev prev_term commit n} & इंडेक्स \code{prev} के बाद की प्रविष्टियाँ; अगली $n$ पंक्तियाँ प्रविष्टियाँ हैं, हर एक \code{term command} \\
+\code{APPENDED t s match} & उत्तर, सफलता पर $s = 1$; \code{match} वह अंतिम इंडेक्स है जो सहमत होने के लिए ज्ञात है \\
+\hline
+\end{tabular}
+\end{center}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{192}{211}{मुख्य लूप अगले टिक के समय तक एक घटना की प्रतीक्षा करता है; टिक हर 10 ms पर होता है, चाहे घटनाएँ आती रहें या नहीं। \code{--batch} के साथ यह पहले से प्रतीक्षा कर रहे अन्य सभी घटनाएँ भी ले लेता है, अध्याय के अंत में होने वाले माप के लिए।}\label{lst:b3:project-replicated-store:loop}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{212}{243}{घटनाएँ। एक क्लाइंट का लिखना \omterm{def:b3:replication-and-consensus:raft}{Raft} को प्रस्तावित किया जाता है और उसका उत्तर देने वाला चैनल प्रविष्टि के इंडेक्स के अंतर्गत \code{pending} में रखा जाता है; एक पढ़ना तुरंत मैप से उत्तर पाता है; एक फ़ॉलोअर अपने ज्ञात लीडर का पता देकर उत्तर देता है।}\label{lst:b3:project-replicated-store:events}
+
+किसी रेप्लिका के चुनाव टाइमआउट 10 ms के 15 से 30 टिक के बीच चुने जाते हैं, यानी 150 से 300 ms, वह अंतराल जो \omterm{def:b3:replication-and-consensus:raft}{Raft} पेपर उदाहरण के रूप में देता है। % ledger: b3:raft-timeouts
+इस अध्याय के सत्रों के लिए, \code{--stagger} फ़्लैग रेप्लिका $n$ को इसके बजाय लगभग $100 + 200(n - 1)$ ms का टाइमआउट देता है, ताकि रेप्लिका~1 सबसे पहले उम्मीदवार बने और सत्रों को उसी लीडर के साथ फिर से चलाया जा सके। हर रेप्लिका अपनी निर्देशिका में लिखता है, \code{node1} से \code{node3} तक, अपनी लॉग फ़ाइल और एक फ़ाइल \code{pid} में, जिसमें उसका प्रोसेस नंबर होता है, जिसका उपयोग सत्र उसे रोकने के लिए करते हैं।
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m4_session.txt}{तीन रेप्लिका। रेप्लिका~1 चुनाव \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल}~1 में चुना जाता है; क्लाइंट के पूछने पर फ़ॉलोअर उसे रीडायरेक्ट करते हैं। रेप्लिका~3 लिखने को तभी लागू करता है जब उसे पता चलता है कि वह कमिट हो चुका है, बाद के append से, इसलिए सत्र तब तक प्रतीक्षा करता है जब तक उसका मैप लीडर के मैप के बराबर नहीं हो जाता, और फिर उसे छापता है।}\label{out:b3:project-replicated-store:m4}
+
+\section{पड़ाव 5: लीडर को समाप्त करना}\label{sec:b3:project-replicated-store:kill}
+
+इस पड़ाव का सत्र रेप्लिका~1 के माध्यम से पाँच कुंजियाँ लिखता है और फिर \code{kill -9} से उसे मार देता है, जो प्रोसेस को कुछ और करने का अवसर नहीं देता: उसके थ्रेड, उसके कनेक्शन और उसका मैप लुप्त हो जाते हैं, और केवल उसकी लॉग फ़ाइल बची रहती है।
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m5_session.txt}{लीडर मारा गया। रेप्लिका~2 चुनाव \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल}~2 में चुना जाता है और रेप्लिका~1 के माध्यम से लिखी पाँच कुंजियाँ पढ़ने के लिए देता है; रेप्लिका~1 पुनः आरंभ होने के बाद अपना लॉग रीप्ले करता है, छह प्रविष्टियाँ, और नया लीडर उसे वे दो भेजता है जो उससे छूट गई थीं।}\label{out:b3:project-replicated-store:m5}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1.12cm, y=1cm, >={Stealth[length=1.6mm]},
+  ev/.style={fill, circle, inner sep=1.2pt}]
+\foreach \n/\y in {1/2.8, 2/1.4, 3/0} \node[anchor=east, font=\small] at (-0.2,\y) {नोड \n};
+\draw[thick] (0,2.8) -- (3.2,2.8); \draw[thick, dashed, black!40] (3.2,2.8) -- (8.8,2.8); \draw[thick] (8.8,2.8) -- (12,2.8);
+\draw[thick] (0,1.4) -- (12,1.4); \draw[thick] (0,0) -- (12,0);
+\node[ev] at (0.4,2.8) {}; \node[above, align=center] at (0.4,2.8) {लीडर,\\कार्यकाल 1};
+\node[above, align=center] at (1.8,2.8) {\code{SET} a से e,\\कमिट हुआ};
+\draw[->, omProp] (1.5,2.8) -- (1.7,1.4); \draw[->, omProp] (1.9,2.8) -- (2.3,0);
+\node[font=\normalsize, red!70!black] at (3.2,2.8) {$\times$}; \node[above=1.5mm] at (3.2,2.8) {\code{kill -9}};
+\node[ev] at (4.2,1.4) {}; \node[above, align=center] at (4.2,1.4) {उम्मीदवार,\\कार्यकाल 2};
+\draw[->] (4.2,1.4) -- node[left] {\code{VOTE?}} (4.5,0);
+\draw[->] (4.9,0) -- node[right] {\code{VOTE}} (5.2,1.4);
+\node[ev] at (5.6,1.4) {}; \node[above, align=center] at (5.7,1.4) {लीडर,\\कार्यकाल 2};
+\node[ev] at (6.8,0) {}; \node[below, align=center] at (6.8,0) {\code{GET c}:\\\code{REDIRECT 2}};
+\node[ev] at (7.1,1.4) {}; \node[below] at (7.1,1.4) {\code{VALUE 1}};
+\node[ev] at (8.0,1.4) {}; \node[above, align=center] at (8.0,1.4) {\code{SET f 2}:\\\code{OK}};
+\node[ev] at (8.8,2.8) {}; \node[above, align=center] at (8.8,2.8) {चालू: 6 प्रविष्टियाँ,\\कार्यकाल 1};
+\draw[->, omProp] (9.6,1.4) -- node[right, align=left] {\code{APPEND}, prev 6,\\प्रविष्टियाँ 7 और 8} (9.9,2.8);
+\node[ev] at (11.3,2.8) {}; \node[above, align=center] at (11.3,2.8) {6 कुंजियाँ,\\बराबर हो गया};
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b3:project-replicated-store:m5} की घटनाएँ, उनके क्रम में, पैमाने के अनुरूप नहीं। जब रेप्लिका~1 नीचे है, तब रेप्लिका 2 और 3 बहुमत हैं: वे एक लीडर चुनते हैं और कमिट करते हैं। प्रविष्टि 7 नए लीडर का \code{NOOP} है, प्रविष्टि 8 \code{f} का लिखना।}
+\end{omfigure}
+
+पाँचों स्वीकृत लेखन में से कोई भी खोया नहीं जा सकता। हर एक को तभी स्वीकृति मिली थी जब वह बहुमत की लॉग फ़ाइलों पर था, यानी रेप्लिका~1 और दूसरों में से कम से कम एक की; कोई भी नए लीडर को अपने अलावा उन दो रेप्लिकाओं में से किसी एक का वोट चाहिए, और चुनाव-प्रतिबंध उस रेप्लिका को ऐसे उम्मीदवार को अस्वीकार करने पर बाध्य करता है जिसके लॉग में वह प्रविष्टि नहीं है। यही लीडर पूर्णता है, जिसे ऊपर याद किया गया था; सत्र उसका केवल एक मामला दिखाता है, और क्रेट का परीक्षण \code{kill_the_leader} उसे तीन रेप्लिकाओं पर फैले बीस लेखनों के साथ दोहराता है।
+
+जिस क्लाइंट का लेखन लीडर के मरते समय प्रगति में था, वह भिन्न स्थिति में है: उसका कनेक्शन टूट जाता है, या उसका उत्तर कभी नहीं आता, और वह नहीं बता सकता कि उसका लेखन कमिट हुआ था या नहीं। नया लीडर वह प्रविष्टि रख सकता है और कमिट कर सकता है, या नहीं रख सकता। जब जो रेप्लिका लीडर था अपनी भूमिका खो देता है, तो वह हर उस लेखन को, जो अब भी लंबित है, \code{ERR unknown outcome} से उत्तर देता है, जो एकमात्र सत्य उत्तर है; यही उस लेखन के साथ होता है जिसके इंडेक्स को बाद में किसी दूसरे लीडर की प्रविष्टि ने भर दिया।
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{244}{272}{मुख्य लूप का अंत: कोई संदेश छोड़ने से पहले रिकॉर्ड स्थायी किए जाते हैं, फिर संदेश, और फिर कमिट की गई प्रविष्टियाँ क्रम से लागू की जाती हैं, और हर एक अपने क्लाइंट को उत्तर देती है यदि इस रेप्लिका ने उसे प्रस्तावित किया था।}\label{lst:b3:project-replicated-store:apply}
+
+\section{पड़ाव 6: सुसंगतता जाँच}\label{sec:b3:project-replicated-store:check}
+
+कमांड \code{store load} चार क्लाइंट थ्रेड चलाता है, हर एक तीन कुंजियों पर 150 यादृच्छिक कमांड भेजता है और हर एक को एक पंक्ति के रूप में दर्ज करता है: क्लाइंट, वे समय जिन पर अनुरोध भेजा गया और उत्तर प्राप्त हुआ, माइक्रोसेकंड में, उन थ्रेडों द्वारा साझा एक घड़ी पर, कुंजी, और परिणाम। जिस अनुरोध का उत्तर कभी नहीं आया, या जो त्रुटि के रूप में आया, उसे उसके अंत के स्थान पर और उसके किसी भी संभावित परिणाम के स्थान पर \code{?} के साथ दर्ज किया जाता है: हो सकता है उसका असर हुआ हो या न हुआ हो, शुरू होने के बाद किसी भी समय।
+
+जाँचकर्ता हर कुंजी को एक रजिस्टर मानता है, एक ऐसा मान जिसे लेखन बदलता है, पढ़ना लौटाता है और डिलीट खाली करता है, और खोज \cref{ch:b3:concurrency} की तरह करता है: वह ऑपरेशन चुनता है जो पहले आ सकता है, यानी जो उन सभी शेष ऑपरेशनों से पहले शुरू हुआ जिनका उत्तर है, उनके समाप्त होने से पहले; उसे रजिस्टर पर लागू करता है यदि उसका दर्ज परिणाम मेल खाता है; फिर पुनरावर्तन करता है। वह उन स्थितियों को याद रखता है जिन्हें उसने पहले ही अस्वीकार कर दिया है, यानी शेष ऑपरेशनों और एक रजिस्टर मान का एक समुच्चय, ताकि उन्हें दोबारा न खोजे। जिन ऑपरेशनों का उत्तर नहीं है, उन्हें अंत में छोड़ा जा सकता है।
+
+\omcodes{code/bachelor-3/32-project-replicated-store/listings/store/src/lincheck.rs}{46-55,57-86}{एक कुंजी के लिए खोज। \code{step} बताता है कि यदि ऑपरेशन अभी प्रभावी हो तो रजिस्टर कैसे बदलता है, या कि वह नहीं हो सकता, क्योंकि उसका परिणाम भिन्न होता।}\label{lst:b3:project-replicated-store:lincheck}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1.05cm, y=0.75cm, >={Stealth[length=1.6mm]},
+  op/.style={draw, fill=omDef!10, minimum height=4mm, inner sep=0pt}]
+\draw[->] (0,-0.6) -- (12,-0.6) node[right] {ms};
+\foreach \t in {0,2,...,10} { \draw (\t,-0.65) -- (\t,-0.55); \node[below] at (\t,-0.65) {\t}; }
+\foreach \c/\y in {1/4, 2/3, 3/2, 4/1} \node[anchor=east, font=\small] at (-0.2,\y) {क्लाइंट \c};
+\newcommand{\hop}[4]{\node[op, minimum width=#3*1.05cm-0.4pt, anchor=west] at (#1,#2) {}; \node at (#1+#3/2,#2+0.45) {#4};}
+\hop{0}{4}{4}{\code{SET a}}
+\hop{2}{3}{4}{\code{GET}: \code{a}}
+\hop{3}{2}{5}{\code{SET b}}
+\hop{7}{3}{2}{\code{GET}: \code{b}}
+\hop{10}{4}{1}{\code{GET}: ?}
+\node[op, minimum width=5.6cm, anchor=west, fill=omDef!4, dashed] at (5,1) {}; \node at (7.5,1.45) {\code{DEL}, कोई उत्तर नहीं};
+\draw[dashed, ->] (10.4,1) -- (11.8,1);
+\foreach \x/\y/\k in {1/4/1, 3.5/3/2, 5/2/3, 8/3/4, 9.5/1/5} { \fill[omProp] (\x,\y) circle (2pt); \node[omProp, below=1pt] at (\x,\y-0.15) {\k}; }
+\end{tikzpicture}
+\par\smallskip{\small एक कुंजी का एक छोटा इतिहास, जिसमें हर अनुरोध उसके भेजे जाने से उसके उत्तर तक खींचा गया है। क्रमांकित बिंदु एक रैखिकीकरण हैं: \code{a} का लिखना, \code{a} का पढ़ना, \code{b} का लिखना, \code{b} का पढ़ना, और फिर डिलीट, जो शायद कभी घटित ही न हुआ हो। इसलिए अंतिम पढ़ना \code{b} या कुछ नहीं लौटा सकता, और जाँचकर्ता दोनों स्वीकार करता है; वह \code{a} को अस्वीकार करता है, क्योंकि उस पढ़ने के शुरू होने से पहले वह अधिलिखित हो चुका था।}
+\end{omfigure}
+
+हर कुंजी को अलग-अलग जाँचना पर्याप्त है, क्योंकि \omterm{def:b3:concurrency:linearisability}{रैखिकीकरणीयता} स्थानीय है।
+
+\begin{proposition}[स्थानीयता]\label{prop:b3:project-replicated-store:local}
+कई कुंजियों पर ऑपरेशनों का इतिहास \omterm{def:b3:concurrency:linearisability}{रैखिकीकरणीय} है, यदि हर कुंजी के ऑपरेशन अकेले लेने पर एक \omterm{def:b3:concurrency:linearisability}{रैखिकीकरणीय} इतिहास बनाते हैं।
+\end{proposition}
+
+\begin{proof}
+प्रयुक्त तथ्य: \cref{def:b3:concurrency:linearisability}। हर कुंजी $k$ के लिए एक रैखिकीकरण तय कीजिए, यानी उसके ऑपरेशनों का एक क्रम $o_1, o_2, \ldots$ जो रजिस्टर का एक सही इतिहास है और वास्तविक-समय क्रम को बनाए रखता है। हर ऑपरेशन $o_j$ को समय $t(o_j) = \max_{i \leq j} \mathrm{start}(o_i)$ दीजिए। तब $t(o_j) \geq \mathrm{start}(o_j)$, और $t(o_j) \leq \mathrm{end}(o_j)$: यदि कोई $o_i$, जिसके लिए $i \leq j$ हो, $o_j$ के समाप्त होने के बाद शुरू हुआ, तो $o_j$ वास्तविक समय में $o_i$ से पहले होता और क्रम में भी उससे पहले आता, इसलिए $i > j$, जो एक विरोधाभास है। क्रम के साथ समय कभी घटता नहीं। अब सभी कुंजियों के सभी ऑपरेशनों को समय के अनुसार छाँटिए, और एक कुंजी के बराबर समय वाले ऑपरेशनों को उस कुंजी के क्रम में उनके स्थान के अनुसार। परिणाम हर कुंजी का क्रम बनाए रखता है, इसलिए हर कुंजी एक सही रजिस्टर इतिहास देखती है, और अलग-अलग कुंजियों के ऑपरेशन एक-दूसरे पर असर नहीं डालते। यह वास्तविक-समय क्रम भी बनाए रखता है: यदि $a$ के समाप्त होने के बाद $b$ शुरू हुआ, तो $t(a) \leq \mathrm{end}(a) < \mathrm{start}(b) \leq t(b)$।
+\end{proof}
+
+सत्र लोड को तीन रेप्लिका पर चलाता है और उसके 0.4 सेकंड बाद लीडर को मार देता है, फिर इतिहास की जाँच करता है।
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m6_session.txt}{छह सौ ऑपरेशन, जिनमें से किल के समय चालू ऑपरेशनों के परिणाम अज्ञात हैं; इतिहास की हर तीनों कुंजी पर एक रैखिकीकरण है।}\label{out:b3:project-replicated-store:m6}
+
+जो इतिहास \omterm{def:b3:concurrency:linearisability}{रैखिकीकरणीय} पाया जाता है, वह केवल इतना दिखाता है कि इस रन में कोई गलती नहीं हुई। स्टोर के रीड वास्तव में हमेशा \omterm{def:b3:concurrency:linearisability}{रैखिकीकरणीय} नहीं होते: लीडर रीड का उत्तर अपने मैप से देता है, और दो स्थितियों में उसका मैप कमिट की गई स्थिति से पीछे होता है (अभ्यास~\ref{exo:b3:project-replicated-store:7} देखिए)। \omterm{def:b3:replication-and-consensus:raft}{Raft} पेपर का उपाय यह है कि लीडर रीड का उत्तर देने से पहले सुनिश्चित करे कि उसे पदच्युत नहीं किया गया है, इसके लिए वह पहले बहुमत के साथ हार्टबीट का आदान-प्रदान करे; हार्टबीट पर आधारित लीज़ यह आदान-प्रदान टाल देती है, पर तब सुरक्षा सीमित घड़ी-विचलन पर निर्भर हो जाती है। % ledger: b3:raft-reads
+क्रेट के परीक्षण छह माइलस्टोन को कवर करते हैं:
+
+\begin{center}
+\small
+\begin{tabular}{p{0.22\linewidth}p{0.68\linewidth}}
+\hline
+परीक्षण फ़ाइल & यह क्या जाँचती है \\
+\hline
+\code{lincheck.rs} & प्रोटोकॉल का प्रिंट और वापस पार्स होना; हाथ से बनाए इतिहासों पर चेकर, जिनमें ऊपर वाला चित्र, एक बासी रीड, और बिना उत्तर वाले राइट और डिलीट शामिल हैं \\
+\code{wal_crash.rs} & हर बाइट पर कट (\cref{prop:b3:project-replicated-store:replay}); हर पलटी हुई बाइट रिप्ले को उसके रिकॉर्ड पर रोक देती है; CRC-32 जाँच-मान \\
+\code{raft_sim.rs} & 2\,000 सिम्युलेटेड रन, किसी सुरक्षा उल्लंघन के बिना; \cref{out:b3:project-replicated-store:m3} का सारांश; दोनों दोष पकड़े गए; चुनाव की बाधा; पदच्युत लीडर द्वारा बासी रीड \\
+\code{cluster.rs} & तीन प्रक्रियाएँ: लीडर मारा गया, हर स्वीकृत राइट नए लीडर से वापस पढ़ा गया, पुराना लीडर अद्यतन हुआ; किल के अंतर्गत इतिहास \omterm{def:b3:concurrency:linearisability}{रैखिकीकरणीय} जाँचा गया \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{मापन}\label{sec:b3:project-replicated-store:measure}
+
+\omterm{def:b3:replication-and-consensus:replication}{प्रतिकृतिकरण} की एक कीमत होती है। कमांड \code{store bench} 16 क्लाइंट चलाता है, जो 3 सेकंड तक लीडर को \code{SET} कमांड भेजते हैं, हर क्लाइंट अगला भेजने से पहले अपना उत्तर प्रतीक्षा करता है, और स्वीकृत राइट गिनता है। फ़्लैग \code{--batch} मुख्य लूप को पहले से प्रतीक्षारत हर घटना लेने देता है, 256 तक, उसके बाद ही वह लॉग को फ़्लश करता है, ताकि एक \code{sync_all} कई क्लाइंटों के राइट एक साथ कवर करे।
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/bench.txt}{लेखक के लैपटॉप पर प्रति सेकंड राइट, एक रेप्लिका और उसी मशीन पर तीन, हर बार बैचिंग के बिना और उसके साथ।}\label{out:b3:project-replicated-store:bench}
+
+बैचिंग के बिना हर राइट लीडर पर लॉग का एक फ़ोर्स्ड फ़्लश लेता है, और तीन रेप्लिका के साथ फ़ॉलोअर पर एक और फ़्लश, उससे पहले कि लीडर बहुमत गिन सके: एक रेप्लिका लगभग 260 राइट प्रति सेकंड स्वीकार करती है, तीन लगभग 150। बैचिंग के साथ एक ही क्षण पर प्रतीक्षारत राइट अपने फ़्लश साझा कर लेते हैं, और लाभ बड़ा है: एक रेप्लिका के लिए छह गुने से अधिक और तीन के लिए दो गुने से अधिक। अभ्यास~\ref{exo:b3:project-replicated-store:12} इन संख्याओं का एक मॉडल बनाता है।
+
+\begin{inpractice}
+वास्तविक उपयोग के लिए एक स्टोर को तीन चीज़ों की आवश्यकता होती है, जो इस स्टोर में छोड़ दी गई हैं। पाइपलाइनिंग: लीडर पिछले एंट्री स्वीकार होने से पहले फ़ॉलोअर को नई एंट्री भेज सकता है, ताकि नेटवर्क और डिस्क एक साथ काम करें। लॉग पर सीमा, जो यहाँ हमेशा बढ़ता रहता है: कोई रेप्लिका समय-समय पर अपने मैप का स्नैपशॉट लिख सकती है और उससे पहले का लॉग हटा सकती है, और बहुत पीछे रह गए फ़ॉलोअर को स्नैपशॉट भेज सकती है (अभ्यास~\ref{exo:b3:project-replicated-store:9} केवल फ़ाइल को संपीड़ित करता है)। रेप्लिकाओं के समुच्चय में बदलाव, जिनका \cref{ch:b3:replication-and-consensus} उल्लेख करता है: नई रेप्लिका जोड़ने से पुराना और नया समुच्चय एक साथ दो बहुमत कभी नहीं बनने देना चाहिए।
+\end{inpractice}
+
+\section{अभ्यास}\label{sec:b3:project-replicated-store:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:1}
+वे बाइट लिखिए जो एक क्लाइंट कुंजी \code{ferry} को \code{8h15} पर सेट करने के लिए भेजता है, और उन्हें गिनिए। फिर सर्वर का उत्तर दीजिए उन पंक्तियों के लिए, \code{SET a=b 1}, \code{SET a b=c}, \code{GET a b}, \code{DEL}\,{\ttfamily\textvisiblespace}\,{\ttfamily\textvisiblespace}\code{a} (दो स्पेस), \code{status}, और उन तीन बाइटों के लिए जो \code{GET} है और बिना न्यूलाइन के भेजी गईं, ठीक पहले जब क्लाइंट कनेक्शन बंद करता है।
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:2}
+\cref{out:b3:project-replicated-store:m2} की रेप्लिका तब क्रैश होती है जब उसकी लॉग फ़ाइल के ठीक 100 बाइट डिस्क तक पहुँच चुके हों। रीस्टार्ट पर वह कौन-से रिकॉर्ड पाती है, \code{Wal::open} के बाद फ़ाइल कितनी लंबी है, और कौन-सा \code{bridge} का मान कोई क्लाइंट पढ़ सकता है? कौन-से क्लाइंटों को \code{OK} मिला हो सकता है?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:3}
+तीन रेप्लिकाओं के लॉग में एंट्री के चुनाव \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} हैं: S1: 1, 1, 2; S2: 1, 1, 3; S3: 1, 1। तीनों चुनाव \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} 3 में हैं और किसी ने उसमें वोट नहीं दिया है। इनमें से कौन चुनाव \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} 4 जीत सकता है? यदि S1 जीतता है, तो S2 की तीसरी एंट्री का क्या होता है, और क्यों इससे कोई स्वीकृत राइट नहीं खोता?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:4}
+तीन रेप्लिका \code{--stagger} के साथ शुरू की जाती हैं, और सत्र \code{store send 1 SET x 1} चलाता है, रेप्लिका~2 को \code{kill -9} से मारता है, \code{store send 3 SET y 2} चलाता है, रेप्लिका~3 को उसी तरीके से मारता है, और \code{store send 1 SET z 3}, \code{store send 1 GET x} और \code{store send 1 STATUS} चलाता है। हर वह पंक्ति बताइए जो कमांड छापते हैं, और तीसरी की व्याख्या कीजिए।
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:5}
+\code{decode_all} के एक पहले संस्करण ने लंबाई फ़ील्ड पर भरोसा किया: उसने हेडर के अंत से \code{min(at + 8 + len, bytes.len())} तक के बाइट पेलोड माने, चेकसम जाँचे बिना। दो राइट \code{SET bridge open} और \code{SET bridge closed} वाली लॉग फ़ाइल को उसके अंत से 5 बाइट पहले काटिए और दिखाइए कि यह संस्करण क्या रिप्ले करता है। उसे ठीक कीजिए, और हर कट पर सुधार का परीक्षण कीजिए।
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:6}
+एक कमांड \code{CAS key old new} जोड़िए, जो \code{key} को \code{new} पर सेट करता है यदि उसका मान \code{old} हो, उत्तर देता है \code{OK} यदि वह हुआ, \code{VALUE v} मिले मान के साथ यदि नहीं हुआ, और \code{NOTFOUND} यदि कुंजी नहीं है। लीडर इसका निर्णय कब ले, जब उसे मिले, या जब वह इसे लागू करे? निर्णय को लागू कीजिए और परीक्षण कीजिए कि चार कमांडों के लॉग पर हर रेप्लिका एक ही उत्तर देती है।
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:7}
+दो रन दिखाइए जिनमें स्टोर द्वारा उत्तर दिया गया \code{GET} ऐसा मान लौटाता है जिसे कोई इतिहास रैखिकीकृत नहीं कर सकता: एक में लीडर बाकी दो रेप्लिकाओं से कटा हुआ है, एक में लीडर अभी-अभी चुना गया है। फिर एक रीड इंडेक्स का वर्णन कीजिए: \code{GET} मिलने पर लीडर क्या रिकॉर्ड करता है, किसकी प्रतीक्षा करता है, और दोनों रनों में से हर एक का उत्तर तब सही होता है या बिल्कुल नहीं, क्यों।
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:8}
+तीन रेप्लिका, बिना हानि और बिना किसी अन्य ट्रैफ़िक के, उस क्षण से \omterm{def:b3:replication-and-consensus:raft}{Raft} संदेश गिनिए जब लीडर एक राइट प्रस्तावित करता है, उस क्षण तक जब वह उसे लागू करता है, और वे संदेश जिनसे फ़ॉलोअर जानते हैं कि राइट कमिट हो गया है। $N$ रेप्लिका के लिए गिनतियाँ क्या हैं?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:9}
+लॉग फ़ाइल केवल बढ़ती है: हर वोट रिकॉर्ड बना रहता है, और हर एंट्री भी जो बाद में किसी अन्य से बदली गई। एक फ़ंक्शन लिखिए जो रिकॉर्ड की एक सूची को सबसे छोटी सूची में संपीड़ित करे जो उसी चुनाव \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल}, वोट और लॉग तक रिप्ले होती हो, और परीक्षण कीजिए कि दोनों एक ही स्थिति पर रिप्ले होते हैं, उस लॉग पर जो इंडेक्स 1 पर एक खाली एंट्री से शुरू होता है, फिर 20 चुनाव \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} रखता है, जिनमें हर \omterm{def:b3:replication-and-consensus:raft}{कार्यकाल} $t$ एक वोट रिकॉर्ड और इंडेक्स $2t$ से पाँच एंट्री लिखता है। इसके 121 रिकॉर्डों में से कितने बचते हैं?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:10}
+सिद्ध कीजिए कि \cref{lst:b3:project-replicated-store:lincheck} की खोज सही लौटती है यदि और केवल यदि कुंजी के इतिहास का एक ऐसा रैखिकीकरण हो जिसमें से कुछ ऐसे ऑपरेशन हटाए गए हों जिनका कोई उत्तर नहीं है। पहले सिद्ध कीजिए कि कोई ऑपरेशन ऐसे रैखिकीकरण का पहला तभी हो सकता है जब वह हर ऐसे ऑपरेशन से पहले शुरू हुआ हो जिसका उत्तर था और जो समाप्त हो चुका था, फिर कि खंडित अवस्थाओं को याद रखने से कोई परिणाम नहीं बदलता।
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:11}
+सिम्युलेटर का पहला दोष बिना वोट रिकॉर्ड के एक नोड को रीस्टार्ट करता है; दूसरा, क्रैश पर, नोड के अंतिम चरण के रिकॉर्ड खो देता है, उसके संदेश भेजे जाने के बाद। हर एक के लिए समझाइए कि कौन-सी \omterm{def:b3:concurrency:properties}{सुरक्षा गुण} टूटता है और कैसे, और एक छोटा रन बनाइए जो उसे तोड़े। 5\,\% हानि और हर नोड और टिक पर 0.5\,\% क्रैश के साथ 2\,000 रनों में, पहला दोष 107 रनों में सुरक्षा तोड़ता है, जिनमें से 106 पहले चुनाव सुरक्षा के माध्यम से; और दूसरा 18 रनों में, जिनमें से 17 पहले लीडर पूर्णता के माध्यम से। हर दोष वह गुण सबसे अधिक बार क्यों तोड़ता है?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:12}
+\cref{out:b3:project-replicated-store:bench} से लेखक के लैपटॉप पर एक फ़ोर्स्ड फ़्लश का समय अनुमानित कीजिए। चार संख्याओं का एक मॉडल बनाइए, जिसमें फ़्लश का समय हो और वह संख्या जब मुख्य लूप अपनी घटनाएँ लेता है तब प्रतीक्षारत राइट की, और बताइए कि 16 क्लाइंटों के साथ बैचिंग के लाभ को क्या सीमित करता है। तीन रेप्लिका के साथ लाभ एक रेप्लिका से कम क्यों है?
+\end{exercise}

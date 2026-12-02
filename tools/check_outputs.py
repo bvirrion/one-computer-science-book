@@ -55,7 +55,7 @@ def main() -> int:
             n += 1
             chapter = path.parent.parent
             measured = path.stem in measured_stems(chapter)
-            if measured and "laptop" not in caption_after(src, m.end()):
+            if measured and not any(w in caption_after(src, m.end()) for w in ("laptop", "portable", "ordinateur", "portátil", "notebook", "लैपटॉप", "محمول", "لابتوب", "笔记本")):
                 print(f"NO LAPTOP {tex.relative_to(ROOT)}: {m.group(1)} is measured, and its caption must say on what")
                 bad += 1
             if path in seen:

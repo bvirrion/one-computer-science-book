@@ -1,0 +1,436 @@
+% Book 4, Year 2, chapter 31 -- project: a key-value server in Rust.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 31.
+\chapter{مشروع: خادم مخزن مفتاح-قيمة}\label{ch:b2:project-key-value-server}
+
+يستمع خادم هذا الفصل على \code{127.0.0.1:44310}، ويحتفظ بخريطة من مفاتيح من نوع سلسلة نصية إلى قيم من نوع سلسلة نصية. وهو
+يتحدّث بروتوكولًا نصيًّا قائمًا على الأسطر: يُرسل العميل \code{SET k v}، \code{GET k}، \code{DEL k}، \code{COUNT} أو
+\code{QUIT}، سطرًا واحدًا لكل أمر، ويتلقّى سطرًا واحدًا لكل منها: \code{OK}، \code{VALUE v}، \code{NOTFOUND}، \code{COUNT n} أو
+\code{ERR} يتبعه سبب. ويخدم عملاء كثيرين في آنٍ واحد، ويستعيد حالته بعد \omterm{def:b2:project-key-value-server:log}{إعادة التشغيل} بإعادة تشغيل \omterm{def:b2:project-key-value-server:log}{سجل إلحاقي فقط}،
+ويُقاس أداؤه تحت \omterm{def:b2:project-key-value-server:load-test}{اختبار الحمل}. يُكتب بلغة Rust باستعمال المكتبة القياسية وحدها، في ستة مراحل، لكلٍّ منها
+شيفرتها ومخرجاتها واختباراتها؛ وسيجعل كتاب السنة الثالثة الخادم نفسه يصمد أمام فقدان جهاز.
+
+\begin{recall}
+\omterm{def:b2:rust-ownership:ownership}{الملكية} \omterm{def:b2:rust-ownership:borrow}{والاستعارة} ومدد الحياة (انظر \cref{ch:b2:rust-ownership})؛ و\code{Result} ومُعامِل \code{?}
+(انظر \cref{ch:b2:rust-enums-and-errors})؛ traits وكائنات \omterm{def:b2:rust-traits-and-generics:trait}{السمة} (انظر \cref{ch:b2:rust-traits-and-generics}). خيوط التنفيذ،
+الأقفال، وأقفال القراءة والكتابة، وقاعدة ترتيب الأقفال التي تمنع التعطّل المتبادل
+(انظر \cref{prop:b2:threads-and-synchronisation:order}). يحمل \omterm{def:b2:transport-layer:tcp}{اتصال TCP} تدفقًا من البايتات دون حدود للرسائل،
+لذلك يجب على البروتوكول أن يُؤطِّر رسائله (انظر \cref{sec:b2:sockets:framing}، \cref{sec:b2:transport-layer:tcp}).
+يكشف CRC-32 كل دفعة من الأخطاء يبلغ طولها 32 بتًّا على الأكثر (انظر \cref{thm:b2:link-layer:crc-burst}). كتاب السنة الأولى: جداول التجزئة،
+التي تستغرق عملياتها زمنًا ثابتًا متوقَّعًا.
+\end{recall}
+
+\begin{definition}[مخزن مفتاح-قيمة]\label{def:b2:project-key-value-server:kv}
+\emph{مخزن مفتاح-قيمة}\index{مخزن مفتاح-قيمة} هو خدمة تحتفظ بخريطة منتهية من المفاتيح إلى القيم، وتقدّم
+ثلاث عمليات عليها: ضبط قيمة مفتاح، واسترجاع قيمة مفتاح، وحذف مفتاح. ولا تقدّم استعلامًا على
+القيم، ولا ضمًّا ولا مخطّطًا: العميل الذي يحتاج إليها يبنيها من المفاتيح.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[b/.style={draw, rounded corners=2pt, font=\small, align=center, minimum height=8mm},
+  >={Stealth[length=1.8mm]}]
+\foreach \i in {0, 1, 2} \node[b, minimum width=14mm] (c\i) at (0, -\i*1.05) {\foreignlanguage{arabic}{عميل \mbox{\textdir TLT \the\numexpr\i+1\relax}}};
+\node[b, minimum width=22mm] (l) at (3.2, -1.05) {\foreignlanguage{arabic}{المستمِع}\\\scriptsize\code{:44310}};
+\node[b, minimum width=16mm] (q) at (6.4, -1.05) {طابور};
+\foreach \i in {0, 1, 2, 3} \node[b, minimum width=16mm, fill=omDef!8] (w\i) at (8.6, 0.3-\i*0.9) {\foreignlanguage{arabic}{عامل \mbox{\textdir TLT \i}}};
+\foreach \i/\y in {0/0.3, 1/-0.6, 2/-1.5} \node[b, minimum width=12mm, fill=omProp!10, font=\scriptsize] (s\i)
+  at (11.2, \y) {\foreignlanguage{arabic}{شظية \mbox{\textdir TLT \i}}};
+\node[font=\small] at (11.2, -2.15) {$\vdots$};
+\node[b, minimum width=12mm, fill=omProp!10, font=\scriptsize] (s3) at (11.2, -2.9) {\foreignlanguage{arabic}{شظية \mbox{\textdir TLT 15}}};
+\node[b, minimum width=12mm, fill=omMeth!12] (log) at (11.2, -4.2) {السجل};
+\foreach \i in {0, 1, 2} \draw[<->] (c\i.east) -- (l.west);
+\draw[->] (l) -- node[above=2pt, font=\scriptsize] {قبول} (q);
+\foreach \i in {0, 1, 2, 3} \draw[->] (q.east) -- (w\i.west);
+\draw[->, omProp] (w0.east) -- (s0.west); \draw[->, omProp] (w1.east) -- (s2.west); \draw[->, omProp] (w3.east) -- (s3.west);
+\draw[->, omMeth] (s3.south) -- (log.north);
+\draw[->, omMeth] (s2.east) to[bend left=50] (log.east);
+\end{tikzpicture}
+\par\smallskip{\small بنية الخادم في نهاية المرحلة 4. يقبل المستمِع الاتصالات ويضعها
+في طابور؛ تأخذها مجموعة ثابتة من العمّال، لكل منها عامل واحد، فتجيب عن الطلبات. يقفل الطلبُ الشظيةَ الواحدة التي تحمل
+مفتاحَه؛ ويُلحَق التغيير بالسجل تحت قفل تلك الشظية.}
+\end{omfigure}
+
+\section{المرحلة 1: البروتوكول}\label{sec:b2:project-key-value-server:protocol}
+
+الطلب سطرٌ واحد من النص؛ يحوّله المُحلِّل إلى قيمة من نوع \omterm{def:b2:rust-enums-and-errors:enum}{التعداد}، أو إلى سبب عدم كونه كذلك. المفاتيح والقيم
+كلماتٌ بلا فراغات، لذلك فالوسائط هي كلمات السطر.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/protocol.rs}{22}{43}{المُحلِّل: من سطر إلى
+\code{Command}، أو السبب في \code{Err}}\label{lst:b2:project-key-value-server:parse}
+
+تسرد المطابقةُ على الزوج (الكلمةُ الأولى، قائمةُ الوسائط) الصيغَ الصالحة أولًا، ثم خطأً واحدًا لكل أمر بعدد
+خاطئ من الوسائط؛ ويلتقط الفرعُ الأخير كلَّ كلمة غير معروفة، بما فيها ما كُتب بأحرف صغيرة. والتعدادان \code{Command}
+و\code{Reply} يطبّقان \code{Display}، فيُطبَع الردّ بواسطة \code{writeln!} كما هو، ويُكتب الأمر
+سطرًا هو الذي جاء منه: سيخزّن سجل المرحلة 4 الأوامر بهذه الصيغة. وتختبر اختبارات الوحدة كل أمر
+وأحدَ عشرَ سطرًا مشوّهًا يغطّي كل سبب للخطأ، وسطرًا واحدًا أطولَ من الحد المسموح، وأنّ طباعة ألف أمر عشوائي ثم تحليلها تُعيد الأوامر
+نفسها.
+
+\section{المرحلة 2: عميل واحد في كل مرة}\label{sec:b2:project-key-value-server:single}
+
+الاتصال تدفّقٌ من البايتات. يقرأ الخادم هذا التدفّق عبر مخزن مؤقت، حتى محرف السطر الجديد التالي، بحيث
+يُعالَج الطلب المنقسم على مقطعين من TCP، وكذلك طلبان في مقطع واحد، فالتأطير هو محرف السطر الجديد. أمّا السطر
+الذي يتجاوز \omterm{def:b2:text-algorithms:border}{الحدّ}، أو تدفّقٌ ينتهي في منتصف سطر، فلا يمكن إعادةُ مزامنته، ويُغلَق الاتصال
+بعد رسالة \code{ERR} واحدة.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{15}{46}{اتصال واحد: قراءة سطر، وتحليله،
+وتطبيقه، والردّ عليه}\label{lst:b2:project-key-value-server:handle}
+
+تمرّ الردود عبر \code{BufWriter} وتُفرَّغ حين لا يكون في مخزن القارئ المؤقت طلبٌ ينتظر: كتابةٌ
+واحدة \code{write} لدفعة من الطلبات، فلا يبقى ردّ معلّقًا والعميل ينتظره. وأبسط خادم يستدعي
+\code{handle} لكل اتصال مقبول على التوالي:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{48}{60}{المرحلة 2: اتصال واحد في
+كل مرة}\label{lst:b2:project-key-value-server:one}
+
+\code{accepted} يُبقي الخادم قيد التشغيل حين يفشل \code{accept} واحد، كما يفعل حين يعيد العميل ضبط اتصاله
+قبل أن يأخذه الخادم، أو حين لا يبقى واصف ملف متاح تحت \omterm{def:b2:project-key-value-server:log}{الضغط}: فكتابة \code{stream?} بدلًا منه تُنهي
+الخادم كلّه عند أول خطأ من هذا النوع، وفي \omterm{def:b2:project-key-value-server:pool}{مجموعة الخيوط} أدناه كانت ستغلق الطابور أيضًا وتُسرّح كل العمّال.
+
+يتّصل عميل \code{client.rs} (مع إعادة المحاولة بينما يبدأ الخادم)، ويرسل سطرًا ويقرأ سطرًا في المقابل. ويتولّى برنامج
+العرض تشغيل خادم المراحل التالية في \omterm{def:b2:threads-and-synchronisation:thread}{خيط تنفيذ} خاص به ضمن عمليته، ويجري جلسة مكتوبة مسبقًا
+ضدّه، ويقرأ السجل مرة أخرى:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/demo.rs}{21}{29}{العرض التوضيحي: فتح السجل، وبناء المخزن منه،
+وتقديم الخدمة على المنفذ 44310}\label{lst:b2:project-key-value-server:demo}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/demo.txt}{جلسةٌ مكتوبة مسبقًا، ثم السجل مقروءًا مجددًا:
+أربعة سجلات ومفتاح واحد.}\label{out:b2:project-key-value-server:demo}
+
+أمرا \code{SET}، وثالثٌ يستبدل قيمة، وأمرُ \code{DEL} واحد يحذف مفتاحًا: أربعة سجلات، لأن أمر \code{DEL}
+لمفتاح غير موجود لا يغيّر شيئًا ولا يُسجَّل. وإعادة تشغيلها تُبقي مفتاحًا واحدًا. ومع اتصال واحد في كل مرة،
+ينتظر عميل ثانٍ حتى يرسل الأول \code{QUIT}: والعميل الذي يتّصل ويبقى خاملًا يوقف الخادم عن
+الجميع.
+
+\section{المرحلة 3: عملاء كثيرون}\label{sec:b2:project-key-value-server:concurrency}
+
+يمنح أول حلّ كل اتصال \omterm{def:b2:threads-and-synchronisation:thread}{خيط تنفيذ} خاصًّا به:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{62}{70}{\omterm{def:b2:threads-and-synchronisation:thread}{خيط تنفيذ} لكل
+اتصال}\label{lst:b2:project-key-value-server:per-connection}
+
+يتحقّق المترجم من المشاركة: الإغلاق ينقل \code{Arc<Shared>} إلى \omterm{def:b2:threads-and-synchronisation:thread}{خيط التنفيذ}، و\code{Shared} يحمل
+\code{Box<dyn Store>} التي يشترط trait الخاص بها \code{Send + Sync}، فلن يُترجَم مخزن لا يمكن مشاركته بأمان بين
+الخيوط. ويكلّف \omterm{def:b2:threads-and-synchronisation:thread}{خيط التنفيذ} لكل اتصال مكدّسًا وعملية إنشاء لكل عميل، ولا شيء يحدّ
+عدد الخيوط: عشرة آلاف عميل يُنشئون عشرة آلاف \omterm{def:b2:threads-and-synchronisation:thread}{خيط تنفيذ}.
+
+\begin{definition}[مجموعة خيوط]\label{def:b2:project-key-value-server:pool}
+\emph{مجموعة خيوط}\index{مجموعة خيوط} هي مجموعة ثابتة من الخيوط، وهي \emph{عمّال}، تأخذ المهام من طابور
+مشترك وتنفّذها واحدةً بعد أخرى. وإرسال المهمّة يضعها في الطابور، ولا يُنشأ خيط لكل مهمّة.
+\end{definition}
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{72}{93}{مجموعة عمّال تغذّيها
+قناة واحدة}\label{lst:b2:project-key-value-server:pool}
+
+طرف الاستقبال من القناة محميّ بقفل، لأنّ خيطًا واحدًا في كل مرّة قد يأخذ منها؛ والحارس متغيّر مؤقّت للعبارة التي تستدعي \code{recv}،
+فيُفكّ القفل قبل معالجة الاتصال لا بعدها. وهنا تكون المهمّة اتصالًا كاملًا، فتخدم مجموعة من $w$ عمّال
+$w$ عميلًا في وقت واحد، ويبقى الآخرون في الطابور: تحدّ المجموعة من الموارد،
+بثمن مشكلة العميل الخامل للعميل رقم $(w + 1)$. أمّا \omterm{def:b2:sockets:event-loop}{حلقة الأحداث}
+(انظر \cref{def:b2:sockets:event-loop}) فتخدم أيّ عدد من العملاء الخاملين بخيط واحد، ويعود إليها المجلّد الخاص بالسنة الثالثة.
+
+يجب أن يكون المخزن نفسه مشتركًا. تضع النسخة الأولى الخريطة كلّها خلف \code{Mutex} واحد، فكلّ طلب من
+كلّ عامل من العمّال يأخذ ذلك القفل الواحد.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/store.rs}{12}{44}{trait المخزن، وتغييرٌ يُجرى
+تحت قفلٍ يملكه المستدعي}\label{lst:b2:project-key-value-server:store}
+
+\begin{definition}[التجزئة الأفقية، قفل بالشرائح]\label{def:b2:project-key-value-server:shard}
+\emph{التجزئة الأفقية}\index{التجزئة الأفقية} تقسّم الخريطة إلى $N$ جزءًا، هي \emph{شظايا}، وتضع كلّ مفتاح في الشظية
+المرقّمة بباقي قسمة تجزئة المفتاح على $N$. ومع قفل واحد لكل شظية، \emph{قفل بالشرائح}\index{قفل بالشرائح}، يمضي طلبان على مفتاحين
+من شظيتين مختلفتين بالتوازي.
+\end{definition}
+
+\needspace{16\baselineskip}
+\omcode{code/bachelor-2/31-project-key-value-server/listings/store.rs}{109}{122}{المخزن المجزّأ: قفل قراءة من أجل
+\code{GET}، وقفل كتابة من أجل \code{SET} و\code{DEL}}\label{lst:b2:project-key-value-server:sharded}
+
+تقع كلّ شظية خلف قفل قراءة--كتابة، فتمضي طلبات \code{GET} كثيرة على الشظية نفسها معًا أيضًا. و\code{COUNT}
+يأخذ أقفال القراءة \omterm{def:b2:project-key-value-server:shard}{للشظايا} واحدًا تلو الآخر، وجوابه مجموعُ أعدادٍ أُخذت في لحظات مختلفة قليلًا، وهو ليس العدد الدقيق في أيّ لحظة
+واحدة إن وقعت كتابات في الأثناء (انظر \cref{exo:b2:project-key-value-server:5} فيما يراه عميل بلا قفل).
+أمّا \omterm{def:b2:project-key-value-server:log}{الضغط} في المرحلة التالية، فيمسك كلّ \omterm{def:b2:project-key-value-server:shard}{الشظايا} ثم السجل: عدّة أقفال
+في وقت واحد.
+
+\begin{proposition}[ترتيب الأقفال]\label{prop:b2:project-key-value-server:lock-order}
+نرقّم الأقفال: الشظية $i$ هي القفل $i$ حيث $0 \le i < N$، والسجل هو القفل $N$. فإن كانت كل عملية تمسك عدّة أقفال منها
+تكتسبها بترتيب تصاعدي، كما تفعل \code{SET} و\code{DEL} \omterm{def:b2:project-key-value-server:log}{والضغط} و\code{MSET} في
+\cref{exo:b2:project-key-value-server:10}، فإنّ الخادم لا يمكن أن يقع في تعطّل متبادل.
+\end{proposition}
+
+\begin{proof}
+تأخذ \code{SET} أو \code{DEL} قفل شظية واحدًا ثم السجل، فالترتيب تصاعدي. ويمسك \code{COUNT} قفلًا واحدًا في كل مرّة.
+يأخذ \omterm{def:b2:project-key-value-server:log}{الضغط} \omterm{def:b2:project-key-value-server:shard}{الشظايا} بالترتيب $0, 1, \dots, N-1$، ثم السجل. وحسب \cref{prop:b2:threads-and-synchronisation:order}،
+تكوّن مجموعةٌ من الخيوط تنتظر بعضها بعضًا دائرةً، يمسك فيها كلّ خيط قفلًا رقمه أصغر من
+القفل الذي ينتظره؛ وبتتبّع الدائرة تتزايد الأرقام تزايدًا صارمًا طوال الدورة، حتى تعود إلى الرقم الأوّل،
+وهذا مستحيل.
+\end{proof}
+
+في \cref{exo:b2:project-key-value-server:6} يظهر التعطّل المتبادل الذي يُحدثه طلبا \code{MSET} حين يأخذ كلٌّ منهما
+الأقفال بترتيب مفاتيحه الخاصة.
+
+\section{المرحلة 4: الاستمرارية}\label{sec:b2:project-key-value-server:persistence}
+
+تزول الخريطة الموجودة في الذاكرة مع العملية. يكتب الخادم كلّ تغيير إلى ملف قبل أن يطبّقه،
+ويعيد بناء الخريطة من ذلك الملف عند بدئه.
+
+\begin{definition}[سجل إلحاقي فقط، إعادة التشغيل، الضغط]\label{def:b2:project-key-value-server:log}
+\emph{سجل إلحاقي فقط}\index{سجل إلحاقي فقط} هو ملف لا تُضاف إليه السجلات إلّا في آخره. أمّا \emph{إعادة التشغيل}\index{إعادة التشغيل}
+لسجلّ تغييرات فهي تطبيق سجلاته بالترتيب على حالة فارغة. أمّا \emph{الضغط}\index{الضغط}
+فهو استبدال السجل بسجل أقصر تُعطي إعادة تشغيله الحالة نفسها.
+\end{definition}
+
+يجب أن يُعثَر على السجل من جديد حتى لو انتهى الملف في منتصف أحد السجلات، لذلك يُؤطَّر بطوله، ويُتحقَّق منه
+بقيمة CRC-32 الخاصة به:
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=2.1em]{15}
+\bitheader{0,3,4,7,8,14} \\
+\bitbox{4}{\scriptsize الطول: 7، ترتيب البايتات الصغير الأولوية} & \bitbox{4}{\scriptsize مجموع CRC-32 من 7 بايتات}
+& \bitbox{1}{\scriptsize\code{S}} & \bitbox{1}{\scriptsize\code{E}} & \bitbox{1}{\scriptsize\code{T}}
+& \bitbox{1}{\scriptsize{\ttfamily\textvisiblespace}} & \bitbox{1}{\scriptsize\code{a}} & \bitbox{1}{\scriptsize{\ttfamily\textvisiblespace}}
+& \bitbox{1}{\scriptsize\code{1}}
+\end{bytefield}
+\par\smallskip{\small سجل \code{SET a 1}، بايتًا بايتًا: أربعة بايتات للطول، وأربعة لقيمة CRC، ثم الأمر كما يُطبع
+كما يُطبع. يزيد السجل على الأمر بمقدار 8 بايتات.}
+\end{omfigure}
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{44}{73}{\omterm{def:b2:project-key-value-server:log}{إعادة التشغيل}: تطبيق كلّ سجل كامل، والتوقّف
+عند أوّل سجل قصير أو تالف أو ليس تغييرًا}\label{lst:b2:project-key-value-server:replay}
+
+لا يكفي CRC وحده. فقد يترك نظام الملفات أصفارًا في نهاية الملف بعد تعطّل، وأربعة بايتات للطول قيمتها 0
+تليها أربعة بايتات لقيمة CRC قيمتها 0 تكوّن إطارًا صالحًا، لأنّ قيمة CRC-32 لمجموعة خالية من البايتات تساوي 0. ويكشفه المحلّل:
+السطر الفارغ ليس أمرًا.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{81}{101}{فتح: \omterm{def:b2:project-key-value-server:log}{إعادة التشغيل}، وقطع الذيل المبتور، ثم
+الإلحاق من هناك}\label{lst:b2:project-key-value-server:open}
+
+لقطع الذيل أهمية: فبدونه يُلحَق السجل التالي بعد البايتات المبتورة،
+وتتوقّف \omterm{def:b2:project-key-value-server:log}{إعادة التشغيل} عند البايتات المبتورة فيضيع السجل الجديد كذلك. وتحدّد السياسة متى يُرسَل \code{OK}: بعد
+\code{sync_data}، يكون السجل على القرص؛ ومن دونه يبقى في ذاكرة نظام التشغيل، فيضيع إذا فقد الجهاز
+الطاقة، لكنّه لا يضيع إن تعطّل الخادم وحده.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/crash_demo.rs}{30}{55}{ثلاثة سجلات تالفة، أُعدّت
+يدويًّا}\label{lst:b2:project-key-value-server:crash}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/crash_demo.txt}{كلّ إعادة تشغيل تُبقي على أطول \omterm{def:b2:finite-automata:factor}{بادئة} من
+السجلات \omterm{def:b2:finite-automata:complete}{الكاملة} غير التالفة.}\label{out:b2:project-key-value-server:crash}
+
+\begin{omfigure}
+\begin{tikzpicture}[r/.style={draw, minimum height=6mm, font=\scriptsize\ttfamily, inner sep=1pt},
+  >={Stealth[length=1.6mm]}]
+\node[font=\small, anchor=east] at (-0.2, 0) {قبل التعطّل};
+\node[r, minimum width=17mm, fill=omDef!10] (a) at (0.85, 0) {SET a 1};
+\node[r, minimum width=17mm, fill=omDef!10] (b) at (2.55, 0) {SET b 2};
+\node[r, minimum width=17mm, fill=omDef!10] (c) at (4.25, 0) {SET a 3};
+\node[r, minimum width=12mm, fill=omThm!15, dashed] (t) at (5.7, 0) {SET c};
+\node[font=\scriptsize, text=omThm, anchor=west] at (6.4, 0) {\foreignlanguage{arabic}{\mbox{\textdir TLT 11} من 15 بايتًا مكتوبًا}};
+\node[font=\small, anchor=east] at (-0.2, -1.3) {بعد إعادة التشغيل};
+\node[r, minimum width=17mm, fill=omDef!10] at (0.85, -1.3) {SET a 1};
+\node[r, minimum width=17mm, fill=omDef!10] at (2.55, -1.3) {SET b 2};
+\node[r, minimum width=17mm, fill=omDef!10] (c2) at (4.25, -1.3) {SET a 3};
+\node[r, minimum width=17mm, fill=omMeth!15] at (5.95, -1.3) {SET c 5};
+\node[font=\scriptsize, anchor=west] at (6.9, -1.3) {أُلحق بعد القطع};
+\draw[omThm, thick] (5.1, 0.55) -- (5.1, -1.85);
+\node[font=\scriptsize, text=omThm] at (5.1, 0.8) {القطع};
+\node[font=\small, anchor=west] at (0, -2.4) {\foreignlanguage{arabic}{إعادة التشغيل: $a = 3$، $b = 2$؛ ثم $c = 5$؛ لم يستلم العميل أبدًا \code{OK} للأمر
+\mbox{\textdir TLT \code{SET c 4}}}};
+\end{tikzpicture}
+\par\smallskip{\small تعطّل في منتصف عملية إلحاق. تُطبَّق السجلات الثلاثة \omterm{def:b2:finite-automata:complete}{الكاملة} عند \omterm{def:b2:project-key-value-server:log}{إعادة التشغيل}، ويُقطع الملف
+بعدها، ويُلحَق التغيير التالي هناك.}
+\end{omfigure}
+
+\begin{proposition}[إعادة التشغيل]\label{prop:b2:project-key-value-server:replay}
+لنفترض أنّ سجلًا يحوي السجلات $r_1, \dots, r_n$ يليها أيّ بايتات لا تبدأ بسجل كامل وغير تالف.
+إعادةُ تشغيله هي الخريطة الناتجة عن تطبيق $r_1, \dots, r_n$ بالترتيب على الخريطة الفارغة، وهي الخريطة التي احتفظ بها الخادم
+بعد تغييره رقم $n$.
+\end{proposition}
+
+\begin{proof}
+انظر \Cref{exo:b2:project-key-value-server:8}، بالاستقراء على $n$.
+\end{proof}
+
+تفترض القضيةُ أنّ التلف في النهاية. أمّا البتّ المقلوب في وسط السجل، كما في الحالة الثالثة من
+\cref{out:b2:project-key-value-server:crash}، فيوقف الإعادة أيضًا، وتُسقَط معه السجلات السليمة التي تليه:
+فلا يُسبّب العطلُ المفاجئ ذلك، بينما يُسبّبه قرصٌ آخذٌ في التعطّل، والسلوك الصحيح أن يُبلَّغ عنه. ولا يُتلف العطلُ المفاجئ إلا النهاية، لأنّ السجل لا يُكتب فيه إلا بالإلحاق، فما يقطعه العطل هو
+السجلَّ الذي يُلحَق، أي الأخير، لأنّ السجلات التي قبله كانت \omterm{def:b2:finite-automata:complete}{كاملة} قبل أن يبدأ. ولا يَعِد معيارُ POSIX
+بأنّ \code{write} التي تُقطع بإشارة تكون إمّا \omterm{def:b2:finite-automata:complete}{كاملة} أو لا شيء، ولذلك قد تترك العملية المقتولة ذلك السجل
+الأخير ناقصًا، وكذلك قد تفعل الآلةُ التي تتوقف بين ذاكرة نظام التشغيل والقرص؛ فتتوقف الإعادة هناك،
+ويقطعه \code{open}. ويتحقق اختبار القتل في المرحلة التالية من ذلك على تشغيلات حقيقية.
+
+يكبر السجل مع كل تغيير، حتى حين لا تكبر الخريطة: ألف \code{SET} لمفتاح واحد تترك ألف
+سجلٍّ لقيمة واحدة. يعيد الضغطُ كتابته:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{103}{123}{\omterm{def:b2:project-key-value-server:log}{الضغط}: ملف جديد، يُجعل دائمًا،
+يُعاد تسميته فوق القديم}\label{lst:b2:project-key-value-server:compact}
+
+\begin{proposition}[الضغط]\label{prop:b2:project-key-value-server:compaction}
+إذا لم يحدث أي تغيير أثناء إعادة الكتابة، فإنّ إعادة تشغيل السجل المضغوط تُنتج الخريطةَ نفسها التي يُنتجها السجلُّ الذي يحلّ محلّه.
+\end{proposition}
+
+\begin{proof}
+يحتوي السجل المضغوط على \code{SET k v} واحدًا لكل زوج في الخريطة $M$، مرتّبةً، ولا يحتوي على \code{DEL}. وتُدرج إعادةُ تشغيله
+كلَّ زوج مرةً واحدةً في خريطة فارغة، ولا يشترك سجلان في المفتاح نفسه، فلا يهمّ الترتيب، فتكون
+النتيجة $M$. وبحسب \cref{prop:b2:project-key-value-server:replay}، يُنتج السجل القديم الخريطةَ التي كانت محفوظةً بعد آخر
+تغيير له، وهي $M$، لأنّ أيّ تغيير لا يحدث أثناء إعادة الكتابة: إذ تُمسك \code{compact} في المخزن بقفل كل شظية
+حتى يُوضع السجل الجديد في مكانه.
+\end{proof}
+
+إنّ ما يجعل \omterm{def:b2:project-key-value-server:log}{الضغط} آمنًا من العطل المفاجئ هو إعادة التسمية: إذ تستبدل \code{rename} الاسم القديم بالملف الجديد فورًا،
+فلا يترك العطلُ المفاجئ إلا السجلَّ القديم أو الجديد، لا نصفًا من كل منهما؛ ومزامنةُ الدليل تجعل إعادة التسمية نفسها
+دائمةً.
+
+\section{المرحلة 5: اختبار الحمل}\label{sec:b2:project-key-value-server:load}
+
+\begin{definition}[اختبار الحمل، المئين لزمن الاستجابة]\label{def:b2:project-key-value-server:load-test}
+\emph{اختبار الحمل}\index{اختبار الحمل} يُشغّل حِمل عمل ثابتًا وقابلًا \omterm{def:b2:text-algorithms:matching}{للتكرار} من الطلبات على نظامٍ ما، ويقيس
+\emph{الإنتاجية}، أي عدد الطلبات المُنجَزة في الثانية، \omterm{def:b2:processor-and-pipelining:throughput}{وزمن الاستجابة} لكل طلب. و\emph{المئين $p$
+لزمن الاستجابة}\index{المئين لزمن الاستجابة} هو \omterm{def:b2:processor-and-pipelining:throughput}{زمن الاستجابة} الذي تقع دونه نسبةٌ $p$ من الطلبات: $p_{50}$ هو
+الوسيط، و$p_{99}$ زمنُ الاستجابة الذي يتجاوزه طلبٌ واحد من كل مئة.
+\end{definition}
+
+حِمل العمل مُحدَّد ببذرة: يسحب كل عميل طلباته من مولِّد يُبدأ بعدده الخاص، تسعةٌ من \code{GET} مقابل
+\code{SET} واحد على ألف مفتاح. ويُشغَّل مرتين: مرةً على المخزن مباشرةً من خيوط العملية نفسها،
+لقياس الأقفال وحدها، ومرةً عبر TCP:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/load.rs}{66}{88}{تشغيل واحد عبر TCP: يقيس كل عميل زمن كل
+طلب؛ وتُستخرج المئينات من الأزمنة المرتّبة}\label{lst:b2:project-key-value-server:load}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/load.txt}{تشغيل واحد على الحاسوب المحمول للمؤلف: داخل العملية، عبر
+TCP، وتكلفة مزامنة السجل.}\label{out:b2:project-key-value-server:load}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.62\linewidth, height=5cm, xlabel={الخيوط}, ylabel={مليون عملية في الثانية},
+  xtick={1,2,4,8}, xmode=log, log basis x=2, xticklabels={1,2,4,8}, ymin=0, legend pos=north west,
+  legend style={font=\small}]
+\addplot[mark=*, omThm] table[x=threads, y=one] {code/bachelor-2/31-project-key-value-server/figures/load.dat};
+\addplot[mark=square*, omDef] table[x=threads, y=sharded]
+  {code/bachelor-2/31-project-key-value-server/figures/load.dat};
+\legend{{قفل واحد}, {\foreignlanguage{arabic}{\mbox{\textdir TLT 16} شظية}}}
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small الجزء داخل العملية من \cref{out:b2:project-key-value-server:load}، المقاس على حاسوب محمول. ومع قفل واحد
+تزيد الخيوط فتنجز عملًا أقل في المجموع: تقضي وقتها في تسليم القفل بعضها إلى بعض. ومع 16 شظية، فإنّ
+الإنتاجية تنمو مع الخيوط، وإن لم يكن ذلك في كل خطوة.}
+\end{omfigure}
+
+تبرز ثلاثة أمور. داخل العملية، يصبح القفل الواحد \emph{أبطأ} كلّما أُضيفت خيوط، من نحو 4.5 مليون عملية
+في الثانية مع خيط واحد إلى نحو مليون مع ثمانية، بينما يبلغ المخزنُ المُشظَّى نحو 7 ملايين؛ ومع خيط واحد
+تكلّف \omterm{def:b2:project-key-value-server:shard}{الشظايا} شيئًا، أي تجزئةً وقفلَ قراءة وكتابة بدل قفل \omterm{prop:b2:threads-and-synchronisation:interleavings}{الاستبعاد المتبادل} البسيط. أمّا عبر TCP فالمخزنان متقاربان في الغالب ضمن هامش الضجيج بعضُهما من بعض
+(صف 4 عملاء هو \omterm{def:b2:cpp-classes-raii:exception}{الاستثناء}، ولا يفسّره تشغيل واحد)، إذ يكلّف الطلب نحو 100 ميكروثانية من استدعاءات النظام \omterm{def:b2:sockets:loopback}{وعنوان الحلقة المغلقة}، والقفل المحجوز لمدة
+جزءٍ من الميكروثانية ليس عنق الزجاجة؛ وتنمو الإنتاجية مع عدد العملاء لأنّ كلًّا منهم ينتظر
+دورةَ الذهاب والإياب الخاصة به. وتطغى سياسةُ السجل على كل شيء حين يُزامَن: إذ \code{sync_data} لكل \code{SET} يكلّف
+ميلي ثوانٍ، ويكتب الخادمُ عددًا من \code{SET} أقلَّ بعشرات المرات مما يكتبه حين يترك السجلات لنظام
+التشغيل. وتعطي القياسات على جهاز آخر أرقامًا مختلفة؛ وهذه الأشكال الثلاثة هي ما ينبغي البحث عنه.
+
+\begin{inpractice}
+يستطيع الخادمُ الذي يجب أن يُزامن أن يجمع عمليات المزامنة في دفعات، وهي تقنية تُسمّى \emph{\omterm{def:b2:database-design:transaction}{الإيداع} الجماعي}: التغييرات التي تصل خلال
+ميلي ثانية واحدة تشترك في مزامنة \code{sync} واحدة، ويتلقّى كل عميل في المجموعة \code{OK} بعدها. يزداد زمن استجابة \code{SET} قليلًا، وتعود
+الإنتاجية إلى مستواها. ويرسل العملاء أيضًا عدةَ طلبات قبل قراءة الردود
+(انظر \cref{exo:b2:project-key-value-server:12}).
+\end{inpractice}
+
+\omimg{book4/ai/b2-kv-server-rack.jpg}{0.55\linewidth}{غرفة أجهزة صغيرة. يعمل خادمٌ شبيهٌ بخادم هذا الفصل على أحد
+أجهزة الرف؛ تنقل كابلات الشبكة طلبات العملاء، وتحفظ الأقراص سجلَّه.}
+
+\section{المرحلة 6: مجموعة الاختبارات، وما تبقّى}\label{sec:b2:project-key-value-server:tests}
+
+تتألّف الاختبارات من حزمة Cargo تضمّ وحدات الفصل بمساراتها، وبرنامج صغير يُشغّل
+الخادمَ على منفذٍ، وسجلٍّ يُعطى في سطر أوامره.
+
+\begin{center}
+\small
+\begin{tabular}{p{0.3\linewidth}p{0.6\linewidth}}
+\hline
+الاختبار & ما يتحقّق منه \\
+\hline
+بروتوكول & كل أمر؛ أحد عشر سطرًا مشوّهًا تغطي كل سبب، وسطرًا واحدًا أطول من \omterm{def:b2:text-algorithms:border}{الحدّ}؛ والطباعة ثم التحليل تُعيد الأمر \\
+المخازن & يتفق المخزنان مع خريطة بسيطة على 3\,000 طلب عشوائي؛ 8 خيوط، كل منها 1\,000 من \code{SET}، لا يضيع منها شيء \\
+\omterm{def:b2:project-key-value-server:log}{إعادة التشغيل} & سجلٌّ يُقطع عند كل بايت، فيُعاد تشغيله إلى الخريطة التي بعد آخر سجل كامل
+(انظر \cref{prop:b2:project-key-value-server:replay})؛ بايتٌ تالف يوقف الإعادة عند سجله \\
+الذيل المبتور & يقطعه \code{open} ويُلحق بعد آخر سجل سليم \\
+\omterm{def:b2:project-key-value-server:log}{الضغط} & يُعيد السجل المضغوط تشغيله إلى الخريطة نفسها، وهو أقصر، ويقبل الإلحاق
+(انظر \cref{prop:b2:project-key-value-server:compaction}) \\
+\code{MSET} & ذرّي مع 4 كتّاب و4 قرّاء (انظر \cref{exo:b2:project-key-value-server:10}) \\
+من طرف إلى طرف & جلسة على المنفذ 44311، وطلب يُرسَل في كتابتين، وإعادة تشغيل تحفظ البيانات \\
+القتل & يُقتل الخادم أثناء كتابة عميل: يُعاد تشغيل كل \code{SET} أكَّده الخادم \\
+\hline
+\end{tabular}
+\end{center}
+
+يُسبِّب اختبار القتل تعطّل الخادم عمدًا: يُشغِّل برنامج الخادم، ويترك لعميل أن يرسل
+أوامر \code{SET} بأسرع ما تسمح به عمليات المزامنة، ثم يُقتل الخادم بعد 300 ميلي ثانية بإشارة لا يستطيع أيّ برنامج اعتراضها.
+يُعاد بعد ذلك تشغيل السجل، ويُتحقَّق من أنّه يحوي أوامر \code{SET} المؤكَّدة بالضبط، مضافًا إليها على الأكثر الأمر المعلّق
+الذي كُتب ولكنّ \code{OK} الخاصّ به لم يُرسَل قطّ.
+
+ما لا يفعله الخادم: إنّه يعمل على آلة واحدة، فإذا تعطّل القرص أو الآلة ضاعت البيانات أو الخدمة؛ ولا تُوجد فيه مصادقة،
+وهذا مقبول فقط لأنّه يستمع على \omterm{def:b2:sockets:loopback}{عنوان الحلقة المغلقة}؛ ولا يُنهي صلاحية المفاتيح
+(انظر \cref{exo:b2:project-key-value-server:7}) ولا ينشئ اللقطات (انظر \cref{exo:b2:project-key-value-server:9})؛ و\code{COUNT} ليس لقطةً من الخريطة.
+ونسخ السجل إلى آلات أخرى، والاتفاق على ترتيبه عند تعطّل إحداها،
+هو موضوع الكتاب~3.
+
+\section{تمارين}\label{sec:b2:project-key-value-server:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:1}
+توقّع ردّ الخادم على كل سطر من الجلسة في \code{exo_session.rs}: \code{SET a 1}، \code{SET b 2}،
+\code{SET a 3}، \code{GET a}، \code{DEL b}، \code{DEL b}، \code{GET b}، \code{COUNT}، \code{SET c 4 5}، \code{SET c 4}
+مكتوبًا بمسافتين قبل المفتاح وبعده، \code{GET c}، \code{DEL}، \code{COUNT}. ثم شغّله.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:2}
+يعامل الخادم في \code{exo_one_read.rs} البايتات التي يعيدها \code{read} الواحد على أنّها طلب واحد. شغّله، واشرح كل سطر يطبعه،
+وما الذي يفعله \cref{lst:b2:project-key-value-server:handle} بدلًا من ذلك.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:3}
+يُزاد عدّاد الزيارات بأمر \code{GET} ثم بأمر \code{SET} للقيمة مضافًا إليها واحد.
+اشرح نتيجة الجزء الأول من \code{exo_incr.rs}، ثم اكتب أمرًا \code{INCR k} ذرّيًّا، وتحقّق منه مع ثمانية عملاء.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:4}
+للمفاتيح 4 محارف، وللقيم 6. أعطِ حجم السجل بعد $n$ من أوامر \code{SET} الموزّعة بالتساوي على $k$ مفتاحًا، قبل \omterm{def:b2:project-key-value-server:log}{الضغط} وبعده،
+على هيئة صيغ بدلالة $n$ و$k$؛ وتحقّق منها باستخدام \code{exo_log_size.rs}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:5}
+يعمل عميلان دون أيّ قفل: يقرأ كلّ منهما $x$ ثم يكتب القيمة التي قرأها زائدًا واحدًا، بدءًا من $x = 0$. عدّد
+تداخلات الخطوات الأربع الممكنة، وأعطِ قيمة $x$ النهائية لكلّ منها، وتحقّق باستخدام \code{exo_interleave.rs}. وأيّ
+النتائج هو \omterm{def:b2:database-design:anomalies}{فقدان التحديث} المذكور في الفصل السابق؟
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:6}
+يجب أن يغيّر \code{MSET a x b y} مفتاحين في \omterm{def:b2:project-key-value-server:shard}{شظايا} مختلفة معًا. وتقفل نسخةٌ أولى شظيّةَ مفتاحه الأول،
+ثم شظيّةَ مفتاحه الثاني. شغّل \code{exo_mset_deadlock.rs}، واشرح السطرين الأولين برسم بياني للانتظار،
+وأصلِح الترتيب.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:7}
+أضِف \code{SETEX k s v}، وهو يضبط مفتاحًا يزول بعد $s$ ثانية. شغّل \code{exo_setex.rs} الذي يُنهي صلاحية
+المفتاح عند قراءته، ويكنس المفاتيح الأخرى. ماذا يجب أن يسجّله السجل كي لا يعود مفتاح منتهي الصلاحية بعد \omterm{def:b2:project-key-value-server:log}{إعادة التشغيل}؟
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:8}
+أثبِت \cref{prop:b2:project-key-value-server:replay}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:9}
+بدلًا من \omterm{def:b2:project-key-value-server:log}{الضغط}، يمكن للخادم أن يكتب \emph{اللقطة}، أي الخريطة كاملةً في ملف، ويبدأ سجلًا جديدًا فارغًا.
+شغّل \code{exo_snapshot.rs}. بأيّ ترتيب يجب تثبيت اللقطة والسجل الجديد على القرص، وماذا تفعل الاستعادة
+إن تعطّل الخادم أثناء كتابة اللقطة؟
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:10}
+اكتب أمرَي \code{MSET} و\code{MGET} ذرّيَّين للمخزن المجزّأ، آخذًا أقفال \omterm{def:b2:project-key-value-server:shard}{الشظايا} بترتيب تصاعدي، واختبرهما تحت الحمل:
+أربعة كتّاب يضبطون مفتاحين على القيمة نفسها، ونصفهم يذكر المفتاحين بالترتيب الآخر، وأربعة
+قرّاء يتحقّقون من أنّهم لا يرون قيمتين مختلفتين أبدًا. استخدم \code{exo_mset.rs} ووحدته \code{mset.rs}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:11}
+انمذِج الخادم على النحو الآتي: يكلّف الطلب $s$ ميكروثانية في المجموع، منها زمن $h$ يُقضى في حمل قفل شظيّته؛
+ويملك المخزن $N$ شظيّة، ويتلقّى طلبات من $c$ عميلًا ينتظر كلٌّ منهم الردّ قبل إرسال الطلب التالي.
+أعطِ الإنتاجية حين لا يكون القفل عنق الزجاجة، والإنتاجية التي يحدّها قفل واحد، وقارِنها
+بما في \cref{out:b2:project-key-value-server:load}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:12}
+الإرسال المتتابع: يرسل العميل دفعة من $b$ طلبًا في كتابة واحدة، ثم يقرأ $b$ من الردود.
+قِس الإنتاجية من أجل $b = 1, 10, 100, 1000$ باستخدام \code{exo_pipeline.rs}، واشرح النتيجة. ولماذا لم يُحتَج إلى أيّ إضافة جديدة في
+\cref{lst:b2:project-key-value-server:handle} لدعم ذلك؟
+\end{exercise}

@@ -1,0 +1,575 @@
+% Book 4, Year 2, chapter 2 -- Copying, moving and smart pointers.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 2.
+\chapter{Menyalin, Memindahkan, dan Penunjuk Cerdas}\label{ch:b2:cpp-copy-move}
+
+Sebuah fungsi membangun vector berisi satu juta pembacaan dan mengembalikannya. Dalam C pertanyaan itu tidak akan timbul: sebuah fungsi
+mengembalikan sebuah penunjuk dan pemanggil membebaskan blok itu. Dalam C++, vector adalah objek yang dikembalikan sebagai nilai, dan objek
+yang dikembalikan sebagai nilai pada prinsipnya adalah salinan. Program di bawah ini menghitung. Tipe elemennya \code{Tracked} (ditunjukkan dalam
+\cref{sec:b2:cpp-copy-move:moving}) menambahkan satu ke penghitung global setiap kali salah satu nilainya disalin atau dipindahkan.
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/hook.cpp}{6}{26}{Satu juta nilai yang dikembalikan sebagai
+nilai}\label{lst:b2:cpp-copy-move:hook}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/hook.txt}{Mengembalikan nilai tidak menyalin apa pun; meminta salinan menyalin satu
+juta nilai.}\label{out:b2:cpp-copy-move:hook}
+
+Mengembalikan vector tidak menyalin dan tidak memindahkan apa pun: elemen yang dipegang pemanggil adalah elemen yang
+dibangun fungsi itu, pada alamat yang sama. Penugasan \code{backup = r} menyalin seluruh satu juta elemen. Bab ini menjelaskan kedua
+baris itu: apa yang harus dilakukan salinan objek yang memiliki memori, bagaimana C++ menyerahkan memori alih-alih menyalinnya ketika
+sumbernya akan segera dihancurkan, dan bagaimana \omterm{def:b2:cpp-copy-move:unique-ptr}{penunjuk cerdas} standar menyatakan siapa pemilik objek heap.
+
+\begin{recall}
+\cref{ch:b2:cpp-classes-raii}: objek yang memiliki sumber daya memperolehnya di \omterm{def:b2:cpp-classes-raii:constructor}{konstruktornya} dan melepaskannya di
+\omterm{def:b2:cpp-classes-raii:constructor}{destruktor} (RAII), dan menyalin objek semacam itu dilarang dengan \code{= delete} hingga bab ini. Larik dinamis
+(Buku~3) menyimpan $n$ elemen dalam sebuah blok dengan kapasitas $c \geq n$; ketika penuh ia mengalokasikan blok yang lebih besar, memindahkan
+$n$ elemen ke blok baru dan membebaskan blok lama. Menggandakan kapasitas membuat biaya amortisasi sebuah penambahan menjadi konstan.
+\end{recall}
+
+\section{Menyalin objek yang memiliki memori}\label{sec:b2:cpp-copy-move:copying}
+
+\begin{definition}[Konstruktor salinan, operator penugasan salinan]\label{def:b2:cpp-copy-move:copy}
+Yang disebut \emph{konstruktor salinan}\index{konstruktor salinan} dari kelas \code{T} adalah \omterm{def:b2:cpp-classes-raii:constructor}{konstruktor} \code{T(const T &)}: ia
+membangun objek baru dari objek yang sudah ada, seperti pada \code{T b = a;} atau ketika \code{a} diteruskan by value. Adapun \emph{operator penugasan
+salinan}\index{operator penugasan salinan} \code{T &operator=(const T &)} memberikan objek yang sudah ada nilai dari objek lain
+seperti pada \code{b = a;}. Jika sebuah kelas tidak mendeklarasikan keduanya, kompilator yang menuliskannya: mereka menyalin setiap anggota satu per satu.
+\end{definition}
+
+Untuk kelas yang anggotanya berupa angka dan string, salinan buatan kompilator sudah benar. Untuk kelas yang menyimpan
+penunjuk mentah ke blok yang dimilikinya, ia menyalin penunjuknya dan bukan bloknya. \code{Buffer} di bawah ini memiliki salinan di heap dari sebuah
+nama jalan; ia punya \omterm{def:b2:cpp-classes-raii:constructor}{destruktor} dan membiarkan kompilator menulis salinannya.
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/shallow.cpp}{6}{26}{Sebuah buffer dengan
+salinan kompilator}\label{lst:b2:cpp-copy-move:shallow}
+
+\omoutput[1-6,11-15,18-21,24-26]{code/bachelor-2/02-cpp-copy-move/outputs/shallow.txt}{AddressSanitizer: blok yang
+sama dibebaskan dua kali.}\label{out:b2:cpp-copy-move:shallow}
+
+Baris yang dicetak oleh \code{main} tidak muncul: stream keluaran belum dikosongkan ketika sanitizer menghentikan
+program. Laporannya sendiri tepat: blok yang dialokasikan pada baris 22 (untuk \code{a}) dibebaskan oleh \omterm{def:b2:cpp-classes-raii:constructor}{destruktor}
+yang dipanggil pada baris 26 (milik \code{b}, dihancurkan lebih dulu), lalu dibebaskan lagi oleh \omterm{def:b2:cpp-classes-raii:constructor}{destruktor} berikutnya (milik \code{a}). Tanpa
+sanitizer, membebaskan blok dua kali adalah undefined behaviour, yang dalam praktik merusak daftar alokator dan gagal
+jauh dari penyebabnya.
+
+\begin{definition}[Salinan dangkal, salinan dalam]\label{def:b2:cpp-copy-move:deep}
+Yang disebut \emph{salinan dangkal}\index{salinan dangkal} dari suatu objek menyalin penunjuknya, sehingga salinan dan aslinya berbagi
+blok yang ditunjuk keduanya. \emph{Salinan dalam}\index{salinan dalam} mengalokasikan blok baru untuk salinan itu dan menyalin
+isinya, sehingga kedua objek tidak berbagi apa pun dan masing-masing dapat mengubah atau membebaskan bloknya sendiri.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\node[font=\footnotesize\bfseries, anchor=west] at (-0.4,2.1) {salinan dangkal};
+\foreach \o/\y in {a/1.2, b/0} {
+  \node[cell, minimum width=1.1cm] (\o n) at (0.6,\y) {12};
+  \node[cell, minimum width=1.1cm, right=0mm of \o n] (\o p) {$\bullet$};
+  \node[anchor=east] at (0,\y) {\texttt{\o}};
+}
+\node[draw, fill=omThm!10, minimum width=2.8cm, minimum height=7mm, font=\ttfamily\scriptsize] (blk) at (4.6,0.6) {Harbour Road\textbackslash 0};
+\draw[ptr] (ap.center) -- (blk.west);
+\draw[ptr] (bp.center) -- (blk.west);
+\node[font=\scriptsize, text=omThm, align=left, anchor=north] at (4.6,0.1) {satu blok, dua pemilik:\\ dibebaskan dua kali};
+\begin{scope}[xshift=7.6cm]
+\node[font=\footnotesize\bfseries, anchor=west] at (-0.4,2.1) {salinan dalam};
+\foreach \o/\y in {a/1.2, b/0} {
+  \node[cell, minimum width=1.1cm] (\o n) at (0.6,\y) {12};
+  \node[cell, minimum width=1.1cm, right=0mm of \o n] (\o p) {$\bullet$};
+  \node[anchor=east] at (0,\y) {\texttt{\o}};
+  \node[draw, fill=omMeth!10, minimum width=2.8cm, minimum height=7mm, font=\ttfamily\scriptsize] (blk\o) at (4.3,\y) {Harbour Road\textbackslash 0};
+  \draw[ptr] (\o p.center) -- (blk\o.west);
+}
+\end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Dua objek \code{Buffer} setelah \code{Buffer b = a;}. Setiap objek menyimpan panjang
+teks, 12, dan penunjuk ke blok 13 byte. Di sisi kiri, salinan kompilator: kedua penunjuk menunjuk
+blok yang sama. Di sisi kanan, \omterm{def:b2:cpp-copy-move:copy}{konstruktor salinan} yang mengalokasikan blok baru: setiap objek memiliki bloknya sendiri.}
+\end{omfigure}
+
+Perbaikannya menulis \omterm{def:b2:cpp-copy-move:copy}{konstruktor salinan} dan \omterm{def:b2:cpp-copy-move:copy}{operator penugasan salinan} secara manual. \omterm{def:b2:cpp-classes-raii:constructor}{Konstruktor} itu mengalokasikan blok miliknya sendiri
+dan menyalin karakternya; penugasannya ditulis sesuai bentuk pada \cref{sec:b2:cpp-copy-move:value}.
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/buffer.hpp}{7}{32}{Sebuah buffer dengan \omterm{def:b2:cpp-copy-move:deep}{salinan
+dalam}}\label{lst:b2:cpp-copy-move:buffer}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/deep_copy.txt}{Tiga buffer, tiga blok; sanitizer tetap
+diam.}\label{out:b2:cpp-copy-move:deep-copy}
+
+Mengubah \code{b} membiarkan \code{a} utuh, dan sanitizer tidak menemukan apa pun untuk dilaporkan. Ketiga fungsi yang ditulis di sini,
+\omterm{def:b2:cpp-classes-raii:constructor}{destruktor}, \omterm{def:b2:cpp-copy-move:copy}{konstruktor salinan}, dan \omterm{def:b2:cpp-copy-move:copy}{operator penugasan salinan}, saling berkaitan: kelas yang membutuhkan salah satunya hampir
+selalu membutuhkan ketiganya, sebab \omterm{def:b2:cpp-classes-raii:constructor}{destruktor} yang membebaskan memori berarti ada sumber daya mentah yang akan dibagi oleh salinan per anggota.
+Inilah \emph{aturan tiga}, yang dilengkapi pada \cref{sec:b2:cpp-copy-move:rules}.
+
+\section{Semantik nilai}\label{sec:b2:cpp-copy-move:value}
+
+\begin{definition}[Semantik nilai, semantik referensi]\label{def:b2:cpp-copy-move:value-semantics}
+Suatu tipe memiliki \emph{semantik nilai}\index{semantik nilai} jika salinan sebuah objek adalah objek baru yang mandiri dengan
+nilai yang sama: mengubah salah satunya tidak pernah mengubah yang lain, seperti \code{int}, \code{std::string}, dan
+\code{Buffer} pada \cref{lst:b2:cpp-copy-move:buffer}. Suatu tipe memiliki
+\emph{semantik referensi}\index{semantik referensi} jika menyalin objek memberikan nama kedua untuk data yang mendasarinya, seperti pada penunjuk, atau pada setiap
+objek dalam Python.
+\end{definition}
+
+Pustaka standar C++ memberikan kontainernya \omterm{def:b2:cpp-copy-move:value-semantics}{semantik nilai}, dan kelas yang memiliki memori sebaiknya juga demikian
+kecuali ada alasan untuk tidak demikian. Penugasan pada \cref{lst:b2:cpp-copy-move:buffer} memiliki pola tersendiri,
+yang dinamai menurut dua langkahnya.
+
+\begin{method}[Salin dan tukar]\label{met:b2:cpp-copy-move:copy-and-swap}
+Untuk menulis \code{T &operator=(const T &o)} bagi kelas yang memiliki sumber daya:
+\begin{enumerate}
+\item buat salinan lokal \code{tmp} dari \code{o} dengan \omterm{def:b2:cpp-copy-move:copy}{konstruktor salinan} (semua pekerjaan yang mungkin gagal terjadi di sini,
+sebelum \code{*this} disentuh);
+\item tukarkan anggota \code{*this} dan \code{tmp}, dengan operasi yang tidak dapat melempar \omterm{def:b2:cpp-classes-raii:exception}{eksepsi} (\code{std::swap} atas
+penunjuk dan angka);
+\item kembalikan \code{*this}; di akhir fungsi, \code{tmp} dihancurkan dan membebaskan sumber daya lama.
+\end{enumerate}
+\end{method}
+
+\begin{proposition}[Salin dan tukar bersifat kuat]\label{prop:b2:cpp-copy-move:copy-and-swap}
+Penugasan yang ditulis menurut \cref{met:b2:cpp-copy-move:copy-and-swap} memberikan jaminan kuat: jika ia melempar \omterm{def:b2:cpp-classes-raii:exception}{eksepsi}, target
+tidak berubah. Penugasan itu juga benar bila sumber dan targetnya adalah objek yang sama.
+\end{proposition}
+
+\begin{proof}
+Hanya langkah 1 yang dapat melempar \omterm{def:b2:cpp-classes-raii:exception}{eksepsi}, karena pertukaran penunjuk dan integer tidak bisa. Jika ia melempar \omterm{def:b2:cpp-classes-raii:exception}{eksepsi}, \omterm{def:b2:cpp-copy-move:copy}{konstruktor salinan} telah membereskan
+dirinya sendiri (anggota yang terbangun sebagian dihancurkan, lihat \cref{ch:b2:cpp-classes-raii}), dan belum ada pernyataan yang
+mengubah \code{*this}: target mempertahankan nilainya. Jika langkah 1 berhasil, \code{tmp} memegang salinan mandiri dari
+nilai \code{o}; pertukaran memberikan nilai itu kepada \code{*this} dan sumber daya lama kepada \code{tmp}, yang \omterm{def:b2:cpp-classes-raii:constructor}{destruktornya}
+membebaskannya. Bila \code{o} adalah \code{*this}, langkah 1 menyalin nilai target itu sendiri ke blok baru sebelum apa pun
+dibebaskan, sehingga hasilnya tetap nilai itu.
+\end{proof}
+
+Kasus penugasan diri bukan sekadar teori: \code{v[i] = v[j]} dengan $i = j$ adalah salah satunya, dan penugasan yang ditulis sebagai
+``bebaskan blok saya, alokasikan blok baru, salin karakter sumbernya'' membaca memori yang sudah dibebaskan dalam kasus itu
+(\cref{exo:b2:cpp-copy-move:2}). Harga salin dan tukar adalah alokasi baru, bahkan ketika blok target
+cukup besar; kontainer standar memakai ulang memori target bila memungkinkan, dan sebagai gantinya tidak menjanjikan
+jaminan kuat untuk penugasan mereka.
+
+\section{Pemindahan}\label{sec:b2:cpp-copy-move:moving}
+
+Salinan adalah makna yang tepat untuk \code{b = a} ketika \code{a} masih dipakai sesudahnya. Bila sumbernya adalah objek sementara
+yang akan dihancurkan, menyalin bloknya lalu membebaskan yang asli adalah kerja yang sia-sia: target bisa mengambil
+blok itu sendiri. C++ membedakan kedua kasus ini dari jenis ekspresi sumbernya.
+
+\begin{definition}[Kategori nilai, lvalue, rvalue]\label{def:b2:cpp-copy-move:rvalue}
+Setiap ekspresi memiliki \emph{kategori nilai}\index{kategori nilai}. Sebuah \emph{lvalue}\index{lvalue} menamai objek
+yang bertahan melampaui ekspresinya: variabel \code{a}, \code{*p}, \code{v[i]}. \emph{prvalue} menghitung nilai yang belum dipegang
+nama mana pun: \code{42}, \code{x + y}, pemanggilan \code{f()} yang mengembalikan nilai, \code{Buffer("Quay")}. Sebuah
+\emph{xvalue} menamai objek yang sumber dayanya boleh diambil, seperti \code{std::move(a)}. Prvalue dan xvalue bersama-sama
+disebut \emph{rvalue}\index{rvalue}.
+\end{definition}
+
+\begin{definition}[Referensi rvalue]\label{def:b2:cpp-copy-move:rvalue-reference}
+Sebuah \emph{referensi rvalue}\index{referensi rvalue} \code{T &&} adalah referensi yang hanya terikat pada \omterm{def:b2:cpp-copy-move:rvalue}{rvalue}. Bila sebuah
+fungsi di-overload untuk \code{const T &} dan \code{T &&}, pemanggilan dengan \omterm{def:b2:cpp-copy-move:rvalue}{lvalue} memilih yang pertama dan pemanggilan dengan
+\omterm{def:b2:cpp-copy-move:rvalue}{rvalue} memilih yang kedua. \code{std::move(a)} tidak memindahkan apa pun: ia adalah cast \omterm{def:b2:cpp-copy-move:rvalue}{lvalue} \code{a} menjadi xvalue,
+yang memberi tahu resolusi overload bahwa \code{a} boleh dikosongkan.
+\end{definition}
+
+\begin{definition}[Konstruktor pemindahan, operator penugasan pemindahan, objek yang dipindahkan]\label{def:b2:cpp-copy-move:move}
+\emph{Konstruktor pemindahan}\index{konstruktor pemindahan} \code{T(T &&o)} dan \emph{operator penugasan
+pemindahan}\index{operator penugasan pemindahan} \code{T &operator=(T &&o)} membangun atau menugaskan dari \omterm{def:b2:cpp-copy-move:rvalue}{rvalue} dengan mengambil
+sumber daya \code{o}, bukan menyalinnya. Sesudahnya \code{o} adalah \emph{objek yang dipindahkan}\index{objek yang dipindahkan}:
+ia harus tetap valid, yaitu dapat dihancurkan dan diberi nilai baru, tetapi nilainya
+tidak ditentukan kecuali kelasnya mendokumentasikannya.
+\end{definition}
+
+% ledger: b2:cpp11-move
+\omterm{def:b2:cpp-copy-move:rvalue-reference}{Referensi rvalue} dan pemindahan diperkenalkan di C++11. \code{Buffer} di bawah memiliki baik \omterm{def:b2:cpp-copy-move:copy}{konstruktor salinan} maupun \omterm{def:b2:cpp-copy-move:move}{konstruktor pemindahan}, masing-masing
+mencetak pesannya sendiri; pemindahan mengambil penunjuk dan membiarkan sumbernya tanpa penunjuk.
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/move_demo.cpp}{14}{45}{Salinan, pemindahan, atau
+tidak keduanya}\label{lst:b2:cpp-copy-move:move-demo}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/move_demo.txt}{Pemindahan membiarkan \code{a}
+kosong.}\label{out:b2:cpp-copy-move:move-demo}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\node[font=\footnotesize\bfseries, anchor=west] at (-0.5,1.9) {sebelum \texttt{Buffer c = std::move(a);}};
+\node[anchor=east] at (0,1.0) {\texttt{a}};
+\node[cell, minimum width=1.0cm] (an) at (0.55,1.0) {9};
+\node[cell, minimum width=1.0cm, right=0mm of an] (ap) {$\bullet$};
+\node[draw, fill=omDef!10, minimum width=2.4cm, minimum height=7mm, font=\ttfamily\scriptsize] (blk) at (4.0,1.0) {Mill Lane\textbackslash 0};
+\draw[ptr] (ap.center) -- (blk.west);
+\begin{scope}[xshift=7.4cm]
+\node[font=\footnotesize\bfseries, anchor=west] at (-0.5,1.9) {setelah};
+\node[anchor=east] at (0,1.0) {\texttt{a}};
+\node[cell, minimum width=1.0cm] (an2) at (0.55,1.0) {0};
+\node[cell, minimum width=1.0cm, right=0mm of an2, font=\ttfamily\scriptsize] (ap2) {null};
+\node[anchor=east] at (0,0) {\texttt{c}};
+\node[cell, minimum width=1.0cm] (cn) at (0.55,0) {9};
+\node[cell, minimum width=1.0cm, right=0mm of cn] (cp) {$\bullet$};
+\node[draw, fill=omDef!10, minimum width=2.4cm, minimum height=7mm, font=\ttfamily\scriptsize] (blk2) at (4.0,0) {Mill Lane\textbackslash 0};
+\draw[ptr] (cp.center) -- (blk2.west);
+\node[font=\scriptsize, text=black!60, anchor=north] at (4.0,-0.45) {blok sama, pemilik baru};
+\end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Pemindahan menyalin dua anggota \code{a} ke \code{c} lalu mengosongkan \code{a}, sehingga
+tepat satu objek memiliki blok itu. Tidak ada yang dialokasikan, dan biayanya tidak bergantung pada panjang teks.}
+\end{omfigure}
+
+Pernyataan ketiga tidak mencetak \omterm{def:b2:cpp-classes-raii:constructor}{konstruktor} sama sekali: \code{label} mengembalikan prvalue \code{Buffer(t)}, dan C++17
+mewajibkan agar objek itu dibangun langsung di \code{d}.
+
+\begin{definition}[Elisi salinan]\label{def:b2:cpp-copy-move:elision}
+Yang disebut \emph{elisi salinan}\index{elisi salinan} adalah pembangunan objek langsung di tempat akhirnya, yang menghapus sebuah
+salinan atau pemindahan. Sejak C++17 hal ini dijamin ketika objek diinisialisasi dari prvalue bertipe itu: \code{T x =
+T(...)}, \code{T x = f()} dengan \code{f} mengembalikan prvalue, dan \code{return T(...);}. Bila sebuah fungsi mengembalikan
+objek lokal bernama, kompilator juga boleh membangunnya di objek milik pemanggil (\emph{named return value
+optimisation}), tetapi tidak diwajibkan; jika tidak, pengembalian akan berupa pemindahan.
+\end{definition}
+
+% ledger: b2:cpp17-elision
+Ini adalah baris pertama dari \cref{out:b2:cpp-copy-move:hook}: \code{make_readings} mengembalikan vektor lokalnya \code{v}
+dengan nama, kompilator membangun \code{v} di dalam \code{r} milik pemanggil, dan jika tidak, pengembalian akan memindahkan
+vektor itu, yang menyalin tiga pointer dan tidak menyentuh elemen apa pun. Baris pertama menghitung salinan dan pemindahan elemen, sehingga ia
+akan sama saja di kedua kasus: yang ditunjukkan hanyalah bahwa tidak ada elemen yang disalin, bukan mana dari kedua hal itu yang terjadi. Oleh karena itu, mengembalikan objek besar by value di C++ murah, dan
+gaya yang lazim.
+
+\begin{inpractice}[Kapan menulis std::move]
+Tulis \code{std::move(x)} hanya bila \code{x} adalah objek bernama yang tidak akan kamu baca lagi: saat meneruskannya ke
+fungsi yang menyimpannya, atau saat memasukkannya ke kontainer. Jangan tulis \code{return std::move(local);}: itu mengubah
+nama yang dikembalikan menjadi xvalue, yang melarang elisi dan memaksa pemindahan. Jangan pindahkan dari objek \code{const}:
+\code{std::move} menghasilkan \code{const T &&}, yang hanya terikat ke \omterm{def:b2:cpp-copy-move:copy}{konstruktor salinan}, dan ``pemindahan'' itu diam-diam
+menyalin.
+\end{inpractice}
+
+Vektor yang bertumbuh menghadapi pilihan yang sama. Saat ia memindahkan elemennya ke blok yang lebih besar, memindahkannya lebih murah
+daripada menyalinnya. Namun jika satu pemindahan melempar \omterm{def:b2:cpp-classes-raii:exception}{eksepsi} di tengah jalan, sebagian elemen sudah berada di blok baru dan sebagian lagi
+sudah dipindahkan dari blok lama, dan jaminan kuat \code{push_back} hilang. Karena itu pustaka hanya memindahkan bila
+\omterm{def:b2:cpp-copy-move:move}{konstruktor pemindahannya} dideklarasikan \code{noexcept}, dan selain itu menyalin. \code{Tracked}, tipe pada contoh pembuka, hadir
+dalam dua versi yang hanya berbeda pada kata itu.
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/tracked.hpp}{9}{31}{Nilai yang menghitung salinan dan pemindahannya, dalam
+dua versi}\label{lst:b2:cpp-copy-move:tracked}
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/growth.cpp}{6}{20}{Mengisi vektor dari
+kosong}\label{lst:b2:cpp-copy-move:growth}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/growth.txt}{Push yang sama, dipindahkan atau disalin pada setiap
+pertumbuhan ulang.}\label{out:b2:cpp-copy-move:growth}
+
+% ledger: b2:vector-nothrow-move
+Setiap push memindahkan objek sementaranya ke dalam vektor, sehingga ada $n$ pemindahan di setiap baris. Dengan $n = 1000$ kapasitasnya naik
+$1, 2, 4, \dots, 1024$ dalam 11 kali pertumbuhan ulang, yang memindahkan $1 + 2 + \dots + 512 = 1023$ elemen: 1023 pemindahan tambahan dengan
+\code{noexcept}, 1023 salinan tanpanya. Jumlah itu terbatas untuk growth factor apa pun.
+
+\begin{proposition}[Pemindahan array yang bertumbuh]\label{prop:b2:cpp-copy-move:growth-moves}
+Sebuah array mulai kosong dan menerima $n \geq 2$ elemen lewat penambahan. Setiap kali penuh, ia dipindahkan ke blok yang
+kapasitasnya paling sedikit $r$ kali kapasitas lama, untuk $r > 1$ yang tetap, dan memindahkan semua elemennya. Maka total
+jumlah elemen yang dipindahkan kurang dari $\frac{r}{r-1}(n-1)$. Untuk elemen yang \omterm{def:b2:cpp-copy-move:move}{konstruktor pemindahannya}
+\code{noexcept}, setiap pemindahan \code{std::vector} berupa pemindahan dan tidak ada elemen yang disalin; selain itu setiap
+pemindahan berupa salinan.
+\end{proposition}
+
+\begin{proof}
+Misalkan $c_1 < c_2 < \dots < c_k$ adalah kapasitas ketika array penuh dan tumbuh kembali; pertumbuhan ulang ke-$j$ memindahkan $c_j$
+elemen. Karena $c_{j+1} \geq r c_j$, kita punya $c_j \leq c_k / r^{k-j}$, dan
+\[ \sum_{j=1}^{k} c_j \leq c_k \sum_{i=0}^{k-1} r^{-i} < c_k \cdot \frac{1}{1 - 1/r} = \frac{r}{r-1}\, c_k . \]
+Pertumbuhan ulang terakhir terjadi saat array sudah memuat $c_k$ elemen dan menerima satu lagi, jadi $c_k + 1 \leq n$,
+dan jumlahnya kurang dari $\frac{r}{r-1}(n-1)$. Jika tidak ada pertumbuhan ulang, jumlahnya $0$. Kalimat terakhir menyatakan aturan
+pustaka: ia memindahkan dengan \omterm{def:b2:cpp-copy-move:move}{konstruktor pemindahan} tepat bila \omterm{def:b2:cpp-classes-raii:constructor}{konstruktor} itu tidak dapat melempar, atau bila
+tidak ada \omterm{def:b2:cpp-copy-move:copy}{konstruktor salinan}.
+\end{proof}
+
+Untuk $r = 2$ batasnya adalah $2(n-1)$; eksekusi tadi membuat 1023 pemindahan untuk $n = 1000$, di bawah 1998, dan 2047 untuk $n = 1025$,
+di bawah 2048. Dengan $n$ yang sedikit di atas pangkat dua, batasnya hampir tercapai (lihat \cref{exo:b2:cpp-copy-move:11}). Jika dihitung
+bersama $n$ penyisipan itu sendiri, pengisian vektor berisi $n$ elemen memakan kurang dari $3n$ operasi elemen, yang merupakan
+biaya amortisasi konstan yang disebut di awal, kini dihitung secara tepat.
+
+\section{Aturan nol dan aturan lima}\label{sec:b2:cpp-copy-move:rules}
+
+Sebuah class dapat mendeklarasikan lima anggota khusus selain \omterm{def:b2:cpp-classes-raii:constructor}{konstruktor} biasanya: \omterm{def:b2:cpp-classes-raii:constructor}{destruktor}, \omterm{def:b2:cpp-copy-move:copy}{konstruktor salinan},
+\omterm{def:b2:cpp-copy-move:copy}{operator penugasan salinan}, \omterm{def:b2:cpp-copy-move:move}{konstruktor pemindahan}, dan \omterm{def:b2:cpp-copy-move:move}{operator penugasan pemindahan}. Kompilator menulis yang belum ada, per anggota,
+dengan aturan yang intinya begini: mendeklarasikan \omterm{def:b2:cpp-classes-raii:constructor}{destruktor} atau operasi salinan menghentikan kompilator dari
+menulis operasi pemindahan (salinan dipakai sebagai gantinya), dan mendeklarasikan operasi pemindahan membuat operasi salinan terhapus.
+
+\begin{definition}[Aturan nol, aturan lima]\label{def:b2:cpp-copy-move:rules}
+Yang disebut \emph{aturan nol}\index{aturan nol} menyatakan bahwa sebuah class yang anggotanya semuanya mengelola sumber dayanya sendiri (string,
+kontainer, \omterm{def:b2:cpp-copy-move:unique-ptr}{penunjuk cerdas}) sebaiknya tidak mendeklarasikan satu pun dari kelima anggota khusus: versi per anggota yang
+ditulis kompilator sudah benar. Adapun \emph{aturan lima}\index{aturan lima} menyatakan bahwa sebuah class yang mengelola sumber daya sendiri, dan
+karenanya mendeklarasikan salah satu dari kelimanya, harus mendeklarasikan kelimanya, masing-masing ditulis sendiri atau secara eksplisit \code{= default} atau
+\code{= delete}.
+\end{definition}
+
+\begin{method}[Menerapkan aturan nol]\label{met:b2:cpp-copy-move:rule-of-zero}
+Untuk memberikan class salinan dan pemindahan yang benar:
+\begin{enumerate}
+\item simpan setiap sumber daya dalam sebuah anggota bertipe yang sudah memilikinya: \code{std::string}, \code{std::vector},
+\code{std::unique_ptr}, atau class kecil buatanmu sendiri yang ditulis sekali dengan \omterm{def:b2:cpp-copy-move:rules}{aturan lima};
+\item jangan mendeklarasikan satu pun dari kelima anggota khusus di dalam class itu sendiri;
+\item periksa hasilnya: class menyalin jika setiap anggotanya menyalin, dan memindahkan dengan murah jika setiap anggotanya memindahkan dengan murah.
+\end{enumerate}
+\end{method}
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/rule_of_zero.cpp}{7}{30}{Dua class yang tidak mendeklarasikan
+anggota khusus}\label{lst:b2:cpp-copy-move:rule-of-zero}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/rule_of_zero.txt}{Salinannya dalam, vektor yang sudah dipindahkan
+kosong, sensor dipindahkan.}\label{out:b2:cpp-copy-move:rule-of-zero}
+
+\code{Station} menyalin dan memindahkan dengan benar tanpa kode sama sekali, karena \code{std::string} dan \code{std::vector} sudah melakukannya.
+\code{Sensor} tidak dapat disalin, karena salah satu anggotanya tidak bisa: anggota yang hanya bisa dipindahkan membuat class-nya juga hanya bisa dipindahkan. Vektor
+\code{b.readings} yang dipindahkan mencetak 0, yaitu nilai yang ditinggalkan vektor pustaka, meski yang dijamin hanya validitasnya.
+Dari kelima anggota khusus itu, class yang mengikuti \omterm{def:b2:cpp-copy-move:rules}{aturan nol} tidak menulis satu pun; \code{Buffer}, yang mengelola
+blok mentah, adalah jenis class yang menulis semuanya, sekali saja (lihat \cref{exo:b2:cpp-copy-move:3}).
+
+\section{Penunjuk cerdas}\label{sec:b2:cpp-copy-move:smart}
+
+Di C, pointer yang dikembalikan fungsi tidak menyatakan apa pun tentang siapa yang harus membebaskan blok itu. C++ memisahkan kedua makna
+dari pointer: pointer \emph{pemilik}, yang pemegangnya harus membebaskan objek, dan pointer biasa atau referensi, yang
+hanya merujuk ke objek yang dimiliki pihak lain. Pointer pemilik adalah objek dari pustaka standar.
+
+\begin{definition}[Penunjuk cerdas, penunjuk unik, kepemilikan unik]\label{def:b2:cpp-copy-move:unique-ptr}
+Sebuah \emph{penunjuk cerdas}\index{penunjuk cerdas} adalah class yang menyimpan pointer ke objek di heap dan melepaskan objek
+di \omterm{def:b2:cpp-classes-raii:constructor}{destruktornya}. \emph{Penunjuk unik}\index{penunjuk unik} \code{std::unique_ptr<T>} adalah \emph{pemilik tunggal}
+dari objeknya (\emph{kepemilikan unik}\index{kepemilikan unik}): ia tidak dapat disalin, tetapi dapat dipindahkan,
+dan pemindahan itu mengalihkan kepemilikannya serta menyisakan sumbernya null; \omterm{def:b2:cpp-classes-raii:constructor}{destruktornya} menghapus objek bila ia memegang satu.
+\code{std::make_unique<T>(args)} mengalokasikan dan membangun objek itu.
+\end{definition}
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/unique.cpp}{8}{30}{Foto yang dimiliki oleh
+sebuah album}\label{lst:b2:cpp-copy-move:unique}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/unique.txt}{Setiap foto dibebaskan ketika pemiliknya
+lenyap.}\label{out:b2:cpp-copy-move:unique}
+
+Sebuah \code{std::unique_ptr} hanya menyimpan satu pointer dan tidak ada yang lain, sehingga biayanya sama dengan pointer mentah. Aturan berikutnya
+singkat: \code{new} dan \code{delete} tidak lagi muncul dalam kode aplikasi. Namun, kadang-kadang sebuah objek
+memiliki beberapa pemilik dan tidak satu pun dari mereka tahu siapa yang akan lenyap terakhir: foto yang ditampilkan di dua album, halaman dalam cache yang dipegang
+oleh beberapa permintaan.
+
+\begin{definition}[Penunjuk bersama, kepemilikan bersama, penunjuk lemah]\label{def:b2:cpp-copy-move:shared-ptr}
+Sebuah \emph{penunjuk bersama}\index{penunjuk bersama} \code{std::shared_ptr<T>} adalah salah satu dari beberapa pemilik
+yang mungkin bagi sebuah objek (\emph{kepemilikan bersama}\index{kepemilikan bersama}). Objek itu dilengkapi \emph{blok kontrol} yang menghitung
+penunjuk bersamanya: menyalin \code{shared_ptr} menambah satu, menghancurkan atau mengatur ulang satu mengurangi satu, dan pemilik yang
+membuat penghitung menjadi nol menghapus objek itu. \emph{Penunjuk lemah}\index{penunjuk lemah} \code{std::weak_ptr<T>}
+merujuk ke objek yang dimiliki penunjuk bersama tanpa dihitung sebagai pemilik; \code{lock()} memberikan sebuah
+\code{shared_ptr} ke objek itu jika objek masih hidup, dan null jika tidak.
+\end{definition}
+
+Penghitung itu membuat \omterm{def:b2:cpp-copy-move:shared-ptr}{penunjuk bersama} lebih mahal daripada \omterm{def:b2:cpp-copy-move:unique-ptr}{penunjuk unik} (sebuah blok kedua, dan pembaruan penghitung pada setiap
+salinan), dan ia punya satu titik buta. Dalam program di bawah, sebuah foto memiliki albumnya dan album memiliki foto sampulnya.
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/shared_cycle.cpp}{7}{30}{Album dan foto yang masing-masing
+memiliki yang lain}\label{lst:b2:cpp-copy-move:shared-cycle}
+
+\omoutput[1-8,18-22,32-36]{code/bachelor-2/02-cpp-copy-move/outputs/shared_cycle.txt}{LeakSanitizer melaporkan dua
+blok yang tidak dapat dicapai oleh siapa pun.}\label{out:b2:cpp-copy-move:shared-cycle}
+
+Tidak satu pun \omterm{def:b2:cpp-classes-raii:constructor}{destruktor} yang mencetak apa pun. Ketika \code{main} kembali, \code{a} dan \code{p} dihancurkan dan masing-masing penghitung turun dari
+2 menjadi 1, yaitu yang dipegang objek lainnya. Tidak ada yang di luar pasangan itu menunjuk ke sana lagi, tetapi masing-masing menjaga yang lain
+tetap di atas nol: penghitung hanya melihat pemilik, bukan apakah mereka dapat dicapai. Perbaikannya ialah memutuskan bahwa satu arah
+dari sisi itu hanya mengamati, bukan memiliki. Sebuah foto perlu tahu albumnya, tetapi tidak menjaganya tetap hidup.
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/weak_fix.cpp}{7}{34}{Foto mengamati
+albumnya}\label{lst:b2:cpp-copy-move:weak-fix}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/weak_fix.txt}{Kedua objek dibebaskan; foto menyaksikan albumnya
+lenyap.}\label{out:b2:cpp-copy-move:weak-fix}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, box/.style={draw, rounded corners=2pt, minimum width=2.5cm, minimum height=1.1cm, align=center}]
+\node[font=\footnotesize\bfseries, anchor=west] at (-1.3,2.5) {dua sisi kepemilikan};
+\node[box, fill=omDef!10] (A) at (0,1.2) {\texttt{Album} Coast\\[1pt] {\scriptsize kuat 1, lemah 0}};
+\node[box, fill=omThm!10] (P) at (3.8,1.2) {\texttt{Photo} pier\\[1pt] {\scriptsize kuat 1, lemah 0}};
+\draw[ptr, bend left=25] (A.north east) to node[above, font=\scriptsize] {sampul} (P.north west);
+\draw[ptr, bend left=25] (P.south west) to node[below, font=\scriptsize] {album} (A.south east);
+\node[font=\scriptsize, text=omThm, align=center] at (1.9,-0.4) {setelah \texttt{main}: penghitung tetap 1,\\ tidak ada yang dibebaskan};
+\begin{scope}[xshift=8.0cm]
+\node[font=\footnotesize\bfseries, anchor=west] at (-1.3,2.5) {satu sisi lemah};
+\node[box, fill=omDef!10] (A2) at (0,1.2) {\texttt{Album} Coast\\[1pt] {\scriptsize kuat 1, lemah 1}};
+\node[box, fill=omThm!10] (P2) at (3.8,1.2) {\texttt{Photo} pier\\[1pt] {\scriptsize kuat 2, lemah 0}};
+\draw[ptr, bend left=25] (A2.north east) to node[above, font=\scriptsize] {sampul} (P2.north west);
+\draw[ptr, dashed, black!60, bend left=25] (P2.south west) to node[below, font=\scriptsize] {album (lemah)} (A2.south east);
+\node[draw, dotted, font=\scriptsize] (va) at (-2.0,1.2) {\texttt{a}};
+\draw[ptr, black!60] (va.east) -- (A2.west);
+\node[draw, dotted, font=\scriptsize] (vp) at (5.8,1.2) {\texttt{p}};
+\draw[ptr, black!60] (vp.west) -- (P2.east);
+\node[font=\scriptsize, text=omMeth!80!black, align=center] at (1.9,-0.4) {\texttt{a} lenyap: album kuat 0, dibebaskan;\\ lalu foto ketika \texttt{p} lenyap};
+\end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Setiap objek yang dibuat oleh \code{make_shared} membawa blok kontrol yang menghitung pemilik kuatnya dan
+pengamat lemahnya. Kiri: siklus pada \cref{lst:b2:cpp-copy-move:shared-cycle} setelah \code{a} dan \code{p} lenyap.
+Kanan: di dalam blok pada \cref{lst:b2:cpp-copy-move:weak-fix}, selagi \code{a} dan \code{p} masih ada; sisi
+putus-putus itu tidak dihitung, sehingga album lenyap bersama \code{a}.}
+\end{omfigure}
+
+\begin{inpractice}[Memilih pemilik]
+Kebanyakan objek seharusnya memiliki tepat satu pemilik, dan \code{std::unique_ptr} atau anggota biasa sudah cukup untuk itu. Gunakan
+\code{std::shared_ptr} hanya bila lifetime-nya benar-benar dipakai bersama, lalu gambarlah graf kepemilikannya: setiap siklus
+di dalamnya harus memuat sisi lemah. Penunjuk balik ke induk, ke pengamat, atau ke entri cache adalah
+kandidat yang lazim. Anak yang dimiliki induknya bahkan dapat menunjuk balik dengan pointer mentah, sebab induk selalu
+bertahan lebih lama darinya (\cref{exo:b2:cpp-copy-move:9}). Buku~5 kembali membahas penghitungan referensi sebagai teknik pengelolaan memori, serta
+alternatifnya.
+\end{inpractice}
+
+Memindahkan objek hanya memakan beberapa salinan pointer, berapa pun ukurannya; menyalin memakan waktu sebanding dengan datanya. Program
+di bawah ini mengukur keduanya untuk vektor \code{double} dengan panjang yang terus bertambah.
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/copy_vs_move.cpp}{16}{28}{Penyalinan dan pemindahan vektor, diukur
+(\code{ns} mengembalikan waktu rata-rata dari \code{reps} pemanggilan argumennya)}\label{lst:b2:cpp-copy-move:copy-vs-move}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/copy_vs_move.txt}{Satu eksekusi di laptop penulis; angka-angkanya
+berubah setiap kali program dijalankan.}\label{out:b2:cpp-copy-move:copy-vs-move}
+
+Penyalinan tumbuh seiring $n$: dari beberapa perseratus hingga sekitar sepersepuluh nanodetik per elemen selama vektor masih muat dalam
+cache prosesor, dan sekitar setengah nanodetik saat tidak (\cref{ch:b2:caches}). Pemindahan tetap di bawah dua
+nanodetik berapa pun panjangnya, sebab ia menyalin tiga pointer dan mengosongkan sumbernya.
+
+\section{Latihan}\label{sec:b2:cpp-copy-move:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:cpp-copy-move:1}
+Gunakan \code{Tracked} dari \cref{lst:b2:cpp-copy-move:tracked}, nyatakan untuk setiap baris A sampai F apakah baris itu menyalin,
+memindahkan, atau tidak keduanya, lalu berikan dua angka yang dicetak program.
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/exo_count.cpp}{7}{22}{Penyalinan dan pemindahan, baris demi baris}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:cpp-copy-move:2}
+Kelas \code{Text} di bawah ini memiliki \omterm{def:b2:cpp-copy-move:copy}{operator penugasan salinan} yang ditulis dengan cara paling jelas. Program menugaskan objek ke
+dirinya sendiri. Jalankan di bawah AddressSanitizer, program langsung berhenti. Jelaskan laporannya, lalu perbaiki penugasan itu dua cara: dengan uji
+untuk penugasan ke diri sendiri, dan dengan \cref{met:b2:cpp-copy-move:copy-and-swap}. Perbaikan yang mana juga memberikan jaminan kuat?
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/exo_selfassign.cpp}{5}{32}{Penugasan ke diri sendiri}
+\omoutput[1-8]{code/bachelor-2/02-cpp-copy-move/outputs/run_selfassign.txt}{Bagian awal laporan.}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:cpp-copy-move:3}
+Lengkapi \code{Buffer} pada \cref{lst:b2:cpp-copy-move:buffer} dengan \omterm{def:b2:cpp-copy-move:rules}{aturan lima}: tambahkan \omterm{def:b2:cpp-copy-move:move}{konstruktor pemindahan} \code{noexcept}
+yang membiarkan sumbernya kosong, dan gantikan \omterm{def:b2:cpp-copy-move:copy}{operator penugasan salinan} dengan satu penugasan
+\code{operator=(Buffer o)} yang menerima parameternya secara nilai. Jelaskan mengapa satu fungsi ini melayani sekaligus sebagai
+\omterm{def:b2:cpp-copy-move:copy}{operator penugasan salinan} dan \omterm{def:b2:cpp-copy-move:move}{operator penugasan pemindahan}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:cpp-copy-move:4}
+Sebuah vektor menggandakan kapasitasnya dari 1 setiap kali penuh. Hitung tepat elemen yang ikut dipindahkan selama ia
+menerima $n = 2^m$ elemen, lalu $n = 2^m + 1$. Periksa keduanya terhadap \cref{prop:b2:cpp-copy-move:growth-moves} dan
+terhadap \cref{out:b2:cpp-copy-move:growth}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-copy-move:5}
+Untuk masing-masing dari delapan pernyataan bernomor, sebutkan anggota khusus \code{W} mana yang dijalankan, atau bahwa tidak ada yang dijalankan, dan
+aturan bab ini yang menentukannya. Satu dari kedelapan pernyataan bergantung pada kompilator: yang mana, dan apa yang mungkin
+dicetak kompilator lain?
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/exo_which.cpp}{4}{28}{Delapan pernyataan}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-copy-move:6}
+Program di bawah ini seharusnya menyimpan, untuk setiap hari, daftar pekerjaan hari itu. Jelaskan keluarannya. Apakah itu undefined behaviour?
+Perbaiki perulangan agar tiap hari dimulai dari tiga pekerjaan yang sama, lalu sebutkan baris perbaikan yang menyalin.
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/exo_after_move.cpp}{6}{18}{Daftar pekerjaan yang disimpan setiap hari}
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/exo_after_move.txt}{Keluarannya.}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-copy-move:7}
+Tulis templat kelas \code{UniquePtr<T>} dengan perilaku seperti pada \cref{def:b2:cpp-copy-move:unique-ptr}: sebuah
+\omterm{def:b2:cpp-classes-raii:constructor}{konstruktor} dari \code{T *}, tanpa salinan, \omterm{def:b2:cpp-copy-move:move}{konstruktor pemindahan} \code{noexcept} dan \omterm{def:b2:cpp-copy-move:move}{operator penugasan pemindahan} (pemindahan ke diri sendiri tidak boleh
+menghapus objeknya), \code{*}, \code{->}, \code{get}, \code{release}, \code{reset}, dan uji untuk null. Uji bahwa sebuah
+vector berisi seratus \code{UniquePtr} membebaskan tiap objek tepat satu kali.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-copy-move:8}
+Buktikan kembali \cref{prop:b2:cpp-copy-move:copy-and-swap} dalam bentuk \cref{exo:b2:cpp-copy-move:3}, dengan
+parameternya diambil secara nilai. Di mana salinan yang mungkin melempar kini terjadi, dan mengapa target tetap tidak berubah
+jika melempar? Apakah \omterm{def:b2:cpp-copy-move:move}{operator penugasan pemindahan} yang juga disediakan fungsi ini memberikan jaminan kuat?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-copy-move:9}
+Representasikan pohon tempat-tempat bernama (kota, kawasan, bangunan) dengan simpul yang memiliki anak-anaknya melalui
+\code{std::vector<std::unique_ptr<Node>>} dan menunjuk ke induknya dengan \code{Node *} mentah. Tulis \code{add},
+\code{path} (\code{town/west/mill}) dan \code{move_child(i, to)}, yang memindahkan seluruh subpohon ke bawah simpul lain.
+Mengapa penunjuk induk mentah aman di sini, dan mengapa \code{std::shared_ptr} ke induk akan bocor? Apakah subpohon yang dipindahkan
+mengubah alamatnya?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:cpp-copy-move:10}
+Tulis kelas string \code{SmallString} yang menyimpan string berisi paling banyak 15 karakter di dalam objek, dalam sebuah
+array anggota, dan yang lebih panjang di dalam blok heap (\emph{optimisasi buffer kecil}). Berikan kelima anggota khususnya. Apa
+yang harus dilakukan \omterm{def:b2:cpp-copy-move:move}{konstruktor pemindahan} ketika sumbernya kecil, dan mengapa ia kemudian tidak lebih murah daripada salinan? Uji salinan dan
+pemindahan di antara setiap kombinasi string kecil dan panjang, penugasan ke diri sendiri, dan pertumbuhan vector dari string-string tersebut.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:cpp-copy-move:11}
+(a) Tunjukkan bahwa batas dari \cref{prop:b2:cpp-copy-move:growth-moves} tidak dapat diperbaiki menjadi $\frac{r}{r-1}(n-1)
+\cdot \alpha$ untuk sembarang $\alpha < 1$: berikan, untuk $r = 2$, nilai-nilai $n$ saat banyaknya transfer dibagi
+$2(n-1)$ menuju $1$. (b) Apa yang diberikan bukti untuk $r = 1.5$, dan berapa transfer yang dilakukan pertumbuhan dari 1 dengan
+faktor 1.5 dibulatkan ke bawah, tetapi sekurang-kurangnya satu tempat (kapasitas $1, 2, 3, 4, 6, 9, \dots$), hingga $n = 100$? (c) Sebuah array yang tumbuh dengan
+jumlah tetap $d$ tempat, bukan faktor, menghasilkan berapa transfer untuk $n$ elemen? Simpulkan tentang
+biaya amortisasi.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:cpp-copy-move:12}
+Sebuah stasiun menyimpan tampilan yang menunjukkan pembacaannya, dan setiap tampilan menyimpan stasiunnya. Jelaskan keluarannya, gambarkan
+graf kepemilikan dengan hitungan di akhir \code{main}, dan perbaiki program dengan satu \code{std::weak_ptr}.
+Sisi mana yang seharusnya menjadi \omterm{def:b2:cpp-copy-move:shared-ptr}{penunjuk lemah}, dan mengapa bukan sisi yang lain? Buktikan bahwa, dalam versi perbaikanmu, setiap objek dibebaskan ketika
+penunjuk \code{shared_ptr} luar terakhir ke stasiun dilepas, untuk sembarang jumlah tampilan.
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/exo_observers.cpp}{6}{37}{Sebuah stasiun dan tampilannya}
+\omoutput[1-5,63-64]{code/bachelor-2/02-cpp-copy-move/outputs/exo_observers.txt}{Bagian awal dan akhir dari
+laporan.}
+\end{exercise}
+
+\section{Soal: Pustaka foto yang menyalin dirinya sendiri}\label{sec:b2:cpp-copy-move:problem}
+
+\begin{problem}[{Soal akhir pekan --- Pustaka foto yang menyalin dirinya sendiri}]\label{pb:b2:cpp-copy-move:1}
+Sebuah pustaka foto menyunting citra berukuran $4000 \times 3000$ piksel, satu byte per piksel, disimpan dengan \omterm{def:b2:cpp-copy-move:value-semantics}{semantik nilai} dalam kelas \code{Image}
+yang menghitung salinan dan pemindahannya. Ia menjalankan suntingan dua langkah yang sama dalam dua gaya, lalu memasukkan tiga citra ke dalam sebuah
+album.
+
+\omcodes{code/bachelor-2/02-cpp-copy-move/listings/pipeline.cpp}{9-22,24-29,31-49}{Sebuah alur
+penyuntingan}\label{lst:b2:cpp-copy-move:pipeline}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian I --- Menghitung salinan.}\par\nopagebreak
+\begin{enumerate}[beginpenalty=10000]
+\item Berapa byte yang dialokasikan dan disalin oleh satu salinan \code{Image}?
+\item Pada versi 1, pernyataan mana yang menyalin \code{Image} ketika \code{a} dihitung? Perkirakan banyaknya salinan dan
+pemindahan untuk laporan pertama.
+\item Mengapa \code{return out;} di dalam \code{brighten1} tidak dihitung sebagai pemindahan dalam eksekusi ini? Apa yang akan dihitung dengan sebuah
+kompilator yang tidak menerapkan named return value optimisation?
+\item Pada versi 2, di mana satu salinan laporan kedua terjadi, dan mengapa salinan itu harus terjadi jika \code{photo} masih
+digunakan lagi?
+\item Di mana dua pemindahan laporan kedua terjadi? Mengapa \code{return im;} dihitung sebagai pemindahan dan tidak dielisi?
+\item Mengapa hasil \code{brighten2} sampai ke parameter \code{darken2} tanpa salinan maupun pemindahan?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian II --- Menambahkan pemindahan.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Perkirakan laporan ketiga (dengan \code{std::move(photo)}). Apa yang boleh dilakukan program terhadap \code{photo} setelahnya?
+\item Perkirakan laporan keempat: tiga pemanggilan \code{push_back}, dengan vector yang tumbuh dari kapasitas 0 seperti pada
+\cref{out:b2:cpp-copy-move:growth}.
+\item Berapa byte yang disalin dalam seluruh eksekusi? Bandingkan dengan versi ketika \omterm{def:b2:cpp-copy-move:move}{konstruktor pemindahan} \code{Image} tidak memiliki
+\code{noexcept}.
+\item Tulis ulang bagian album dengan \code{album.reserve(3)}; menjadi apa laporan keempat?
+\item \code{Image} mendeklarasikan kelima anggota khususnya hanya untuk menghitung. Mana di antara mereka yang menurut \omterm{def:b2:cpp-copy-move:rules}{aturan nol} dapat
+dihapus, dan apa yang kemudian dilakukan kelas saat disalin dan dipindahkan?
+\item Nyatakan sebuah aturan untuk memilih antara \code{const Image &} dan \code{Image} sebagai tipe parameter sebuah
+fungsi penyuntingan, berdasarkan hitungan di atas.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian III --- Album dan foto.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Pustaka kini memungkinkan satu foto dimiliki oleh beberapa album, dan sebuah album menyimpan fotonya dengan
+\code{std::vector<std::shared_ptr<Photo>>}. Mengapa \code{std::unique_ptr} tidak lagi mungkin?
+\item Setiap foto menyimpan daftar album yang memuatnya, sebagai \code{std::vector<std::shared_ptr<Album>>}. Gambarkan
+graf kepemilikan untuk dua album yang berbagi satu foto, dengan setiap hitungan kuat, setelah penunjuk pustaka sendiri ke
+album tidak ada lagi.
+\item Objek mana yang bocor? Berapa byte, untuk foto berukuran seperti di atas?
+\item Perbaiki dengan \omterm{def:b2:cpp-copy-move:shared-ptr}{penunjuk lemah}. Sisi mana yang menjadi lemah, dan berapa hitungan masing-masing sesudahnya?
+\item Ketika sebuah album dihapus, daftar milik foto tetap menyimpan \code{weak_ptr} yang kedaluwarsa. Tulis perulangan yang menghapus
+elemen yang kedaluwarsa, dengan \code{expired()} atau \code{lock()}.
+\item Foto yang ditampilkan di layar tidak boleh hilang selama sedang digambar, bahkan jika album terakhirnya dihapus pada
+saat itu oleh bagian lain program. Pemanggilan mana yang memberikan jaminan itu kepada kode penggambaran?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian IV --- Berapa biaya sebuah salinan.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Pada \cref{out:b2:cpp-copy-move:copy-vs-move}, berikan taksiran waktu per elemen salinan untuk $n = 10^3$ dan untuk
+$n = 10^7$. Mengapa keduanya berbeda?
+\item Berikan taksiran waktu satu salinan \code{Image} dari angka-angka itu (elemennya berupa byte, bukan
+\code{double}, nyatakan asumsimu).
+\item Pustaka memproses 50\,000 foto setiap malam dengan versi 1 lalu mengarsipkannya. Berikan taksiran waktu yang dihabiskan untuk
+menyalin, dan waktu yang dihemat oleh versi 2 dengan \code{std::move}.
+\item Mengapa kolom pemindahan tidak bertambah seiring $n$? Sebutkan anggota yang disentuh oleh pemindahan \code{std::vector}.
+\item Sebuah vector berisi $n$ citra yang tumbuh dengan penggandaan, tanpa \code{reserve}. Dengan \cref{prop:b2:cpp-copy-move:growth-moves},
+batasi byte yang disalin jika pemindahan \code{Image} tidak bersifat \code{noexcept}, untuk $n = 1000$.
+\item Nyatakan hasil soal ini: banyaknya transfer dari array yang bertumbuh, dan berapa biaya masing-masing
+baik dengan maupun tanpa pemindahan \code{noexcept}.
+\end{enumerate}
+\end{problem}

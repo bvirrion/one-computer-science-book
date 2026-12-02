@@ -1,0 +1,316 @@
+\chapter{自顶向下的语法分析}\label{ch:b3:top-down-parsing}
+
+\omterm{def:b3:lexical-analysis:scanner}{扫描器}把 \code{x = x * ;} 交出六个格式正确的词法单元。现在必须有某个部件察觉乘法丢失了右操作数，在正确的列上指出这一点，然后继续查找下一个错误，而不是在第一个错误处停止。同一部件还必须把 \code{1 - 2 - 3} 读作 $(1 - 2) - 3$，而不是 $1 - (2 - 3)$（二者相差 4），并把 \code{a + b * c} 读作乘积位于和之内。本章为 Moor 构造语法分析器：先给出文法，再给出只需看一个词法单元即可决定使用哪条规则的集合、填充这些集合的表，以及产生式编译器常用的手写语法分析器，其每条规则对应一个函数，运算符则由循环处理。它的输出是一棵树，全书其余部分都不再改动它。
+
+\section{Moor 的文法}\label{sec:b3:top-down-parsing:grammar}
+
+\begin{recall}
+上下文无关文法有终结符、非终结符、开始符号和产生式 $A \to \alpha$。推导每次改写一个非终结符；最左推导总是改写最左边的那个。语法分析树记录一次推导但不记录其顺序；若某个词有两棵语法分析树，则该文法有歧义。下推自动机是带栈的有限自动机，它恰好识别上下文无关语言（第~2~册，\emph{Context-Free Grammars 与 Pushdown Automata}）。Rust 中带数据的枚举是和类型，\code{match} 可以将它们拆开（第~2~册）。
+\end{recall}
+
+语法分析器读取词法单元，并用文法检查它们。下面是一个关于和与积的小文法，其中 \code{id} 代表任意标识符：
+\[
+E \to E + T \mid T \qquad T \to T * F \mid F \qquad F \to (\,E\,) \mid \mathit{id}.
+\]
+它对 \code{a + b * c} 的语法分析树有八个内部结点，每条所用的规则对应一个。其中大部分内部结点不携带后续阶段所需的信息：$b$ 经由 $F$ 和 $T$ 推出，这只说明它是一个操作数。编译器需要的是结构：一个和，其右操作数为一个积。
+
+\begin{definition}[抽象语法树]\label{def:b3:top-down-parsing:ast}
+程序的\emph{抽象语法树}\index{抽象语法树}（AST）是一棵树，其结点是语言的各种构造（加法、调用、\code{if} 语句等），每个结点以其操作数为子结点，并带有其跨度。它省去文法仅为无歧义或便于分析才需要的东西：括号、分隔符，以及用于编码优先级的非终结符链。
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, level distance=8mm,
+  every node/.style={inner sep=1.5pt},
+  nt/.style={text=omDef!80!black}, tk/.style={font=\ttfamily\small}]
+  \begin{scope}
+  \node[nt] {$E$}
+    child {node[nt] {$E$} child {node[nt] {$T$} child {node[nt] {$F$} child {node[tk] {a}}}}}
+    child {node[tk] {+}}
+    child {node[nt] {$T$}
+      child {node[nt] {$T$} child {node[nt] {$F$} child {node[tk] {b}}}}
+      child {node[tk] {*}}
+      child {node[nt] {$F$} child {node[tk] {c}}}};
+  \node[font=\scriptsize] at (0,-4.3) {语法分析树：8 个内部结点};
+  \end{scope}
+  \begin{scope}[xshift=6.2cm, level distance=10mm, sibling distance=14mm]
+  \node[draw, circle, minimum size=6mm] {$+$}
+    child {node[tk] {a}}
+    child {node[draw, circle, minimum size=6mm] {$*$}
+      child {node[tk] {b}}
+      child {node[tk] {c}}};
+  \node[font=\scriptsize] at (0,-4.3) {抽象语法树：2 个结点};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small \code{a + b * c} 的语法分析树和\omterm{def:b3:top-down-parsing:ast}{抽象语法树}。AST 保留运算符及其操作数，并去掉仅用于编码优先级的非终结符。}
+\end{omfigure}
+
+Moor 的\omterm{def:b3:top-down-parsing:ast}{抽象语法树}见\cref{lst:b3:top-down-parsing:ast}。表达式由种类与跨度组成，语句同理。调用记录被调用的函数，下标访问记录被访问的数组：Moor 没有函数值，也没有数组值，因此被调用或被索引的总是一个名字。文件其余部分（代码块、函数、程序的各项，以及把表达式输出为 S 表达式（如 \code{(+ a (* b c))}）的打印器）遵循同样的模式。第一部分之后的每一章都读取这棵树，且都不改动它。
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/ast.rs}{15}{43}{Moor 的 AST 中的表达式与语句。已定稿。}\label{lst:b3:top-down-parsing:ast}
+
+\section{可空、FIRST集与FOLLOW集}\label{sec:b3:top-down-parsing:first-follow}
+
+自顶向下的语法分析器自根部开始构造语法树。面对非终结符 $A$ 与下一个词法单元 $a$，它必须选择 $A$ 的一条产生式。由文法一次算出的三个集合，告诉它哪些产生式可能以 $a$ 开头。
+
+\begin{definition}[可空、FIRST集与FOLLOW集]\label{def:b3:top-down-parsing:first-follow}
+设 $G$ 为文法，$\alpha$ 为由终结符与非终结符组成的串。$\alpha$ 称为\emph{可空的}\index{可空的}，若 $\alpha \Rightarrow^* \varepsilon$。\emph{FIRST集}\index{FIRST集} $\mathrm{FIRST}(\alpha)$ 是终结符 $a$ 构成的集合，满足 $\alpha \Rightarrow^* a\beta$，其中 $\beta$ 为某个串。对非终结符 $A$，\emph{FOLLOW集}\index{FOLLOW集} $\mathrm{FOLLOW}(A)$ 是终结符 $a$ 构成的集合，满足 $S \Rightarrow^* \beta A a \gamma$，其中 $\beta, \gamma$ 为某些串，$S$ 为开始符号。该集合还含结束标记 \$，若 $S \Rightarrow^* \beta A$。
+\end{definition}
+
+定义针对所有推导，而推导有无穷多个。于是改为由产生式列出方程，并计算这些方程的最小解。对每条产生式 $A \to X_1 \dots X_n$：
+\begin{itemize}
+\item $A$ 可空，若每个 $X_i$ 都可空；
+\item $\mathrm{FIRST}(A) \supseteq \mathrm{FIRST}(X_i)$，只要 $X_1 \dots X_{i-1}$ 可空（对终结符，$\mathrm{FIRST}(a) = \{a\}$）；
+\item 对每个非终结符 $X_i$，$\mathrm{FOLLOW}(X_i)$ 包含 $\mathrm{FIRST}(X_{i+1} \dots X_n)$；此外它还包含 $\mathrm{FOLLOW}(A)$，前提是 $X_{i+1} \dots X_n$ 可空。
+\end{itemize}
+
+\begin{method}[用迭代求集合]\label{met:b3:top-down-parsing:iterate}
+开始时令每个集合为空、没有非终结符可空，并令 $\$ \in \mathrm{FOLLOW}(S)$。遍历各条产生式，应用上面的每个包含关系并不断扩大集合；重复此过程，直到某一整遍不再有任何改变。先求可空性与 \omterm{def:b3:top-down-parsing:first-follow}{FIRST集}，再求 \omterm{def:b3:top-down-parsing:first-follow}{FOLLOW集}，因为后者需要前者。
+\end{method}
+
+每一遍只会增大集合，而集合的规模受终结符个数限制，因此迭代必然终止；它算出的是最小解，即定义所描述的那个解（见练习~\ref{exo:b3:top-down-parsing:7}）。第~8~章会再次遇到这一模式，即数据流方程的不动点。\Cref{lst:b3:top-down-parsing:compute} 是对从文本文件读入的文法应用该方法的代码。
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/grammar.rs}{68}{106}{以最小不动点计算可空、\omterm{def:b3:top-down-parsing:first-follow}{FIRST集}与\omterm{def:b3:top-down-parsing:first-follow}{FOLLOW集}。\code{first_seq} 计算序列的 \omterm{def:b3:top-down-parsing:first-follow}{FIRST集}，并判断该序列是否可空。}\label{lst:b3:top-down-parsing:compute}
+
+上面的和与积文法不能按原样进行自顶向下的分析，原因将在下一节给出。这里把它改写为一个等价且可以这样分析的文法，并给出其集合。
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/expr.grammar}{1}{6}{消去\omterm{def:b3:top-down-parsing:left-recursion}{左递归}后的和与积文法：$E'$ 表示“和的剩余部分”。}\label{lst:b3:top-down-parsing:exprgrammar}
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/first_follow.txt}{\cref{lst:b3:top-down-parsing:exprgrammar} 的可空、\omterm{def:b3:top-down-parsing:first-follow}{FIRST集}与\omterm{def:b3:top-down-parsing:first-follow}{FOLLOW集}。}\label{out:b3:top-down-parsing:sets}
+
+应把 \omterm{def:b3:top-down-parsing:first-follow}{FOLLOW集}读作“可能紧随其后的是什么”。积 $T$ 之后可能紧跟 \code{+}（表示还有和）、\code{)}（带括号的和结束）或输入结束。因子 $F$ 此外还可能紧跟 \code{*}。
+
+\section{LL(1) 文法}\label{sec:b3:top-down-parsing:ll1}
+
+\begin{definition}[LL(1) 文法与预测分析表]\label{def:b3:top-down-parsing:ll1}
+文法的\emph{预测分析表}\index{预测分析表}有一行对应每个非终结符、一列对应每个终结符（以及 \$）。产生式 $A \to \alpha$ 放入单元 $[A, a]$，其中 $a \in \mathrm{FIRST}(\alpha)$；若 $\alpha$ 可空，则对每个 $a \in \mathrm{FOLLOW}(A)$ 也放入。若其表中每个单元至多含一条产生式，则该文法称为\emph{LL(1) 文法}\index{LL(1) 文法}。
+\end{definition}
+
+名称说明了此类文法的分析方式：从左到右扫描，构造最左推导，向前看 1 个词法单元。等价地，对任意两条产生式 $A \to \alpha \mid \beta$：$\mathrm{FIRST}(\alpha)$ 与 $\mathrm{FIRST}(\beta)$ 不相交，二者至多一个可空；若 $\beta$ 可空，则 $\mathrm{FIRST}(\alpha)$ 与 $\mathrm{FOLLOW}(A)$ 不相交。
+
+\begin{method}[预测分析器]\label{met:b3:top-down-parsing:predictive}
+维护一个文法符号栈，开始时栈底为 \$、其上为开始符号，输入后面跟着 \$。重复执行：若栈顶为终结符，则它必须等于下一个输入词法单元；弹出它，并向前推进输入。若栈顶为非终结符 $A$，且下一个词法单元为 $a$，则查表 $[A, a]$：若该单元为空，则报告错误；否则弹出 $A$，并将该产生式的右部压栈，使其第一个符号位于栈顶。当栈与输入都只剩 \$ 时接受。
+\end{method}
+
+这是一个下推自动机，其转移由该表读出。\Cref{out:b3:top-down-parsing:driver} 在 \code{id + id * id} 上运行它，其后的图画出了最初几个栈。
+
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/ll1_driver.txt}{\cref{lst:b3:top-down-parsing:exprgrammar} 的预测分析器在 \code{id + id * id} 上的运行：每行显示栈、剩余输入，以及查表结果。}\label{out:b3:top-down-parsing:driver}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=12mm,
+  cel/.style={draw, minimum width=9mm, minimum height=4.5mm, inner sep=0pt, fill=omDef!6}]
+  \foreach \col/\items/\lab in {0/{\$,E}/start, 1/{\$,E',T}/{$E \to T E'$}, 2/{\$,E',T',F}/{$T \to F T'$},
+                                3/{\$,E',T',id}/{$F \to id$}, 4/{\$,E',T'}/{match id}, 5/{\$,E'}/{$T' \to \varepsilon$},
+                                6/{\$,E',T,+}/{$E' \to + T E'$}, 7/{\$,E',T}/{match +}} {
+    \foreach \s [count=\k from 0] in \items
+      \node[cel] at (\col*1.05, \k*0.5) {\s};
+    \node[anchor=north, align=center, text width=11mm] at (\col*1.05, -0.4) {\lab};
+  }
+\end{tikzpicture}
+\par\smallskip{\small 预测分析器的前八个栈，自底向上排列：每一列是其下方所写动作执行之后的栈。预测一条产生式时，以其右部替换一个非终结符；匹配时，弹出一个终结符。}
+\end{omfigure}
+
+\begin{theorem}[预测分析对 LL(1) 文法正确]\label{thm:b3:top-down-parsing:ll1}
+若 $G$ 为 \omterm{def:b3:top-down-parsing:ll1}{LL(1) 文法}，则预测分析器接受词 $w$，当且仅当 $w \in L(G)$；并且它依次预测的产生式，恰好就是 $w$ 的最左推导中的产生式。
+\end{theorem}
+
+\begin{proof}
+在每一步，从栈顶到栈底读出的栈是一个句型 $\gamma$，且 $S \Rightarrow^*_{\mathrm{lm}} u\gamma$，其中 $u$ 为已匹配的输入：这在开始时成立（$u = \varepsilon$，$\gamma = S$），并且每次预测或匹配都保持它成立。因此，被接受的词由所预测的产生式推出，且推导是最左的。反过来，设 $w \in L(G)$，其最左推导为 $D$。假设分析器已按 $D$ 前进到当前位置，且 $D$ 接下来将栈顶非终结符 $A$ 按 $A \to \alpha$ 改写，设 $a$ 为下一个词法单元。则要么 $\alpha$ 推出以 $a$ 开头的词，于是 $a \in \mathrm{FIRST}(\alpha)$；要么 $\alpha$ 推出 $\varepsilon$（这一推导出现在 $D$ 中），而 $a$ 来自 $A$ 之后的内容，于是 $a \in \mathrm{FOLLOW}(A)$ 且 $\alpha$ 可空。无论哪种情形，$A \to \alpha$ 都位于单元 $[A, a]$ 中，并且由于 $G$ 是 \omterm{def:b3:top-down-parsing:ll1}{LL(1) 文法}，它是该单元中唯一的产生式：分析器预测的正是 $D$ 中的产生式。由归纳法，分析器沿 $D$ 走到末尾并接受。
+\end{proof}
+
+文法的两个特征会使两条产生式落入同一个单元。第一个特征正是使 $E \to E + T$ 无法使用的那个。
+
+\begin{definition}[左递归、提取左公因子]\label{def:b3:top-down-parsing:left-recursion}
+若某个非终结符 $A$ 经一步或多步可推出 $A\alpha$，则称文法有\emph{左递归}\index{左递归}。\emph{提取左公因子}\index{提取左公因子}将产生式 $A \to \beta\gamma_1 \mid \beta\gamma_2$（二者有公共前缀 $\beta$）替换为 $A \to \beta A'$ 与 $A' \to \gamma_1 \mid \gamma_2$，其中 $A'$ 为新的非终结符。
+\end{definition}
+
+\omterm{def:b3:top-down-parsing:left-recursion}{左递归}产生式 $A \to A\alpha \mid \beta$ 会使两条产生式都落入 $\mathrm{FIRST}(\beta)$ 的每个单元中：凡能以 $\beta$ 开头的，也能以 $A\alpha$ 开头。标准的改写是把它替换为 $A \to \beta A'$ 与 $A' \to \alpha A' \mid \varepsilon$，二者从左侧推导出的词相同，都是 $\beta\alpha^*$；\cref{lst:b3:top-down-parsing:exprgrammar} 中的文法正是把这一改写应用两次的结果。\omterm{def:b3:top-down-parsing:left-recursion}{提取左公因子}处理的是第二个问题。Moor 语句既可以是 \code{x = e;}，也可以是表达式语句 \code{e;}，两者都可能以标识符开头。\cref{out:b3:top-down-parsing:table} 给出一个恰好具有该冲突的小文法的分析表，分别展示提取公共的 \code{id} 之前和之后的结果。
+
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/ll1_table.txt}{\code{S -> id = E ; | E ;} 的分析表（一处冲突），以及其\omterm{def:b3:top-down-parsing:left-recursion}{提取左公因子}后的分析表，后者是 LL(1) 的。}\label{out:b3:top-down-parsing:table}
+
+整个 Moor 都可以写成一个 \omterm{def:b3:top-down-parsing:ll1}{LL(1) 文法}：本章清单中的 \code{moor.grammar} 用 37 个非终结符实现了这一点，其分析表的 278 个单元中没有冲突（测试对此做了检查）。但语句所需的\omterm{def:b3:top-down-parsing:left-recursion}{提取左公因子}会波及每一个优先级层次：在 \code{x} 已被读作表达式语句的开头之后，文法需要一个非终结符来表示“以名字作为第一个操作数的表达式的剩余部分”，它是乘积的尾部，然后是和的尾部、比较的尾部，依此类推，直至 \code{||}。没有人会据此手工编写分析器。下一节的分析器则改为向前多看一个词法单元。
+
+\begin{history}[LL 与 Pratt]
+菲利普·路易斯与理查德·斯特恩斯于 1968 年 7 月在一篇关于语法制导翻译的论文中定义了 LL($k$) 文法。 % ledger: b3:lewis-stearns-1968
+沃恩·普拉特于 1973 年在首届 Principles of Programming Languages 研讨会上提出了“top down operator precedence”：在这种分析器中，每个词法单元都带有自己的\omterm{def:b3:top-down-parsing:precedence}{结合强度}，即本章所称的\omterm{def:b3:top-down-parsing:precedence}{优先级爬升}法。 % ledger: b3:pratt-1973
+\end{history}
+
+\section{递归下降}\label{sec:b3:top-down-parsing:descent}
+
+\begin{definition}[递归下降]\label{def:b3:top-down-parsing:descent}
+\emph{递归下降}\index{递归下降}分析器为每个非终结符设一个函数。对应 $A$ 的函数查看下一个（或接下来几个）词法单元，选择 $A$ 的一条产生式，并沿其右部逐项执行：遇到终结符便将其消耗，遇到非终结符则调用该非终结符对应的函数。程序的调用栈起着分析器栈的作用。
+\end{definition}
+
+Moor 函数定义的分析函数如\cref{lst:b3:top-down-parsing:func}所示：它逐符号地遵循产生式 \code{fn id ( params ) [-> type] block}，并在文法有重复之处使用循环。
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/parser.rs}{164}{188}{函数定义的\omterm{def:b3:top-down-parsing:descent}{递归下降}分析：每一行对应产生式中的一个符号。}\label{lst:b3:top-down-parsing:func}
+
+若 Moor 按现有写法并非 LL(1)，分析器就向前多看两个词法单元。后面跟着 \code{=} 的标识符开始一个赋值；其他情形则开始一个表达式。对数组元素的赋值 \code{a[i] = e;} 则以另一种方式识别：分析器先读出一个表达式，若其后跟着 \code{=}，则检查刚读出的表达式是否为数组元素。这种“先分析，再检查目标”的做法是大多数手写分析器处理赋值的方式，而且对 \code{f(x) = 1;} 给出的错误信息也比文法所能做到的更好。
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/parser.rs}{282}{306}{语句函数的末尾：对 \code{x = e;} 做两个词法单元的向前查看，并检查赋值的目标。}\label{lst:b3:top-down-parsing:stmt}
+
+表达式处理恰是\omterm{def:b3:top-down-parsing:descent}{递归下降}经典布局的浪费之处。若每个优先级层次各设一个函数，如同和式与乘积的文法所暗示的那样，则 Moor 条件中的单个数字要经过八次调用：\code{||}、\texttt{\&\&}、相等、比较、和、乘积、前缀与基本项，每一层都找不到属于自己的运算符，于是返回。\omterm{def:b3:top-down-parsing:precedence}{优先级爬升}用一个函数和一张表取代了所有层次。
+
+\begin{definition}[结合强度、优先级爬升]\label{def:b3:top-down-parsing:precedence}
+二元运算符的\emph{结合强度}\index{结合强度}是一个正整数，结合得越紧的运算符，其值越大：在 Moor 中，\code{||} 为 1，\texttt{\&\&} 为 2，\code{==} 与 \code{!=} 为 3，比较类运算符为 4，\code{+} 与 \code{-} 为 5，\code{*}、\code{/} 与 \texttt{\%} 为 6。\emph{优先级爬升}\index{优先级爬升}按如下方式分析所有运算符的结合强度都不小于 $m$ 的表达式：先分析一个操作数；然后，只要下一个词法单元是强度 $p \ge m$ 的运算符，就消耗它，把右操作数按最小强度 $p + 1$ 的表达式进行分析，并合并。
+\end{definition}
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/parser.rs}{332}{356}{\omterm{def:b3:top-down-parsing:precedence}{优先级爬升}与前缀运算符。\code{bp + 1} 使每个二元运算符都是左结合的。}\label{lst:b3:top-down-parsing:climb}
+
+\begin{theorem}[优先级爬升符合强度表]\label{thm:b3:top-down-parsing:climb}
+在 \code{expr_bp(1)} 由操作数与二元运算符构造的树中，强度为 $p$ 的每个运算符结点，其左子结点的强度不小于 $p$，右子结点的强度大于 $p$（操作数视为强度 $\infty$）。因此，强度较高的运算符位于更深处，而强度相同的运算符向左结合成组。
+\end{theorem}
+
+\begin{proof}
+调用 \texttt{expr\_bp($m$)} 所返回的树，其中所有运算符的强度都不小于 $m$：它只合并满足 $p \ge m$ 的运算符，它们的右操作数来自最小强度为 $p + 1 > m$ 的调用；这是对调用深度所作的归纳。现在考虑循环为强度为 $p$ 的运算符所构造的结点。它的右子结点来自 \texttt{expr\_bp($p + 1$)}，因此其根的强度不小于 $p + 1$。它的左子结点是同一次调用中此前已构造的树：或者是第一个操作数，或者是在同一循环中较早合并的运算符 $q$ 的结点。循环合并 $q$ 时，$q$ 的右操作数在我们的运算符处停止，因此 $p < q + 1$，即 $q \ge p$。
+\end{proof}
+
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/prec_demo.txt}{\omterm{def:b3:top-down-parsing:precedence}{优先级爬升}构造的树。最后一个表达式被拒绝：Moor 只允许对名字做索引，而不允许对调用的结果做索引。}\label{out:b3:top-down-parsing:prec}
+
+下图比较了两种布局在 \code{a + b * c} 上的调用情况。\omterm{def:b3:top-down-parsing:precedence}{优先级爬升}为每个操作数以及每个运算符的右侧各做一次调用；分层分析器则对每个操作数、每一层各调用一次，无论该层是否出现运算符。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, level distance=6.5mm, sibling distance=9mm,
+  every node/.style={inner sep=1pt}]
+  \node {或} child {node {与} child {node {相等} child {node {比较} child {node {和}
+      child[sibling distance=22mm] {node {乘积} child {node {前缀} child {node {基本项 a}}}}
+      child[sibling distance=22mm] {node {乘积}
+         child[sibling distance=13mm] {node {前缀} child {node {基本项 b}}}
+         child[sibling distance=13mm] {node {前缀} child {node {基本项 c}}}}}}}};
+  \node[font=\small] at (0,-5.4) {分层递归下降：13 次调用};
+  \begin{scope}[xshift=7cm]
+  \node {expr(1)}
+    child[sibling distance=24mm] {node {前缀} child {node {基本项 a}}}
+    child[sibling distance=24mm] {node {expr(6)}
+      child[sibling distance=16mm] {node {前缀} child {node {基本项 b}}}
+      child[sibling distance=16mm] {node {expr(7)} child {node {前缀} child {node {基本项 c}}}}};
+  \node[font=\small] at (0,-5.4) {优先级爬升：9 次调用};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small 对 \code{a + b * c} 的调用树。左：每个层次一个函数，依次为 \code{||}、\texttt{\&\&}、相等、比较、和、乘积，然后是前缀运算符与基本项。右：\cref{lst:b3:top-down-parsing:climb} 中的分析器，其中 \code{+} 的右部以最小强度 6 进行分析，\code{*} 的右部以 7 进行分析。}
+\end{omfigure}
+
+\Cref{out:b3:top-down-parsing:fib}在斐波那契程序上运行整个分析器，并逐行打印其树，每行一条语句。
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/fib.moor}{2}{10}{\texttt{fib.moor}。}\label{lst:b3:top-down-parsing:fib}
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/parse_demo.txt}{\texttt{fib.moor} 的\omterm{def:b3:top-down-parsing:ast}{抽象语法树}。}\label{out:b3:top-down-parsing:fib}
+
+\section{错误恢复}\label{sec:b3:top-down-parsing:recovery}
+
+遇错即停的分析器，会让用户每次编译只能修正一个错误。盲目继续下去的分析器则会报告一连串错误，而它们其实都只是第一个错误的伪装。常用的折中办法代价低，效果也好。
+
+\begin{definition}[恐慌模式恢复、同步词法单元]\label{def:b3:top-down-parsing:recovery}
+在\emph{恐慌模式恢复}\index{恐慌模式恢复}中，分析器遇到错误时先将其记录下来，然后跳过词法单元，直到遇到一个\emph{同步词法单元}\index{同步词法单元}：即在其后分析器能够从一个已知状态继续进行的词法单元。随后，分析器从负责处理该状态的函数继续。
+\end{definition}
+
+在 Moor 中，语句在 \code{;} 处结束，而 \code{var}、\code{if}、\code{while}、\code{return} 与 \texttt{\}} 则开始或结束一条语句：它们就是语句的\omterm{def:b3:top-down-parsing:recovery}{同步词法单元}。失败的语句函数会向上将一个错误标记返回给代码块函数，代码块函数随后调用\cref{lst:b3:top-down-parsing:sync}，再尝试下一条语句。在顶层，\code{fn}、\code{var} 与 \code{array} 起着同样的作用。
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/parser.rs}{236}{251}{恐慌模式：跳过当前语句的末尾，或跳到下一条语句的开头。}\label{lst:b3:top-down-parsing:sync}
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/errors.moor}{1}{6}{三个语法错误。}\label{lst:b3:top-down-parsing:errors}
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/recover.txt}{三个错误都被报告，各报告一次，其余部分仍构造出语法树。}\label{out:b3:top-down-parsing:recover}
+
+第三个错误暴露了一个局限：缺失的分号位于 \code{print(x)} 之后，但分析器只能在其后的 \texttt{\}} 处察觉它。错误总是报告在分析器首次判定输入不可能合法之处，这可能在出错之后。恐慌模式还会丢掉被跳过区域中的全部内容，因此，被跳过区域中的错误要等到下一次编译才会报告。
+
+\begin{inpractice}[错误信息是语言的一部分]
+\cref{out:b3:top-down-parsing:recover}中的错误信息指出了期望什么、实际遇到了什么，并指明所在的列。这大体就是程序员所需要的。实用分析器还会增加两点：当修复方法较为明显时，给出一个猜测（“缺少 \code{;}？”）；以及即使多个函数都发现了同一个错误，也要确保只报告一次。在手写分析器中，这两点都比在生成的分析器中容易做到，这也是大多数广泛使用的语言的编译器采用\omterm{def:b3:top-down-parsing:descent}{递归下降}分析的主要原因。
+\end{inpractice}
+
+\section{练习}\label{sec:b3:top-down-parsing:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:top-down-parsing:1}
+求文法 $S \to A\,B\,c \mid d$、$A \to a\,A \mid \varepsilon$、$B \to b \mid \varepsilon$ 的可空性与 \omterm{def:b3:top-down-parsing:first-follow}{FIRST集}。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:top-down-parsing:2}
+写出本章分析器为 \texttt{a - -b * c \% d || !e} 构造的 S 表达式。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:top-down-parsing:3}
+判断文法 $S \to A\,a \mid b$、$A \to a \mid \varepsilon$ 是否为 LL(1)？填写其分析表，并说明由哪个单元格决定。描述它生成的语言，并为其给出一个 \omterm{def:b3:top-down-parsing:ll1}{LL(1) 文法}。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:top-down-parsing:4}
+消去文法 $L \to L\,,\,\mathit{id} \mid \mathit{id}$ 中的\omterm{def:b3:top-down-parsing:left-recursion}{左递归}（它表示以逗号分隔的列表），并将所得结果的\omterm{def:b3:top-down-parsing:descent}{递归下降}函数写成循环形式。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:5}
+\Cref{lst:b3:top-down-parsing:minus} 是一个针对一位数的计算器。\cref{out:b3:top-down-parsing:minus} 中它的五个答案里有三个是错的。找出程序错误，解释这些错误的答案，并加以修正。
+\omcode{code/bachelor-3/02-top-down-parsing/listings/minus_bug.rs}{10}{30}{用\omterm{def:b3:top-down-parsing:precedence}{优先级爬升}法实现的计算器。}\label{lst:b3:top-down-parsing:minus}
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/minus_bug.txt}{其答案。}\label{out:b3:top-down-parsing:minus}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:6}
+在 \code{moor.grammar} 中加入一种循环 \texttt{for i = a to b \{ \dots\ \}}，代码块之前可选地带 \code{step c}，并用本章的工具检查该文法仍为 LL(1)。然后说明分析器如何仅用现有的\omterm{def:b3:top-down-parsing:ast}{抽象语法树}结点构造这一循环，以及语言设计者必须对 \code{b} 做出怎样的选择。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:7}
+证明 \cref{met:b3:top-down-parsing:iterate} 中的迭代过程在至多 $|N|\,(|T| + 1) + 1$ 遍之后（对 \omterm{def:b3:top-down-parsing:first-follow}{FOLLOW集}而言）终止，其中 $N$ 与 $T$ 分别为非终结符集与终结符集，并证明它所计算的集合是满足这些包含关系的最小集合。然后证明最小解即为定义所给出的 \omterm{def:b3:top-down-parsing:first-follow}{FOLLOW集}。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:8}
+预测分析器对此文件（行号从 1 开始）给出的错误信息（包括行号与列号），并说明恐慌模式在每条错误信息之后跳过了什么：
+\omcode{code/bachelor-3/02-top-down-parsing/exercises/ex8.moor}{1}{5}{含有错误的文件。}\label{lst:b3:top-down-parsing:ex8}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:9}
+统计 \cref{lst:b3:top-down-parsing:climb} 中的分析器（包括 \code{expr_bp}、\code{prefix} 与 \code{primary}）在由 \code{+} 连接的 $n$ 个操作数组成的链上所做的调用次数，以及分层\omterm{def:b3:top-down-parsing:descent}{递归下降}分析器（每一级一个函数，如调用树图所示）所做的调用次数。对乘法链做同样的计数。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:top-down-parsing:10}
+证明 \omterm{def:b3:top-down-parsing:ll1}{LL(1) 文法}都是无歧义的。其逆命题是否成立？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:top-down-parsing:11}
+证明文法 $S \to A \mid B$、$A \to a\,A\,b \mid c$、$B \to a\,B\,b\,b \mid d$ 不是 LL($k$) 文法：对任何 $k$，无论向前看固定个数的词法单元，自顶向下分析器都无法在 $A$ 与 $B$ 之间作出选择。给出一个分析器，它只扫描输入一遍即可识别该文法的语言，并说明按本章的含义，它为什么不是自顶向下的。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:top-down-parsing:12}
+有些语言允许程序员声明带有优先级与结合性的新运算符。编写一个\omterm{def:b3:top-down-parsing:precedence}{优先级爬升}分析器，其运算符表在运行时给出：每个运算符都有一个\omterm{def:b3:top-down-parsing:precedence}{结合强度}，并且是左结合、右结合或非结合的（此时 \code{a == b == c} 是一个错误）。用一个包含右结合的幂运算与列表构造符 \code{::} 的表对它进行测试。
+\end{exercise}
+
+\section{周末问题}\label{sec:b3:top-down-parsing:problem}
+
+\begin{problem}[{周末问题——图书馆的罚款公式}]\label{pb:b3:top-down-parsing:1}
+Brenmoor 镇的图书馆用一位职员输入的公式计算逾期罚款，例如
+\begin{center}\small\ttfamily max(0, days - 14) * rate + 2 \textasciicircum{} late \textasciicircum{} 2 * (items > 3)\\ + 10 * (lost or damaged and items >= 1)\end{center}
+公式中有数、名字、调用 \texttt{max(\dots)} 与 \texttt{min(\dots)}、括号，以及七级二元运算符，从最松散的开始依次为：\code{or}；\code{and}；\code{==} \code{!=}；\code{<} \code{<=} \code{>} \code{>=}；\code{+} \code{-}；\code{*} \code{/}；以及 \texttt{\textasciicircum}，即幂运算，它是右结合的。文件 \code{exercises/pb_fines.rs} 以两种方式解析公式并统计调用次数；在运行之前，请先逐一推算每个答案。
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——文法。}
+\begin{enumerate}
+\item 为公式写一个文法，每一级对应一个非终结符，形式为 $E \to E + T \mid T$。哪些产生式是\omterm{def:b3:top-down-parsing:left-recursion}{左递归}的，哪一个是右递归的？为什么？
+\item 如 \cref{lst:b3:top-down-parsing:exprgrammar} 中那样消去\omterm{def:b3:top-down-parsing:left-recursion}{左递归}。所得文法有多少个非终结符？
+\item 幂运算一级为 $P \to U\,\textasciicircum\,P \mid U$。对其\omterm{def:b3:top-down-parsing:left-recursion}{提取左公因子}。
+\item 名字后面可以跟 \code{(} 表示调用。写出基本项的产生式，使文法仍为 LL(1)。
+\item 画出 \texttt{2 \textasciicircum{} late \textasciicircum{} 2 * (items > 3)} 的\omterm{def:b3:top-down-parsing:ast}{抽象语法树}。
+\item 当 days 为 20、rate 为 3、late 为 1、items 为 4、lost 为 0、damaged 为 1 时，示例公式的值是多少？（\code{and} 与 \code{or} 的结果为 1 或 0。）
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——集合与分析表。}
+\begin{enumerate}[resume]
+\item 计算基本项以及每一级非终结符的 \omterm{def:b3:top-down-parsing:first-follow}{FIRST集}。为什么它们都相等？
+\item 计算基本项以及“和的剩余部分”非终结符的 \omterm{def:b3:top-down-parsing:first-follow}{FOLLOW集}。
+\item 填写分析表中“和的剩余部分”非终结符所在的行。其 $\varepsilon$ 产生式位于哪些列？
+\item 用 \code{grammar.rs} 检查该文法是否为 \omterm{def:b3:top-down-parsing:ll1}{LL(1) 文法}。
+\item 职员要求加入一元负号 \code{-x}。将它加在正确的一级上，并检查文法仍为 LL(1)。
+\item 比较链 \code{a < b < c} 能否被解析？若以 0 和 1 作为真值，它表示什么意思？文法是否应当允许它？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——\omterm{def:b3:top-down-parsing:descent}{递归下降}，统计调用次数。}
+\begin{enumerate}[resume]
+\item 分层分析器每一级一个函数，另加基本项一个函数：共 $p + 1 = 8$ 个函数。证明：在不含括号、调用或幂运算的公式上，第 $k$ 级（从 0 开始编号，0 为最松散的一级）的函数被调用 $1 + \sum_{j < k} o_j$ 次，其中 $o_j$ 为第 $j$ 级运算符的个数。
+\item 推出 $n$ 个操作数分别以 \code{or}、\code{+} 与 \texttt{\textasciicircum} 相连的链上的调用次数。
+\item 当 $n$ 固定时，哪一种链是最坏情况？在有 $p$ 级的情形下，它需要多少次调用？
+\item 括号与调用的实参如何计数？
+\item 统计示例公式上的调用次数，并用程序进行检验。
+\item 时间都花在哪里：这些调用中有多少次在本级找不到属于自己的运算符？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——\omterm{def:b3:top-down-parsing:precedence}{优先级爬升}。}
+\begin{enumerate}[resume]
+\item 给出使\omterm{def:b3:top-down-parsing:precedence}{优先级爬升}法构造出相同的树的\omterm{def:b3:top-down-parsing:precedence}{结合强度}，并说明右结合的幂运算在递归调用中改变了什么。
+\item 证明\omterm{def:b3:top-down-parsing:precedence}{优先级爬升}法对每个基本项恰好进行两次调用：一次解析基本项本身，另一次解析以它开头的表达式（或整个公式）。
+\item 统计它在第 14 题中的三条链以及示例公式上的调用次数。
+\item 程序以两种方式解析 2\,000 个随机公式。它必须检查什么？为什么这足以让人相信计数结果？
+\item 若为该语言增加第八级，每个分析器在每个基本项上的代价各是多少？
+\item 写出结论：两种分析器在最松散一级上含 $n$ 个操作数的链（有 $p$ 级）上的调用次数，以及在示例公式上的调用次数。
+\end{enumerate}
+\end{problem}

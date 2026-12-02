@@ -19,7 +19,7 @@ ENTRY = {
 
 # English only for now (2026-11-19). A translation adds its code here (and its
 # tools/term_config/book<N>_<lang>.py).
-LANGS = {n: ("en",) for n in (1, 2, 3, 4, 5)}
+LANGS = {n: ("en", "fr", "nl", "es", "pt", "id", "hi", "ar", "zh") for n in (1, 2, 3, 4, 5)}  # fr 2026-11-26; others pilot editions 2026-11-29
 
 
 def years(book):

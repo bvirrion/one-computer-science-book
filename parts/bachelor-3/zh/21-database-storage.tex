@@ -1,0 +1,310 @@
+\chapter{数据库存储与索引}\label{ch:b3:database-storage}
+
+对于查询它的程序员来说，镇上的贷款表是一组行。对于磁盘来说，它是一个由页组成的文件，而每次查询的代价就是它读写的页数。本章从底层构建这个文件：存放记录的\omterm{def:b3:database-storage:page}{槽页}、把热点页保存在内存中的\omterm{def:b3:database-storage:buffer}{缓冲池}，以及建立在它们之上的三类索引，即 \omterm{def:b3:database-storage:bptree}{B+ 树}、哈希索引和\omterm{def:b3:database-storage:lsm}{日志结构合并树}。每种结构都统计自己的页读取次数，因此关于代价的每一个论断都是程序打印出的一个数字。本章最后以 SQLite 收尾：逐字节读取它的文件，并观察其查询规划器为镇上的贷款表选择索引的过程。
+
+\begin{recall}
+平衡搜索树以有序方式保存 $n$ 个键，高度为 $O(\log n)$；哈希表以期望常数时间查找一个键（第一学年卷）。Bloom 过滤器以每个键少量位回答“可能存在”或“肯定不存在”，其假阳性率可以调节（第二学年卷）。关系表是用 SQL 查询的一组行，在某列上建立索引后，对该列的查找就会变快（第一、第二学年卷）。\omterm{def:b3:virtual-memory:replacement}{时钟算法}用每个帧一个引用位来近似最近最少使用替换（\cref{def:b3:virtual-memory:replacement}）。\omterm{def:b3:file-systems:flash}{写放大}是物理写入的字节数与程序请求写入的字节数之比（\cref{def:b3:file-systems:flash}）。
+\end{recall}
+
+\section{页、记录与缓冲池}\label{sec:b3:database-storage:pages}
+
+\begin{definition}[数据库页、槽页、记录标识符]\label{def:b3:database-storage:page}
+\emph{数据库页}\index{数据库页}是数据库文件读写的单位：一个固定字节数的块，这里为 4\,096 字节，位于文件中已知的位置。\emph{槽页}\index{槽页}在一个页中存放变长记录：页首是页头，接着是从页\omterm{def:b3:lexical-analysis:phases}{前端}向后增长的\emph{槽数组}，每个记录对应一项（偏移量、长度），然后是空闲空间，记录本身从页的末尾向前增长。\emph{记录标识符}\index{记录标识符}是二元组（页号，槽号）；只要记录存在，它就指向该记录，无论记录在页内如何移动。
+\end{definition}
+
+槽数组是使\omterm{def:b3:database-storage:page}{记录标识符}保持稳定的间接层：索引可以指向 (17, 3)，而页可以任意挪动其中的记录以合并空闲空间，因为变化的只是槽的偏移量。\code{pagefile.py} 是本章用到的文件，它保存在内存中，但会统计每次页的读写；\code{slotted.py} 用 4 字节页头（槽的个数、记录的起始位置）和 4 字节槽来排布一个页。
+
+\omcode{code/bachelor-3/21-database-storage/listings/pagefile.py}{4}{22}{一个统计读写次数的页文件。}\label{lst:b3:database-storage:pagefile}
+
+\omcode{code/bachelor-3/21-database-storage/listings/slotted.py}{29}{47}{一个\omterm{def:b3:database-storage:page}{槽页}：插入时复用空槽或扩大槽数组；删除时清空对应的槽。}\label{lst:b3:database-storage:slotted}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/slotted_demo.txt}{一页中存放镇上五个人的记录。插入复用了槽 1；压实移动了记录，但保留了每个槽号，因此仍能找到记录 4。}\label{out:b3:database-storage:slotted}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, cell/.style={draw, minimum height=0.8cm, inner sep=1pt}]
+  \node[cell, fill=omDef!25, minimum width=0.9cm, anchor=west] (h) at (0, 0) {页头};
+  \foreach \i/\x in {0/0.9, 1/1.6, 2/2.3, 3/3.0, 4/3.7} {
+    \node[cell, fill=omDef!10, minimum width=0.7cm, anchor=west] (s\i) at (\x, 0) {\i};
+  }
+  \node[cell, minimum width=3.2cm, anchor=west] at (4.4, 0) {空闲空间};
+  \foreach \i/\x/\w in {4/7.6/1.0, 3/8.6/1.0, 2/9.6/0.8, 1/10.4/1.06, 0/11.46/1.14} {
+    \node[cell, fill=omThm!15, minimum width=\w cm, anchor=west] (r\i) at (\x, 0) {r\i};
+  }
+  \foreach \i in {0, ..., 4} { \draw[->, omDef] (s\i.north) to[bend left=28] (r\i.north); }
+  \node[font=\scriptsize, anchor=north] at (0, -0.45) {0};
+  \node[font=\scriptsize, anchor=north] at (0.9, -0.45) {4};
+  \node[font=\scriptsize, anchor=north] at (4.4, -0.45) {24};
+  \node[font=\scriptsize, anchor=north] at (7.6, -0.45) {4021};
+  \node[font=\scriptsize, anchor=north] at (12.6, -0.45) {4096};
+  \draw[->] (4.6, -1.15) -- node[below, font=\scriptsize] {槽向后增长} (5.8, -1.15);
+  \draw[->] (7.4, -1.15) -- node[below, font=\scriptsize] {记录向前增长} (6.2, -1.15);
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b3:database-storage:slotted} 中的第一个页，未按比例绘制：4 字节页头，五个 4 字节槽，止于第 24 字节，空闲空间为 3\,997 字节，记录从第 4\,021 字节一直延伸到页末，记录 0 位于最后。}
+\end{omfigure}
+
+数据库既不能把整个文件保存在内存中，也不能在每次访问时都从磁盘读取页。它在内存中保留固定数量的、与页等大的\emph{帧}，并把页缓存在帧中。
+
+\begin{definition}[缓冲池、钉住计数、脏页]\label{def:b3:database-storage:buffer}
+\emph{缓冲池}\index{缓冲池}是内存中固定数量的帧的集合，每个帧保存数据库文件中的一个页，并带有一张从页号到帧的表。帧的\emph{钉住计数}\index{钉住计数}是当前持有其页的使用者的数量；被钉住的帧永远不会被选为替换对象。\emph{脏页}\index{脏页}是在其帧中被修改、但尚未写回的页；在其帧被重用之前，它必须先写入文件。
+\end{definition}
+
+\omterm{def:b3:database-storage:buffer}{缓冲池}就是把操作系统的页缓存搬进了数据库，由数据库自己决定何时把页写到磁盘上：预写式日志（见\cref{ch:b3:transactions-and-recovery}）正需要这种控制。牺牲帧由\omterm{def:b3:virtual-memory:replacement}{时钟算法}选出，并跳过被钉住的帧。
+
+\omcode{code/bachelor-3/21-database-storage/listings/bufferpool.py}{16}{49}{取页、解钉与时钟：缺失时先把脏的牺牲页写回，再读入所需的页。}\label{lst:b3:database-storage:bufferpool}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/buffer_demo.txt}{在对 1\,000 个页的 50\,000 次访问中，命中率随\omterm{def:b3:database-storage:buffer}{缓冲池}大小的变化，其中 80\,\% 的访问针对热点的五分之一。每十次访问中有一次修改其页。}\label{out:b3:database-storage:buffer}
+
+只有 200 个帧时，\omterm{def:b3:database-storage:buffer}{缓冲池}与热点集合一样大，但命中率只有 61\,\%：冷访问不断挤出热点页。\omterm{def:b3:database-storage:buffer}{缓冲池}为热点集合的两倍时，命中率为 86\,\%；\omterm{def:b3:database-storage:buffer}{缓冲池}与文件一样大时，每个页只有第一次被访问时才会缺失，共计 1\,000 次读取。页的写入次数也随\omterm{def:b3:database-storage:buffer}{缓冲池}增大而减少，因为在帧中被修改十次的页只写入一次。
+
+SQLite 是 Python 的 \code{sqlite3} 模块中的数据库，它准确地文档化了自己的文件格式，因此仅用 \code{struct} 就能读取该文件。页 1 的前 100 字节是文件头，所有整数均为大端序：字符串 \texttt{SQLite format 3} 加一个零字节，偏移量 16 处为页大小，偏移量 28 处为数据库的页数，偏移量 56 处为文本编码。% ledger: b3:sqlite-header
+它的页同样是\omterm{def:b3:database-storage:page}{槽页}：页头为 8 或 12 字节，之后是\emph{单元指针数组}，然后是未分配空间，最后是位于页末尾的单元，即记录本身。% ledger: b3:sqlite-btree-page
+自 2016 年的 3.12.0 版本起，默认页大小为 4\,096 字节；此前几乎总是 1\,024 字节。% ledger: b3:sqlite-page-size
+
+\omcode{code/bachelor-3/21-database-storage/listings/sqlite_header.py}{21}{32}{按格式文档中规定的偏移量解码的文件头字段。}\label{lst:b3:database-storage:sqlite-header}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/sqlite_header.txt}{一张含 2\,000 行短记录的表占用九页，每页 4\,096 字节；文件头中的页数与文件大小一致。}\label{out:b3:database-storage:sqlite-header}
+
+\section{B+ 树}\label{sec:b3:database-storage:bptree}
+
+磁盘上的搜索树应当既矮又宽：访问每个结点都意味着一次页读取，因此结点应当填满一个页，并拥有页能够指明的尽可能多的子结点。鲁道夫·拜尔和爱德华·麦克赖特于 1972 年发表了这类树，用于大型文件的索引；道格拉斯·科默 1979 年的综述称它们无处不在，并描述了把所有记录都保存在叶结点中的变体，即 \omterm{def:b3:database-storage:bptree}{B+ 树}。% ledger: b3:bayer-mccreight-1972, b3:comer-1979
+
+\begin{definition}[B+ 树、阶、填充因子、结点分裂、批量加载]\label{def:b3:database-storage:bptree}
+\emph{B+ 树}\index{B+ 树}是一种搜索树，其结点即为页；其\emph{阶}\index{阶（B+ 树）}为 $m \ge 3$。内部结点保存 $k$ 个有序的键和 $k + 1$ 个子结点，子结点至多 $m$ 个；位于键 $K$ 左侧的子树中的键都小于 $K$，位于其右侧的子树中的键都不小于 $K$。叶结点保存 （键，值）对，至多 $m - 1$ 个，它们都位于同一深度，并从左到右链接成链。除根之外，每个结点至少有 $\lceil m/2 \rceil$ 个子结点（内部结点），或至少有 $\lceil (m - 1)/2 \rceil$ 个对（叶结点）。\emph{填充因子}\index{填充因子}是结点已用容量与其总容量之比。\emph{结点分裂}\index{结点分裂}把超载的结点分为两个，并把一个分隔键加入父结点。\emph{批量加载}\index{批量加载}自底向上地由有序的对构建树：依次填满叶结点，然后逐层向上填充，不需要分裂。
+\end{definition}
+
+搜索从根出发，沿一条路径进行：在每个内部结点处，选取位于最后一个不大于被搜索键的键之后的那个子结点。
+
+\omcode{code/bachelor-3/21-database-storage/listings/bptree.py}{27}{36}{搜索：每层读取一个页。}\label{lst:b3:database-storage:search}
+
+插入时，先把对放入其所在的叶结点。若叶结点溢出，则一分为二，并把其右半部分的第一个键\emph{复制}到父结点中，因为该键必须与其值一起留在叶结点中；若内部结点溢出，则围绕其中间键分裂，并把该键\emph{移动}到父结点中，它不保留在任何一半里。分裂可能一直向上传到根，而根分裂时树会获得一个新的根，高度增加一层：\omterm{def:b3:database-storage:bptree}{B+ 树}从顶部生长，这正是它的所有叶结点都位于同一深度的原因。
+
+\omcode{code/bachelor-3/21-database-storage/listings/bptree.py}{51}{78}{插入：递归到叶结点，并把分裂向上传递。}\label{lst:b3:database-storage:insert}
+
+\omcode{code/bachelor-3/21-database-storage/listings/bptree.py}{80}{96}{两种分裂：叶结点的键向上复制，内部结点的键向上移动。}\label{lst:b3:database-storage:split}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, nd/.style={draw, fill=omDef!10, minimum height=0.6cm, inner sep=3pt}, lf/.style={draw, fill=omThm!12, minimum height=0.6cm, inner sep=3pt}]
+  \node[nd] (r) at (5.4, 3.0) {35};
+  \node[nd] (a) at (2.6, 1.6) {15 \quad 25};
+  \node[nd] (b) at (9.0, 1.6) {45};
+  \node[lf] (l0) at (0, 0) {5 \quad 10};
+  \node[lf] (l1) at (2.6, 0) {15 \quad 20};
+  \node[lf] (l2) at (5.2, 0) {25 \quad 30};
+  \node[lf] (l3) at (7.8, 0) {35 \quad 40};
+  \node[lf] (l4) at (10.2, 0) {45 \quad 50};
+  \draw (r) -- (a); \draw (r) -- (b);
+  \draw (a) -- (l0); \draw (a) -- (l1); \draw (a) -- (l2);
+  \draw (b) -- (l3); \draw (b) -- (l4);
+  \draw[->, omDef] (l0) -- (l1); \draw[->, omDef] (l1) -- (l2);
+  \draw[->, omDef] (l2) -- (l3); \draw[->, omDef] (l3) -- (l4);
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b3:database-storage:bptree} 中依次插入 5、15、25、35、45、20、30、10、40、50 后得到的阶为 4 的树。内部结点的每个键也同时出现在叶结点中，即其右侧叶结点的第一个键；叶结点链用于范围扫描。}
+\end{omfigure}
+
+\begin{theorem}[B+ 树的高度]\label{thm:b3:database-storage:height}
+阶为 $m$、含 $n \ge 1$ 个键且有 $h \ge 2$ 层的 \omterm{def:b3:database-storage:bptree}{B+ 树}满足 $n \ge 2 \lceil m/2 \rceil^{h-2} \lceil (m-1)/2 \rceil$，因此
+\[ h \le 2 + \log_{\lceil m/2 \rceil} \frac{n}{2 \lceil (m-1)/2 \rceil}, \qquad\text{对偶数 } m \text{，即 } h \le 1 + \log_{m/2} \frac{n}{2}. \]
+搜索读取 $h$ 个页，即 $O(\log_m n)$；插入读取 $h$ 个页，并至多写入 $2h + 1$ 个页。
+\end{theorem}
+
+\begin{proof}
+当 $h \ge 2$ 时，根是内部结点，至少有 2 个子结点。位于其下方 $h - 2$ 层中的每个内部结点至少有 $\lceil m/2 \rceil$ 个子结点，因此叶结点至少有 $2 \lceil m/2 \rceil^{h-2}$ 个，每个叶结点至少有 $\lceil (m-1)/2 \rceil$ 个键。取对数即得 $h$ 的上界。对于偶数 $m$，$\lceil (m-1)/2 \rceil = m/2$，且 $\log_{m/2}(n/m) = \log_{m/2}(n/2) - 1$。插入读取其路径上的 $h$ 个结点；每次分裂写入该结点、它的新兄弟结点，以及在顶部时的一个新根。
+\end{proof}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/bptree_demo.txt}{100\,000 个键，页大小为 4\,096 字节：两种方式下均为三层。随机插入使叶结点约四分之三满，因此范围扫描比\omterm{def:b3:database-storage:bptree}{批量加载}后读取更多叶结点。下面按页给出图中阶数为 4 的树。}\label{out:b3:database-storage:bptree}
+
+阶数由页格式决定：每个结点头部 16 字节，键 8 字节，页号 8 字节，内部结点可指向 $(4096 - 16)/16 = 255$ 个子结点。因此，含 100\,000 个键的树有一个根、至多 255 个结点的一层以及叶结点：正如计数所示，每次查找需读 3 个页。范围扫描先下降一次，然后沿叶结点链逐页读取，每个叶结点一页：随机插入后 10\,000 个键需读 52 页，\omterm{def:b3:database-storage:bptree}{批量加载}后（叶结点已满）需读 42 页。
+
+\omcode{code/bachelor-3/21-database-storage/listings/bptree.py}{105}{134}{\omterm{def:b3:database-storage:bptree}{批量加载}：先生成大小近似相等的叶结点，再逐层向上构造，每个结点写一次页。}\label{lst:b3:database-storage:bulk}
+
+删除可看作倒过来的插入：结点的元素数低于下限时，或从可以让出元素的兄弟结点借一个条目，或与兄弟结点归并；归并会从父结点中删去一个键，父结点可能因此也低于下限。若根结点只剩一个子结点，则以该子结点代替根，树从顶部收缩。\Cref{exo:b3:database-storage:6} 要求写出这一过程。
+
+\section{哈希索引}\label{sec:b3:database-storage:hashing}
+
+\omterm{def:b3:database-storage:bptree}{B+ 树}能够回答范围查询；若只需等值查询，哈希索引则无论文件多大，约读取一页即可找到键。
+
+\begin{definition}[静态哈希、可扩展哈希、线性哈希]\label{def:b3:database-storage:hashing}
+\emph{静态哈希}\index{静态哈希}将键 $k$ 映射到桶 $h(k) \bmod N$，其中 $N$ 为固定的桶页数；桶满时，溢出页以链表形式相连。\emph{可扩展哈希}\index{可扩展哈希}维护一个包含 $2^d$ 个指针的\emph{目录}，指针以末 $d$ 位为索引，这些位取自 $h(k)$，位数称为\emph{全局深度}；每个桶有一个\emph{局部深度} $d' \le d$，即其键所共有的位数，并由 $2^{d-d'}$ 个\omterm{def:b3:file-systems:layout}{目录项}指向。桶满时在第 $d'$ 位上分裂；若 $d' = d$，则先将目录加倍。\emph{线性哈希}\index{线性哈希}没有目录：每当负载超过阈值，桶便按固定的轮转顺序逐个分裂；本轮中已经分裂过的桶，多用一位进行寻址。
+\end{definition}
+
+\omterm{def:b3:database-storage:hashing}{可扩展哈希}由 Ronald Fagin、Jurg Nievergelt、Nicholas Pippenger 和 Raymond Strong 于 1979 年发表，\omterm{def:b3:database-storage:hashing}{线性哈希}由 Witold Litwin 于 1980 年发表。% ledger: b3:fagin-1979, b3:litwin-1980
+两者在文件增长时都不会重新哈希整个文件：一次分裂只移动一个桶中的键。\omterm{def:b3:database-storage:hashing}{可扩展哈希}的代价是目录，且目录会加倍；\omterm{def:b3:database-storage:hashing}{线性哈希}的代价则是轮到分裂之前的桶上的溢出页。
+
+\omcode{code/bachelor-3/21-database-storage/listings/extendible.py}{18}{36}{\omterm{def:b3:database-storage:hashing}{可扩展哈希}：必要时将目录加倍，然后在下一位上分裂一个桶。}\label{lst:b3:database-storage:extendible}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, dir/.style={draw, minimum width=0.9cm, minimum height=0.5cm, inner sep=1pt}, bk/.style={draw, fill=omThm!12, minimum width=1.9cm, minimum height=0.5cm, inner sep=2pt}]
+  \node at (0.45, 1.6) {$d = 1$};
+  \node[dir] (a0) at (0.45, 0.7) {0}; \node[dir] (a1) at (0.45, 0.2) {1};
+  \node[bk] (ba) at (3.0, 0.9) {4, 16}; \node[font=\scriptsize, anchor=west] at (4.0, 0.9) {$d' = 1$};
+  \node[bk] (bb) at (3.0, 0.0) {1, 9}; \node[font=\scriptsize, anchor=west] at (4.0, 0.0) {$d' = 1$};
+  \draw[->] (a0.east) -- (ba.west); \draw[->] (a1.east) -- (bb.west);
+  \draw[->, thick, omDef] (5.0, 0.45) -- node[above, font=\scriptsize] {插入 3} (6.3, 0.45);
+  \node at (7.15, 1.6) {$d = 2$};
+  \node[dir] (c0) at (7.15, 1.0) {00}; \node[dir] (c1) at (7.15, 0.5) {01};
+  \node[dir] (c2) at (7.15, 0.0) {10}; \node[dir] (c3) at (7.15, -0.5) {11};
+  \node[bk] (d0) at (9.9, 1.0) {4, 16}; \node[font=\scriptsize, anchor=west] at (10.9, 1.0) {$d' = 1$};
+  \node[bk] (d1) at (9.9, 0.1) {1, 9}; \node[font=\scriptsize, anchor=west] at (10.9, 0.1) {$d' = 2$};
+  \node[bk] (d3) at (9.9, -0.8) {3}; \node[font=\scriptsize, anchor=west] at (10.9, -0.8) {$d' = 2$};
+  \draw[->] (c0.east) -- (d0.west); \draw[->] (c2.east) -- (d0.west);
+  \draw[->] (c1.east) -- (d1.west); \draw[->] (c3.east) -- (d3.west);
+\end{tikzpicture}
+\par\smallskip{\small 桶容量为两个键、且 $h(k) = k$ 的\omterm{def:b3:database-storage:hashing}{可扩展哈希}。将 3（二进制 11）插入末位为 1 的满桶时需要第二位：目录加倍，该桶分裂为 01 和 11，而局部深度仍为 1 的桶 0 现在由两个\omterm{def:b3:file-systems:layout}{目录项}指向。}
+\end{omfigure}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/extendible.txt}{相同的键经过八次插入，每个桶只按其键共有的位打印一次。键 1、9 和 25 的末三位相同，因此插入 25 使目录加倍三次；下文的好哈希则使目录只保持桶所需的大小。}\label{out:b3:database-storage:extendible}
+
+当 $h(k) = k$ 时，许多低位相同的键会聚集到同一个桶中，使目录急剧膨胀：仅插入 25 就分裂三次，目录扩大为八倍；八次插入之后，8 个桶对应 16 个\omterm{def:b3:file-systems:layout}{目录项}。使用乘法哈希时，100\,000 个键分放在容量为 64 的桶中，需要 2\,048 个\omterm{def:b3:file-systems:layout}{目录项}和 2\,048 个桶：当目录在内存中时，每次查找只需读一页。\Cref{exo:b3:database-storage:11} 要求构造\omterm{def:b3:database-storage:hashing}{线性哈希}。
+
+哈希索引无法回答 \texttt{WHERE out\_date > '2025-06-01'}：相邻的键会落入互不相关的桶中。这正是 \omterm{def:b3:database-storage:bptree}{B+ 树}成为几乎所有数据库默认索引、而哈希索引只是特例的原因。
+
+\section{日志结构合并树}\label{sec:b3:database-storage:lsm}
+
+\omterm{def:b3:database-storage:bptree}{B+ 树}原地更新页：每次插入都要读取一条路径，并至少写一个叶结点，是一次随机写。写操作占主导时，将数据只以大的\omterm{def:b3:database-storage:lsm}{有序段}形式写入会更便宜，这正是\cref{ch:b3:file-systems}中的\omterm{def:b3:file-systems:lfs}{日志结构文件系统}思想在索引上的应用。
+
+\begin{definition}[日志结构合并树、内存表、有序段、读放大]\label{def:b3:database-storage:lsm}
+\emph{日志结构合并树}\index{日志结构合并树}将最近的写入保存在\emph{内存表}\index{内存表}中，内存表是驻留在内存里的有序结构。内存表写满后，会作为\emph{有序段}\index{有序段}写入磁盘，有序段是按键有序排列的不可变文件。各段按层组织为第 $0, 1, 2, \ldots$ 层，每层容量递增，每一层的容量比上一层大 $T$ 倍；这里的压缩（见第二年分册）将某一层的段合并到下一层，同一键保留最新的值，并重写合并结果。查找时先查内存表，再从最新的层开始逐层查找；\emph{读放大}\index{读放大}即一次查找所读取的段数或页数。
+\end{definition}
+
+Patrick O'Neil、Edward Cheng、Dieter Gawlick 和 Elizabeth O'Neil 于 1996 年发表了该结构。% ledger: b3:oneil-1996
+它的代价要付两次：一个条目在其所在层的每次压缩中都会被重写，这就是\omterm{def:b3:file-systems:flash}{写放大}，这里以条目数计。另外，一次查找可能需要查看每一层，这就是\omterm{def:b3:database-storage:lsm}{读放大}。每个段配一个 Bloom 过滤器可以降低后者，因为确定不含该键的段无需读取。
+
+\omcode{code/bachelor-3/21-database-storage/listings/lsm.py}{39}{70}{分层的 LSM 树：第 $i$ 层至多保存 $C T^{i+1}$ 个条目，溢出时向下合并。}\label{lst:b3:database-storage:lsm}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, run/.style={draw, fill=omThm!12, minimum height=0.55cm, inner sep=2pt, anchor=west}]
+  \node[draw, fill=omDef!15, minimum width=2.0cm, minimum height=0.55cm, anchor=west] (m) at (0, 3.0) {内存表};
+  \node[anchor=west, font=\scriptsize] at (2.2, 3.0) {$C$ 个条目};
+  \draw[dashed] (-0.5, 2.45) -- (11.2, 2.45);
+  \node[anchor=south east, font=\scriptsize] at (11.2, 2.45) {内存};
+  \node[anchor=north east, font=\scriptsize] at (11.2, 2.45) {磁盘};
+  \node[run, minimum width=2.0cm] (l0) at (0, 1.8) {第 0 层};
+  \node[run, minimum width=4.5cm] (l1) at (0, 0.9) {第 1 层};
+  \node[run, minimum width=10.0cm] (l2) at (0, 0.0) {第 2 层};
+  \node[anchor=west, font=\scriptsize] at (2.2, 1.8) {至多 $C T$};
+  \node[anchor=west, font=\scriptsize] at (4.7, 0.9) {至多 $C T^2$};
+  \draw[->, omDef, thick] (-0.2, 3.0) to[bend right=40] node[left, pos=0.25, font=\scriptsize] {刷新} (-0.2, 1.8);
+  \draw[->, omDef, thick] (-0.2, 1.8) to[bend right=40] node[left, font=\scriptsize] {合并} (-0.2, 0.9);
+  \draw[->, omDef, thick] (-0.2, 0.9) to[bend right=40] node[left, font=\scriptsize] {合并} (-0.2, 0.0);
+\end{tikzpicture}
+\par\smallskip{\small 分层的 LSM 树：每一层是一个\omterm{def:b3:database-storage:lsm}{有序段}，容量为上一层的 $T$ 倍；一次查找每层至多读取一个段，使用 Bloom 过滤器时读取更少。}
+\end{omfigure}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/lsm_demo.txt}{随机写入 200\,000 次。每个条目在下降过程中约被写入十次；键存在时，一次查找读取一个段，键不存在时几乎不读取。}\label{out:b3:database-storage:lsm}
+
+每一层只保存一个段，每当上一层溢出流入本层时便重写一次，因此一个条目先由刷新写入一次，然后在每一层平均再被写约 $T/2$ 次；\cref{exo:b3:database-storage:9} 将其转化为一个界。较小的比值每层的重写较少，但需要更多的层；对于这些参数，两种效应相抵，得到的\omterm{def:b3:file-systems:flash}{写放大}为：$T = 4$ 时为 9.0，$T = 10$ 时为 11.5。不存在的键每次查找分别读取 0.014 和 0.024 个段，即每个键 10 位的过滤器在各层上累计的假阳性率。上一节中 \omterm{def:b3:database-storage:bptree}{B+ 树}的每次插入至少写一整页，对于一个 16 字节的条目，写入的是 4\,096 字节的一页：而每个条目写十次、且以大块顺序段写入的 LSM 树，写入的页数要少得多，\cref{exo:b3:database-storage:12} 对两者进行计数。
+
+\section{选择索引}\label{sec:b3:database-storage:choosing}
+
+\begin{definition}[聚簇索引、辅助索引、覆盖索引]\label{def:b3:database-storage:index}
+当表的行本身按其键的顺序存放（存放在叶结点中，或存放在以相同方式排序的页中）时，索引（见第二年分册）称为\emph{聚簇索引}\index{聚簇索引}；一张表至多有一个聚簇索引。\emph{辅助索引}\index{辅助索引}为每个键保存对应行的标识符，而这些行存放在别处，顺序另当别论；沿标识符读取每行约需一次页读取。对于某个查询，若索引包含该查询所需的全部列，则称该索引为\emph{覆盖索引}\index{覆盖索引}，此时根本无需读取表。
+\end{definition}
+
+SQLite 将每个普通表存储为以 64 位整数（即 rowid）为键的 B 树，行存放在叶结点中：该表按其 rowid 聚簇，rowid 由 \code{INTEGER PRIMARY KEY} 列指定。每个索引是另一棵 B 树，只保存键而不保存其他数据。% ledger: b3:sqlite-btrees
+其 \code{EXPLAIN QUERY PLAN} 说明一个查询将如何执行：\texttt{SCAN} 读取整张表，\texttt{SEARCH} 只读取其中一部分，\texttt{USING COVERING INDEX} 则表示根本不访问表。该格式面向使用者，可能会在不同版本之间变化。% ledger: b3:sqlite-eqp
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/plan.txt}{对城镇的 400 条借阅记录运行一个查询，分别在模式的三种状态下执行。最后一个查询针对没有索引的列，执行的是扫描。}\label{out:b3:database-storage:plan}
+
+若没有索引，查找成员 41 的借阅记录就要读取整张表。在 \code{member_id} 上建立索引后，SQLite 会搜索索引，并沿每个行标识符访问表中的对应行。在 (\code{member_id}, \code{out_date}) 上建立索引后，日期就在索引本身中，因此无需读取表。二元组上的索引只能回答针对其第一列的查询，而不能回答针对第二列的查询：对 \code{out_date} 的搜索需要扫描，正如按姓和名排序的电话簿无助于找出所有叫 Ada 的人。
+
+每个索引都有代价：每次插入时都要写入，至少一页，并且占用空间。当某列经常被查询、且所选行很少时，索引才有价值；若查询返回表中的大部分行，则以扫描的方式执行更便宜，因为扫描只读取每一页一次，而\omterm{def:b3:database-storage:index}{辅助索引}可能会对同一页读取多次，每行一次。
+
+\section{练习}\label{sec:b3:database-storage:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:database-storage:1}
+在\cref{lst:b3:database-storage:slotted}中的\omterm{def:b3:database-storage:page}{槽页}内，存入 30 条各 40 字节的记录后，还剩多少空闲空间？删除其中 10 条后，执行 \code{compact} 前后分别有多少空闲空间？还能再放入多少条 40 字节的记录？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:database-storage:2}
+给出阶数为 100、保存 $10^7$ 个键的 \omterm{def:b3:database-storage:bptree}{B+ 树}的最小高度与最大高度：前者要求每个结点都满，后者要求每个非根结点都恰好达到下限。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:database-storage:3}
+一个容量为 3 个帧、初始为空的\omterm{def:b3:database-storage:buffer}{缓冲池}，对页访问序列 1, 2, 3, 1, 4, 1, 5, 2 运行 \code{bufferpool.py} 中的\omterm{def:b3:virtual-memory:replacement}{时钟算法}，每次访问后页即被解除钉住。对每次访问说明其是命中还是缺失，并说明被换出的是哪一页。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:database-storage:4}
+\code{exercises/ex4_plans.sql} 在镇上的借阅表 loans 上建立索引 \code{loans_member}，并要求给出 \texttt{SELECT count(*) FROM loans WHERE member\_id = 41}、\texttt{SELECT member\_id FROM loans WHERE member\_id > 100}、\texttt{SELECT book\_id FROM loans WHERE book\_id = 59} 和 \texttt{SELECT * FROM loans WHERE loan\_id = 7} 的查询计划。预测每一行计划，然后运行它。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:database-storage:5}
+\code{exercises/ex5_split.py} 对叶结点的分裂方式与内部结点相同，即把中间的键上移。将 1 到 10 插入阶数为 4 的树中：哪些键再也找不到了？究竟是哪些键，为什么恰好是它们？修正这一问题。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:database-storage:6}
+编写 \code{delete(tree, key)}，供 \code{bptree.py} 使用：结点删除后低于最小值时，若某个兄弟结点有多余的键，则向其借用，否则与某个兄弟结点归并；只有一个子结点的根结点由该子结点代替。用字典进行测试，阶数取 3 到 7，并在每次操作后检查\cref{def:b3:database-storage:bptree}中的全部不变式。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:database-storage:7}
+证明：阶数为 $m$、含 $n$ 个键的 \omterm{def:b3:database-storage:bptree}{B+ 树}至少有 $1 + \lceil \log_m (n/(m-1)) \rceil$ 层。利用\cref{thm:b3:database-storage:height}中的界，当 $n = 10^6$、$m = 255$ 时，可能的高度有多少种？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:database-storage:8}
+计算一次范围扫描的页读取次数，该扫描返回 $k$ 个键，所查的树高度为 $h$，其叶结点各含 $\ell$ 个键。解释\cref{out:b3:database-storage:bptree}中的 42 次读取，以及随机插入之后的 52 次读取说明了该范围内的叶结点的什么情况。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:database-storage:9}
+对于 \code{lsm.py}，设\omterm{def:b3:database-storage:lsm}{内存表}大小为 $C$、比率为 $T$，证明：第 0 层每接收一个条目，写入 $(T+2)/2$ 个条目，而每个更低的层大约写入 $(T+1)/2$ 个条目。由此推出，层数为 $L$ 的树的\omterm{def:b3:file-systems:flash}{写放大}至多约为 $L(T+2)/2$，并与\cref{out:b3:database-storage:lsm}比较。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:database-storage:10}
+证明：\code{bulk_load} 构造出的是合法的 \omterm{def:b3:database-storage:bptree}{B+ 树}，每个非根结点的键数都不少于最小值，且页写入次数至多为 $2n/\lfloor m/2 \rfloor + 2$（对 $n$ 个键），即 $O(n/m)$。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:database-storage:11}
+实现为类 \code{LinearHash}，提供 \code{put} 和 \code{get} 方法，设 $N$ 个初始桶及每个主页的容量，并且每当负载超过阈值时，按轮转顺序分裂下一个桶。用字典进行测试。为什么分裂的桶通常不是发生溢出的那个桶？这样做的代价是什么？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:database-storage:12}
+在阶数为 255 的 \omterm{def:b3:database-storage:bptree}{B+ 树}和参数 $C = 1000$、$T = 10$ 的 LSM 树上，各运行 100\,000 次操作，读操作占 90\,\% 与 10\,\% 两种情形各做一次，统计页读取与页写入次数（对于 LSM 树，每个被查找的\omterm{def:b3:database-storage:lsm}{有序段}计一次页读取，每写入 254 个条目计一次页写入）。哪一种结构更优，优多少？这一计数遗漏了什么？
+\end{exercise}
+
+\section{周末问题}\label{sec:b3:database-storage:problem}
+
+\begin{problem}[{周末问题——镇档案馆的索引有多高？}]\label{pb:b3:database-storage:1}
+镇档案馆希望为其将要保存的每一份文档建立一个索引，键为 8 字节的数字，页的大小为 4\,096 字节。本题计算它需要多高的 \omterm{def:b3:database-storage:bptree}{B+ 树}，实测一棵树，并探讨缓存顶层结点能带来多少收益。
+
+\omcode{code/bachelor-3/21-database-storage/listings/archive.py}{9}{20}{由页格式得出的阶数，以及给定填充率下 $n$ 个键对应的高度。}\label{lst:b3:database-storage:archive}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/archive.txt}{由公式得出的高度、实测的百万键树，以及\omterm{def:b3:database-storage:buffer}{缓冲池}中缓存顶层时一次查找的代价。}\label{out:b3:database-storage:archive}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——扇出。}
+\begin{enumerate}
+  \item 一个内部结点有 16 字节的头部，键为 8 字节，子结点的页号为 8 字节。一页能容纳多少个子结点？
+  \item 精确计入键和指针，验证 255 个子结点能放下，而 256 个不能。
+  \item 叶结点存储 16 字节的（键，值）对，另有头部和一个指向下一叶结点的 8 字节指针。一页能容纳多少对？
+  \item 若键为 4 字节、页号为 4 字节，扇出会是多少？
+  \item 为什么结点更宽会使树变矮，而结点内部的二分查找却不会增加页读取次数？
+  \item SQLite 的页头为 8 或 12 字节。为什么真实的数据库无法完全达到问题~1 中的扇出？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——高度。}
+\begin{enumerate}[resume]
+  \item 对于 $10^9$ 个满的叶结点和结点，计算叶结点的数目和各层结点的数目，以及高度。
+  \item 对 $10^6$ 个键做同样的计算。
+  \item 对于 $10^{12}$ 个键，不必逐层计算，直接求出高度。
+  \item 在 69\,\% 的填充率下，为什么十亿个键会多出一层？
+  \item 高度为 4 的树最多能容纳多少个键？
+  \item 应用\cref{thm:b3:database-storage:height}，给出 $10^9$ 个键在最坏情况下高度的上界，并与\cref{out:b3:database-storage:archive}中的半满曲线比较。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——实测。}
+\begin{enumerate}[resume]
+  \item 解释\omterm{def:b3:database-storage:bptree}{批量加载}的百万键树为何有 3\,955 页。
+  \item 随机插入建成的树有 5\,705 页，叶结点的填充率为 69\,\%。空出的那四分之一来自哪里？
+  \item 尽管两棵树的大小不同，为什么每次查找的代价都是 3 次读取？
+  \item 随机插入的树浪费了多少页？这些空间有多大？
+  \item 若按递增顺序把键插入 \code{BPlusTree}，叶结点只有一半是满的。在这种分裂方式下，原因是什么？
+  \item 当键按顺序到达时，数据库如何避免得到这样一棵半满的树？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——缓存。}
+\begin{enumerate}[resume]
+  \item 解释\cref{out:b3:database-storage:archive}中的四条缓存行。
+  \item 对于满结点中的十亿个键，缓存顶部两层需要多少内存？缓存顶部三层呢？
+  \item 每种情况下，一次查找的代价是多少？
+  \item 假设磁盘完成一次随机页读取需要 5\,ms。若不缓存任何结点，以及分别缓存两层和三层，它每秒能完成多少次查找？
+  \item 为什么缓存顶层几乎不花成本，而缓存叶结点却不然？
+  \item 总结：对于十亿份文档，档案馆的索引有多高？一次查找的代价是多少？
+\end{enumerate}
+\end{problem}

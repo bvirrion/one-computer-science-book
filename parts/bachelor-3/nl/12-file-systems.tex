@@ -1,0 +1,327 @@
+\chapter{Opslagapparaten en bestandssystemen}\label{ch:b3:file-systems}
+
+Geheugen vergeet alles als de stroom uitvalt; bestanden mogen dat niet. Dit hoofdstuk daalt af naar de apparaten die ze bewaren, een harde schijf waarvan de kop moet reizen en wachten op de platter, en een flashchip die een pagina niet in place kan overschrijven, en keert dan terug naar de structuren waarop een bestandssysteem erop bouwt: een \omterm{def:b3:file-systems:layout}{superblok}, bitmaps, inodes, blokken die direct of via blokken met pointers worden bereikt, en mappen die zelf bestanden zijn. Een compleet klein bestandssysteem, \code{minifs}, wordt in C geschreven over een imagebestand; daarna wordt de machine midden in een update stilgezet, op elk mogelijk moment, om te zien wat een crash stukmaakt en hoe een journal het herstelt. Twee laatste ideeën maken opslag op schaal snel en veilig: alles als log wegschrijven, en gegevens spreiden over meerdere schijven, zodat er één kan uitvallen.
+
+\begin{recall}
+In Boek~2 bereikt een proces een bestand via een bestandsdescriptor, een klein getal dat de kernel het geeft wanneer het bestand wordt geopend. Het bestand zelf wordt beschreven door een inode, die de grootte, de eigenaar, de rechten en de plaats van zijn gegevens bevat, maar niet de naam: een naam is een item in een map, een link naar een inode, en een inode kan er meerdere hebben. Eerdere delen beschreven de harde schijf en de ssd als het blijvende geheugen van de computer, en de exclusieve of (XOR) van twee bits als 1 wanneer ze verschillen.
+\end{recall}
+
+\section{Schijven en flash}\label{sec:b3:file-systems:devices}
+
+Een harde schijf slaat bits op als gemagnetiseerde plekjes op ronddraaiende platters, gelezen en geschreven door een kop aan het eind van een arm die er overheen beweegt.
+
+\begin{omfigure}
+\raisebox{-0.5\height}{\includegraphics[width=0.44\linewidth]{images/book5/b3-12-hard-disk.jpg}}\hfill
+\begin{tikzpicture}[font=\scriptsize, >=Stealth, baseline=(current bounding box.center)]
+  \coordinate (c) at (0, 0);
+  \fill[black!8] (0, 0) circle (2.1);
+  \foreach \r in {0.7, 1.05, 1.4, 1.75} \draw[black!40] (0, 0) circle (\r);
+  \fill[omThm!45] (0, 0) ++(20:1.4) arc (20:45:1.4) -- ++(45:0.35) arc (45:20:1.75) -- cycle;
+  \fill[black!60] (0, 0) circle (0.25);
+  \draw[very thick, black!70] (3.3, -1.6) -- (1.5, 0.75);
+  \fill[omDef] (1.5, 0.75) circle (0.08);
+  \fill[black!70] (3.3, -1.6) circle (0.12);
+  \draw[->, omDef] (2.6, -0.9) arc (-60:-20:0.9);
+  \node[align=left, anchor=west] at (2.2, 1.8) {sector: de kleinste\\eenheid die gelezen of geschreven wordt};
+  \draw[black!50] (2.2, 1.8) -- (1.2, 0.9);
+  \node[anchor=north] at (0, -2.2) {spoor: één cirkel};
+  \node[anchor=west] at (3.0, -0.9) {zoekbeweging};
+  \draw[->, black!60] (-1.9, 1.5) arc (140:100:1.6);
+  \node[anchor=east] at (-1.9, 1.5) {rotatie};
+\end{tikzpicture}
+\par\smallskip{\small Links: een harde schijf van 2.5 inch uit een laptop, opengemaakt, met zijn platter en, rechts, de arm die de kop draagt. % ledger: b3:hd-photo
+Rechts: de geometrie. De arm brengt de kop naar een spoor, een \emph{zoekbeweging}; daarna brengt de rotatie van de platter de gewenste \omterm{def:b3:file-systems:disk}{sector} eronder.}
+\end{omfigure}
+
+\begin{definition}[Schijfblok, sector, zoektijd, rotatielatentie]\label{def:b3:file-systems:disk}
+Een \emph{sector}\index{sector} is de kleinste eenheid die een schijf leest of schrijft. Een \emph{schijfblok}\index{disk block} is de eenheid die een bestandssysteem toewijst en overdraagt, een vast aantal opeenvolgende sectoren. De \emph{zoektijd}\index{seek time} van een toegang is de tijd die de arm nodig heeft om de kop boven het juiste spoor te brengen; de \emph{rotatielatentie}\index{rotational latency} is de tijd die de platter dan nodig heeft om de eerste sector onder de kop te brengen.
+\end{definition}
+
+De tijd van één toegang is de \omterm{def:b3:file-systems:disk}{zoektijd}, plus de \omterm{def:b3:file-systems:disk}{rotatielatentie}, plus de overdracht:
+\[ T = t_{\text{zoek}} + \frac{1}{2}\,\frac{60}{\mathit{rpm}} + \frac{\text{bytes}}{\text{overdrachtssnelheid}}, \]
+waarbij de platter gemiddeld een halve omwenteling moet maken. Voor een hypothetische schijf die draait op 7\,200 omwentelingen per minuut, met een gemiddelde \omterm{def:b3:file-systems:disk}{zoektijd} van 9~ms, bedraagt de \omterm{def:b3:file-systems:disk}{rotatielatentie} alleen al 4.2~ms, en het lezen van 4~KiB aan 150~MB/s duurt 0.03~ms om over te dragen: bijna de hele 13~ms gaat naar het bewegen van de mechanica, niets naar de gegevens. Een schijf leest daarom grote reeksen opeenvolgende blokken veel sneller dan verspreide, en de volgorde waarin hij de verzoeken bedient die erop wachten, doet ertoe.
+
+\begin{definition}[Schijfplanning, SCAN]\label{def:b3:file-systems:disk-scheduling}
+\emph{Schijfplanning}\index{disk scheduling} kiest de volgorde waarin een schijf de verzoeken in zijn wachtrij bedient. \emph{Shortest \omterm{def:b3:file-systems:disk}{seek time} first} bedient het verzoek dat het dichtst bij de kop ligt. Het \emph{scan-algoritme}\index{SCAN algorithm}, of lift, beweegt de kop in één richting naar de laatste cilinder, bedient onderweg elk verzoek, keert dan terug en doet hetzelfde in de andere richting.
+\end{definition}
+
+\omcode{code/bachelor-3/12-file-systems/listings/disk_sched.py}{8}{41}{Drie schedulers, en de afstand die de kop aflegt. Een cilinder is de verzameling sporen onder de koppen bij één armpositie.}\label{lst:b3:file-systems:sched}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/disk_sched.txt}{Tien verzoeken op een schijf van 200 cilinders, met de kop op 100.}\label{out:b3:file-systems:sched}
+
+Shortest \omterm{def:b3:file-systems:disk}{seek time} first legt hier het minst af, maar het bedient eerst de verzoeken dicht bij de kop, en een verzoek ver weg kan eeuwig wachten terwijl steeds nieuwe verzoeken dicht bij de kop binnenkomen; SCAN legt iets meer af en begrenst elke \omterm{def:b3:kernel-and-scheduling:metrics}{wachttijd} (oefening~\ref{exo:b3:file-systems:11}). De eigen controller van de schijf kan de verzoeken die hij vasthoudt ook herordenen, omdat hij weet waar de platter staat.
+
+Flashgeheugen heeft geen bewegende delen en geen zoekbeweging, maar wel een eigen beperking. Het wordt geschreven per \emph{pagina}'s van enkele kilobyte, en een pagina kan maar één keer geschreven worden: om haar opnieuw te schrijven moet eerst het hele \emph{\omterm{def:b3:file-systems:flash}{wisblok}} dat haar bevat, vele pagina's, worden gewist.
+
+\begin{definition}[Wisblok, flash-vertaallaag, slijtage-egalisatie, schrijfversterking]\label{def:b3:file-systems:flash}
+Een \emph{wisblok}\index{erase block} is de kleinste eenheid flash die kan worden gewist. De \emph{flash-vertaallaag}\index{flash translation layer} (FTL) is de software van de controller die de logische pagina's waarnaar de computer schrijft, afbeeldt op fysieke pagina's: een overschrijving gaat naar een nieuwe pagina en de oude kopie wordt afval, en \emph{schoonmaken} wist een blok nadat de nog geldige pagina's ervan zijn gekopieerd. \emph{Slijtage-egalisatie}\index{wear levelling} spreidt de wissingen over alle blokken, omdat elk blok een beperkt aantal wissingen overleeft. \emph{Schrijfversterking}\index{write amplification} is de verhouding tussen het aantal pagina's dat naar de flash is geschreven en het aantal pagina's dat de computer heeft gevraagd te schrijven.
+\end{definition}
+
+\omcode{code/bachelor-3/12-file-systems/listings/ftl.py}{8}{43}{Een FTL over 64 wisblokken van 64 pagina's. Hij schrijft in één blok tegelijk; als er geen gewist blok meer over is, maakt hij het blok met de minste geldige pagina's schoon.}\label{lst:b3:file-systems:ftl}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/ftl.txt}{\omterm{def:b3:file-systems:flash}{Schrijfversterking} wanneer een aandeel $u$ van de flash gegevens bevat die de computer willekeurig overschrijft. Het aandeel geldige pagina's in de schoongemaakte blokken voorspelt die precies.}\label{out:b3:file-systems:ftl}
+
+Het schoonmaken van een blok waarvan een aandeel $v$ van de pagina's geldig is, kopieert $vP$ pagina's om $(1 - v)P$ vrij te maken voor nieuwe gegevens: elke pagina die de computer schrijft kost $1/(1 - v)$ pagina's flash, wat de gemeten versterking is tot op twee decimalen nauwkeurig. Greedy schoonmaken kiest blokken die leger zijn dan het gemiddelde, zodat de versterking ver onder $1/(1 - u)$ blijft; maar ze blijft onbegrensd groeien naarmate de flash vol raakt. In het model verlagen twee maatregelen $u$: een deel van de flash verborgen houden voor de computer, en het apparaat vertellen welke pagina's een verwijderd bestand niet meer gebruikt.
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.72\linewidth, height=5.2cm, xmin=0.48, xmax=0.92, ymin=0, ymax=10.5,
+      xlabel={fractie $u$ van de flash in gebruik}, ylabel={schrijfversterking}, legend pos=north west,
+      legend cell align=left]
+    \addplot[omThm, thick, mark=*] table[x=u, y=wa] {code/bachelor-3/12-file-systems/figures/wa.dat};
+    \addlegendentry{greedy schoonmaken, gemeten}
+    \addplot[black!60, dashed, thick] table[x=u, y=average] {code/bachelor-3/12-file-systems/figures/wa.dat};
+    \addlegendentry{schoonmaken van een blok met gemiddeld gebruik, $1/(1 - u)$}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small De kosten van overschrijven ter plaatse op flash, uit \cref{out:b3:file-systems:ftl}. Bij 90~\% vol kost elke geschreven pagina 5.6 pagina's flash.}
+\end{omfigure}
+
+\section{De indeling van een bestandssysteem}\label{sec:b3:file-systems:layout}
+
+Een bestandssysteem maakt van een apparaat, een array van blokken, een boom van benoemde bestanden. Elk Unix-achtig bestandssysteem rust op dezelfde weinige structuren.
+
+\begin{definition}[Superblok, blokbitmap, inode-tabel, directe en indirecte blokken, directory-item]\label{def:b3:file-systems:layout}
+Het \emph{superblok}\index{superblock} beschrijft het bestandssysteem: zijn grootte en waar zijn andere structuren liggen. De \emph{blokbitmap}\index{block bitmap} heeft één bit per blok, gezet wanneer het blok in gebruik is, en een inode-bitmap doet hetzelfde voor inodes. De \emph{inode-tabel}\index{inode table} bevat de inodes, op vaste plaatsen, zodat een inodenummer hun positie geeft. De \emph{directe blokken}\index{direct blok} van een inode zijn de blokken waarvan de nummers het zelf bevat; een \emph{indirect blok}\index{indirect blok} is een blok dat bloknummers bevat en vanuit de inode wordt bereikt. Een \emph{directory-item}\index{directory-item} koppelt een naam aan een inodenummer; een map is een bestand waarvan de gegevens de items zijn.
+\end{definition}
+
+\code{minifs} houdt 1\,024 blokken van 1~KiB bij in een imagebestand (zie \cref{lst:b3:file-systems:layout}): een \omterm{def:b3:file-systems:layout}{superblok}, de twee bitmaps, acht blokken met inodes, een journal van 32 blokken dat pas later wordt gebruikt, en de gegevens. Zijn inode bevat tien directe bloknummers en één \omterm{def:b3:file-systems:layout}{indirect blok} van 256 nummers.
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.h}{9}{22}{De indeling, en een inode van 64 bytes.}\label{lst:b3:file-systems:layout}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1mm, y=1mm]
+  \foreach \a/\b/\l/\c in {0/12/{0}/black!25, 12/21/{1}/omDef!25, 21/30/{2}/omDef!25, 30/55/{3--10}/omThm!20,
+                          55/85/{11--42}/omMeth!20, 85/140/{43--1023}/black!5} {
+    \draw[fill=\c] (\a, 0) rectangle (\b, 8);
+    \node at ({(\a + \b) / 2}, 4) {\l};
+  }
+  \node[below, align=center] at (6, 0) {super-\\blok};
+  \node[below, align=center] at (21, 0) {bitkaarten};
+  \node[below, align=center] at (42.5, 0) {inode-tabel\\128 inodes};
+  \node[below, align=center] at (70, 0) {journal\\(\cref{sec:b3:file-systems:crash})};
+  \node[below, align=center] at (112.5, 0) {datablokken};
+\end{tikzpicture}
+\par\smallskip{\small De 1\,024 blokken van een \code{minifs}-image, per bloknummer, uit de eerste regels van \cref{out:b3:file-systems:demo} (niet op schaal). Blok 1 is de inode-bitmap, blok 2 de \omterm{def:b3:file-systems:layout}{blokbitmap}.}
+\end{omfigure}
+
+Om het $k$-de blok van een bestand te vinden, kijkt \code{bmap} in de inode voor $k < 10$, en anders in het indirecte blok; op verzoek wijst het het blok toe, en ook het indirecte blok zelf, onderweg (zie \cref{lst:b3:file-systems:bmap}). Het schrijven van bytes is dan een lus over blokken: zoek of wijs het blok toe, lees het als het maar gedeeltelijk wordt overschreven, wijzig het, schrijf het weg; en aan het eind wordt de inode weggeschreven, met zijn nieuwe grootte en pointers (zie \cref{lst:b3:file-systems:write}).
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{136}{156}{Het $k$-de blok van het bestand. Toewijzen zet \code{*fresh}.}\label{lst:b3:file-systems:bmap}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, >=Stealth, x=10mm, y=5mm,
+  s/.style={draw, minimum width=16mm, minimum height=5mm, inner sep=1pt},
+  d/.style={draw, fill=black!6, minimum width=8mm, minimum height=5mm}]
+  \node[font=\small] at (0, 1.4) {inode};
+  \node[s, fill=omThm!12] at (0, 0.2) {type, grootte};
+  \foreach \i/\l in {1/direct[0], 2/direct[1], 3/{\dots}, 4/direct[9], 5/indirect} \node[s, fill=omThm!12] (p\i) at (0, -\i + 0.2) {\l};
+  \node[d] (b0) at (3, 1) {47};
+  \node[d] (b1) at (3, -0.4) {48};
+  \node[d] (b9) at (3, -2.4) {56};
+  \draw[->] (p1.east) -- (b0.west);
+  \draw[->] (p2.east) -- (b1.west);
+  \draw[->] (p4.east) -- (b9.west);
+  \node[draw, fill=omDef!12, minimum width=14mm, minimum height=18mm, align=center] (ind) at (3.2, -5.6) {256 blok\\nummers};
+  \draw[->] (p5.east) -- (ind.west);
+  \node[d] (c0) at (6, -4.6) {58};
+  \node[d] (c1) at (6, -5.8) {59};
+  \node at (6, -6.8) {\dots};
+  \draw[->] (ind.east) -- (c0.west);
+  \draw[->] (ind.east) -- (c1.west);
+  \node[anchor=west, align=left] at (6.6, -5.3) {bestandsblokken 10 tot 265:\\3 keer lezen per blok, met die van de inode};
+  \node[anchor=west, align=left] at (3.6, -0.6) {bestandsblokken 0 tot 9:\\2 keer lezen per blok};
+\end{tikzpicture}
+\par\smallskip{\small Een \code{minifs}-inode, met de bloknummers van \code{big.dat} uit \cref{out:b3:file-systems:demo}, waarvan het indirecte blok 57 is. Kleine bestanden hebben alleen de inode nodig; een groter bestand kost één blok extra, met pointers, en één extra lezing voor elk van zijn blokken na het tiende. De inode van ext2 heeft 12 directe pointers en één enkelvoudige, één dubbele en één drievoudige indirecte pointer, waarbij elk niveau een boom één diepte dieper is. % ledger: b3:ext2-pointers
+}
+\end{omfigure}
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{158}{186}{Bytes schrijven: eerst de datablokken, dan de inode. \code{fs_write} omhult het in een transactie, die niets doet zolang het journal niet aan staat.}\label{lst:b3:file-systems:write}
+
+Een map is een bestand van items van 32 bytes, die door dezelfde functies worden gelezen en geschreven. Bij het aanmaken van een bestand wordt een inode toegewezen in de inode-bitmap, wordt de inode geschreven, en wordt een item aan de map toegevoegd (zie \cref{lst:b3:file-systems:create}).
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{214}{228}{Een bestand aanmaken: vier blokschrijfacties, in deze volgorde.}\label{lst:b3:file-systems:create}
+
+\omcode{code/bachelor-3/12-file-systems/listings/fs_demo.c}{8}{35}{Een bestandssysteem in een image-bestand: twee bestanden, een map, een bestand erin, en een bestand van 12~KiB.}\label{lst:b3:file-systems:demo}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/fs_demo.txt}{De indeling, een overzicht van elke map met inodenummers en blokken, en één bestand dat terug wordt gelezen.}\label{out:b3:file-systems:demo}
+
+Blok 43, het eerste datablok, hoort bij de hoofdmap; elk bestand neemt daarna de laagste vrije blokken. Het bestand van 12~KiB vult zijn tien \omterm{def:b3:file-systems:layout}{directe blokken}, en zijn laatste twee blokken komen achter het indirecte blok 57.
+
+\section{Crashconsistentie}\label{sec:b3:file-systems:crash}
+
+Het aanmaken van een bestand en het schrijven van 1\,500 bytes erin levert in \code{minifs} negen blokschrijfacties op: de inode-bitmap, de inode, de datablokken van de map en de inode van de map, daarna voor elk van twee datablokken de \omterm{def:b3:file-systems:layout}{blokbitmap} en het blok, en de inode van het bestand. Een schijf schrijft één blok tegelijk. Als de stroom uitvalt tussen twee van die schrijfacties, bevat de schijf een toestand die geen correcte reeks bewerkingen had kunnen opleveren.
+
+\begin{definition}[Crashconsistentie, journaling, idempotente replay]\label{def:b3:file-systems:consistency}
+Een bestandssysteem heeft \emph{crashconsistentie}\index{crashconsistentie} wanneer de schijf, op welk moment de machine ook stopt, daarna een consistente toestand bevat: elk blok dat in gebruik is, is in de bitmap gemarkeerd en hoort bij één bestand, en elke toegewezen inode staat in een map. \emph{Journaling}\index{journaling} bereikt dit door eerst de blokken die een bewerking zal wijzigen naar een journal te schrijven, daarna een commitrecord, en pas daarna de blokken op hun plaats; na een crash worden de gecommitte bewerkingen opnieuw uit het journal gekopieerd. Die \emph{replay} is \emph{idempotent}\index{idempotente replay}: één keer of meerdere keren replayen laat dezelfde toestand achter.
+\end{definition}
+
+Een checker naar het voorbeeld van Unix' \code{fsck} zoekt de schade op: hij loopt de mappenboom vanaf de hoofdmap af, markeert elke inode en elk blok dat hij bereikt, en vergelijkt dat met de bitmaps (zie \cref{lst:b3:file-systems:check}). \Cref{lst:b3:file-systems:crash} stopt de machine na elk mogelijk aantal schrijfacties, start opnieuw op en controleert.
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{346}{364}{Het oordeel van de checker: de bitmaps tegen wat de boom gebruikt.}\label{lst:b3:file-systems:check}
+
+\omcode{code/bachelor-3/12-file-systems/listings/crash.c}{31}{56}{Een crash na elke schrijfactie achtereenvolgens. \code{crash_at} laat elke latere schrijfactie verdwijnen.}\label{lst:b3:file-systems:crash}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/crash.txt}{Zonder journal: de geschreven blokken, in volgorde, en daarna de toestand na elke crash.}\label{out:b3:file-systems:crash}
+
+De schade is maar van één soort, een inode of een blok dat als in gebruik is gemarkeerd terwijl niets het gebruikt: een lek, dat een checker kan herstellen door de bit te wissen. Dat komt doordat \code{minifs} in een zorgvuldige volgorde schrijft: de bitmap vóór het blok dat hij toewijst, het blok vóór de pointer ernaar, de inode vóór het mapitem dat hem noemt. De omgekeerde volgorde zou een pointer achterlaten naar een blok dat in de bitmap nog vrij is, en die zou de volgende toewijzing aan een ander bestand geven: twee bestanden die een blok delen, de ergste schade van allemaal. Zorgvuldige volgorde beperkt de schade; ze voorkomt haar niet. Een checker moet na een crash nog steeds de hele schijf lezen, en een bestand van 0 bytes, aangemaakt maar nooit beschreven, kan een crash halverwege een bewerking overleven die het in zijn geheel had moeten schrijven.
+
+Een journal maakt elke bewerking alles-of-niets. \Cref{lst:b3:file-systems:commit} schrijft de blokken van de bewerking naar het journal, daarna een descriptor die vermeldt waar elk blok hoort en de commitmarkering draagt, in één blokschrijfactie; daarna de blokken op hun plaats; daarna wist het de descriptor.
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{51}{81}{Commit, en replay bij mounten: een journalblok wordt alleen naar zijn plaats gekopieerd als zijn descriptor de commitmarkering draagt.}\label{lst:b3:file-systems:commit}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=15mm, y=6mm]
+  \foreach \x/\l/\c in {0/{logboek 12}/omMeth!20, 1/{logboek 13}/omMeth!20, 2/{logboek 14}/omMeth!20, 3/{bevestiging 11}/omThm!35,
+                        4/{op plaats 1}/black!8, 5/{op plaats 3}/black!8, 6/{op plaats 43}/black!8, 7/{wissen 11}/omDef!20}
+    \node[draw, fill=\c, minimum width=14.4mm, minimum height=6mm] at (\x, 0) {\l};
+  \draw[omThm, very thick] (3.5, -0.9) -- (3.5, 0.9);
+  \node[align=center, omThm] at (3.5, 1.6) {commitpunt};
+  \node[align=center] at (1, -1.6) {crash hier: de bewerking\\heeft nooit plaatsgevonden};
+  \node[align=center] at (5.5, -1.6) {crash hier: replay\\voltooit haar};
+\end{tikzpicture}
+\par\smallskip{\small De eerste transactie van \cref{out:b3:file-systems:journal}, het aanmaken van \code{log.txt}: drie blokken gelogd, de commit, drie blokken op hun plaats geschreven, het journal gewist. Een crash vóór de commit verliest de bewerking in zijn geheel; erna schrijft de replay bij de volgende mount de drie blokken opnieuw, of ze al op hun plaats waren aangekomen of niet.}
+\end{omfigure}
+
+\omcode{code/bachelor-3/12-file-systems/listings/journal.c}{1}{4}{Dezelfde crashes, met het journal aan.}\label{lst:b3:file-systems:journal}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/journal.txt}{Met journal: twee keer zoveel schrijfacties, en na elke crash een consistente schijf. \code{log.txt} is afwezig, leeg, of compleet met zijn 1\,500 bytes.}\label{out:b3:file-systems:journal}
+
+Elk blok wordt twee keer geschreven, dat is de prijs. Een bestandssysteem kan daarom alleen de metadata (bitmaps, inodes, mappen) journalen en de datablokken op hun plaats schrijven; oefening~\ref{exo:b3:file-systems:12} laat zien waarom die volgorde ertoe doet.
+
+\section{Log-structured bestandssystemen}\label{sec:b3:file-systems:lfs}
+
+\begin{definition}[Log-structured bestandssysteem, segment cleaning]\label{def:b3:file-systems:lfs}
+Een \emph{log-structured bestandssysteem}\index{log-structured bestandssysteem} schrijft elke wijziging, data en metadata gelijk, aan het eind van een log, in grote sequentiële segmenten, nooit op zijn plaats; een inode-map registreert waar de laatste kopie van elke inode staat. \emph{Segment cleaning}\index{segment cleaning} maakt ruimte vrij: het leest een segment, schrijft zijn blokken die nog in gebruik zijn aan het eind van de log, en geeft het segment vrij.
+\end{definition}
+
+Op een schijf maakt het schrijven van hele segmenten elke schrijfactie sequentieel, de snelste soort; en een crash kan alleen het eind van de log afsnijden. De prijs is cleaning, hetzelfde mechanisme als dat van een FTL, met dezelfde algebra: het cleanen van segmenten die een fractie $u$ in gebruik hebben kost, per blok nieuwe data, het lezen van het segment, het schrijven van zijn levende blokken en het schrijven van het nieuwe blok, $2/(1 - u)$ blokken schijfverkeer (oefening~\ref{exo:b3:file-systems:10}). Mendel Rosenblum en John Ousterhout publiceerden het ontwerp van zo'n bestandssysteem in 1992. % ledger: b3:rosenblum-ousterhout-1992
+Een FTL zoals die van \cref{lst:b3:file-systems:ftl} is zelf log-structured, wat voor bestandssysteem er ook bovenop draait.
+
+\section{Redundantie over schijven heen}\label{sec:b3:file-systems:raid}
+
+\begin{definition}[RAID, striping, mirroring, pariteitsblok]\label{def:b3:file-systems:raid}
+\emph{RAID}\index{RAID} (redundant array of independent disks) laat meerdere schijven als één zien. \emph{Striping}\index{striping} verdeelt opeenvolgende blokken over de schijven, zodat een grote overdracht ze allemaal tegelijk gebruikt (RAID 0, zonder redundantie). \emph{Mirroring}\index{mirroring} houdt van elk blok een kopie op twee schijven (RAID 1). Een \emph{pariteitsblok}\index{pariteitsblok} bevat de XOR van de blokken van één stripe op de andere schijven, zodat elk van die blokken kan worden hersteld als de XOR van de overige (RAID 5, waarbij de pariteit van schijf naar schijf schuift).
+\end{definition}
+
+Als $p = d_0 \oplus d_1 \oplus d_2 \oplus d_3$, dan geldt $d_1 = d_0 \oplus d_2 \oplus d_3 \oplus p$, omdat $x \oplus x = 0$: het verloren blok is de XOR van de overgeblevenen.
+
+\omcode{code/bachelor-3/12-file-systems/listings/raid5.py}{9}{35}{Pariteit, \omterm{def:b3:file-systems:raid}{striping} met roterende pariteit, en teruglezen.}\label{lst:b3:file-systems:raid}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/raid5.txt}{De eerste vijf stripes, de digest van de data, en de digest nadat schijf 2 is verloren en hersteld.}\label{out:b3:file-systems:raid}
+
+De pariteit schuift zodat geen enkele schijf een bottleneck wordt: elke kleine schrijfactie moet ook de pariteit van zijn stripe bijwerken. \omterm{def:b3:file-systems:raid}{RAID} 6 voegt per stripe een tweede, onafhankelijk redundantieblok toe, om twee storingen te overleven. Hoe veilig is \omterm{def:b3:file-systems:raid}{RAID} 5? Stel dat elk van $N$ schijven willekeurig uitvalt, met een gemiddelde tijd tot uitval $M$, en dat een uitgevallen schijf wordt vervangen en in een tijd $R$ wordt herbouwd, die veel korter is dan $M$. Een eerste uitval komt gemiddeld na $M/N$; data gaan alleen verloren als een van de $N - 1$ andere uitvalt tijdens de $R$ uur van het herbouwen, wat met een kans van ongeveer $(N - 1)R/M$ gebeurt. De gemiddelde tijd tot dataverlies is ongeveer
+\[ \frac{M/N}{(N - 1)R/M} = \frac{M^2}{N(N - 1)R}, \]
+de kwadraat van de levensduur van de schijven: dat is de winst van één \omterm{def:b3:file-systems:raid}{pariteitsblok}. Het model gaat uit van onafhankelijke uitvallen; schijven die samen zijn aangeschaft, in dezelfde doos, vallen vaker samen uit dan het model zegt. David Patterson, Garth Gibson en Randy Katz pleitten in 1988 voor arrays van goedkope schijven. % ledger: b3:patterson-gibson-katz-1988
+
+\begin{history}[Opslag]
+Patterson, Gibson en Katz' \emph{A case for redundant arrays of inexpensive disks} verscheen in 1988 op SIGMOD,% ledger: b3:patterson-gibson-katz-1988
+en Rosenblum en Ousterhouts \omterm{def:b3:file-systems:lfs}{log-structured bestandssysteem} in februari 1992 in de ACM Transactions on Computer Systems. % ledger: b3:rosenblum-ousterhout-1992
+\end{history}
+
+\section{Oefeningen}\label{sec:b3:file-systems:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:file-systems:1}
+Een hypothetische schijf draait met 7\,200 rpm, heeft gemiddeld een \omterm{def:b3:file-systems:disk}{zoektijd} van 9~ms en de overdrachtssnelheid is 150~MB/s. Hoe lang duurt het om 4~KiB op een willekeurige plaats te lezen? En 4~MiB?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:file-systems:2}
+De kop staat op cilinder 50 en beweegt omhoog, op een schijf van 200 cilinders; de wachtrij bevat 82, 17, 43, 140, 24, 16 en 190. Geef de volgorde van SCAN en de afstand die de kop aflegt.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:file-systems:3}
+Hoeveel blokken, en van welke soorten, gebruikt een bestand van 50~KiB in \code{minifs}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:file-systems:4}
+Na \cref{lst:b3:file-systems:demo} verwijdert het programma de link naar \code{notes.txt}, maakt daarna \code{todo.txt} aan en schrijft er 3 bytes in. Welke inode en welk blok krijgt \code{todo.txt}, en waar verschijnt het in de inhoud van de hoofdmap?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:5}
+Een eerste versie van \code{fs_unlink} staat hieronder. Nadat die een bestand van 3\,000 bytes heeft verwijderd, meldt de checker drie problemen. Welke zijn dat, en wat ontbreekt er?
+
+\omcode{code/bachelor-3/12-file-systems/exercises/ex5_unlink_bug.c}{2}{19}{\code{unlink}, in de eerste versie.}\label{lst:b3:file-systems:unlinkbug}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:6}
+Geef \code{minifs} een dubbele indirecte pointer, het veld \code{dindirect}: schrijf \code{bmap_double(in, k, fresh)}, die \code{bmap} aanroept voor de blokken na die van het indirecte blok, wanneer \code{DOUBLE_INDIRECT} is gedefinieerd. Hoeveel leesacties kost dan een byte op 290~KiB?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:7}
+Bewijs dat de replay van \cref{lst:b3:file-systems:commit} \omterm{def:b3:file-systems:consistency}{idempotent} is, en dat de schijf na een crash op een willekeurig moment, gevolgd door een replay (die zelf eventueel door crashes kan worden onderbroken), ofwel de toestand van voor de bewerking ofwel die van na de bewerking bevat.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:8}
+Hoeveel blokleesacties voert \code{fs_read} uit om één byte op offset $k$ van een bestand in \code{minifs} te lezen, gegeven het inodenummer? Controleer tegen \cref{out:b3:file-systems:reads}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:9}
+Eén stripe van een \omterm{def:b3:file-systems:raid}{RAID} 5 bevat de databytes \code{0x3C}, \code{0xA5}, \code{0x0F} en \code{0x81}. Bereken de pariteitsbyte en herbouw daarna \code{0xA5} nadat de schijf waarop die staat, is uitgevallen.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:file-systems:10}
+Een loggestructureerd bestandssysteem maakt segmenten schoon waarvan een fractie $u$ van de blokken in gebruik is, en leest elk segment in zijn geheel. Toon aan dat het schrijven van nieuwe data $2/(1 - u)$ blokken schijfverkeer kost per blok nieuwe data, en $1$ wanneer $u = 0$. Waarom kan het lonen om segmenten schoon te maken die niet de leegste zijn?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:file-systems:11}
+Toon aan dat shortest \omterm{def:b3:file-systems:disk}{seek time} first een verzoek eindeloos kan laten wachten, terwijl SCAN elk verzoek binnen twee doorlopen van de schijf bedient; begrens de afstand die de kop aflegt voordat een verzoek op een schijf van $C$ cilinders wordt bediend.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:file-systems:12}
+Metadata-journalling registreert in het journaal alleen bitmaps, inodes en mappen; de datablokken worden in place geschreven, buiten het journaal. Toon de crash die metadata-journalling toelaat als een nieuw datablok na de commit wordt geschreven, en leg uit waarom het in place schrijven van datablokken vóór de commit, de \emph{ordered}-modus, dit voorkomt.
+\end{exercise}
+
+\section{Weekendprobleem}\label{sec:b3:file-systems:problem}
+
+\begin{problem}[{Weekendprobleem --- Hoe groot kan een bestand worden?}]\label{pb:b3:file-systems:1}
+De grootte van de pointers van een inode bepaalt hoe groot een bestand kan worden en hoeveel leesacties het kost om de laatste byte te \omterm{def:b3:lexical-analysis:scanner}{bereiken}. Dit probleem berekent beide voor een klassieke inode, meet ze op \code{minifs} en vergelijkt ze met extents.
+
+\omcode{code/bachelor-3/12-file-systems/listings/max_file.py}{1}{28}{Het grootste bestand, gebied per gebied, voor 12 directe pointers en één enkele, één dubbele en één drievoudige indirecte pointer.}\label{lst:b3:file-systems:max}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/max_file.txt}{De gebieden van het bestand voor drie blokgroottes.}\label{out:b3:file-systems:max}
+
+\omcode{code/bachelor-3/12-file-systems/listings/file_reads.c}{7}{29}{\code{minifs} gemeten: vul een bestand tot de pointers op zijn, en tel vervolgens de leesacties van één byte.}\label{lst:b3:file-systems:reads}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/file_reads.txt}{Het grootste bestand in \code{minifs} en de leesacties per byte.}\label{out:b3:file-systems:reads}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel I --- De klassieke inode.}
+\begin{enumerate}
+\item Hoeveel bloknummers bevat een pointerblok, bij blokken van 4~KiB en bloknummers van 4 bytes?
+\item Hoeveel bytes worden bereikt via de 12 directe pointers, en via de enkele, dubbele en drievoudige indirecte pointers?
+\item Geef het grootste bestand exact, in bytes, en controleer dit tegen \cref{out:b3:file-systems:max}.
+\item Welk deel van het bestand domineert, en waarom maakt dat de directe pointers bijna irrelevant voor het maximum?
+\item ext2 gebruikt blokken van 1, 2 of 4~KiB, % ledger: b3:ext2-blocksize
+en de documentatie geeft daarbij bestandsgroottelimieten van 16~GB, 256~GB en 2\,048~GB. % ledger: b3:ext2-file-limit
+Welke van deze limieten verklaart de pointerboom?
+\item Stel dat de inode de grootte van het bestand ook bijhoudt in eenheden van 512 bytes, in een 32-bitveld. Welke limiet volgt daaruit, en welke blokgrootte wordt daardoor beperkt?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel II --- Leesacties per toegang.}
+\begin{enumerate}[resume]
+\item Hoeveel blokleesacties zijn er zonder caching nodig om een byte in elk gebied te \omterm{def:b3:lexical-analysis:scanner}{bereiken}, en wat wordt er telkens gelezen?
+\item In welk gebied ligt de byte op offset 1~GiB, en wat kost het om die te lezen?
+\item En de byte op offset 10~GiB?
+\item Hoeveel pointerblokken worden gelezen bij het lezen van een bestand van 4~GiB van begin tot eind, en welk deel van alle leesacties is dat?
+\item Hoeveel kost een lezing op een willekeurige offset als elk pointerblok in het geheugen wordt gehouden?
+\item Waarom moet ook de inode worden gelezen, en waar wordt die gevonden aan de hand van zijn nummer?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel III --- \code{minifs} gemeten.}
+\begin{enumerate}[resume]
+\item Voorspel het grootste bestand van \code{minifs} aan de hand van de inode, en vergelijk met \cref{out:b3:file-systems:reads}.
+\item Verklaar de leesacties van 2 en 3 blokken.
+\item Hoeveel blokken van de schijf gebruikt het grootste bestand, het pointerblok meegerekend?
+\item Wat doet de \code{fs_write} die uiteindelijk 0 teruggeeft, en waarom laat die de schijf consistent achter?
+\item Hoe groot zou een bestand kunnen zijn met oefening~\ref{exo:b3:file-systems:6}, en wat beperkt het eerst op dit image?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel IV --- Extents.}
+\begin{enumerate}[resume]
+\item Een \emph{extent} beschrijft een reeks opeenvolgende blokken aan de hand van het eerste blok en de lengte ervan. Hoeveel extents beschrijven een bestand van 4~GiB dat in één keer op een lege schijf is geschreven, en hoeveel pointerbytes had de klassieke inode daarvoor nodig?
+\item Wat is het slechtste geval voor extents, en hoe verhoudt dat zich tot pointers?
+\item Hoeveel leesacties zijn er nodig om een willekeurige byte te \omterm{def:b3:lexical-analysis:scanner}{bereiken} als de extents in de inode op bestandsoffset zijn gesorteerd, en hoe wordt de extent gevonden?
+\item Waarom helpen extents de schijf ook, behalve door ruimte te besparen?
+\item Welke representatie is beter voor een bestand van 3~KiB, en maakt dat uit?
+\item Vat samen: hoe groot kan een bestand zijn met de klassieke inode en blokken van 4~KiB, wat kost het om het laatste blok te \omterm{def:b3:lexical-analysis:scanner}{bereiken}, en wat veranderen extents?
+\end{enumerate}
+\end{problem}

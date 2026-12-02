@@ -1,0 +1,304 @@
+% Book 5, Year 3, chapter 32 -- project: a replicated key-value store in Rust.
+% Provenance (never printed): sources/book5/BRIEFS.md, chapter 32.
+\chapter{项目：一个复制的键值存储}\label{ch:b3:project-replicated-store}
+
+第~2~册中的键值服务器把映射保存在一台机器上：机器停机，服务随之停止；磁盘损坏，数据也随之丢失。本章在 Rust 中（仅使用标准库）重新构建同类服务器，以三个副本的形式运行，并通过 \omterm{def:b3:replication-and-consensus:raft}{Raft} 使它们对每次写入达成一致。它能够经受任一副本的崩溃、写入磁盘途中的崩溃，以及客户端写入时领导者被杀死的情况；随后，对客户端操作的历史记录进行\omterm{def:b3:concurrency:linearisability}{可线性化}检验。工作分六个里程碑完成，每个里程碑都有其代码、输出和测试，最后以一次测量结束。
+
+\begin{recall}
+\omterm{def:b3:replication-and-consensus:raft}{Raft}（\cref{def:b3:replication-and-consensus:raft}）：选举\omterm{def:b3:replication-and-consensus:raft}{任期}、\omterm{def:b3:replication-and-consensus:raft}{领导者选举}、\omterm{def:b3:replication-and-consensus:raft}{复制日志}、对领导者自身选举\omterm{def:b3:replication-and-consensus:raft}{任期}条目的提交规则、日志匹配（\cref{thm:b3:replication-and-consensus:log-matching}）以及领导者完备性。\omterm{def:b3:concurrency:linearisability}{可线性化}，以及尝试每一种允许顺序的蛮力检查器（\cref{def:b3:concurrency:linearisability}）。\omterm{def:b3:transactions-and-recovery:wal}{预写式日志}，其记录须在它所描述的变更被依赖之前写到磁盘上（\cref{def:b3:transactions-and-recovery:wal}）。\cref{def:b3:distributed-systems:failures}中的\omterm{def:b3:distributed-systems:failures}{崩溃故障}。来自第~2~册：基于行的键值协议（运行于 TCP 之上），它必须对消息进行分帧，因为 TCP 承载的是字节流；Rust 中的线程与通道；CRC-32，它能检测长达 32 位的所有突发错误。
+\end{recall}
+
+\textbf{规约。}该存储保存一个从键到值的映射，键和值都是不含空格的词。客户端与某个副本建立 TCP 连接，每行发送一条命令：\code{SET key value}、\code{GET key} 或 \code{DEL key}，并对每条命令收到一行回复：\code{OK}、\code{VALUE v}、\code{NOTFOUND}、附带原因的 \code{ERR}，或当应当改为询问副本 $n$ 时的 \code{REDIRECT n}。另有两条仅用于测试的命令 \code{STATUS} 和 \code{DUMP}，分别报告某个副本的角色及其全部映射。三个副本监听 \code{127.0.0.1:24321} 至 \code{24323}。每次写入都经过 \omterm{def:b3:replication-and-consensus:raft}{Raft} 领导者，且只有在提交之后才被确认，因此写入是\omterm{def:b3:concurrency:linearisability}{可线性化}的；读取由领导者根据其映射作答。每个副本在依据 \omterm{def:b3:replication-and-consensus:raft}{Raft} 状态行动之前，先将其强制写入\omterm{def:b3:transactions-and-recovery:wal}{预写式日志}，因此副本在写入的任一字节处崩溃后重启，都能恢复它已确认的全部内容。任一副本可以在任何时刻崩溃；存储仍继续应答，该副本重新上线后会追赶进度。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >={Stealth[length=1.8mm]},
+  b/.style={draw, rounded corners=2pt, align=center, minimum height=13mm, minimum width=34mm},
+  w/.style={draw, font=\scriptsize, fill=omMeth!12, minimum width=20mm, minimum height=5mm}]
+\node[b, fill=omDef!8] (n1) at (0,0) {结点 1，领导者 \\[-1pt]{\scriptsize\code{127.0.0.1:24321}}\\[-1pt]{\scriptsize Raft、映射、线程}};
+\node[b] (n2) at (7,1.6) {结点 2，跟随者 \\[-1pt]{\scriptsize\code{127.0.0.1:24322}}};
+\node[b] (n3) at (7,-1.6) {结点 3，跟随者 \\[-1pt]{\scriptsize\code{127.0.0.1:24323}}};
+\foreach \n in {1,2,3} \node[w, below=1.5mm of n\n] (w\n) {\texttt{node\n/wal.log}};
+\foreach \n in {1,2,3} \draw[->, omMeth] (n\n) -- (w\n);
+\node[draw, rounded corners=2pt, minimum width=15mm, minimum height=9mm] (c) at (-4.4,0) {客户端};
+\draw[->] ([yshift=1.8mm]c.east) -- node[above, font=\scriptsize] {\code{SET k v}} ([yshift=1.8mm]n1.west);
+\draw[<-] ([yshift=-1.8mm]c.east) -- node[below, font=\scriptsize] {\code{OK}} ([yshift=-1.8mm]n1.west);
+\draw[->, omProp] ([yshift=1.2mm]n1.east) -- node[above, sloped, font=\scriptsize] {\code{APPEND}} ([yshift=1.2mm]n2.west);
+\draw[<-, omProp] ([yshift=-1.2mm]n1.east) -- node[below, sloped, font=\scriptsize] {\code{APPENDED}} ([yshift=-1.2mm]n2.west);
+\draw[->, omProp] ([yshift=1.2mm]n1.east) -- node[above, sloped, font=\scriptsize] {\code{APPEND}} ([yshift=1.2mm]n3.west);
+\draw[<-, omProp] ([yshift=-1.2mm]n1.east) -- node[below, sloped, font=\scriptsize] {\code{APPENDED}} ([yshift=-1.2mm]n3.west);
+\draw[->, dashed] (c.south) to[bend right=22] node[below, font=\scriptsize, pos=0.6] {\code{GET k} 发往结点 3：\code{REDIRECT 1}} (n3.south west);
+\end{tikzpicture}
+\par\smallskip{\small 存储运行中。客户端向领导者写入，领导者将命令追加到其日志，强制写入其日志文件，并发送给两个跟随者；每个跟随者将其强制写入自己的文件并作答。只要一个跟随者作答，该条目就位于多数派的磁盘上，领导者便将其应用到自己的映射，并回复 \code{OK}。被客户端询问的跟随者会将其重定向到领导者。}
+\end{omfigure}
+
+该代码是一个 Cargo 包 \code{store}，共约 1\,400 行，分为八个模块：\code{protocol}（客户端协议）、\code{wal}（日志文件）、\code{raft}（共识算法）、\code{sim}（用于测试 \code{raft} 的模拟网络）、\code{node}（作为进程的副本）、\code{client}、\code{lincheck}（\omterm{def:b3:concurrency:linearisability}{可线性化}检查器）和 \code{main}（命令行）。一个可执行程序 \code{store}，运行 \code{store node 2} 即启动一个副本，并借助其他子命令充当客户端和工具。
+
+\section{里程碑 1：单个结点及其协议}\label{sec:b3:project-replicated-store:protocol}
+
+命令是一行文本：由空格分隔的若干词，以换行符结束。换行符即分帧标志：TCP 可能把一行分成几段交付，也可能把几行合并在一段中交付，因此服务器持续读取字节，直到得到一整行，才开始解析。解析器把一行转换为命令，或转换为它不是命令的原因；该原因在 \code{ERR} 之后返回给客户端。
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/protocol.rs}{26}{47}{解析器。键中不得包含 \code{=}，因为 \code{DUMP} 以 \code{key=value} 的形式输出其键值对；超过 1\,024 字节的行在切分之前即被拒绝。}\label{lst:b3:project-replicated-store:parse}
+
+每个连接由各自的线程服务：线程读取各行、解析它们，并将每条合法命令连同一个用于接收回复的通道一起交给副本的主循环。线程从不触碰映射，只有主循环访问映射，因此映射无需加锁。同一端口也接收其他副本的消息：若某连接的第一行为 \code{PEER n}，则它来自副本 $n$，此后承载 \omterm{def:b3:replication-and-consensus:raft}{Raft} 消息。
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{87}{118}{一个连接。\code{read_line} 仅在换行符或流结束处返回；客户端的一行作为事件交给主循环，线程则在自己的通道上等待回复。}\label{lst:b3:project-replicated-store:serve}
+
+只有一个副本的集群本身已经是 \omterm{def:b3:replication-and-consensus:raft}{Raft} 集群：其多数派只含它自己，因此选举超时一到，它便自选为领导者；条目一旦进入它自己的日志文件，它便将其提交。下面的会话启动这样一个副本，并与它交互两次：先通过 shell 打开的原始 TCP 连接，再使用 \code{store send} 客户端。
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m1_session.txt}{单个副本。一次写入的六行命令按序得到六条回复，其中两条为错误。该副本的日志显示，它启动时发现日志文件为空，并在选举\omterm{def:b3:replication-and-consensus:raft}{任期}~1 中担任领导者。}\label{out:b3:project-replicated-store:m1}
+
+\code{store send} 的客户端打开连接、写入命令、读取一行，并打印是哪个副本作答。当回答为 \code{REDIRECT n} 时，它依次询问副本 $n$，至多四次；输出随后显示途中经过的每个副本。本里程碑的测试会打印每条命令和每个回复，并将其重新解析，同时检查格式错误行的错误信息。
+
+\section{里程碑 2：预写式日志}\label{sec:b3:project-replicated-store:wal}
+
+\omterm{def:b3:replication-and-consensus:raft}{Raft} 在崩溃之后需保留三样东西：当前选举\omterm{def:b3:replication-and-consensus:raft}{任期}、它在该\omterm{def:b3:replication-and-consensus:raft}{任期}内投票支持的副本，以及它的日志；\omterm{def:b3:replication-and-consensus:raft}{Raft} 论文要求，在回应任何消息之前，须先将这些内容更新到稳定存储中。 % ledger: b3:raft-persist
+存储将它们以记录的形式追加写入每个副本各自的文件 \code{wal.log}。投票记录包含一个选举\omterm{def:b3:replication-and-consensus:raft}{任期}和一票；条目记录包含一个索引、一个选举\omterm{def:b3:replication-and-consensus:raft}{任期}和一条命令。每条记录开头依次为其负载的长度与负载的 CRC-32，二者均为 4 字节的小端序整数。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=4.6mm, y=1cm,
+  f/.style={draw, minimum height=9mm, inner sep=1pt, align=center, anchor=south west}]
+\foreach \x/\n/\top/\val in {0/4/length/13, 4/4/CRC-32/{\tiny 0x85028524}, 8/1/V/{}, 9/8/election term/1, 17/4/voted for/1} {
+  \node[f, minimum width=\n*4.6mm, fill=omDef!8] at (\x,1.3) {\top\\\val};
+  \node[anchor=north] at (\x+\n/2,1.3) {\n};
+}
+\node[anchor=east, align=right, font=\small] at (-0.3,1.75) {投票 \\[-2pt]{\scriptsize 21 bytes，位于 0 处}};
+\foreach \x/\n/\top/\val in {0/4/length/21, 4/4/CRC-32/{\tiny 0xDA839FBB}, 8/1/E/{}, 9/8/index/1, 17/8/election term/1, 25/4/command/\code{NOOP}} {
+  \node[f, minimum width=\n*4.6mm, fill=omMeth!10] at (\x,-0.2) {\top\\\val};
+  \node[anchor=north] at (\x+\n/2,-0.2) {\n};
+}
+\node[anchor=east, align=right, font=\small] at (-0.3,0.25) {条目 \\[-2pt]{\scriptsize 29 bytes，位于 21 处}};
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b3:project-replicated-store:m2}中日志文件的前两条记录，各字段的大小以 bytes 为单位。长度只计负载部分，即从类型字母开始的部分；校验和则对同样的字节计算。条目的命令占据负载的其余部分，因此其长度为负载长度减 17。}
+\end{omfigure}
+
+\omcodes{code/bachelor-3/32-project-replicated-store/listings/store/src/wal.rs}{28-47,68-86}{编码一条记录，并解码整个文件。解码在遇到第一条被截断或校验和失败的记录时停止，并返回完好部分的长度。}\label{lst:b3:project-replicated-store:decode}
+
+追加过程中途发生崩溃，会在文件末尾留下一条残缺记录：可能只有头部、部分负载，或者什么都没有。若仅凭长度字段，则无法发现这样一种情况：负载完整在位，但字节内容与所写的不符，例如某个\omterm{def:b3:file-systems:disk}{扇区}只被部分写入之后。校验和能够发现它（练习~\ref{exo:b3:project-replicated-store:5} 则以相反的方式破坏解码器）。
+
+\begin{proposition}[残缺日志的重放]\label{prop:b3:project-replicated-store:replay}
+设日志文件由 $e_1 e_2 \cdots e_n$ 构成，它们依次是记录 $r_1, \ldots, r_n$ 的编码，令 $P$ 为其长度为 $L$ 的任一前缀。则 \code{decode_all} 作用于 $P$ 时返回 $r_1, \ldots, r_k$ 与长度 $|e_1 \cdots e_k|$，其中 $k$ 为满足 $|e_1 \cdots e_k| \leq L$ 的最大数。
+\end{proposition}
+
+\begin{proof}
+已用到的事实：\code{decode_payload} 是 \code{encode} 中负载部分的逆；未改变的负载，其校验和必然匹配。对 $j \leq k$ 归纳：走完 $j$ 步后，解码器已返回 $r_1, \ldots, r_j$，并停在偏移 $|e_1 \cdots e_j|$ 处。当 $j < k$ 时，记录 $e_{j+1}$ 完全位于 $P$ 之内，故其头部与负载均被完整读取，校验和匹配，其负载解码为 $r_{j+1}$。在偏移 $|e_1 \cdots e_k|$ 处，要么剩余不足 8 bytes，从而头部无法读取；要么 $e_{k+1}$ 的头部在此，但其负载的 $len$ 个字节并非全部位于 $P$ 之内，因为 $e_{k+1}$ 并不在 $P$ 内结束；两种情形下循环都会停止。
+\end{proof}
+
+启动时，\code{Wal::open} 读取文件，保留完好的记录，并在最后一条完好记录的末尾截断文件，使下一条记录紧接其后追加，而不是追加在残缺字节之后，那里任何重放都不会读到它。一次追加是对该步全部记录执行一次 \code{write_all}，随后执行 \code{sync_all}，后者只有在文件的数据和元数据已发送到磁盘后才返回。 % ledger: b3:rust-sync-all
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/wal.rs}{92}{117}{打开日志文件并向其追加：对一步中的全部记录，只做一次写入和一次强制刷新。}\label{lst:b3:project-replicated-store:wal}
+
+会话写入两次，以十六进制显示日志文件的开头，停止副本，并从文件末尾截掉最后 5 bytes。真实的崩溃只能使 \code{sync_all} 尚未返回的记录残缺，也就是客户端从未收到 \code{OK} 的记录；本会话之所以会截断一条已确认的记录，只是因为 shell 无法按需在写入中途使进程崩溃。
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m2_session.txt}{两次写入之后的日志文件：一条投票、领导者的空条目 \code{NOOP}，随后是两次写入，分别为 21、29、40 和 42 bytes，共 132 bytes。截断到 127 bytes 后，文件重放得到三条记录；副本将其截断为 90 bytes，在选举\omterm{def:b3:replication-and-consensus:raft}{任期}~2 中胜出，并追加一条投票和一条新的空条目：$90 + 21 + 29 = 140$。残缺的写入已消失，而较早的那次写入被读回。}\label{out:b3:project-replicated-store:m2}
+
+本里程碑的测试在文件的每一个字节处截断一个含六条记录的文件，并检验 \code{Wal::open} 恰好返回截断点之前的全部完整记录、将文件保留为其长度，并接受其后的一条新记录；它们依次翻转文件的每一个字节，并检验重放在持有该字节的那条记录处停止；它们还将 CRC-32 与其标准校验值比对：\code{0xCBF43926} 即为 ASCII 字符串 \code{123456789} 的校验值。
+
+\section{里程碑 3：作为纯状态机的 Raft}\label{sec:b3:project-replicated-store:raft}
+
+\omterm{def:b3:replication-and-consensus:raft}{Raft} 结点对三类事件作出反应：时间流逝、消息到达，以及客户端的命令。在 \code{raft.rs} 中，每一类都对应一个方法调用，即 \code{tick}、\code{receive} 和 \code{propose}，且它们都不读取时钟、套接字或文件。每个方法都会填充一个 \code{Output}，记录结点接下来必须做的事：需要强制写入日志文件的记录、需要发送的消息，以及新近提交、待应用的条目。顺序是契约的一部分：先记录，后消息。由于该模块不做其他任何事，它可以原样运行于测试之中、模拟网络之上，或真实网络上的一个进程之内。
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{151}{188}{时间。跟随者或候选者的计时器超时后，便在新的选举\omterm{def:b3:replication-and-consensus:raft}{任期}中发起选举，并在向他人请求选票之前，先将自己的投票持久化；领导者每隔 \code{HEARTBEAT} 次 tick 发送一次追加。新当选的领导者随即提出一个空条目。}\label{lst:b3:project-replicated-store:tick}
+
+空条目 \code{NOOP} 是 \omterm{def:b3:replication-and-consensus:raft}{Raft} 论文中的设备：新领导者并不知道其日志中哪些条目已经提交，而提交规则只允许它提交属于自身选举\omterm{def:b3:replication-and-consensus:raft}{任期}的条目，因此它提交一个空条目，并借此连同此前的条目一并提交。 % ledger: b3:raft-noop
+投票遵循\cref{ch:b3:replication-and-consensus}中的选举限制：只有当候选者的日志至少与投票者的一样新时，才会获得选票；比较时先看最后一个条目的选举\omterm{def:b3:replication-and-consensus:raft}{任期}，再比较长度。
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{236}{255}{请求投票。选举\omterm{def:b3:replication-and-consensus:raft}{任期}更大的消息已使该结点在该\omterm{def:b3:replication-and-consensus:raft}{任期}内成为跟随者。投票在回复发出之前即已持久化。}\label{lst:b3:project-replicated-store:vote}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{309}{345}{跟随者接收条目（此前已拒绝任何较早选举\omterm{def:b3:replication-and-consensus:raft}{任期}的消息）。若其在 \code{prev_index} 处没有带有\omterm{def:b3:replication-and-consensus:raft}{领导者选举}\omterm{def:b3:replication-and-consensus:raft}{任期}的条目，则拒绝，并在回复中告诉领导者下一次应从何处重试；否则删去冲突的后缀，并追加新条目。}\label{lst:b3:project-replicated-store:append}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{347}{358}{领导者的提交规则，在每次收到跟随者的成功回复之后尝试执行。}\label{lst:b3:project-replicated-store:commit}
+
+在真实进程上测试这段代码几乎找不到什么错误：真实网络很少丢失消息，而崩溃何时发生则由测试者决定。\code{sim.rs} 中的模拟器在自己的网络上，于一个进程内运行三个结点。时间以 tick 推进。消息在发出后 1 至 3 个 tick 送达，或以给定概率丢失；在每个 tick，每个结点以给定概率崩溃，停机 20 至 59 个 tick，然后仅从它已强制写入模拟磁盘的记录中重启，别无其他。领导者每 2 个 tick 提出一条新命令。所有随机选择都来自由本次运行的编号播种的同一个生成器，因此失败的运行可以被精确重放。
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/sim.rs}{173}{210}{模拟器的一个 tick：先重启、再崩溃，然后是每个运行中结点的 tick 以及领导者的下一条命令。崩溃保留结点的磁盘，丢失其余一切。}\label{lst:b3:project-replicated-store:sim}
+
+每一步之后，模拟器都检查 \omterm{def:b3:replication-and-consensus:raft}{Raft} 的\omterm{def:b3:concurrency:properties}{安全性质}。选举安全性：任何选举\omterm{def:b3:replication-and-consensus:raft}{任期}内都不会有两个领导者。领导者完整性：成为领导者的结点，持有任何地方已应用过的全部条目。状态机安全性：任何索引都不会被应用为两个不同的条目。运行结束时，检查日志匹配：在某个索引处选举\omterm{def:b3:replication-and-consensus:raft}{任期}相同的两个日志，在该索引及之前的全部内容上一致。
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m3_session.txt}{逐个事件讲述的一次运行，以及一千次运行，其中 5\,\% 的消息丢失，每个结点每个 tick 的崩溃概率为 0.2\,\%：2\,217 次崩溃，1\,699 次选举，182\,137 个已提交条目，没有任何性质被破坏。}\label{out:b3:project-replicated-store:m3}
+
+一次没有违规的运行并不能证明下一次也不会出现违规，但模拟器确实能够发现有缺陷的实现。其中可以开启两种故障，并使崩溃更频繁，每个结点每个 tick 的崩溃概率为 0.5\,\%：一种是结点在重启时丢失其投票记录；另一种是崩溃丢失该结点最后一步的记录，仿佛结点在强制写入日志之前就已发出了消息。在 2\,000 次运行中，前者在 107 次中破坏了安全性，后者在 18 次中破坏了安全性，而正确的代码一次也没有破坏（见\cref{exo:b3:project-replicated-store:11}）。
+
+\section{里程碑 4：三个进程}\label{sec:b3:project-replicated-store:network}
+
+每个副本是一个进程，内含三类线程。监听线程接受连接，并为每个连接启动一个线程（见\cref{lst:b3:project-replicated-store:serve}）。对于其他每个副本，有一个发送线程拥有通往该副本的连接：它从通道接收 \omterm{def:b3:replication-and-consensus:raft}{Raft} 消息，将其写出，并在连接断开时重新连接；无法写出的消息会被丢弃，这是 \omterm{def:b3:replication-and-consensus:raft}{Raft} 所容许的，因为领导者会在下一次心跳时再次发送。主循环负责其余的一切：\omterm{def:b3:replication-and-consensus:raft}{Raft} 结点、映射和日志文件。每个输入都以一个事件的形式经由同一个通道到达主循环，因此主循环一次只处理一个输入，也不需要锁。
+
+\omterm{def:b3:replication-and-consensus:raft}{Raft} 消息与客户端命令一样，以文本行的形式传递：
+
+\begin{center}
+\small
+\begin{tabular}{p{0.45\linewidth}p{0.45\linewidth}}
+\hline
+行 & 消息 \\
+\hline
+\texttt{VOTE?\ t last\_index last\_term} & 选举\omterm{def:b3:replication-and-consensus:raft}{任期} $t$ 中的投票请求 \\
+\code{VOTE t g} & 回复，若授予则 $g = 1$ \\
+\code{APPEND t prev prev_term commit n} & 索引 \code{prev} 之后的条目；接下来的 $n$ 行为条目，每行为 \code{term command} \\
+\code{APPENDED t s match} & 回复，成功时 $s = 1$；\code{match} 为已知与之一致的最后一个索引 \\
+\hline
+\end{tabular}
+\end{center}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{192}{211}{主循环等待事件，直到下一个 tick 到期；每 10 ms 到期一次 tick，无论是否仍有事件到达。使用 \code{--batch} 时，它还会取走所有已在等待的其他事件，用于本章末尾的测量。}\label{lst:b3:project-replicated-store:loop}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{212}{243}{各事件。客户端的写入被提交给 \omterm{def:b3:replication-and-consensus:raft}{Raft}，其回复通道以该条目的索引保存在 \code{pending} 中；读取则直接从映射中立即应答；跟随者则以其所知的领导者作答。}\label{lst:b3:project-replicated-store:events}
+
+副本的选举超时在 15 至 30 个 tick 之间抽取，每个 tick 为 10 ms，即 150 至 300 ms，这是 \omterm{def:b3:replication-and-consensus:raft}{Raft} 论文所举的例子区间。% ledger: b3:raft-timeouts
+对于本章的会话，标志 \code{--stagger} 使副本 $n$ 的超时约为 $100 + 200(n - 1)$ ms，从而副本~1 最先发起选举，并使会话可以以相同的领导者重新运行。每个副本写入其自己的目录 \code{node1} 至 \code{node3}，其日志文件，以及一个保存进程号的文件 \code{pid}，会话借助它来停止该进程。
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m4_session.txt}{三个副本。副本~1 在选举\omterm{def:b3:replication-and-consensus:raft}{任期}~1 中当选；客户端向其发出请求时，跟随者将其重定向。副本~3 只有在得知某条写入已提交后（来自之后的一次追加）才会应用该写入，因此会话会等待其映射与领导者的映射相等后再打印。}\label{out:b3:project-replicated-store:m4}
+
+\section{里程碑 5：杀死领导者}\label{sec:b3:project-replicated-store:kill}
+
+本里程碑的会话通过副本~1 写入五个键，然后用 \code{kill -9} 杀死它，这使进程没有机会再做任何事：其线程、其连接和其映射都消失了，只剩下它的日志文件。
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m5_session.txt}{领导者被杀死。副本~2 在选举\omterm{def:b3:replication-and-consensus:raft}{任期}~2 中当选，并为通过副本~1 写入的五个键提供服务；副本~1 重启后重放其日志，共六个条目，新领导者再将它缺少的两个条目发送给它。}\label{out:b3:project-replicated-store:m5}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1.12cm, y=1cm, >={Stealth[length=1.6mm]},
+  ev/.style={fill, circle, inner sep=1.2pt}]
+\foreach \n/\y in {1/2.8, 2/1.4, 3/0} \node[anchor=east, font=\small] at (-0.2,\y) {结点 \n};
+\draw[thick] (0,2.8) -- (3.2,2.8); \draw[thick, dashed, black!40] (3.2,2.8) -- (8.8,2.8); \draw[thick] (8.8,2.8) -- (12,2.8);
+\draw[thick] (0,1.4) -- (12,1.4); \draw[thick] (0,0) -- (12,0);
+\node[ev] at (0.4,2.8) {}; \node[above, align=center] at (0.4,2.8) {领导者，\\任期 1};
+\node[above, align=center] at (1.8,2.8) {\code{SET} a 为 e，\\已提交};
+\draw[->, omProp] (1.5,2.8) -- (1.7,1.4); \draw[->, omProp] (1.9,2.8) -- (2.3,0);
+\node[font=\normalsize, red!70!black] at (3.2,2.8) {$\times$}; \node[above=1.5mm] at (3.2,2.8) {\code{kill -9}};
+\node[ev] at (4.2,1.4) {}; \node[above, align=center] at (4.2,1.4) {候选者，\\任期 2};
+\draw[->] (4.2,1.4) -- node[left] {\code{VOTE?}} (4.5,0);
+\draw[->] (4.9,0) -- node[right] {\code{VOTE}} (5.2,1.4);
+\node[ev] at (5.6,1.4) {}; \node[above, align=center] at (5.7,1.4) {领导者，\\任期 2};
+\node[ev] at (6.8,0) {}; \node[below, align=center] at (6.8,0) {\code{GET c}:\\\code{REDIRECT 2}};
+\node[ev] at (7.1,1.4) {}; \node[below] at (7.1,1.4) {\code{VALUE 1}};
+\node[ev] at (8.0,1.4) {}; \node[above, align=center] at (8.0,1.4) {\code{SET f 2}:\\\code{OK}};
+\node[ev] at (8.8,2.8) {}; \node[above, align=center] at (8.8,2.8) {恢复：6 个条目，\\任期 1};
+\draw[->, omProp] (9.6,1.4) -- node[right, align=left] {\code{APPEND}，prev 6，\\条目 7 和 8} (9.9,2.8);
+\node[ev] at (11.3,2.8) {}; \node[above, align=center] at (11.3,2.8) {6 个键，\\已追上};
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b3:project-replicated-store:m5} 中的事件，按发生顺序排列，未按比例绘制。副本~1 停机期间，副本~2 和副本~3 构成多数：它们选出领导者并提交。条目~7 是新领导者的 \code{NOOP}，条目~8 是 \code{f} 的写入。}
+\end{omfigure}
+
+五个已得到确认的写入都不会丢失。每个写入只有在它已位于多数派的日志文件上之后才会被确认，即副本~1 以及其余副本中至少一个；任何新领导者除自身之外，还需要这两个副本之一的投票，而选举限制使该副本拒绝日志中缺少该条目的候选者。这就是前文所回顾的领导者完整性；本会话只展示了其中一种情形，而该 crate 中的测试 \code{kill_the_leader} 以分布于三个副本上的二十次写入重复了这一检验。
+
+客户端若在领导者死去时其写入仍在途中，则处于另一种境地：其连接断开，或其回复始终未到，它无法判断其写入是否已提交。新领导者可能持有该条目并将其提交，也可能并未持有。当曾为领导者的副本失去其角色时，它会以 \code{ERR unknown outcome} 回答每个仍未决的写入，这是唯一真实的回答；对于索引后来被另一位领导者的条目占据的写入，情况相同。
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{244}{272}{主循环的末尾：在任何消息发出之前强制写入记录，然后发送消息，再按顺序应用已提交的条目，若某条目由本副本提议，则回复其客户端。}\label{lst:b3:project-replicated-store:apply}
+
+\section{里程碑 6：一致性检查}\label{sec:b3:project-replicated-store:check}
+
+命令 \code{store load} 运行四个客户端线程，每个线程发送 150 条随机命令，作用于三个键，并将每条命令记录为一行：客户端、请求发出的时间与收到回复的时间（以微秒计，各线程共用同一时钟）、键，以及结果。若请求的回复始终未到，或以错误形式到达，则记录中以 \code{?} 代替其结束时间以及它本可能得到的任何结果：它可能已生效，也可能未生效，生效时间可以是其开始之后的任何时刻。
+
+检查器将每个键视为一个寄存器：写入会替换其值，读取返回其值，删除则将其清空。检查器的搜索方法与\cref{ch:b3:concurrency}中相同：选取一个可能最先出现的操作，即在其余每个已有回复的操作结束之前就已开始的操作；若其记录的结果与寄存器相符，则将其作用于寄存器；然后递归。检查器记住已被否定的状态，即剩余操作的一个集合连同一个寄存器值，从而绝不重复探索同一状态。没有回复的操作可以在最后略去。
+
+\omcodes{code/bachelor-3/32-project-replicated-store/listings/store/src/lincheck.rs}{46-55,57-86}{对单个键的搜索。\code{step} 说明若该操作此刻生效，寄存器如何变化；若其结果会不同，则说明它无法生效。}\label{lst:b3:project-replicated-store:lincheck}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1.05cm, y=0.75cm, >={Stealth[length=1.6mm]},
+  op/.style={draw, fill=omDef!10, minimum height=4mm, inner sep=0pt}]
+\draw[->] (0,-0.6) -- (12,-0.6) node[right] {ms};
+\foreach \t in {0,2,...,10} { \draw (\t,-0.65) -- (\t,-0.55); \node[below] at (\t,-0.65) {\t}; }
+\foreach \c/\y in {1/4, 2/3, 3/2, 4/1} \node[anchor=east, font=\small] at (-0.2,\y) {客户端 \c};
+\newcommand{\hop}[4]{\node[op, minimum width=#3*1.05cm-0.4pt, anchor=west] at (#1,#2) {}; \node at (#1+#3/2,#2+0.45) {#4};}
+\hop{0}{4}{4}{\code{SET a}}
+\hop{2}{3}{4}{\code{GET}: \code{a}}
+\hop{3}{2}{5}{\code{SET b}}
+\hop{7}{3}{2}{\code{GET}: \code{b}}
+\hop{10}{4}{1}{\code{GET}: ?}
+\node[op, minimum width=5.6cm, anchor=west, fill=omDef!4, dashed] at (5,1) {}; \node at (7.5,1.45) {\code{DEL}，无回复};
+\draw[dashed, ->] (10.4,1) -- (11.8,1);
+\foreach \x/\y/\k in {1/4/1, 3.5/3/2, 5/2/3, 8/3/4, 9.5/1/5} { \fill[omProp] (\x,\y) circle (2pt); \node[omProp, below=1pt] at (\x,\y-0.15) {\k}; }
+\end{tikzpicture}
+\par\smallskip{\small 一个键的小型历史记录，每个请求从其发出画到其回复。带编号的圆点表示一种线性化：对 \code{a} 的写入、对 \code{a} 的读取、对 \code{b} 的写入、对 \code{b} 的读取，然后是删除，删除也可能从未发生。因此最后一次读取可能返回 \code{b} 或空，检查器两者都接受；它拒绝 \code{a}，因为它在该读取开始之前已被覆盖。}
+\end{omfigure}
+
+逐个键单独检查就足够了，因为线性化性质是局部的。
+
+\begin{proposition}[局部性]\label{prop:b3:project-replicated-store:local}
+若仅就每个键单独来看，其上的操作构成一个\omterm{def:b3:concurrency:linearisability}{可线性化}的历史，则涉及多个键的操作历史是\omterm{def:b3:concurrency:linearisability}{可线性化}的。
+\end{proposition}
+
+\begin{proof}
+所用事实：\cref{def:b3:concurrency:linearisability}。为每个键 $k$ 固定一个线性化，即其操作的一个次序 $o_1, o_2, \ldots$，它是寄存器的一个正确历史，并保持实时次序。为每个操作 $o_j$ 赋予时间 $t(o_j) = \max_{i \leq j} \mathrm{start}(o_i)$。于是 $t(o_j) \geq \mathrm{start}(o_j)$，且 $t(o_j) \leq \mathrm{end}(o_j)$：若某个 $i \leq j$ 的 $o_i$ 在 $o_j$ 结束之后才开始，则 $o_j$ 在实时上先于 $o_i$，并且在次序中也排在其前，故 $i > j$，矛盾。沿次序，时间从不递减。现将所有键的全部操作按时间排序，同一键中时间相同的操作则按其在该键次序中的位置排列。结果保持每个键的次序，因此每个键都看到一个正确的寄存器历史；而不同键的操作互不影响。它也保持实时次序：若 $a$ 在 $b$ 开始之前结束，则 $t(a) \leq \mathrm{end}(a) < \mathrm{start}(b) \leq t(b)$。
+\end{proof}
+
+本会话对三个副本运行负载，在运行到 0.4 秒时杀死领导者，然后检查历史记录。
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m6_session.txt}{共六百次操作，其中杀死时仍在途中的操作结果未知；历史记录在三个键上各有一个线性化。}\label{out:b3:project-replicated-store:m6}
+
+历史记录被判定为\omterm{def:b3:concurrency:linearisability}{可线性化}，只说明本次运行没有出错。该存储的读操作实际上并非总是\omterm{def:b3:concurrency:linearisability}{可线性化}：领导者用自己的映射回答读请求，而在两种情形下，其映射落后于已提交的状态（见练习~\ref{exo:b3:project-replicated-store:7}）。\omterm{def:b3:replication-and-consensus:raft}{Raft} 论文的补救办法是：领导者在回答读请求之前，必须先与多数派交换心跳，以确认自己没有被罢免；基于心跳的租约可以省去这次交换，但安全性则依赖于有界的时钟漂移。% ledger: b3:raft-reads
+本 crate 的测试覆盖六个里程碑：
+
+\begin{center}
+\small
+\begin{tabular}{p{0.22\linewidth}p{0.68\linewidth}}
+\hline
+测试文件 & 检查内容 \\
+\hline
+\code{lincheck.rs} & 协议的打印与解析往返；对手工构造的历史记录进行检查，其中包括上图中的历史记录、一次陈旧读，以及未应答的写入与删除 \\
+\code{wal_crash.rs} & 在每个字节处截断（\cref{prop:b3:project-replicated-store:replay}）；每个被翻转的字节都会使重放停在其所在的记录处；CRC-32 的校验值 \\
+\code{raft_sim.rs} & 2\,000 次模拟运行没有安全性违例；\cref{out:b3:project-replicated-store:m3} 的摘要；两类故障均被检出；选举限制；被罢免的领导者的一次陈旧读 \\
+\code{cluster.rs} & 三个进程：领导者被杀死，每个被确认的写入都能从新领导者处读回，旧领导者追上了进度；杀死情况下的一个历史记录经检查为\omterm{def:b3:concurrency:linearisability}{可线性化} \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{测量}\label{sec:b3:project-replicated-store:measure}
+
+复制是有代价的。命令 \code{store bench} 运行 16 个客户端，它们在 3 秒内向领导者发送 \code{SET} 命令，每个客户端都要等待回复后才发送下一条，并统计被确认的写入次数。标志 \code{--batch} 使主循环在强制写入日志之前，一次取走所有已在等待的事件（至多 256 个），从而让一次 \code{sync_all} 覆盖多个客户端的写入。
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/bench.txt}{作者笔记本上每秒的写入次数：一个副本与三个副本（均在同一台机器上），每种情形下分别测试不分批与分批两种做法。}\label{out:b3:project-replicated-store:bench}
+
+不分批时，每次写入都要在领导者处强制刷新一次日志；三个副本时，领导者还要在某个跟随者处再刷新一次，才能统计到多数派。一个副本时每秒约确认 260 次写入，三个副本时约 150 次。分批之后，同一时刻等待的写入共享刷新操作，收益很大：一个副本时超过六倍，三个副本时超过两倍。练习~\ref{exo:b3:project-replicated-store:12} 为这些数字建立了一个模型。
+
+\begin{inpractice}
+用于实际的存储还需要三件事，而本书的这个存储没有实现。流水线：领导者可以在前面的条目被确认之前，就把新条目发送给跟随者，使网络与磁盘同时工作。日志的上限：这里的日志会无限增长；副本可以不时地为其映射写一个快照，并删除其之前的日志，再把快照发送给落后太多的跟随者（练习~\ref{exo:b3:project-replicated-store:9} 只压缩了文件）。副本集合的变更（\cref{ch:b3:replication-and-consensus} 提到了这一点）：添加副本时，绝不能让旧集合与新集合同时形成两个多数派。
+\end{inpractice}
+
+\section{练习}\label{sec:b3:project-replicated-store:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:1}
+写出客户端为将键 \code{ferry} 设为 \code{8h15} 而发送的字节，并数出字节数。然后给出服务器对以下各行的回复：\code{SET a=b 1}、\code{SET a b=c}、\code{GET a b}、\code{DEL}\,\textvisiblespace\,\textvisiblespace\code{a}（两个空格）、\code{status}，以及在客户端关闭连接之前、末尾没有换行符的三个字节 \code{GET}。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:2}
+在 \cref{out:b3:project-replicated-store:m2} 中的副本，在其日志文件恰好有 100 字节写入磁盘时崩溃。重启时它会找到哪些记录？执行 \code{Wal::open} 之后文件有多长？客户端能读到 \code{bridge} 的哪个值？哪些客户端可能已经收到了 \code{OK}？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:3}
+三个副本持有的日志，其条目的选举\omterm{def:b3:replication-and-consensus:raft}{任期}为 S1：1, 1, 2；S2：1, 1, 3；S3：1, 1。三者都处于选举\omterm{def:b3:replication-and-consensus:raft}{任期} 3，且都未在其中投票。它们中哪一个可以赢得选举\omterm{def:b3:replication-and-consensus:raft}{任期} 4？若 S1 获胜，S2 的第三个条目会怎样？为什么这不会丢失任何已确认的写入？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:4}
+以 \code{--stagger} 启动三个副本，会话依次运行 \code{store send 1 SET x 1}，用 \code{kill -9} 杀死副本 2，运行 \code{store send 3 SET y 2}，以同样方式杀死副本 3，然后运行 \code{store send 1 SET z 3}、\code{store send 1 GET x} 和 \code{store send 1 STATUS}。预测这些命令打印的每一行，并解释第三条。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:5}
+第一版 \code{decode_all} 信任长度字段：它把从头部末尾到 \code{min(at + 8 + len, bytes.len())} 的字节当作负载，而不检查校验和。将 \code{SET bridge open} 和 \code{SET bridge closed} 两次写入的日志文件从末尾截去 5 字节，并说明此版本会重放出什么。修复它，并在每个截断点上测试修复结果。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:6}
+添加命令 \code{CAS key old new}，它将 \code{key} 设为 \code{new}，前提是其当前值为 \code{old}；若确实如此，回复 \code{OK}；若不是，则回复 \code{VALUE v}，v 为找到的值；若键不存在，则回复 \code{NOTFOUND}。领导者应在收到该命令时决定其结果，还是在应用该命令时决定？实现这一决定，并在包含四条命令的日志上测试每个副本给出的答案都相同。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:7}
+给出两次运行，其中存储对 \code{GET} 的回答所返回的值，会使历史记录无法线性化：一次是领导者与另外两个副本被切断，另一次是领导者刚刚当选。然后描述一种读索引：领导者在收到 \code{GET} 时记录什么、它等待什么，以及这两次运行各自为何会被正确回答，或根本不被回答。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:8}
+设有三个副本，无丢包且无其他流量，统计从领导者提出一次写入，到它应用该写入为止的 \omterm{def:b3:replication-and-consensus:raft}{Raft} 消息数，以及跟随者借以得知该写入已提交的消息数。当有 $N$ 个副本时，这两个数各是多少？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:9}
+日志文件只会增长：每条投票记录都保留，每个之后被另一条条目替换的条目也保留。编写一个函数，把记录列表压缩为最短的列表，使其重放后得到相同的选举\omterm{def:b3:replication-and-consensus:raft}{任期}、投票和日志；并在一个日志上测试两者重放得到相同状态。该日志以索引 1 处的一个空条目开头，然后包含 20 个选举\omterm{def:b3:replication-and-consensus:raft}{任期}，其中每个\omterm{def:b3:replication-and-consensus:raft}{任期} $t$ 写入一条投票记录，以及从索引 $2t$ 起的五个条目。其 121 条记录中还剩多少条？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:10}
+证明 \cref{lst:b3:project-replicated-store:lincheck} 中的搜索返回真，当且仅当该键的历史记录存在某个线性化，且从中删去了若干没有回复的操作。先证明：一个操作只有在所有带回复的操作结束之前开始，才可能成为这样一个线性化的第一个操作；然后证明：记住已被驳回的状态不改变任何结果。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:11}
+模拟器的第一种故障会在没有投票记录的情况下重启一个节点；第二种故障在崩溃时丢失节点最后一步的记录，而那些消息在此之后已经发出。对每一种故障，解释哪一条\omterm{def:b3:concurrency:properties}{安全性质}会被破坏、如何被破坏，并构造一个简短的运行来破坏它。在 2\,000 次运行中，每个节点每个时刻的丢包率为 5\,\%，崩溃率为 0.5\,\%：第一种故障在 107 次运行中破坏了安全性，其中 106 次首先通过选举安全性被破坏；第二种故障在 18 次运行中破坏了安全性，其中 17 次首先通过领导者完整性被破坏。为什么每种故障最常破坏的正是这条性质？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:12}
+由 \cref{out:b3:project-replicated-store:bench} 估计作者笔记本上一次强制刷新的时间。为四个数字建立模型，其中包含刷新时间，以及主循环取走事件时等待中的写入数量，并说明在 16 个客户端的情况下，分批的收益受什么限制。为什么三个副本时的收益比一个副本时小？
+\end{exercise}

@@ -1,0 +1,316 @@
+\chapter{Top-down-parsing}\label{ch:b3:top-down-parsing}
+
+De \omterm{def:b3:lexical-analysis:scanner}{scanner} levert \code{x = x * ;} af als zes goed gevormde tokens. Er moet nu iets opmerken dat een vermenigvuldiging haar rechteroperand is kwijtgeraakt, dat op de juiste kolom aangeven en doorgaan met zoeken naar de volgende fout, in plaats van bij de eerste te stoppen. Datzelfde iets moet \code{1 - 2 - 3} lezen als $(1 - 2) - 3$ en niet als $1 - (2 - 3)$, die een verschil van 4 opleveren, en \code{a + b * c} met het product binnen de som. Dit hoofdstuk bouwt de parser van Moor: een grammatica, de verzamelingen die een parser vertellen welke regel hij moet gebruiken door naar één token te kijken, de tabel die met die verzamelingen wordt gevuld, en de met de hand geschreven parser die productiecompilers gebruiken, met één functie per regel en een lus voor operatoren. Zijn uitvoer is een boom, die hier voor de rest van het boek wordt vastgelegd.
+
+\section{Een grammatica voor Moor}\label{sec:b3:top-down-parsing:grammar}
+
+\begin{recall}
+Een contextvrije grammatica heeft terminals, niet-terminalen, een startsymbool en producties $A \to \alpha$. Een afleiding herschrijft steeds één niet-terminal; een meest linkse afleiding herschrijft altijd de meest linkse. Een afleidingsboom legt een afleiding vast zonder de volgorde ervan; een grammatica is ambigu wanneer een woord twee afleidingsbomen heeft. Een pushdown-automaat is een eindige automaat met een stack, en herkent precies de contextvrije talen (deel over jaar 2, \emph{Context-Free Grammars and Pushdown Automata}). Rusts enums met data zijn sumtypes, en \code{match} pakt ze uit (deel over jaar 2).
+\end{recall}
+
+Een parser leest tokens en controleert ze aan de hand van een grammatica. Hier volgt een kleine grammatica voor sommen en producten, waarbij \code{id} voor een willekeurige identifier staat:
+\[
+E \to E + T \mid T \qquad T \to T * F \mid F \qquad F \to (\,E\,) \mid \mathit{id}.
+\]
+De afleidingsboom voor \code{a + b * c} heeft acht inwendige knopen, één per gebruikte regel. De meeste daarvan dragen niets wat de latere fasen nodig hebben: dat $b$ via $F$ en $T$ is afgeleid, zegt alleen dat het een operand is. Wat de compiler nodig heeft is de structuur: een som waarvan de rechteroperand een product is.
+
+\begin{definition}[Abstracte syntaxisboom]\label{def:b3:top-down-parsing:ast}
+De \emph{abstracte syntaxisboom}\index{abstracte syntaxisboom} (AST) van een programma is een boom waarvan de knopen de constructies van de taal zijn (een optelling, een aanroep, een \code{if}-statement), elk met zijn operanden als kinderen en zijn \omterm{def:b3:lexical-analysis:scanner}{bereik}. Ze laat weg wat de grammatica alleen nodig had om ondubbelzinnig of makkelijk te parsen te zijn: haakjes, scheidingstekens, de ketens van niet-terminalen die de voorrang coderen.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, level distance=8mm,
+  every node/.style={inner sep=1.5pt},
+  nt/.style={text=omDef!80!black}, tk/.style={font=\ttfamily\small}]
+  \begin{scope}
+  \node[nt] {$E$}
+    child {node[nt] {$E$} child {node[nt] {$T$} child {node[nt] {$F$} child {node[tk] {a}}}}}
+    child {node[tk] {+}}
+    child {node[nt] {$T$}
+      child {node[nt] {$T$} child {node[nt] {$F$} child {node[tk] {b}}}}
+      child {node[tk] {*}}
+      child {node[nt] {$F$} child {node[tk] {c}}}};
+  \node[font=\scriptsize] at (0,-4.3) {afleidingsboom: 8 inwendige knopen};
+  \end{scope}
+  \begin{scope}[xshift=6.2cm, level distance=10mm, sibling distance=14mm]
+  \node[draw, circle, minimum size=6mm] {$+$}
+    child {node[tk] {a}}
+    child {node[draw, circle, minimum size=6mm] {$*$}
+      child {node[tk] {b}}
+      child {node[tk] {c}}};
+  \node[font=\scriptsize] at (0,-4.3) {abstracte syntaxisboom: 2 knopen};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small De afleidingsboom en de \omterm{def:b3:top-down-parsing:ast}{abstracte syntaxisboom} van \code{a + b * c}. De AST behoudt de operatoren en hun operanden en laat de niet-terminalen vallen die alleen de voorrang coderen.}
+\end{omfigure}
+
+De AST van Moor staat in \cref{lst:b3:top-down-parsing:ast}. Een expressie is een soort en een \omterm{def:b3:lexical-analysis:scanner}{bereik}; een statement is dat evenzo. Een aanroep noemt zijn functie en een indexering noemt zijn array: Moor kent geen functiewaarden en geen arraywaarden, dus wat wordt aangeroepen of geïndexeerd is altijd een naam. De rest van het bestand (blokken, functies, de onderdelen van een programma, en een printer die een expressie als S-expressie schrijft, zoals \code{(+ a (* b c))}) volgt hetzelfde patroon. Elk later hoofdstuk van deel I leest deze boom, en geen enkel wijzigt hem.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/ast.rs}{15}{43}{De expressies en statements van de AST van Moor. Vastgelegd.}\label{lst:b3:top-down-parsing:ast}
+
+\section{Nullable, FIRST en FOLLOW}\label{sec:b3:top-down-parsing:first-follow}
+
+Een top-down-parser bouwt de boom vanaf de wortel. Met een niet-terminal $A$ en het volgende token $a$ voor zich moet hij een productie van $A$ kiezen. Drie verzamelingen, eenmaal uit de grammatica berekend, vertellen hem welke producties mogelijk met $a$ kunnen beginnen.
+
+\begin{definition}[Nulleerbaar, EERSTE, VOLGER]\label{def:b3:top-down-parsing:first-follow}
+Laat $G$ een grammatica zijn en $\alpha$ een string van terminals en niet-terminalen. $\alpha$ is \emph{nullable}\index{nullable} als $\alpha \Rightarrow^* \varepsilon$. De \emph{FIRST-verzameling}\index{FIRST-verzameling} $\mathrm{FIRST}(\alpha)$ is de verzameling van terminals $a$ waarvoor geldt dat $\alpha \Rightarrow^* a\beta$ voor een zekere $\beta$. Voor een niet-terminal $A$ is de \emph{FOLLOW-verzameling}\index{FOLLOW-verzameling} $\mathrm{FOLLOW}(A)$ de verzameling van terminals $a$ waarvoor $S \Rightarrow^* \beta A a \gamma$ geldt voor zekere $\beta, \gamma$, waarbij $S$ het startsymbool is; ze bevat de eindmarkering \$ als $S \Rightarrow^* \beta A$.
+\end{definition}
+
+De definities kwantificeren over alle afleidingen, en dat zijn er oneindig veel. De verzamelingen worden daarom berekend als de kleinste oplossing van vergelijkingen die uit de producties worden afgelezen. Voor elke productie $A \to X_1 \dots X_n$:
+\begin{itemize}
+\item $A$ is \omterm{def:b3:top-down-parsing:first-follow}{nullable} als elke $X_i$ dat is;
+\item $\mathrm{FIRST}(A) \supseteq \mathrm{FIRST}(X_i)$ wanneer $X_1 \dots X_{i-1}$ \omterm{def:b3:top-down-parsing:first-follow}{nullable} is (en $\mathrm{FIRST}(a) = \{a\}$ voor een terminal);
+\item voor elke niet-terminal $X_i$ bevat $\mathrm{FOLLOW}(X_i)$ $\mathrm{FIRST}(X_{i+1} \dots X_n)$, en ook $\mathrm{FOLLOW}(A)$ als $X_{i+1} \dots X_n$ \omterm{def:b3:top-down-parsing:first-follow}{nullable} is.
+\end{itemize}
+
+\begin{method}[Verzamelingen door iteratie]\label{met:b3:top-down-parsing:iterate}
+Begin met alle verzamelingen leeg en geen enkele niet-terminal \omterm{def:b3:top-down-parsing:first-follow}{nullable}, en $\$ \in \mathrm{FOLLOW}(S)$. Loop over de producties, pas elke hierboven genoemde inclusie toe en laat de verzamelingen groeien; herhaal dit tot een volledige doorloop niets meer verandert. Bereken eerst \omterm{def:b3:top-down-parsing:first-follow}{nullable} en FIRST, en daarna FOLLOW, dat deze nodig heeft.
+\end{method}
+
+Elke doorloop kan alleen toevoegen, en de verzamelingen zijn begrensd door het aantal terminals, dus de iteratie stopt; wat ze berekent is de kleinste oplossing, de oplossing die de definities beschrijven (oefening~\ref{exo:b3:top-down-parsing:7}). Hoofdstuk~8 komt dit patroon opnieuw tegen, als een vast punt van dataflowvergelijkingen. \Cref{lst:b3:top-down-parsing:compute} is de methode toegepast op een grammatica die uit een tekstbestand wordt ingelezen.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/grammar.rs}{68}{106}{\omterm{def:b3:top-down-parsing:first-follow}{Nullable}, FIRST en FOLLOW als kleinste vaste punten. \code{first_seq} berekent FIRST van een reeks en vertelt of die \omterm{def:b3:top-down-parsing:first-follow}{nullable} is.}\label{lst:b3:top-down-parsing:compute}
+
+De grammatica van sommen en producten hierboven kan zoals hij er nu uitziet niet top-down worden geparseerd, om een reden die de volgende paragraaf geeft. Hier wordt hij herschreven tot een equivalente die dat wel kan, met de bijbehorende verzamelingen.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/expr.grammar}{1}{6}{Sommen en producten, met \omterm{def:b3:top-down-parsing:left-recursion}{linkse recursie} verwijderd: $E'$ is ``de rest van een som''.}\label{lst:b3:top-down-parsing:exprgrammar}
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/first_follow.txt}{\omterm{def:b3:top-down-parsing:first-follow}{Nullable}, FIRST en FOLLOW van \cref{lst:b3:top-down-parsing:exprgrammar}.}\label{out:b3:top-down-parsing:sets}
+
+Lees de \omterm{def:b3:top-down-parsing:first-follow}{FOLLOW-verzamelingen} als ``wat er achter mag komen''. Een product $T$ mag gevolgd worden door \code{+} (nog een som), door \code{)} (het einde van een som tussen haakjes) of door het einde van de invoer. Een factor $F$ mag daarnaast gevolgd worden door \code{*}.
+
+\section{LL(1)-grammatica's}\label{sec:b3:top-down-parsing:ll1}
+
+\begin{definition}[LL(1)-grammatica, voorspellende parseertabel]\label{def:b3:top-down-parsing:ll1}
+De \emph{voorspellende parseertabel}\index{voorspellende parseertabel} van een grammatica heeft per niet-terminal één rij en per terminal (en \$) een kolom. Productie $A \to \alpha$ wordt in cel $[A, a]$ geplaatst voor elke $a \in \mathrm{FIRST}(\alpha)$, en, als $\alpha$ \omterm{def:b3:top-down-parsing:first-follow}{nullable} is, voor elke $a \in \mathrm{FOLLOW}(A)$. Een grammatica is een \emph{LL(1)-grammatica}\index{LL(1)-grammatica} als geen enkele cel van de tabel twee producties bevat.
+\end{definition}
+
+De naam zegt hoe zo'n grammatica wordt geparseerd: van links naar rechts, waarbij een meest linkse afleiding wordt opgebouwd, met een vooruitkijk van 1 token. Equivalent: voor elke twee producties $A \to \alpha \mid \beta$ geldt dat $\mathrm{FIRST}(\alpha)$ en $\mathrm{FIRST}(\beta)$ disjunct zijn, dat hoogstens één van beide \omterm{def:b3:top-down-parsing:first-follow}{nullable} is, en dat als $\beta$ \omterm{def:b3:top-down-parsing:first-follow}{nullable} is, $\mathrm{FIRST}(\alpha)$ en $\mathrm{FOLLOW}(A)$ disjunct zijn.
+
+\begin{method}[De voorspellende parser]\label{met:b3:top-down-parsing:predictive}
+Houd een stack van grammaticasymbolen bij, aanvankelijk \$ onder het startsymbool, en de invoer gevolgd door \$. Herhaal: als de bovenkant een terminal is, moet die gelijk zijn aan het volgende token van de invoer; haal hem eraf en ga verder. Als de bovenkant een niet-terminal $A$ is en het volgende token is $a$, zoek dan $[A, a]$ op: als die cel leeg is, meld dan een fout; anders haal $A$ eraf en zet de rechterkant van de productie erop, met het eerste symbool bovenaan. Accepteer wanneer zowel de stack als de invoer tot alleen \$ zijn teruggebracht.
+\end{method}
+
+Dit is een pushdown-automaat waarvan de overgangen uit de tabel worden afgelezen. \Cref{out:b3:top-down-parsing:driver} voert hem uit op \code{id + id * id}, en de figuur daarna tekent de eerste stacks.
+
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/ll1_driver.txt}{De voorspellende parser van \cref{lst:b3:top-down-parsing:exprgrammar} op \code{id + id * id}: elke regel toont de stack, de resterende invoer en wat de tabel aangaf.}\label{out:b3:top-down-parsing:driver}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=12mm,
+  cel/.style={draw, minimum width=9mm, minimum height=4.5mm, inner sep=0pt, fill=omDef!6}]
+  \foreach \col/\items/\lab in {0/{\$,E}/start, 1/{\$,E',T}/{$E \to T E'$}, 2/{\$,E',T',F}/{$T \to F T'$},
+                                3/{\$,E',T',id}/{$F \to id$}, 4/{\$,E',T'}/{lees id}, 5/{\$,E'}/{$T' \to \varepsilon$},
+                                6/{\$,E',T,+}/{$E' \to + T E'$}, 7/{\$,E',T}/{lees +}} {
+    \foreach \s [count=\k from 0] in \items
+      \node[cel] at (\col*1.05, \k*0.5) {\s};
+    \node[anchor=north, align=center, text width=11mm] at (\col*1.05, -0.4) {\lab};
+  }
+\end{tikzpicture}
+\par\smallskip{\small De eerste acht stacks van de voorspellende parser, van onder naar boven: elke kolom is de stack na de actie die eronder staat. Voorspellen van een productie vervangt een niet-terminal door haar rechterkant; matchen haalt een terminal eraf.}
+\end{omfigure}
+
+\begin{theorem}[Voorspellende parsing is correct voor LL(1)-grammatica's]\label{thm:b3:top-down-parsing:ll1}
+Als $G$ LL(1) is, accepteert de voorspellende parser een woord $w$ dan en slechts dan als $w \in L(G)$, en dan zijn de producties die hij voorspelt, in volgorde, die van de meest linkse afleiding van $w$.
+\end{theorem}
+
+\begin{proof}
+Op elke stap is de stack, van boven naar onder gelezen, een zinsvorm $\gamma$ zodanig dat $S \Rightarrow^*_{\mathrm{lm}} u\gamma$, waarbij $u$ de reeds gekoppelde invoer is: dit geldt aan het begin ($u = \varepsilon$, $\gamma = S$), en elke voorspelling of koppeling behoudt dat. Dus wordt een aanvaard woord afgeleid door de voorspelde producties, de meest linkse eerst. Omgekeerd, zij $w \in L(G)$ met meest linkse afleiding $D$. Veronderstel dat de parser $D$ tot nu toe heeft gevolgd en dat $D$ hierna de bovenste niet-terminal $A$ herschrijft met $A \to \alpha$, met $a$ het volgende token. Ofwel leidt $\alpha$ een woord af dat met $a$ begint, dus $a \in \mathrm{FIRST}(\alpha)$; ofwel leidt $\alpha$ tot $\varepsilon$ af in $D$, en komt $a$ uit wat op $A$ volgt, dus $a \in \mathrm{FOLLOW}(A)$ en is $\alpha$ nulleerbaar. In beide gevallen staat $A \to \alpha$ in cel $[A, a]$, en het staat er alleen omdat $G$ LL(1) is: de parser voorspelt de productie van $D$. Met inductie volgt de parser $D$ tot het einde en aanvaardt hij.
+\end{proof}
+
+Twee kenmerken van grammatica's zetten twee producties in één cel. Het eerste is het kenmerk dat $E \to E + T$ onbruikbaar maakte.
+
+\begin{definition}[Linkse recursie, linkse factorisatie]\label{def:b3:top-down-parsing:left-recursion}
+Een grammatica heeft \emph{linkse recursie}\index{linkse recursie} als een niet-terminal $A$ in één of meer stappen $A\alpha$ afleidt. \emph{Linkse factorisatie}\index{linkse factorisatie} vervangt producties $A \to \beta\gamma_1 \mid \beta\gamma_2$ die een prefix $\beta$ delen door $A \to \beta A'$ en $A' \to \gamma_1 \mid \gamma_2$, met een nieuwe niet-terminal $A'$.
+\end{definition}
+
+Een linksrecursieve productie $A \to A\alpha \mid \beta$ zet beide producties in elke cel van $\mathrm{FIRST}(\beta)$: wat met een $\beta$ begint, begint ook met een $A\alpha$. De gebruikelijke herschrijving vervangt die door $A \to \beta A'$ en $A' \to \alpha A' \mid \varepsilon$, die dezelfde woorden genereert, $\beta\alpha^*$, van links; in \cref{lst:b3:top-down-parsing:exprgrammar} is die herschrijving twee keer toegepast. \omterm{def:b3:top-down-parsing:left-recursion}{Linkse factorisatie} behandelt het tweede probleem. Een Moor-statement kan \code{x = e;} zijn of een expressie \code{e;}, en beide kunnen met een identifier beginnen. Uit \cref{out:b3:top-down-parsing:table} blijkt de tabel van een kleine grammatica met precies dat conflict, vóór en na het uitfactoriseren van de gemeenschappelijke \code{id}.
+
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/ll1_table.txt}{De tabel van \code{S -> id = E ; | E ;} (één conflict) en van de vorm na \omterm{def:b3:top-down-parsing:left-recursion}{linkse factorisatie}, die LL(1) is.}\label{out:b3:top-down-parsing:table}
+
+Heel Moor kan als \omterm{def:b3:top-down-parsing:ll1}{LL(1)-grammatica} worden geschreven: \code{moor.grammar} in de listings van dit hoofdstuk doet dat in 37 niet-terminalen, en zijn tabel van 278 cellen heeft geen conflict (de tests controleren dat). Maar de factorisatie die nodig is voor statements, loopt door elk prioriteitsniveau: nadat \code{x} is gelezen als het begin van een expressiestatement, heeft de grammatica een niet-terminal nodig voor ``het restant van een expressie waarvan de eerste operand een naam was'', dat is de staart van een product, dan van een som, van een vergelijking, enzovoort tot \code{||}. Niemand schrijft een parser uit die grammatica met de hand. De parser uit de volgende paragraaf leest in plaats daarvan één token verder.
+
+\begin{history}[LL en Pratt]
+Philip Lewis en Richard Stearns definieerden de LL($k$)-grammatica's in juli 1968, in een artikel over syntax-gestuurde vertaling. % ledger: b3:lewis-stearns-1968
+Vaughan Pratt presenteerde ``top down operator precedence'' op het eerste Principles of Programming Languages-symposium in 1973: een parser waarin elk token zijn eigen \omterm{def:b3:top-down-parsing:precedence}{bindkracht} draagt, de methode die dit hoofdstuk \omterm{def:b3:top-down-parsing:precedence}{precedence climbing} noemt. % ledger: b3:pratt-1973
+\end{history}
+
+\section{Recursieve afdaling}\label{sec:b3:top-down-parsing:descent}
+
+\begin{definition}[Recursieve afdaling]\label{def:b3:top-down-parsing:descent}
+Een \emph{recursieve afdaling}\index{recursieve afdaling}-parser heeft één functie per niet-terminal. De functie voor $A$ kijkt naar het volgende token (of naar de volgende enkele), kiest een productie van $A$ en loopt door de rechterkant: zij consumeert elke terminal en roept de functie van elke niet-terminal aan. De aanroepstapel van het programma speelt de rol van de stack van de parser.
+\end{definition}
+
+De functie voor een Moor-functiedefinitie staat in \cref{lst:b3:top-down-parsing:func}: zij volgt de productie \code{fn id ( params ) [-> type] block} symbool voor symbool, met een lus waar de grammatica een herhaling heeft.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/parser.rs}{164}{188}{\omterm{def:b3:top-down-parsing:descent}{Recursieve afdaling} voor een functiedefinitie: elke regel is één symbool van de productie.}\label{lst:b3:top-down-parsing:func}
+
+Waar Moor zoals geschreven niet LL(1) is, kijkt de parser twee tokens vooruit. Een identifier gevolgd door \code{=} begint een toekenning; al het andere begint een expressie. Een toekenning aan een arrayelement, \code{a[i] = e;}, wordt anders gevonden: de parser leest een expressie, en als er een \code{=} volgt, controleert hij of de expressie die hij las een arrayelement was. Deze ``parseren, dan het doel controleren'' is hoe de meeste met de hand geschreven parsers toekenningen afhandelen, en het geeft een betere foutmelding voor \code{f(x) = 1;} dan een grammatica ooit zou kunnen geven.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/parser.rs}{282}{306}{Het einde van de statementfunctie: twee tokens vooruitkijken voor \code{x = e;}, en de controle van het doel van een toekenning.}\label{lst:b3:top-down-parsing:stmt}
+
+Expressies zijn de plek waar de klassieke indeling van \omterm{def:b3:top-down-parsing:descent}{recursieve afdaling} verspillend is. Met één functie per prioriteitsniveau, zoals de grammatica van sommen en producten suggereert, gaat een enkel getal in een Moor-conditie door acht aanroepen: \code{||}, \texttt{\&\&}, gelijkheid, vergelijking, som, product, prefix en primair, die elk geen eigen operator vinden en terugkeren. \omterm{def:b3:top-down-parsing:precedence}{Precedence climbing} vervangt alle niveaus door één functie en een tabel.
+
+\begin{definition}[Bindkracht, precedence climbing]\label{def:b3:top-down-parsing:precedence}
+De \emph{bindkracht}\index{bindkracht} van een binaire operator is een positief geheel getal, hoger voor operatoren die sterker binden: in Moor 1 voor \code{||}, 2 voor \texttt{\&\&}, 3 voor \code{==} en \code{!=}, 4 voor de vergelijkingen, 5 voor \code{+} en \code{-}, 6 voor \code{*}, \code{/} en \texttt{\%}. \emph{Precedence climbing}\index{precedence climbing} parseert een expressie waarvan alle operatoren een bindkracht van ten minste $m$ hebben, als volgt: parseer een operand; zolang het volgende token een operator van bindkracht $p \ge m$ is, consumeert de parser die operator, parseert de rechteroperand als een expressie met minimale bindkracht $p + 1$ en combineert ze.
+\end{definition}
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/parser.rs}{332}{356}{\omterm{def:b3:top-down-parsing:precedence}{Precedence climbing} en de prefixoperatoren. \code{bp + 1} maakt elke binaire operator linksassociatief.}\label{lst:b3:top-down-parsing:climb}
+
+\begin{theorem}[Precedence climbing respecteert de tabel]\label{thm:b3:top-down-parsing:climb}
+In de boom die \code{expr_bp(1)} bouwt uit operanden en binaire operatoren, heeft elke operatorknoop van \omterm{def:b3:top-down-parsing:precedence}{bindkracht} $p$ een linkerkind met \omterm{def:b3:top-down-parsing:precedence}{bindkracht} van ten minste $p$ en een rechterkind met \omterm{def:b3:top-down-parsing:precedence}{bindkracht} groter dan $p$ (een operand telt als \omterm{def:b3:top-down-parsing:precedence}{bindkracht} $\infty$). Operatoren van hogere \omterm{def:b3:top-down-parsing:precedence}{bindkracht} liggen dus dieper, en operatoren van gelijke \omterm{def:b3:top-down-parsing:precedence}{bindkracht} groeperen naar links.
+\end{theorem}
+
+\begin{proof}
+Een aanroep \texttt{expr\_bp($m$)} geeft een boom waarvan alle operatoren een \omterm{def:b3:top-down-parsing:precedence}{bindkracht} van ten minste $m$ hebben: zij combineert alleen operatoren met $p \ge m$, en hun rechteroperanden komen van aanroepen met minimum $p + 1 > m$; dit is een inductie over de diepte van de aanroepen. Neem nu een knoop die door de lus is gebouwd voor een operator van \omterm{def:b3:top-down-parsing:precedence}{bindkracht} $p$. Zijn rechterkind kwam van \texttt{expr\_bp($p + 1$)}, dus de wortel ervan heeft een \omterm{def:b3:top-down-parsing:precedence}{bindkracht} van ten minste $p + 1$. Zijn linkerkind is de boom die tot dan toe in dezelfde aanroep is gebouwd: ofwel de eerste operand, ofwel een knoop voor een operator $q$ die eerder in dezelfde lus is gecombineerd. Toen de lus $q$ combineerde, stopte de rechteroperand van $q$ bij onze operator, dus $p < q + 1$, dat is $q \ge p$.
+\end{proof}
+
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/prec_demo.txt}{Bomen gebouwd met \omterm{def:b3:top-down-parsing:precedence}{precedence climbing}. De laatste expressie wordt geweigerd: Moor indexeert alleen een naam, niet het resultaat van een aanroep.}\label{out:b3:top-down-parsing:prec}
+
+De figuur hieronder vergelijkt de aanroepen van de twee indelingen op \code{a + b * c}. \omterm{def:b3:top-down-parsing:precedence}{Precedence climbing} doet één aanroep per operand en één per rechterkant van een operator; de gelaagde parser doet voor elke operand één aanroep per niveau, of er nu een operator van dat niveau staat of niet.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, level distance=6.5mm, sibling distance=9mm,
+  every node/.style={inner sep=1pt}]
+  \node {of} child {node {en} child {node {gelijk} child {node {vergl.} child {node {som}
+      child[sibling distance=22mm] {node {prod.} child {node {prefix} child {node {prim. a}}}}
+      child[sibling distance=22mm] {node {prod.}
+         child[sibling distance=13mm] {node {prefix} child {node {prim. b}}}
+         child[sibling distance=13mm] {node {prefix} child {node {prim c}}}}}}}};
+  \node[font=\small] at (0,-5.4) {gelaagde afdaling: 13 aanroepen};
+  \begin{scope}[xshift=7cm]
+  \node {expr(1)}
+    child[sibling distance=24mm] {node {prefix} child {node {prim. a}}}
+    child[sibling distance=24mm] {node {expr(6)}
+      child[sibling distance=16mm] {node {prefix} child {node {prim. b}}}
+      child[sibling distance=16mm] {node {expr(7)} child {node {prefix} child {node {prim. c}}}}};
+  \node[font=\small] at (0,-5.4) {precedence climbing: 9 aanroepen};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Aanroepbomen voor \code{a + b * c}. Links: één functie per niveau van \code{||}, \texttt{\&\&}, gelijkheid, vergelijking, som, product, daarna de prefixoperatoren en de primaire. Rechts: de parser uit \cref{lst:b3:top-down-parsing:climb}, waarin de rechterkant van \code{+} wordt geparseerd met minimale \omterm{def:b3:top-down-parsing:precedence}{bindkracht} 6 en die van \code{*} met 7.}
+\end{omfigure}
+
+In \cref{out:b3:top-down-parsing:fib} draait de hele parser op het Fibonacci-programma en drukt hij de boom af, één statement per regel.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/fib.moor}{2}{10}{\texttt{fib.moor}.}\label{lst:b3:top-down-parsing:fib}
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/parse_demo.txt}{De \omterm{def:b3:top-down-parsing:ast}{abstracte syntaxisboom} van \texttt{fib.moor}.}\label{out:b3:top-down-parsing:fib}
+
+\section{Herstellen na fouten}\label{sec:b3:top-down-parsing:recovery}
+
+Een parser die bij de eerste fout stopt, dwingt zijn gebruiker om per compilatie één fout te verbeteren. Een parser die blindelings doorgaat, meldt een kaskade van fouten die allemaal de eerste fout in vermomming zijn. Het gebruikelijke compromis is goedkoop en werkt goed.
+
+\begin{definition}[Paniekmodusherstel, synchronisatietoken]\label{def:b3:top-down-parsing:recovery}
+Bij \emph{paniekmodusherstel}\index{paniekmodusherstel} registreert een parser die een fout tegenkomt deze fout, en slaat daarna tokens over tot hij een \emph{synchronisatietoken}\index{synchronisatietoken} bereikt: een token waarna het parsen in een bekende toestand kan worden hervat. Vervolgens hervat hij het werk bij de functie die die toestand afhandelt.
+\end{definition}
+
+In Moor eindigt een statement bij \code{;}, en \code{var}, \code{if}, \code{while}, \code{return} en \texttt{\}} beginnen of eindigen er één: dit zijn de \omterm{def:b3:top-down-parsing:recovery}{synchronisatietokens} voor statements. Een statementfunctie die faalt, geeft een foutmarkering terug aan de blokfunctie, die \cref{lst:b3:top-down-parsing:sync} aanroept en daarna het volgende statement probeert. Op het hoogste niveau spelen \code{fn}, \code{var} en \code{array} dezelfde rol.
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/parser.rs}{236}{251}{Paniekmodus: sla over tot het einde van het statement, of tot het begin van het volgende.}\label{lst:b3:top-down-parsing:sync}
+
+\omcode{code/bachelor-3/02-top-down-parsing/listings/errors.moor}{1}{6}{Drie syntaxfouten.}\label{lst:b3:top-down-parsing:errors}
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/recover.txt}{Alle drie worden gemeld, elk één keer, en voor de rest wordt de boom gebouwd.}\label{out:b3:top-down-parsing:recover}
+
+De derde fout toont een beperking: de ontbrekende puntkomma staat na \code{print(x)}, maar de parser kan hem pas opmerken bij de \texttt{\}} die erop volgt. Een fout wordt altijd gemeld waar de parser de invoer voor het eerst onmogelijk vindt, wat ook na de fout kan liggen. Paniekmodus verliest ook wat een overgeslagen gebied bevatte, dus een fout binnen een overgeslagen gebied blijft ongemeld tot de volgende compilatie.
+
+\begin{inpractice}[Foutmeldingen horen bij de taal]
+De meldingen van \cref{out:b3:top-down-parsing:recover} noemen wat werd verwacht en wat werd gevonden, en wijzen een kolom aan. Dat is het meeste wat een programmeur nodig heeft. Productieparsers voegen twee dingen toe: een suggestie voor de oplossing als die voor de hand ligt (``ontbrekende \code{;}?''), en zorg om een fout maar één keer te melden, ook als meerdere functies hem opmerken. Beide zijn makkelijker in een met de hand geschreven parser dan in een gegenereerde, wat de belangrijkste reden is dat de meeste compilers van veelgebruikte talen met \omterm{def:b3:top-down-parsing:descent}{recursieve afdaling} parsen.
+\end{inpractice}
+
+\section{Oefeningen}\label{sec:b3:top-down-parsing:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:top-down-parsing:1}
+Bereken de nulleerbare niet-terminalen en de \omterm{def:b3:top-down-parsing:first-follow}{FIRST-verzamelingen} voor de grammatica $S \to A\,B\,c \mid d$, $A \to a\,A \mid \varepsilon$, $B \to b \mid \varepsilon$.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:top-down-parsing:2}
+Schrijf de S-expressie die de parser van dit hoofdstuk bouwt voor \texttt{a - -b * c \% d || !e}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:top-down-parsing:3}
+Is de grammatica $S \to A\,a \mid b$, $A \to a \mid \varepsilon$ LL(1)? Vul de tabel ervan in en zeg welke cel beslist. Beschrijf de taal die zij genereert en geef een \omterm{def:b3:top-down-parsing:ll1}{LL(1)-grammatica} ervoor.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:top-down-parsing:4}
+Verwijder de \omterm{def:b3:top-down-parsing:left-recursion}{linkse recursie} uit $L \to L\,,\,\mathit{id} \mid \mathit{id}$ (een kommagescheiden lijst) en schrijf de recursieve-afdalingsfunctie voor het resultaat als lus.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:5}
+\Cref{lst:b3:top-down-parsing:minus} is een rekenmachine voor getallen van één cijfer. Drie van de vijf antwoorden in \cref{out:b3:top-down-parsing:minus} zijn fout. Vind de bug, verklaar de foute antwoorden en verhelp hem.
+\omcode{code/bachelor-3/02-top-down-parsing/listings/minus_bug.rs}{10}{30}{Een rekenmachine met \omterm{def:b3:top-down-parsing:precedence}{precedence climbing}.}\label{lst:b3:top-down-parsing:minus}
+\omoutput{code/bachelor-3/02-top-down-parsing/outputs/minus_bug.txt}{Zijn antwoorden.}\label{out:b3:top-down-parsing:minus}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:6}
+Voeg aan \code{moor.grammar} een lus \texttt{for i = a to b \{ \dots\ \}} toe, met een optionele \code{step c} vóór het blok, en controleer met de hulpmiddelen van het hoofdstuk dat de grammatica LL(1) blijft. Zeg vervolgens hoe een parser deze lus uit alleen de bestaande AST-knopen kan opbouwen, en welke keuze de taalontwerper moet maken over \code{b}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:7}
+Bewijs dat \cref{met:b3:top-down-parsing:iterate} eindigt, na hoogstens $|N|\,(|T| + 1) + 1$ doorlopen voor FOLLOW, waarbij $N$ en $T$ de verzamelingen van niet-terminalen en terminalen zijn, en dat de verzamelingen die het berekent de kleinste zijn die aan de inclusies voldoen. Bewijs vervolgens dat de kleinste oplossing de FOLLOW van de definitie is.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:8}
+Voorspel de foutmeldingen, met regel en kolom, van de parser op dit bestand (regels genummerd vanaf 1), en zeg wat de paniekmodus na elke melding overslaat:
+\omcode{code/bachelor-3/02-top-down-parsing/exercises/ex8.moor}{1}{5}{Een bestand met fouten.}\label{lst:b3:top-down-parsing:ex8}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:top-down-parsing:9}
+Tel de aanroepen die de parser van \cref{lst:b3:top-down-parsing:climb} doet (van \code{expr_bp}, \code{prefix} en \code{primary}) op een keten van $n$ operanden verbonden door \code{+}, en de aanroepen die een gelaagde recursieve-afdalingsparser doet (één functie per niveau, zoals in de figuur van aanroepbomen). Doe hetzelfde voor een keten van producten.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:top-down-parsing:10}
+Bewijs dat een \omterm{def:b3:top-down-parsing:ll1}{LL(1)-grammatica} niet ambigu is. Geldt de omkering?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:top-down-parsing:11}
+Toon aan dat de grammatica $S \to A \mid B$, $A \to a\,A\,b \mid c$, $B \to a\,B\,b\,b \mid d$ voor geen enkele $k$ LL($k$) is: geen vast aantal tokens vooruitkijken laat een top-down-parser kiezen tussen $A$ en $B$. Geef een parser die de taal wel herkent door de invoer één keer te lezen, en zeg waarom die niet top-down is in de zin van dit hoofdstuk.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:top-down-parsing:12}
+Sommige talen laten de programmeur nieuwe operatoren declareren met een voorrang en een associativiteit. Schrijf een precedence-climbing-parser waarvan de operatortabel tijdens de uitvoering wordt gegeven: elke operator heeft een \omterm{def:b3:top-down-parsing:precedence}{bindkracht} en is linksassociatief, rechtsassociatief of niet-associatief (\code{a == b == c} is dan een fout). Test hem op een tabel met een rechtsassociatieve macht en een constructor \code{::} voor lijsten.
+\end{exercise}
+
+\section{Weekendprobleem}\label{sec:b3:top-down-parsing:problem}
+
+\begin{problem}[{Weekendprobleem --- De boetenformule van de bibliotheek}]\label{pb:b3:top-down-parsing:1}
+De bibliotheek van Brenmoor berekent een boete voor te late inlevering met een formule die een baliemedewerker intypt, bijvoorbeeld
+\begin{center}\small\ttfamily max(0, days - 14) * rate + 2 \textasciicircum{} late \textasciicircum{} 2 * (items > 3)\\ + 10 * (lost or damaged and items >= 1)\end{center}
+Formules hebben getallen, namen, aanroepen \texttt{max(\dots)} en \texttt{min(\dots)}, haakjes en zeven niveaus van binaire operatoren, van zwakst naar sterkst bindend: \code{or}; \code{and}; \code{==} \code{!=}; \code{<} \code{<=} \code{>} \code{>=}; \code{+} \code{-}; \code{*} \code{/}; en \texttt{\textasciicircum}, de macht, die rechtsassociatief is. Het bestand \code{exercises/pb_fines.rs} parseert formules op twee manieren en telt de aanroepen; redeneer elk antwoord uit voordat het wordt uitgevoerd.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel I --- De grammatica.}
+\begin{enumerate}
+\item Schrijf een grammatica voor formules met één niet-terminaal per niveau, in de stijl $E \to E + T \mid T$. Welke producties zijn linksrecursief en welke is rechtsrecursief, en waarom?
+\item Verwijder de \omterm{def:b3:top-down-parsing:left-recursion}{linkse recursie}, zoals in \cref{lst:b3:top-down-parsing:exprgrammar}. Hoeveel niet-terminalen heeft het resultaat?
+\item Het machtsniveau is $P \to U\,\textasciicircum\,P \mid U$. Pas er \omterm{def:b3:top-down-parsing:left-recursion}{linkse factorisatie} op toe.
+\item Een naam mag door \code{(} worden gevolgd voor een aanroep. Schrijf de producties van de primaire zo dat de grammatica LL(1) blijft.
+\item Teken de \omterm{def:b3:top-down-parsing:ast}{abstracte syntaxisboom} van \texttt{2 \textasciicircum{} late \textasciicircum{} 2 * (items > 3)}.
+\item Wat is de waarde van de voorbeeldformule voor days 20, rate 3, late 1, items 4, lost 0 en damaged 1 (\code{and} en \code{or} geven 1 of 0)?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel II --- Verzamelingen en tabel.}
+\begin{enumerate}[resume]
+\item Bereken FIRST van de primaire en van het niet-terminaal van elk niveau. Waarom zijn ze allemaal gelijk?
+\item Bereken FOLLOW van de primaire en van het niet-terminaal ``rest van een som''.
+\item Vul de rij van het niet-terminaal ``rest van een som'' in de tabel in. In welke kolommen staat zijn $\varepsilon$-productie?
+\item Controleer met \code{grammar.rs} dat de grammatica LL(1) is.
+\item De baliemedewerker vraagt om de unaire min \code{-x}. Voeg die toe op het juiste niveau en controleer dat de grammatica LL(1) blijft.
+\item Zou een vergelijkingsketen \code{a < b < c} worden geparseerd? Wat betekent de keten met 0 en 1 als waarheidswaarden, en moet de grammatica dit toestaan?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel III --- Recursieve afdaling, geteld.}
+\begin{enumerate}[resume]
+\item De gelaagde parser heeft één functie per niveau plus één voor de primaire: $p + 1 = 8$ functies. Toon aan dat de functie van niveau $k$ (vanaf 0, het zwakst bindend) $1 + \sum_{j < k} o_j$ keer wordt aangeroepen bij een formule zonder haakjes, aanroepen of machten, waarbij $o_j$ het aantal operatoren van niveau $j$ is.
+\item Leid het aantal aanroepen af op een keten van $n$ operanden verbonden door \code{or}, door \code{+} en door \texttt{\textasciicircum}.
+\item Welke keten is het slechtste geval bij vaste $n$, en hoeveel aanroepen kost die bij $p$ niveaus?
+\item Hoe worden haakjes en de argumenten van een aanroep geteld?
+\item Tel de aanroepen op de voorbeeldformule en controleer dit met het programma.
+\item Waar gaat de tijd naartoe: hoeveel van deze aanroepen vinden geen operator van hun eigen niveau?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel IV --- Precedence climbing.}
+\begin{enumerate}[resume]
+\item Geef de \omterm{def:b3:top-down-parsing:precedence}{bindkrachten} waarmee \omterm{def:b3:top-down-parsing:precedence}{precedence climbing} dezelfde bomen bouwt, en zeg wat de rechtsassociatieve macht verandert in de recursieve aanroep.
+\item Toon aan dat \omterm{def:b3:top-down-parsing:precedence}{precedence climbing} precies twee aanroepen per primaire doet: één om de primaire te parseren en één om een expressie te parseren die ermee begint, of de hele formule.
+\item Tel de aanroepen ervan op de drie ketens uit vraag 14 en op de voorbeeldformule.
+\item Het programma parseert 2\,000 willekeurige formules op beide manieren. Wat moet het controleren, en waarom is dat genoeg om de tellingen te vertrouwen?
+\item Wat kost het toevoegen van een achtste niveau aan de taal beide parsers, per primaire?
+\item Formuleer het resultaat: de aanroepen van elke parser op een keten van $n$ operanden op het zwakst bindende niveau bij $p$ niveaus, en op de voorbeeldformule.
+\end{enumerate}
+\end{problem}

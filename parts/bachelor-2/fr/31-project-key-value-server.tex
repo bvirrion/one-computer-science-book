@@ -1,0 +1,436 @@
+% Book 4, Year 2, chapter 31 -- project: a key-value server in Rust.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 31.
+\chapter{Projet~: un serveur clé--valeur}\label{ch:b2:project-key-value-server}
+
+Le serveur de ce chapitre écoute sur \code{127.0.0.1:44310} et tient une table associant des clés de chaîne de caractères à des valeurs de chaîne de caractères. Il
+parle un protocole textuel orienté ligne~: un client envoie \code{SET k v}, \code{GET k}, \code{DEL k}, \code{COUNT} ou
+\code{QUIT}, une commande par ligne, et reçoit une ligne pour chacune, \code{OK}, \code{VALUE v}, \code{NOTFOUND}, \code{COUNT n} ou
+\code{ERR} suivi d'une raison. Il sert plusieurs clients à la fois, survit à un redémarrage en rejouant un \omterm{def:b2:project-key-value-server:log}{journal en ajout seul},
+et il est mesuré sous un \omterm{def:b2:project-key-value-server:load-test}{test de charge}. Il est écrit en Rust avec la seule bibliothèque standard, en six jalons, chacun accompagné
+de son code, de sa sortie et de ses tests~; le volume de troisième année montrera comment le même serveur survit à la perte d'une machine.
+
+\begin{recall}
+\omterm{def:b2:rust-ownership:ownership}{Possession}, \omterm{def:b2:rust-ownership:borrow}{emprunts} et \omterm{def:b2:network-layer:ttl}{durées de vie} (\cref{ch:b2:rust-ownership})~; \code{Result} et l'opérateur \code{?}
+(\cref{ch:b2:rust-enums-and-errors})~; \omterm{def:b2:rust-traits-and-generics:trait}{traits} et \omterm{def:b2:rust-traits-and-generics:trait-object}{objets trait} (\cref{ch:b2:rust-traits-and-generics}). \omterm{def:b2:threads-and-synchronisation:thread}{Threads},
+verrous, verrous lecteur--écrivain, et la règle d'ordre des verrous qui empêche l'interblocage
+(\cref{prop:b2:threads-and-synchronisation:order}). Une \omterm{def:b2:transport-layer:tcp}{connexion TCP} transporte un \omterm{def:b2:application-layer:streams}{flux} d'octets sans frontières de messages,
+donc un protocole doit découper ses messages en \omterm{def:b2:link-layer:frame}{trames} (\cref{sec:b2:sockets:framing}, \cref{sec:b2:transport-layer:tcp}). Le CRC-32
+détecte toute \omterm{def:b2:link-layer:burst}{rafale d'erreurs} d'au plus 32 bits (\cref{thm:b2:link-layer:crc-burst}). Le volume de première année~: les tables de hachage,
+dont les opérations prennent un temps constant en moyenne.
+\end{recall}
+
+\begin{definition}[Magasin clé--valeur]\label{def:b2:project-key-value-server:kv}
+Un \emph{magasin clé--valeur}\index{magasin clé--valeur} est un service qui tient une application finie des clés vers des valeurs et qui offre
+trois opérations sur celle-ci~: affecter une valeur à une clé, lire la valeur d'une clé et supprimer une clé. Il n'offre aucune requête sur les
+valeurs, aucune jointure et aucun schéma~: un client qui en a besoin les construit à partir des clés.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[b/.style={draw, rounded corners=2pt, font=\small, align=center, minimum height=8mm},
+  >={Stealth[length=1.8mm]}]
+\foreach \i in {0, 1, 2} \node[b, minimum width=14mm] (c\i) at (0, -\i*1.05) {client \the\numexpr\i+1\relax};
+\node[b, minimum width=22mm] (l) at (3.2, -1.05) {écouteur\\\scriptsize\code{:44310}};
+\node[b, minimum width=16mm] (q) at (6.4, -1.05) {file};
+\foreach \i in {0, 1, 2, 3} \node[b, minimum width=16mm, fill=omDef!8] (w\i) at (8.6, 0.3-\i*0.9) {travailleur \i};
+\foreach \i/\y in {0/0.3, 1/-0.6, 2/-1.5} \node[b, minimum width=12mm, fill=omProp!10, font=\scriptsize] (s\i)
+  at (11.2, \y) {fragment \i};
+\node[font=\small] at (11.2, -2.15) {$\vdots$};
+\node[b, minimum width=12mm, fill=omProp!10, font=\scriptsize] (s3) at (11.2, -2.9) {fragment 15};
+\node[b, minimum width=12mm, fill=omMeth!12] (log) at (11.2, -4.2) {journal};
+\foreach \i in {0, 1, 2} \draw[<->] (c\i.east) -- (l.west);
+\draw[->] (l) -- node[above=2pt, font=\scriptsize] {accepte} (q);
+\foreach \i in {0, 1, 2, 3} \draw[->] (q.east) -- (w\i.west);
+\draw[->, omProp] (w0.east) -- (s0.west); \draw[->, omProp] (w1.east) -- (s2.west); \draw[->, omProp] (w3.east) -- (s3.west);
+\draw[->, omMeth] (s3.south) -- (log.north);
+\draw[->, omMeth] (s2.east) to[bend left=50] (log.east);
+\end{tikzpicture}
+\par\smallskip{\small L'architecture du serveur à la fin du jalon~4. L'écouteur accepte les connexions et les place
+dans une file~; un ensemble fixe de travailleurs les prend chacun une, et répond aux requêtes. Une requête verrouille le seul fragment qui contient
+sa clé~; toute modification est ajoutée au journal sous le verrou de ce fragment.}
+\end{omfigure}
+
+\section{Jalon 1~: le protocole}\label{sec:b2:project-key-value-server:protocol}
+
+Une requête est une ligne de texte~; l'analyseur la transforme en une valeur d'une \omterm{def:b2:rust-enums-and-errors:enum}{énumération}, ou en la raison pour laquelle elle n'en est pas une. Les clés et
+les valeurs sont des mots sans espaces, donc les arguments sont les mots de la ligne.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/protocol.rs}{22}{43}{L'analyseur~: une ligne vers un
+\code{Command}, ou la raison dans un \code{Err}}\label{lst:b2:project-key-value-server:parse}
+
+Le match sur la paire (premier mot, liste des arguments) énumère d'abord les formes \omterm{def:b2:predicate-logic:consequence}{valides}, puis une erreur par commande dont le
+nombre d'arguments est faux~; le dernier bras attrape tout mot inconnu, y compris ceux en minuscules. Les \omterm{def:b2:rust-enums-and-errors:enum}{énumérations} \code{Command}
+et \code{Reply} implémentent \code{Display}, de sorte qu'une réponse est affichée par \code{writeln!} telle quelle, et qu'une commande est réécrite
+sous la forme de la ligne dont elle provient~: le journal du jalon~4 stockera les commandes de cette façon. Les tests unitaires vérifient chaque commande et
+onze lignes mal formées couvrant chaque raison d'erreur, ainsi qu'une ligne trop longue, et vérifient qu'afficher mille commandes aléatoires puis les analyser redonne
+les mêmes commandes.
+
+\section{Jalon 2~: un client à la fois}\label{sec:b2:project-key-value-server:single}
+
+Une connexion est un \omterm{def:b2:application-layer:streams}{flux} d'octets. Le serveur la lit à travers un tampon, jusqu'au prochain saut de ligne, de sorte qu'une requête
+découpée sur deux segments TCP, ou deux requêtes dans un même segment, sont toutes deux traitées~: le découpage en \omterm{def:b2:link-layer:frame}{trames} est le saut de ligne. Une ligne
+plus longue que la limite, ou un \omterm{def:b2:application-layer:streams}{flux} qui se termine au milieu d'une ligne, ne peut pas être resynchronisé, et la connexion est
+fermée après un \code{ERR}.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{15}{46}{Une connexion~: lire une ligne, l'analyser,
+l'appliquer, y répondre}\label{lst:b2:project-key-value-server:handle}
+
+Les réponses passent par un \code{BufWriter} et sont vidées lorsqu'aucune requête n'attend dans le tampon du lecteur~: un seul
+\code{write} pour une \omterm{def:b2:link-layer:burst}{rafale} de requêtes, et aucune réponse ne reste en attente pendant que le client l'attend. Le serveur le plus simple appelle
+\code{handle} pour chaque connexion acceptée, l'une après l'autre~:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{48}{60}{Jalon 2~: une connexion à
+la fois}\label{lst:b2:project-key-value-server:one}
+
+\code{accepted} maintient le serveur en marche lorsqu'un \code{accept} échoue, ce qui arrive lorsqu'un client réinitialise sa connexion
+avant que le serveur ne la prenne, ou lorsqu'il ne reste plus de \omterm{def:b2:files-pipes-signals:descriptor}{descripteur de fichier} sous charge~: écrire \code{stream?} à la place mettrait fin à
+tout le serveur à la première erreur de ce type, et dans le \omterm{def:b2:project-key-value-server:pool}{groupe de threads} ci-dessous cela fermerait aussi la file et renverrait chaque travailleur chez lui.
+
+Le client de \code{client.rs} se connecte (en réessayant pendant le démarrage du serveur), envoie une ligne et en lit une en retour. Le
+programme de démonstration lance le serveur des jalons suivants dans un \omterm{def:b2:threads-and-synchronisation:thread}{thread} de son propre processus, exécute contre lui une session
+scriptée, puis relit le journal~:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/demo.rs}{21}{29}{La démonstration~: ouvrir le journal, construire
+le magasin à partir de celui-ci, servir sur le port 44310}\label{lst:b2:project-key-value-server:demo}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/demo.txt}{Une session scriptée, puis le journal relu~:
+quatre enregistrements, une clé.}\label{out:b2:project-key-value-server:demo}
+
+Deux \code{SET}, un autre qui remplace une valeur, et un \code{DEL} qui supprime une clé~: quatre enregistrements, car un \code{DEL}
+d'une clé absente ne change rien et n'est pas journalisé. Leur rejeu laisse une seule clé. Avec une connexion à la fois, un
+deuxième client attend jusqu'à ce que le premier envoie \code{QUIT}~: un client qui se connecte et reste inactif arrête le serveur pour
+tout le monde.
+
+\section{Jalon 3~: plusieurs clients}\label{sec:b2:project-key-value-server:concurrency}
+
+Le premier remède donne à chaque connexion un \omterm{def:b2:threads-and-synchronisation:thread}{thread} qui lui est propre~:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{62}{70}{Un \omterm{def:b2:threads-and-synchronisation:thread}{thread} par
+connexion}\label{lst:b2:project-key-value-server:per-connection}
+
+Le compilateur vérifie le partage~: la fermeture déplace un \code{Arc<Shared>} dans le \omterm{def:b2:threads-and-synchronisation:thread}{thread}, et \code{Shared} contient un
+\code{Box<dyn Store>} dont le \omterm{def:b2:rust-traits-and-generics:trait}{trait} exige \code{Send + Sync}, de sorte qu'un magasin qui ne pourrait pas être partagé en toute sécurité entre
+\omterm{def:b2:threads-and-synchronisation:thread}{threads} ne compilerait pas. Un \omterm{def:b2:threads-and-synchronisation:thread}{thread} par connexion coûte une pile et une création par client, et rien ne borne le
+nombre de \omterm{def:b2:threads-and-synchronisation:thread}{threads}~: dix mille clients font dix mille \omterm{def:b2:threads-and-synchronisation:thread}{threads}.
+
+\begin{definition}[Groupe de threads]\label{def:b2:project-key-value-server:pool}
+Un \emph{groupe de threads}\index{groupe de threads} est un ensemble fixe de \omterm{def:b2:threads-and-synchronisation:thread}{threads}, les \emph{travailleurs}, qui prennent des tâches dans une
+file partagée et les exécutent les unes après les autres. Soumettre une tâche la place dans la file~; aucun \omterm{def:b2:threads-and-synchronisation:thread}{thread} n'est créé par tâche.
+\end{definition}
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{72}{93}{Un groupe de travailleurs alimenté par un
+même canal}\label{lst:b2:project-key-value-server:pool}
+
+L'extrémité réceptrice du canal est protégée par un mutex, puisqu'un seul travailleur à la fois peut y prendre une tâche~; le verrou obtenu est un
+temporaire de l'instruction qui appelle \code{recv}, de sorte que le verrou est relâché avant que la connexion soit traitée, et non
+après. Ici, une tâche est une connexion entière~: un groupe de $w$ travailleurs sert donc $w$ clients à la fois, et les autres attendent dans la
+file~: le groupe borne les \omterm{def:b2:cpp-classes-raii:raii}{ressources}, au prix du problème du client inactif pour le $(w + 1)$-ième client. Une \omterm{def:b2:sockets:event-loop}{boucle d'événements}
+(\cref{def:b2:sockets:event-loop}) sert un nombre quelconque de clients inactifs avec un seul \omterm{def:b2:threads-and-synchronisation:thread}{thread}~; le livre~3 y revient.
+
+Le magasin lui-même doit être partagé. La première version place tout le dictionnaire derrière un seul \code{Mutex}~; chaque requête, venant de
+chaque travailleur, prend ce seul verrou.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/store.rs}{12}{44}{Le \omterm{def:b2:rust-traits-and-generics:trait}{trait} du magasin, et une modification faite
+sous un verrou que l'appelant détient}\label{lst:b2:project-key-value-server:store}
+
+\begin{definition}[Partitionnement horizontal, verrouillage par bandes]\label{def:b2:project-key-value-server:shard}
+Le \emph{partitionnement horizontal}\index{partitionnement horizontal} découpe un dictionnaire en $N$ parties, les \emph{fragments}, et place chaque clé dans le fragment numéroté
+par un hachage de la clé modulo $N$. Avec un verrou par fragment, le \emph{verrouillage par bandes}\index{verrouillage par bandes}, deux requêtes sur des clés
+de fragments différents progressent en parallèle.
+\end{definition}
+
+\needspace{16\baselineskip}
+\omcode{code/bachelor-2/31-project-key-value-server/listings/store.rs}{109}{122}{Le magasin découpé~: un verrou de lecture pour
+\code{GET}, un verrou d'écriture pour \code{SET} et \code{DEL}}\label{lst:b2:project-key-value-server:sharded}
+
+Chaque fragment est protégé par un verrou lecteurs-rédacteurs, de sorte que plusieurs \code{GET} sur un même fragment progressent aussi ensemble. \code{COUNT}
+prend les verrous de lecture des \omterm{def:b2:project-key-value-server:shard}{fragments} un à la fois~; sa réponse est une somme de comptes relevés à des instants légèrement différents, ce qui
+n'est pas le compte exact à un instant unique si des écritures ont lieu entre-temps (l'\cref{exo:b2:project-key-value-server:5} examine
+ce que voit un client sans verrou). Le compactage, au jalon suivant, tient tous les \omterm{def:b2:project-key-value-server:shard}{fragments} puis le journal~: plusieurs verrous à
+la fois.
+
+\begin{proposition}[Ordre des verrous]\label{prop:b2:project-key-value-server:lock-order}
+On numérote les verrous~: le fragment $i$ est le verrou $i$ pour $0 \le i < N$, et le journal est le verrou $N$. Si chaque opération qui en détient plusieurs
+les acquiert dans l'ordre croissant, comme \code{SET}, \code{DEL}, le compactage et le \code{MSET} de
+l'\cref{exo:b2:project-key-value-server:10} le font, le serveur ne peut pas tomber en interblocage.
+\end{proposition}
+
+\begin{proof}
+Un \code{SET} ou un \code{DEL} prend un verrou de fragment, puis celui du journal~: l'ordre est croissant. \code{COUNT} détient un seul verrou à la fois.
+Le compactage prend les \omterm{def:b2:project-key-value-server:shard}{fragments} dans l'ordre $0, 1, \dots, N-1$, puis le journal. Par la \cref{prop:b2:threads-and-synchronisation:order},
+un ensemble de \omterm{def:b2:threads-and-synchronisation:thread}{threads} qui s'attendent mutuellement formerait un cercle, dans lequel chaque \omterm{def:b2:threads-and-synchronisation:thread}{thread} détient un verrou de numéro plus petit que
+celui qu'il attend~; en suivant le cercle, les numéros croîtraient strictement sur tout le tour et reviendraient au
+premier, ce qui est impossible.
+\end{proof}
+
+L'\Cref{exo:b2:project-key-value-server:6} montre l'interblocage que produisent deux \code{MSET} lorsque chacun prend les verrous dans
+l'ordre de ses propres clés.
+
+\section{Jalon 4~: persistance}\label{sec:b2:project-key-value-server:persistence}
+
+Un dictionnaire en mémoire disparaît avec le processus. Le serveur écrit chaque modification dans un fichier avant de l'appliquer, et
+reconstruit le dictionnaire à partir de ce fichier au démarrage.
+
+\begin{definition}[Journal en ajout seul, rejeu, compactage]\label{def:b2:project-key-value-server:log}
+Un \emph{journal en ajout seul}\index{journal en ajout seul} est un fichier auquel on n'ajoute des enregistrements qu'à sa fin. Pour
+\emph{rejouer}\index{rejouer un journal} un journal de modifications, c'est appliquer ses enregistrements dans l'ordre à un état vide. Pour
+\emph{compacter}\index{compactage (journal)} un journal, c'est le remplacer par un journal plus court dont le rejeu donne le même état.
+\end{definition}
+
+Un enregistrement doit pouvoir être retrouvé même si le fichier se termine au milieu de l'un d'eux~; il est donc encadré par sa longueur et vérifié par
+son CRC-32~:
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=2.1em]{15}
+\bitheader{0,3,4,7,8,14} \\
+\bitbox{4}{\scriptsize longueur~: 7, petit-boutiste} & \bitbox{4}{\scriptsize CRC-32 des 7 octets}
+& \bitbox{1}{\scriptsize\code{S}} & \bitbox{1}{\scriptsize\code{E}} & \bitbox{1}{\scriptsize\code{T}}
+& \bitbox{1}{\scriptsize\textvisiblespace} & \bitbox{1}{\scriptsize\code{a}} & \bitbox{1}{\scriptsize\textvisiblespace}
+& \bitbox{1}{\scriptsize\code{1}}
+\end{bytefield}
+\par\smallskip{\small L'enregistrement de \code{SET a 1}, octet par octet~: quatre octets de longueur, quatre de CRC, puis la commande telle
+qu'elle est affichée. Un enregistrement fait 8 octets de plus que sa commande.}
+\end{omfigure}
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{44}{73}{Rejeu~: appliquer chaque enregistrement complet, s'arrêter
+au premier qui est court, endommagé ou qui n'est pas une modification}\label{lst:b2:project-key-value-server:replay}
+
+Le CRC seul ne suffirait pas. Un système de fichiers peut laisser des zéros à la fin d'un fichier après un plantage, et quatre octets de
+longueur 0 suivis de quatre octets de CRC 0 forment une \omterm{def:b2:link-layer:frame}{trame} \omterm{def:b2:predicate-logic:consequence}{valide}, puisque le CRC-32 de zéro octet vaut 0. L'analyseur le repère~: une
+ligne vide n'est pas une commande.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{81}{101}{Ouverture~: \omterm{def:b2:project-key-value-server:log}{rejouer}, couper la fin tronquée, ajouter
+à partir de là}\label{lst:b2:project-key-value-server:open}
+
+Couper la fin tronquée est indispensable~: sans cela, le prochain enregistrement serait ajouté après les octets tronqués, et le
+rejeu suivant s'arrêterait aux octets tronqués et perdrait aussi le nouvel enregistrement. La politique décide du moment où \code{OK} est envoyé~: après
+\code{sync_data}, l'enregistrement est sur le disque~; sans lui, il est dans la mémoire du système d'exploitation et perdu si la machine
+perd l'alimentation électrique, mais pas si seul le serveur tombe en panne.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/crash_demo.rs}{30}{55}{Trois journaux endommagés, fabriqués
+à la main}\label{lst:b2:project-key-value-server:crash}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/crash_demo.txt}{Chaque redémarrage conserve le plus long préfixe de
+enregistrements complets et intacts.}\label{out:b2:project-key-value-server:crash}
+
+\begin{omfigure}
+\begin{tikzpicture}[r/.style={draw, minimum height=6mm, font=\scriptsize\ttfamily, inner sep=1pt},
+  >={Stealth[length=1.6mm]}]
+\node[font=\small, anchor=east] at (-0.2, 0) {avant la panne};
+\node[r, minimum width=17mm, fill=omDef!10] (a) at (0.85, 0) {SET a 1};
+\node[r, minimum width=17mm, fill=omDef!10] (b) at (2.55, 0) {SET b 2};
+\node[r, minimum width=17mm, fill=omDef!10] (c) at (4.25, 0) {SET a 3};
+\node[r, minimum width=12mm, fill=omThm!15, dashed] (t) at (5.7, 0) {SET c};
+\node[font=\scriptsize, text=omThm, anchor=west] at (6.4, 0) {11 octets sur 15 écrits};
+\node[font=\small, anchor=east] at (-0.2, -1.3) {après le redémarrage};
+\node[r, minimum width=17mm, fill=omDef!10] at (0.85, -1.3) {SET a 1};
+\node[r, minimum width=17mm, fill=omDef!10] at (2.55, -1.3) {SET b 2};
+\node[r, minimum width=17mm, fill=omDef!10] (c2) at (4.25, -1.3) {SET a 3};
+\node[r, minimum width=17mm, fill=omMeth!15] at (5.95, -1.3) {SET c 5};
+\node[font=\scriptsize, anchor=west] at (6.9, -1.3) {ajouté après la coupure};
+\draw[omThm, thick] (5.1, 0.55) -- (5.1, -1.85);
+\node[font=\scriptsize, text=omThm] at (5.1, 0.8) {coupure};
+\node[font=\small, anchor=west] at (0, -2.4) {rejeu~: $a = 3$, $b = 2$~; puis $c = 5$~; le client n'a jamais reçu \code{OK} pour
+\code{SET c 4}};
+\end{tikzpicture}
+\par\smallskip{\small Une panne au milieu d'un ajout. Le redémarrage rejoue les trois enregistrements complets, coupe le fichier
+après eux, et la modification suivante y est ajoutée.}
+\end{omfigure}
+
+\begin{proposition}[Rejeu]\label{prop:b2:project-key-value-server:replay}
+Soit un journal contenant les enregistrements $r_1, \dots, r_n$ suivis d'octets quelconques qui ne commencent pas par un enregistrement complet et non endommagé.
+Son rejeu est le dictionnaire obtenu en appliquant $r_1, \dots, r_n$ dans l'ordre au dictionnaire vide, qui est celui que le serveur détenait
+après son $n$\up{e} changement.
+\end{proposition}
+
+\begin{proof}
+L'\Cref{exo:b2:project-key-value-server:8}, par récurrence sur $n$.
+\end{proof}
+
+La proposition suppose que le dommage se trouve à la fin. Un bit inversé au milieu du journal, comme dans le troisième cas de
+la \cref{out:b2:project-key-value-server:crash}, arrête aussi le rejeu, et les enregistrements intacts qui le suivent sont perdus avec lui~:
+un plantage ne peut pas causer cela, un disque défaillant le peut, et le comportement honnête est de le signaler. Un plantage n'endommage que la fin, parce qu'on ne fait qu'ajouter au journal~: ce qu'un plantage interrompt est
+l'enregistrement en cours d'ajout, le dernier, puisque les enregistrements précédents étaient complets avant son début. POSIX
+ne promet pas qu'un \code{write} interrompu par un \omterm{def:b2:files-pipes-signals:signal}{signal} soit tout ou rien, si bien qu'un processus tué peut laisser ce dernier enregistrement
+incomplet, et de même si la machine tombe en panne entre la mémoire du système d'exploitation et le disque~; le rejeu s'arrête là, et \code{open} le tronque.
+Le test d'arrêt brutal du jalon suivant le vérifie sur de vraies exécutions.
+
+Le journal grandit à chaque changement, même lorsque le dictionnaire reste le même~: mille \code{SET} portant sur une même clé laissent
+mille enregistrements pour une seule valeur. La compaction le réécrit~:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{103}{123}{Compaction~: un nouveau fichier, rendu durable,
+puis renommé par-dessus l'ancien}\label{lst:b2:project-key-value-server:compact}
+
+\begin{proposition}[Compaction]\label{prop:b2:project-key-value-server:compaction}
+Si aucun changement n'intervient pendant la réécriture, le journal compacté, rejoué, donne le même dictionnaire que le journal qu'il remplace.
+\end{proposition}
+
+\begin{proof}
+Le journal compacté contient un \code{SET k v} pour chaque couple du dictionnaire $M$, dans l'ordre trié, et aucun \code{DEL}. Son rejeu
+insère chaque couple une seule fois dans un dictionnaire vide~; deux enregistrements ne portent jamais la même clé, si bien que l'ordre n'importe pas et que le
+résultat est $M$. Par la \cref{prop:b2:project-key-value-server:replay}, l'ancien journal, rejoué, donne le dictionnaire obtenu après son dernier
+changement, qui est $M$, puisque rien ne change pendant la réécriture~: la méthode \code{compact} du magasin détient le verrou de chaque fragment
+jusqu'à ce que le nouveau journal soit en place.
+\end{proof}
+
+Le renommage est ce qui rend la compaction sûre face à un plantage~: \code{rename} remplace d'un seul coup l'ancien nom par le nouveau fichier,
+si bien qu'un plantage laisse soit l'ancien journal, soit le nouveau, jamais la moitié de chacun~; synchroniser le dossier rend le renommage lui-même
+durable.
+
+\section{Jalon 5~: le test de charge}\label{sec:b2:project-key-value-server:load}
+
+\begin{definition}[Test de charge, centile de latence]\label{def:b2:project-key-value-server:load-test}
+Un \emph{test de charge}\index{test de charge} exécute un ensemble fixe et reproductible de requêtes contre un système et mesure son
+\emph{\omterm{def:b2:processor-and-pipelining:throughput}{débit}}, les requêtes traitées par seconde, et la \omterm{def:b2:processor-and-pipelining:throughput}{latence} de chaque requête. Le \emph{$p$\up{e}~centile de latence}
+\index{centile de latence} est la \omterm{def:b2:processor-and-pipelining:throughput}{latence} sous laquelle se situe une fraction $p$ des requêtes~: $p_{50}$ est la
+médiane, $p_{99}$ la \omterm{def:b2:processor-and-pipelining:throughput}{latence} que dépasse une requête sur cent.
+\end{definition}
+
+Le jeu de requêtes est amorcé~: chaque client tire ses requêtes d'un générateur initialisé avec son propre numéro, neuf \code{GET} pour
+un \code{SET} sur mille clés. Il est exécuté deux fois~: une fois directement sur le magasin, depuis des \omterm{def:b2:threads-and-synchronisation:thread}{threads} du même processus,
+pour mesurer les seuls verrous, et une fois via TCP~:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/load.rs}{66}{88}{Une exécution via TCP~: chaque client chronomètre chaque
+requête~; les centiles viennent des temps triés}\label{lst:b2:project-key-value-server:load}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/load.txt}{Une exécution sur l'ordinateur portable de l'auteur~: dans le processus, via
+TCP, et le coût de la synchronisation du journal.}\label{out:b2:project-key-value-server:load}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.62\linewidth, height=5cm, xlabel={threads}, ylabel={millions d'opérations par seconde},
+  xtick={1,2,4,8}, xmode=log, log basis x=2, xticklabels={1,2,4,8}, ymin=0, legend pos=north west,
+  legend style={font=\small}]
+\addplot[mark=*, omThm] table[x=threads, y=one] {code/bachelor-2/31-project-key-value-server/figures/load.dat};
+\addplot[mark=square*, omDef] table[x=threads, y=sharded]
+  {code/bachelor-2/31-project-key-value-server/figures/load.dat};
+\legend{un verrou, 16 fragments}
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small La partie en processus de la \cref{out:b2:project-key-value-server:load}, mesurée sur un ordinateur portable. Avec un seul
+verrou, plus de \omterm{def:b2:threads-and-synchronisation:thread}{threads} font moins de travail au total~: ils passent leur temps à se passer le verrou. Avec 16 \omterm{def:b2:project-key-value-server:shard}{fragments}, le
+\omterm{def:b2:processor-and-pipelining:throughput}{débit} croît avec les \omterm{def:b2:threads-and-synchronisation:thread}{threads}, mais pas à chaque palier.}
+\end{omfigure}
+
+Trois choses ressortent. En processus, un seul verrou devient \emph{plus lent} à mesure qu'on ajoute des \omterm{def:b2:threads-and-synchronisation:thread}{threads}, de 4.5 millions d'opérations
+par seconde avec un \omterm{def:b2:threads-and-synchronisation:thread}{thread} à environ 1 million avec huit, tandis que le magasin à \omterm{def:b2:project-key-value-server:shard}{fragments} atteint environ 7 millions~; avec un seul
+\omterm{def:b2:threads-and-synchronisation:thread}{thread}, les \omterm{def:b2:project-key-value-server:shard}{fragments} coûtent quelque chose~: un hachage et un \omterm{def:b2:threads-and-synchronisation:rwlock}{verrou lecteurs--rédacteurs} au lieu d'un simple mutex. Via TCP, les deux magasins sont pour l'essentiel
+à égalité (la ligne à 4 clients fait \omterm{def:b2:cpp-classes-raii:exception}{exception}, et une seule exécution ne dit pas pourquoi)~: une requête coûte de l'ordre de 100 microsecondes d'appels système et de trafic sur l'\omterm{def:b2:sockets:loopback}{adresse de bouclage}, et un verrou tenu pendant une
+fraction de microseconde n'est pas le goulot d'étranglement~; le \omterm{def:b2:processor-and-pipelining:throughput}{débit} croît avec le nombre de clients parce que chacun attend son propre
+aller-retour. Et la politique du journal domine tout lorsqu'on le synchronise~: un \code{sync_data} par \code{SET} coûte
+des millisecondes, et le serveur écrit quelques dizaines de fois moins de \code{SET} que lorsqu'il confie les enregistrements au système
+d'exploitation. Les mesures sur une autre machine donnent d'autres chiffres~; ces trois allures sont ce qu'il faut chercher.
+
+\begin{inpractice}
+Un serveur qui doit synchroniser peut regrouper les synchronisations, une technique appelée \emph{validation groupée}~: les changements qui arrivent dans un délai
+d'une milliseconde partagent un seul \code{sync}, et chaque client du groupe reçoit \code{OK} après cette synchronisation. La \omterm{def:b2:processor-and-pipelining:throughput}{latence} d'un \code{SET} augmente un peu, et le
+\omterm{def:b2:processor-and-pipelining:throughput}{débit} remonte. Les clients envoient aussi plusieurs requêtes avant de lire les réponses
+(l'\cref{exo:b2:project-key-value-server:12}).
+\end{inpractice}
+
+\omimg{book4/ai/b2-kv-server-rack.jpg}{0.55\linewidth}{Une petite salle des machines. Un serveur comme celui de ce chapitre tourne sur l'une
+des machines du rack~; les câbles réseau acheminent les requêtes des clients, et les disques gardent son journal.}
+
+\section{Jalon 6~: le jeu de tests, et ce qui reste}\label{sec:b2:project-key-value-server:tests}
+
+Les tests forment un crate Cargo qui inclut les modules du chapitre par leurs chemins, et un petit programme qui démarre le
+serveur sur un port et un journal donné sur sa ligne de commande.
+
+\begin{center}
+\small
+\begin{tabular}{p{0.3\linewidth}p{0.6\linewidth}}
+\hline
+test & ce qu'il vérifie \\
+\hline
+protocole & chaque commande~; onze lignes mal formées couvrant chaque raison, et une trop longue~; afficher puis analyser redonne la commande \\
+magasins & les deux magasins concordent avec un simple dictionnaire sur 3\,000 requêtes aléatoires~; 8 \omterm{def:b2:threads-and-synchronisation:thread}{threads} de 1\,000 \code{SET} n'en perdent aucun \\
+rejeu & un journal coupé à chaque octet redonne le dictionnaire obtenu après son dernier enregistrement complet
+(la \cref{prop:b2:project-key-value-server:replay})~; un octet endommagé arrête le rejeu à son enregistrement \\
+fin incomplète & \code{open} la tronque et ajoute à la suite du dernier enregistrement intact \\
+compaction & le journal compacté, rejoué, donne le même dictionnaire, est plus court et accepte des ajouts
+(la \cref{prop:b2:project-key-value-server:compaction}) \\
+\code{MSET} & \omterm{def:b2:threads-and-synchronisation:atomic}{atomique} face à 4 écrivains et 4 lecteurs (l'\cref{exo:b2:project-key-value-server:10}) \\
+de bout en bout & une session sur le port 44311, une requête en deux écritures, un redémarrage qui conserve les données \\
+arrêt brutal & le serveur est tué pendant qu'un client écrit~: chaque \code{SET} acquitté est rejoué \\
+\hline
+\end{tabular}
+\end{center}
+
+Le test d'arrêt brutal fait planter le serveur exprès~: il lance le programme serveur, laisse un client envoyer des
+\code{SET}s aussi vite que les synchronisations le permettent, puis tue le serveur au bout de 300 millisecondes avec un \omterm{def:b2:files-pipes-signals:signal}{signal} qu'aucun programme ne peut
+intercepter. Il rejoue ensuite le journal et vérifie qu'il contient exactement les \code{SET} acquittés, auxquels s'ajoute au plus celui qui était en
+vol, c'est-à-dire écrit mais dont le \code{OK} n'est jamais parti.
+
+Ce que le serveur ne fait pas~: il tourne sur une seule machine, donc un disque mort ou une machine morte fait perdre les données ou le service~; il
+n'a pas d'authentification, ce qui n'est acceptable que parce qu'il écoute sur l'\omterm{def:b2:sockets:loopback}{adresse de bouclage}~; il n'expire pas les clés
+(l'\cref{exo:b2:project-key-value-server:7}) ni ne prend d'instantanés (l'\cref{exo:b2:project-key-value-server:9})~; et un
+\code{COUNT} n'est pas un instantané de la table. Répliquer le journal sur d'autres machines, et se mettre d'accord sur son ordre lorsque l'une
+d'elles tombe en panne, est le projet du volume de troisième année.
+
+\section{Exercices}\label{sec:b2:project-key-value-server:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:1}
+Prédire la réponse du serveur à chaque ligne de la session de \code{exo_session.rs}~: \code{SET a 1}, \code{SET b 2},
+\code{SET a 3}, \code{GET a}, \code{DEL b}, \code{DEL b}, \code{GET b}, \code{COUNT}, \code{SET c 4 5}, \code{SET c 4}
+écrit avec deux espaces avant et après la clé, \code{GET c}, \code{DEL}, \code{COUNT}. Puis l'exécuter.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:2}
+Le serveur de \code{exo_one_read.rs} traite les octets renvoyés par une seule \code{read} comme une seule requête. L'exécuter~; expliquer chaque
+ligne qu'il affiche, et ce que fait le \cref{lst:b2:project-key-value-server:handle} à la place.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:3}
+Un compteur de visites est incrémenté par un \code{GET} puis par un \code{SET} de la valeur plus un. Expliquer le résultat de la première
+partie de \code{exo_incr.rs}, puis écrire une commande \code{INCR k} \omterm{def:b2:threads-and-synchronisation:atomic}{atomique}, et la vérifier avec huit clients.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:4}
+Les clés ont 4 caractères et les valeurs 6. Donner la taille du journal après $n$ \code{SET}s répartis uniformément sur $k$ clés, avant
+et après compaction, sous forme de formules en $n$ et $k$~; les vérifier avec \code{exo_log_size.rs}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:5}
+Deux clients s'exécutent sans aucun verrou~: chacun lit $x$ puis écrit la valeur lue plus un, à partir de $x = 0$. Lister
+les \omterm{def:b2:threads-and-synchronisation:interleaving}{entrelacements} des quatre étapes, donner le $x$ final pour chacun, et les vérifier avec \code{exo_interleave.rs}. Quel résultat
+est la \omterm{def:b2:database-design:anomalies}{mise à jour perdue} du chapitre précédent~?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:6}
+Une commande \code{MSET a x b y} doit modifier ensemble deux clés situées dans des \omterm{def:b2:project-key-value-server:shard}{fragments} différents. Une première version verrouille le fragment de sa première
+clé, puis celui de la seconde. Exécuter \code{exo_mset_deadlock.rs}, expliquer les deux premières lignes à l'aide d'un graphe d'attente,
+et corriger l'ordre.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:7}
+Ajouter \code{SETEX k s v}, qui définit une clé qui disparaît $s$ secondes plus tard. Exécuter \code{exo_setex.rs}, qui fait expirer une clé
+lorsqu'elle est lue et balaie les autres. Que doit enregistrer le journal pour qu'un redémarrage ne fasse pas revenir une clé expirée~?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:8}
+Démontrer la \cref{prop:b2:project-key-value-server:replay}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:9}
+Au lieu de \omterm{def:b2:project-key-value-server:log}{compacter}, le serveur peut écrire un \emph{instantané}, la table entière dans un fichier, puis commencer un nouveau journal, vide.
+Exécuter \code{exo_snapshot.rs}. Dans quel ordre l'instantané et le nouveau journal doivent-ils être rendus durables, et que fait la reprise
+si le serveur tombe en panne pendant l'écriture de l'instantané~?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:10}
+Écrire un \code{MSET} et un \code{MGET} \omterm{def:b2:threads-and-synchronisation:atomic}{atomiques} pour le magasin fragmenté, en prenant les verrous des \omterm{def:b2:project-key-value-server:shard}{fragments} par ordre croissant, puis les
+tester sous charge~: quatre écrivains fixent deux clés à la même valeur, dont la moitié en nommant les clés dans l'autre ordre, et quatre
+lecteurs vérifient qu'ils ne voient jamais deux valeurs différentes. Utiliser \code{exo_mset.rs} et son module \code{mset.rs}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:11}
+Modéliser le serveur comme suit~: une requête coûte $s$ microsecondes au total, dont un temps $h$ est passé à tenir le
+verrou de son fragment~; le magasin possède $N$ \omterm{def:b2:project-key-value-server:shard}{fragments} et reçoit les requêtes de $c$ clients qui attendent chacun la réponse avant
+d'envoyer la suivante. Donner le \omterm{def:b2:processor-and-pipelining:throughput}{débit} lorsque le verrou n'est pas le goulot d'étranglement, et le \omterm{def:b2:processor-and-pipelining:throughput}{débit} plafonné par un seul verrou, puis
+comparer avec la \cref{out:b2:project-key-value-server:load}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:12}
+Pipelining~: un client envoie un lot de $b$ requêtes en une seule écriture, puis lit les $b$ réponses. Mesurer le \omterm{def:b2:processor-and-pipelining:throughput}{débit} pour
+$b = 1, 10, 100, 1000$ avec \code{exo_pipeline.rs}, et expliquer le résultat. Pourquoi le \cref{lst:b2:project-key-value-server:handle}
+n'a-t-il eu besoin de rien de nouveau pour le supporter~?
+\end{exercise}

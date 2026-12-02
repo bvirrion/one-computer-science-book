@@ -1,0 +1,329 @@
+\chapter{Control de concurrencia y recuperación}\label{ch:b3:transactions-and-recovery}
+
+Una base de datos promete a cada transacción dos cosas que no puede ver: que las demás transacciones que se ejecutan al mismo tiempo no la perturban, y que una caída en cualquier momento no pierde nada de lo que confirmó ni conserva nada de lo que no confirmó. Este capítulo construye ambas promesas. Una planificación de lecturas y escrituras entrelazadas se juzga con un grafo; el \omterm{def:b3:transactions-and-recovery:2pl}{bloqueo de dos fases} hace que toda planificación supere la prueba, a costa de esperas e \omterm{def:b3:concurrency:deadlock}{interbloqueos}; la concurrencia multiversión evita la mayor parte de las esperas y deja pasar una anomalía, que los dos médicos de la clínica de Brenmoor se encuentran al final del capítulo. Después se observa a SQLite haciendo todo esto con dos conexiones, y una mini base de datos con un \omterm{def:b3:transactions-and-recovery:wal}{registro de escritura anticipada} se somete a una caída tras cada escritura en su disco y se recupera cada vez.
+
+\begin{recall}
+Una transacción es una secuencia de lecturas y escrituras que la base de datos ejecuta como una unidad: termina con un commit, que hace permanentes sus cambios, o con un deshacer, que los cancela. ACID designa sus cuatro garantías: atomicidad, consistencia, aislamiento y durabilidad. Una planificación entrelaza las operaciones de varias transacciones. Las anomalías que puede mostrar un \omterm{def:b3:file-systems:raid}{entrelazado} son la lectura sucia, la lectura no repetible, la lectura fantasma, la actualización perdida y la anomalía de escritura sesgada; un nivel de aislamiento nombra las anomalías que una base de datos descarta (el volumen del segundo año). Un conjunto de hilos está en \omterm{def:b3:concurrency:deadlock}{interbloqueo} cuando cada uno espera algo que solo otro del conjunto puede proporcionar (la \cref{def:b3:concurrency:deadlock}). Un grafo dirigido tiene un orden topológico, que coloca el origen de cada arista antes que su destino, si y solo si no tiene ciclos (el volumen del primer año).
+\end{recall}
+
+\section{Planificaciones y seriabilidad}\label{sec:b3:transactions-and-recovery:schedules}
+
+Una planificación se escribe como una lista de operaciones: $R_1(A)$ es una lectura del elemento $A$ por la transacción $T_1$, $W_2(A)$ una escritura de él por $T_2$. Una planificación es \omterm{def:b3:transactions-and-recovery:schedule}{en serie} cuando las transacciones se ejecutan una tras otra, sin \omterm{def:b3:file-systems:raid}{entrelazado}. Las planificaciones \omterm{def:b3:transactions-and-recovery:schedule}{en serie} son correctas por definición, puesto que cada transacción, por sí sola, mantiene consistente la base de datos; la cuestión es qué planificaciones entrelazadas son tan buenas como una \omterm{def:b3:transactions-and-recovery:schedule}{en serie}.
+
+\begin{definition}[Operaciones en conflicto, seriabilidad por conflictos, grafo de precedencia, seriabilidad por vistas, planificación en serie]\label{def:b3:transactions-and-recovery:schedule}
+Una planificación es \emph{en serie}\index{planificación en serie} cuando las operaciones de cada transacción son consecutivas. Dos operaciones son \emph{operaciones en conflicto}\index{operaciones en conflicto} cuando pertenecen a transacciones distintas, acceden al mismo elemento y al menos una de ellas es una escritura. Dos planificaciones de las mismas operaciones son equivalentes por conflictos cuando cada par de operaciones en conflicto aparece en el mismo orden en ambas. Una planificación tiene \emph{seriabilidad por conflictos}\index{seriabilidad por conflictos} cuando es equivalente por conflictos a una planificación en serie. Su \emph{grafo de precedencia}\index{grafo de precedencia} tiene un nodo por transacción y una arista $T_i \to T_j$ siempre que una operación de $T_i$ entra en conflicto con una operación posterior de $T_j$. La \emph{seriabilidad por vistas}\index{seriabilidad por vistas} es la propiedad, más débil, de ser equivalente por vistas a una planificación en serie: cada lectura lee el valor escrito por la misma escritura en ambas, y la última escritura de cada elemento es la misma.
+\end{definition}
+
+Intercambiar dos operaciones adyacentes que no están en conflicto no cambia nada que ninguna transacción pueda observar: dos lecturas ven los mismos valores en cualquier orden, y las operaciones sobre elementos distintos son independientes. Las planificaciones equivalentes por conflictos son exactamente las que esos intercambios transforman unas en otras, y por eso dejan la base de datos en el mismo estado.
+
+\begin{theorem}[La prueba del grafo de precedencia]\label{thm:b3:transactions-and-recovery:precedence}
+Una planificación es seriable por conflictos si y solo si su \omterm{def:b3:transactions-and-recovery:schedule}{grafo de precedencia} no tiene ciclos. Cuando no tiene ninguno, cada orden topológico del grafo es el orden de una \omterm{def:b3:transactions-and-recovery:schedule}{planificación en serie} equivalente por conflictos.
+\end{theorem}
+
+\begin{proof}
+Supóngase que la planificación $S$ es equivalente por conflictos a la \omterm{def:b3:transactions-and-recovery:schedule}{planificación en serie} $S'$. Una arista $T_i \to T_j$ procede de \omterm{def:b3:transactions-and-recovery:schedule}{operaciones en conflicto} $p$ de $T_i$ y $q$ de $T_j$ con $p$ antes que $q$ en $S$, y por tanto en $S'$, donde toda operación de $T_i$ precede entonces a toda operación de $T_j$. Así, toda arista avanza en el orden de $S'$, y un ciclo $T_{i_1} \to \cdots \to T_{i_1}$ pondría a $T_{i_1}$ antes de sí misma.
+
+Recíprocamente, sea el grafo acíclico y tómese un orden topológico suyo; sea $S'$ la planificación que ejecuta las transacciones \omterm{def:b3:transactions-and-recovery:schedule}{en serie} en ese orden, cada una con sus operaciones en su orden en $S$. Las dos planificaciones tienen las mismas operaciones. Sean $p$ de $T_i$ y $q$ de $T_j$ en conflicto, con $p$ antes que $q$ en $S$. Entonces $T_i \to T_j$ es una arista, $T_i$ precede a $T_j$ en el orden topológico, y $p$ precede a $q$ en $S'$. Así, todo par en conflicto queda ordenado igual, y $S'$ es equivalente por conflictos a $S$.
+\end{proof}
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/schedules.py}{16}{42}{La prueba de conflicto, el \omterm{def:b3:transactions-and-recovery:schedule}{grafo de precedencia} y un orden \omterm{def:b3:transactions-and-recovery:schedule}{en serie} hallado eliminando repetidamente una transacción sin predecesores pendientes.}\label{lst:b3:transactions-and-recovery:schedules}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/schedules.txt}{Seis planificaciones juzgadas por sus grafos, y los 70 \omterm{def:b3:file-systems:raid}{entrelazados} posibles de dos transacciones que cada una lee y escribe $A$, y después $B$: solo 12 pasan.}\label{out:b3:transactions-and-recovery:schedules}
+
+La planificación \emph{entrelazada} pasa: $T_2$ toca $A$ solo después de que $T_1$ termine con él, y $B$ igual. La \emph{actualización perdida} falla: ambas leen $A$ antes de que escriba cualquiera, de modo que cada escritura borra el trabajo de la otra, y el grafo muestra ambas aristas. La planificación \emph{tres} falla con un ciclo que pasa por las tres transacciones, dibujado abajo, aunque ningún par de ellas por sí solo forma un ciclo.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, node distance=2.6cm, tx/.style={draw, circle, minimum size=0.9cm, fill=omDef!12}]
+  \node[tx] (t1) at (90:1.6) {$T_1$};
+  \node[tx] (t2) at (330:1.6) {$T_2$};
+  \node[tx] (t3) at (210:1.6) {$T_3$};
+  \draw[-{Stealth}, thick] (t1) to[bend left=18] node[right, align=left] {$R_1(A)$ luego $W_2(A)$} (t2);
+  \draw[-{Stealth}, thick] (t2) to[bend left=18] node[below=3pt] {$R_2(B)$ luego $W_3(B)$} (t3);
+  \draw[-{Stealth}, thick] (t3) to[bend left=18] node[left, align=right] {$R_3(C)$ luego $W_1(C)$} (t1);
+\end{tikzpicture}
+\par\smallskip{\small El \omterm{def:b3:transactions-and-recovery:schedule}{grafo de precedencia} de la planificación $R_1(A)\,W_2(A)\,R_2(B)\,W_3(B)\,R_3(C)\,W_1(C)$. Cada arista está etiquetada con el conflicto que la crea. El ciclo significa que ningún orden \omterm{def:b3:transactions-and-recovery:schedule}{en serie} tiene los mismos conflictos: $T_1$ tendría que ir antes que $T_2$, $T_2$ antes que $T_3$ y $T_3$ antes que $T_1$.}
+\end{omfigure}
+
+La última planificación, \emph{escrituras ciegas}, también falla la prueba, pero es seriable por vistas: ninguna transacción lee, y $T_3$ escribe ambos elementos al final, como en el orden \omterm{def:b3:transactions-and-recovery:schedule}{en serie} $T_1, T_2, T_3$. La \omterm{def:b3:transactions-and-recovery:schedule}{seriabilidad por vistas} acepta más planificaciones, esta entre ellas; el capítulo solo la menciona, y el ejercicio~\ref{exo:b3:transactions-and-recovery:7} desarrolla el ejemplo.
+
+\section{Bloqueo de dos fases}\label{sec:b3:transactions-and-recovery:2pl}
+
+Un planificador debe producir solo planificaciones seriables, sin saber de antemano lo que hará cada transacción. Los cerrojos le dan los medios: una lectura toma un cerrojo compartido sobre su elemento, que otros lectores pueden compartir; una escritura toma un cerrojo exclusivo, que nadie más puede mantener; una transacción que pide un cerrojo en conflicto con uno ya mantenido espera.
+
+\begin{definition}[Bloqueo de dos fases, bloqueo de dos fases estricto, aborto en cascada, planificación recuperable]\label{def:b3:transactions-and-recovery:2pl}
+Una transacción sigue el \emph{bloqueo de dos fases}\index{bloqueo de dos fases} cuando adquiere todos sus cerrojos antes de liberar cualquiera: una fase de crecimiento y luego una fase de reducción. El momento de su última adquisición es su \emph{punto de bloqueo}. Con el \emph{bloqueo de dos fases estricto}\index{bloqueo de dos fases estricto} mantiene además sus cerrojos exclusivos hasta que confirma o aborta; el planificador de este capítulo conserva todos sus cerrojos hasta entonces. Un \emph{aborto en cascada}\index{aborto en cascada} es el aborto de una transacción forzado porque leyó un valor escrito por una transacción que luego abortó. Una \emph{planificación recuperable}\index{planificación recuperable} es aquella en la que cada transacción confirma solo después de que hayan confirmado todas las transacciones cuyas escrituras leyó.
+\end{definition}
+
+La regla se remonta a Eswaran, Gray, Lorie y Traiger en 1976: su artículo define la transacción y la planificación y muestra que la consistencia exige que una transacción no pida ningún cerrojo nuevo después de liberar uno. % ledger: b3:eswaran-1976, b3:eswaran-2pl
+
+\begin{theorem}[El bloqueo de dos fases da seriabilidad por conflictos]\label{thm:b3:transactions-and-recovery:2pl}
+Si toda transacción sigue el \omterm{def:b3:transactions-and-recovery:2pl}{bloqueo de dos fases}, la planificación de las transacciones confirmadas es seriable por conflictos, y el orden de sus puntos de bloqueo es un orden \omterm{def:b3:transactions-and-recovery:schedule}{en serie} equivalente por conflictos.
+\end{theorem}
+
+\begin{proof}
+Sea $T_i \to T_j$ una arista del \omterm{def:b3:transactions-and-recovery:schedule}{grafo de precedencia}: una operación $p$ de $T_i$ sobre un elemento $x$ entra en conflicto con una operación posterior $q$ de $T_j$ sobre $x$. Al menos una de ellas es una escritura, así que los dos cerrojos sobre $x$ son incompatibles, y $T_j$ obtuvo su cerrojo solo después de que $T_i$ liberara el suyo (un cerrojo compartido que se convierte en exclusivo cuenta como adquisición). Llámense $\ell_i$ y $\ell_j$ los puntos de bloqueo. Por el \omterm{def:b3:transactions-and-recovery:2pl}{bloqueo de dos fases}, $T_i$ no liberó nada antes de $\ell_i$, así que $\ell_i \le$ la liberación del cerrojo de $T_i$ sobre $x$ $<$ la adquisición del cerrojo de $T_j$ sobre $x \le \ell_j$. Toda arista va, pues, de un punto de bloqueo anterior a otro estrictamente posterior; el grafo no tiene ciclos, y listar las transacciones por su punto de bloqueo es un orden topológico. El \cref{thm:b3:transactions-and-recovery:precedence} concluye.
+\end{proof}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=0.55cm, y=0.45cm]
+  \draw[-{Stealth}] (0,0) -- (11,0) node[below left] {tiempo};
+  \draw[-{Stealth}] (0,0) -- (0,5.2) node[above] {cerrojos retenidos};
+  \node[above] at (5.5,6.0) {bloqueo de dos fases};
+  \begin{scope}[xshift=7.15cm]
+    \draw[-{Stealth}] (0,0) -- (11,0) node[below left] {tiempo};
+    \draw[-{Stealth}] (0,0) -- (0,5.2) node[above] {cerrojos retenidos};
+    \node[above] at (5.5,6.0) {bloqueo de dos fases estricto};
+  \end{scope}
+  \draw[omDef, very thick] (0,0) -- (1,0) -- (1,1) -- (2.5,1) -- (2.5,2) -- (4,2) -- (4,3) -- (5,3) -- (5,4) -- (6,4) -- (6,3) -- (7.2,3) -- (7.2,2) -- (8.3,2) -- (8.3,1) -- (9.2,1) -- (9.2,0) -- (10,0);
+  \draw[dashed] (6,0) -- (6,4.6) node[above, font=\scriptsize] {punto de bloqueo};
+  \node[font=\scriptsize] at (3,4.4) {crecimiento};
+  \node[font=\scriptsize] at (8.6,3.4) {reducción};
+  \begin{scope}[xshift=7.15cm]
+    \draw[omThm, very thick] (0,0) -- (1,0) -- (1,1) -- (2.5,1) -- (2.5,2) -- (4,2) -- (4,3) -- (5,3) -- (5,4) -- (9.2,4) -- (9.2,0) -- (10,0);
+    \draw[dashed] (9.2,0) -- (9.2,4.6) node[above, font=\scriptsize] {commit};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Cerrojos retenidos por una transacción a lo largo del tiempo. Con el \omterm{def:b3:transactions-and-recovery:2pl}{bloqueo de dos fases}, el número de cerrojos solo crece hasta el punto de bloqueo y después solo disminuye. El \omterm{def:b3:transactions-and-recovery:2pl}{bloqueo de dos fases estricto} mantiene cada cerrojo hasta el commit y los libera todos a la vez, de modo que ninguna otra transacción lee nunca un valor que todavía podría ser deshecho.}
+\end{omfigure}
+
+Liberar cerrojos pronto, como en el panel de la izquierda, permite que otra transacción lea una escritura de $T_i$ antes de que $T_i$ confirme; si $T_i$ aborta después, el lector también debe abortar, un \omterm{def:b3:transactions-and-recovery:2pl}{aborto en cascada}, y si el lector ya ha confirmado, la planificación ni siquiera es recuperable. El \omterm{def:b3:transactions-and-recovery:2pl}{bloqueo de dos fases estricto} descarta ambas situaciones (el ejercicio~\ref{exo:b3:transactions-and-recovery:9}), y por eso lo usan las bases de datos. El planificador siguiente ejecuta transacciones escritas como programas, en un orden dado paso a paso, e imprime lo que hace cada solicitud de cerrojo.
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/twopl.py}{20}{52}{El gestor de cerrojos toma dos decisiones: quién bloquea una solicitud y qué hace cada paso. Un commit libera todo de una vez: \omterm{def:b3:transactions-and-recovery:2pl}{bloqueo de dos fases estricto}.}\label{lst:b3:transactions-and-recovery:twopl}
+
+La espera crea el peligro del \cref{ch:b3:concurrency}: dos transacciones que mantienen cada una un cerrojo que quiere la otra.
+
+\begin{definition}[Grafo de espera, herir--esperar, esperar--morir]\label{def:b3:transactions-and-recovery:deadlock}
+El \emph{grafo de espera}\index{grafo de espera} tiene un nodo por cada transacción activa y una arista $T_i \to T_j$ cuando $T_i$ espera un cerrojo que $T_j$ mantiene; con un cerrojo por solicitud, las transacciones están en \omterm{def:b3:concurrency:deadlock}{interbloqueo} exactamente cuando el grafo tiene un ciclo. En su lugar, dos esquemas impiden los ciclos, dando a cada transacción una marca de tiempo al comenzar —cuanto menor, más antigua—, que se conserva si se reinicia. Con \emph{esperar--morir}\index{esperar--morir} una transacción más antigua que pide un cerrojo mantenido por una más joven espera, y una más joven que pide un cerrojo que mantiene una más antigua aborta (muere). Con \emph{herir--esperar}\index{herir--esperar} una transacción más antigua que pide un cerrojo mantenido por una más joven aborta a la más joven (la hiere), y una más joven que pide un cerrojo espera.
+\end{definition}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/twopl.txt}{Tres ejecuciones. Sin elementos compartidos nada espera; cuando $T_2$ quiere $A$, espera el commit de $T_1$; cuando cada una tiene lo que necesita la otra, se encuentra el ciclo y se aborta la transacción más joven.}\label{out:b3:transactions-and-recovery:twopl}
+
+El planificador busca un ciclo cada vez que una transacción empieza a esperar, siguiendo las aristas desde ella, y aborta la transacción más joven del ciclo; un sistema real la reiniciaría. Un \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de espera} es la otra respuesta: no necesita grafo, pero también aborta transacciones que solo eran lentas.
+
+\section{Concurrencia multiversión}\label{sec:b3:transactions-and-recovery:mvcc}
+
+Con bloqueo, un lector espera a un escritor y un escritor a un lector. Si la base de datos conserva el valor antiguo al escribir uno nuevo, un lector puede leer el valor antiguo y nadie espera.
+
+\begin{definition}[Control de concurrencia multiversión, aislamiento por instantánea, aislamiento por instantánea serializable]\label{def:b3:transactions-and-recovery:mvcc}
+Con \emph{control de concurrencia multiversión}\index{control de concurrencia multiversión} cada elemento conserva varias versiones, cada una etiquetada con la marca de tiempo de confirmación de la transacción que la escribió. Con \emph{aislamiento por instantánea}\index{aislamiento por instantánea} una transacción lee, para cada elemento, la versión más reciente confirmada antes de su comienzo, junto con sus propias escrituras; dos transacciones son concurrentes cuando cada una comienza antes de que confirme la otra, y de dos transacciones concurrentes que escriben el mismo elemento, la segunda en confirmar aborta (gana el primero en confirmar). El \emph{aislamiento por instantánea serializable}\index{aislamiento por instantánea serializable} añade una comprobación en la confirmación que aborta una transacción en una estructura peligrosa: aquella en la que ha leído un elemento que escribe una transacción concurrente y ha escrito un elemento que lee una transacción concurrente.
+\end{definition}
+
+Una lectura de $T_i$ de una versión más antigua que la que escribe una $T_j$ concurrente es una \emph{antidependencia lectura--escritura} $T_i \to T_j$: en cualquier orden \omterm{def:b3:transactions-and-recovery:schedule}{en serie} equivalente, $T_i$ debe ir primero, pues no vio la escritura de $T_j$. El \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea} lo describieron por primera vez Berenson y sus coautores en 1995, y lo implementaron Oracle y Microsoft SQL Server. % ledger: b3:fekete-si-first, b3:berenson-1995
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/mvcc.py}{46}{61}{Confirmación con \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea}: gana el primero en confirmar; después, con \code{ssi}, la comprobación de la estructura peligrosa y, por último, las nuevas versiones.}\label{lst:b3:transactions-and-recovery:mvcc}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/mvcc.txt}{Dos transacciones toman cada una una copia de un libro: la segunda confirmación aborta. Dos médicos salen de guardia cada uno porque vieron al otro de guardia: ambos confirman y nadie queda de guardia. El \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea serializable} aborta a uno de ellos.}\label{out:b3:transactions-and-recovery:mvcc}
+
+Los médicos son una anomalía de escritura sesgada. Cada transacción lee ambas filas, escribe una distinta y confirma; ningún elemento lo escriben las dos, así que la regla de gana el primero en confirmar no se activa, y ninguna transacción vio un valor que otra no hubiera confirmado. El resultado es el que ningún orden \omterm{def:b3:transactions-and-recovery:schedule}{en serie} produce: en un orden \omterm{def:b3:transactions-and-recovery:schedule}{en serie}, el segundo médico habría visto salir de guardia al primero.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1cm, y=1cm]
+  \draw[thick] (0,1.6) node[left] {$T_1$ (Alice)} -- (9.4,1.6);
+  \draw[thick] (0,0) node[left] {$T_2$ (Bob)} -- (9.4,0);
+  \foreach \y in {0,1.6} \fill[omDef] (0.3,\y) circle (2.5pt);
+  \node[above, font=\scriptsize] at (0.3,1.7) {instantánea};
+  \node[below, font=\scriptsize] at (0.3,-0.1) {instantánea};
+  \node[above, align=center, font=\scriptsize] at (2.2,1.7) {lee $A$, $B$:\\ ambos de guardia};
+  \node[below, align=center, font=\scriptsize] at (3.2,-0.1) {lee $A$, $B$:\\ ambos de guardia};
+  \node[above, font=\scriptsize] at (4.8,1.7) {escribe $A$ = off};
+  \node[below, font=\scriptsize] at (5.8,-0.1) {escribe $B$ = off};
+  \fill[omThm] (6.8,1.6) circle (2.5pt) node[above, font=\scriptsize] {confirmación};
+  \fill[omThm] (8.3,0) circle (2.5pt) node[below, font=\scriptsize] {confirmación};
+  \draw[-{Stealth}, dashed, omThm] (2.4,1.45) -- (5.7,0.15);
+  \draw[-{Stealth}, dashed, omThm] (3.2,0.15) -- (4.8,1.45);
+\end{tikzpicture}
+\par\smallskip{\small Anomalía de escritura sesgada con \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea}. Cada transacción lee la instantánea tomada al comenzar, así que ninguna ve la escritura de la otra; los elementos escritos son distintos, de modo que ambas confirman. Las flechas discontinuas son las dos antidependencias lectura--escritura: desde $T_1$ al leer $B$ hasta la escritura de $T_2$ sobre él, y desde la lectura que $T_2$ hace de $A$ hasta la escritura de $T_1$. Una en cada sentido, forman el ciclo que busca el \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea serializable}.}
+\end{omfigure}
+
+El \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea} descarta la actualización perdida, pero permite la anomalía de escritura sesgada (véase el \cref{exo:b3:transactions-and-recovery:12}). Fekete y sus coautores propusieron en 2005 una teoría de cuándo un programa puede ejecutarse de forma no serializable bajo \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea}, y formas de modificar un programa para que no pueda; Cahill, Röhm y Fekete mostraron en 2008 que la anomalía de escritura sesgada se evita detectando y abortando tripletas peligrosas de transacciones concurrentes, y su método se convirtió en el nivel Serializable de PostgreSQL~9.1. % ledger: b3:fekete-2005, b3:fekete-theory, b3:cahill-2008, b3:cahill-dangerous, b3:ssi-postgres
+La comprobación en \code{mvcc.py} es la forma más simple de la idea: en su propia confirmación, una transacción con antidependencias tanto entrantes como salientes entre transacciones concurrentes aborta. Eso aborta más veces de las necesarias, e impide la anomalía de escritura sesgada, pero no es completo, pues cada transacción se comprueba una sola vez, al confirmar. La anomalía de solo lectura de Fekete la supera. $T_2$ lee dos cuentas, $X = 0$ e $Y = 0$; $T_1$ deposita 20 en $Y$ y confirma; $T_3$ comienza; $T_2$, que no vio ningún depósito, retira 10 de $X$ con una penalización de 1 y confirma, pues nadie ha leído $X$ todavía; $T_3$ lee $X = 0$ e $Y = 20$ y confirma. El ciclo $T_2 \to T_1 \to T_3 \to T_2$ tiene una arista escritura--lectura, y $T_2$, su pivote, había confirmado antes de que apareciera su antidependencia entrante; ningún orden \omterm{def:b3:transactions-and-recovery:schedule}{en serie} da a $T_3$ su vista. El método de Cahill conserva los indicadores de las transacciones confirmadas y aborta aquí a $T_3$. Una prueba del capítulo ejecuta esta planificación con \code{mvcc.py} y comprueba que las tres transacciones confirman.
+
+\section{Niveles de aislamiento en la práctica}\label{sec:b3:transactions-and-recovery:isolation}
+
+Un nivel de aislamiento indica las anomalías que una base de datos descarta (véase el volumen del segundo año). Los niveles se corresponden con los mecanismos de este capítulo. Read uncommitted no toma ningún cerrojo de lectura. Read committed toma un cerrojo de lectura solo durante cada lectura, o lee una instantánea tomada en cada sentencia. Repeatable read mantiene los cerrojos de lectura y escritura hasta el final de la transacción, pero no bloquea rangos, así que una consulta repetida puede encontrarse con una fila fantasma insertada entre medias. % ledger: b3:repeatable-read-phantom
+Serializable necesita más: un cerrojo sobre cada fila que pueda abarcar una condición, incluidas las filas que todavía no existen.
+
+\begin{definition}[Cerrojo de predicado]\label{def:b3:transactions-and-recovery:isolation}
+Un \emph{cerrojo de predicado}\index{cerrojo de predicado} bloquea el conjunto de filas que cumplen una condición, como \code{member_id = 41}, en lugar de filas por su nombre: una inserción o una actualización que produzca una fila que la cumple entra en conflicto con el cerrojo. Bloquear el rango de claves de un índice que abarca la condición es una forma más barata y más gruesa de hacerlo.
+\end{definition}
+
+Berenson y sus coautores criticaron las definiciones del estándar SQL de 1992: el \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea} no muestra ninguna de las anomalías que el estándar prohíbe, y sin embargo no es serializable. % ledger: b3:berenson-si
+Un nivel definido por una lista de anomalías prohibidas es, por tanto, más débil de lo que su nombre podría sugerir.
+
+SQLite ejecuta toda transacción de forma serializable: lo que una conexión cambia es invisible para las demás hasta que confirma. % ledger: b3:sqlite-serializable
+En su modo por defecto, el de diario de deshacer, bloquea todo el archivo. Los lectores tienen cerrojos SHARED, cualquier número a la vez; un futuro escritor tiene el cerrojo RESERVED único mientras prepara sus cambios en memoria; para escribir el archivo al confirmar necesita el cerrojo EXCLUSIVE, y espera en PENDING a que terminen los lectores. % ledger: b3:sqlite-locks
+Un \code{BEGIN} simple no inicia nada hasta el primer acceso, mientras que \code{BEGIN IMMEDIATE} inicia de inmediato una transacción de escritura y falla con \code{SQLITE_BUSY} si hay otra activa. % ledger: b3:sqlite-begin
+En modo WAL, en cambio, un lector ve una instantánea de la base de datos tal como estaba cuando empezó su lectura; los lectores no bloquean al escritor, ni el escritor a los lectores, pero solo hay un escritor a la vez. % ledger: b3:sqlite-wal-snapshot
+El script siguiente maneja dos conexiones a un mismo archivo desde un único programa de Python, paso a paso, con un \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de espera} de cero, de modo que un paso que tendría que esperar falla de inmediato y la ejecución es siempre la misma.
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/sqlite_isolation.py}{30}{44}{Los mismos pasos en ambos modos de diario: A actualiza, B intenta escribir y luego lee, A confirma mientras B lee.}\label{lst:b3:transactions-and-recovery:sqlite}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/sqlite_isolation.txt}{En modo de diario de deshacer, A no puede confirmar mientras B tiene su cerrojo SHARED, y confirma después de que B termine. En modo WAL, A confirma de inmediato, y B sigue leyendo 3 de su instantánea hasta que termina.}\label{out:b3:transactions-and-recovery:sqlite}
+
+Algunos invariantes abarcan varias filas: la biblioteca permite que un socio tenga como máximo cinco libros en préstamo a la vez. Cualquier programa que preste libros podría comprobarlo, pero la comprobación es más segura en la base de datos, donde ningún programa puede olvidarla.
+
+\begin{definition}[Disparador]\label{def:b3:transactions-and-recovery:trigger}
+Un \emph{disparador}\index{disparador} es una sentencia almacenada en la base de datos que se ejecuta automáticamente antes o después de cada inserción, actualización o borrado en una tabla dada, para cada fila afectada; puede leer la fila mediante \code{NEW} y \code{OLD} y abortar la sentencia que lo activó.
+\end{definition}
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/trigger.sql}{4}{9}{Un \omterm{def:b3:transactions-and-recovery:trigger}{disparador} que rechaza un sexto préstamo al mismo socio.}\label{lst:b3:transactions-and-recovery:trigger}
+
+\omoutput[1,18-40]{code/bachelor-3/23-transactions-and-recovery/outputs/trigger.txt}{El socio 41 toma prestados cuatro libros y luego un quinto; el sexto es rechazado y el recuento se mantiene en cinco.}\label{out:b3:transactions-and-recovery:trigger}
+
+\code{RAISE(ABORT, ...)} termina la sentencia con un error, y la sexta fila no se inserta. % ledger: b3:sqlite-raise
+El \omterm{def:b3:transactions-and-recovery:trigger}{disparador} mantiene su invariante frente a préstamos concurrentes solo porque SQLite es serializable; con \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea}, dos préstamos contados desde la misma instantánea podrían superar ambos la comprobación, otra anomalía de escritura sesgada.
+
+\section{Registro de escritura anticipada y recuperación}\label{sec:b3:transactions-and-recovery:recovery}
+
+El \omterm{def:b3:database-storage:buffer}{grupo de búferes} del \cref{ch:b3:database-storage} escribe páginas cuando necesita marcos, no cuando terminan las transacciones. Así, una página puede llegar al disco con cambios de una transacción que no ha confirmado (\emph{robo}), y las páginas de una transacción confirmada pueden seguir solo en memoria (\emph{sin forzado}). Tras una caída, el disco contiene una mezcla, y un registro debe indicar cómo repararla.
+
+\begin{definition}[Registro de escritura anticipada, registro de deshacer, registro de rehacer, número de secuencia del registro, punto de control]\label{def:b3:transactions-and-recovery:wal}
+Un \emph{registro de escritura anticipada}\index{registro de escritura anticipada} es un archivo de solo adición de registros que describen cada cambio, cuyos registros llegan al disco antes que las páginas que describen. Cada registro tiene un \emph{número de secuencia del registro}\index{número de secuencia del registro} (LSN), creciente a lo largo del registro, y cada página lleva el LSN del último registro aplicado a ella, su LSN de página. Un registro de actualización contiene una parte de \emph{registro de rehacer}\index{registro de rehacer}, el valor nuevo, para repetir el cambio, y una parte de \emph{registro de deshacer}\index{registro de deshacer}, el valor antiguo, para cancelarlo; un registro de compensación, o CLR, anota un deshacer ya realizado. Un \emph{punto de control}\index{punto de control} es un registro de las transacciones activas con sus últimos LSN, y de las \omterm{def:b3:database-storage:buffer}{páginas sucias} con, para cada una, el LSN de su primer cambio aún no escrito en disco (su recLSN), desde el que la recuperación puede empezar a leer.
+\end{definition}
+
+Dos reglas hacen suficiente el registro. La regla WAL: una página va al disco solo después de todos los registros que la describen. La regla de confirmación: una transacción queda confirmada cuando su registro de confirmación está en disco, así que el registro se escribe en disco hasta ese punto antes de que la confirmación retorne. La recuperación sigue entonces las tres pasadas de ARIES, el algoritmo de Mohan, Haderle, Lindsay, Pirahesh y Schwarz publicado en 1992, diseñado para robo y sin forzado, y usado por IBM Db2 y Microsoft SQL Server. % ledger: b3:mohan-1992, b3:aries-principles
+
+\begin{definition}[Recuperación ARIES]\label{def:b3:transactions-and-recovery:aries}
+\emph{Análisis} lee el registro desde el último \omterm{def:b3:transactions-and-recovery:wal}{punto de control} y reconstruye la tabla de transacciones activas en el momento de la caída, las \emph{transacciones perdedoras}, y la \omterm{def:b3:virtual-memory:paging}{tabla de páginas} sucias. \emph{Rehacer} repite la historia: desde el menor recLSN, vuelve a aplicar cada actualización y CLR cuyo LSN de página muestra que no está en su página, incluidos los registros de las perdedoras. \emph{Deshacer} revierte a las perdedoras, del registro más reciente al más antiguo, escribiendo un CLR por cada actualización que deshace; el \code{undo_next} del CLR apunta al siguiente registro por deshacer, de modo que un CLR encontrado más tarde nunca se deshace dos veces.
+\end{definition}
+
+La mini base de datos de \code{minidb.py} tiene ocho elementos en cuatro páginas, un \omterm{def:b3:database-storage:buffer}{grupo de búferes} que roba y no fuerza, un registro que se escribe en disco por la regla WAL y al confirmar, deshacer con CLR y \omterm{def:b3:transactions-and-recovery:wal}{puntos de control}. Cada escritura en su disco simulado, de un registro o de una página, es un evento tras el cual se copia el disco: una caída tras ese evento deja exactamente esa copia.
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/minidb.py}{132}{166}{Deshacer: los registros de las perdedoras, del más reciente al más antiguo, cada actualización deshecha y registrada como CLR; una caída durante la recuperación se inyecta antes de un CLR.}\label{lst:b3:transactions-and-recovery:undo}
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/crash_all.py}{10}{33}{La carga de trabajo: cinco transacciones, dos páginas robadas, un \omterm{def:b3:transactions-and-recovery:wal}{punto de control}, un deshacer, dos confirmaciones; $T_4$ y $T_5$ nunca confirman.}\label{lst:b3:transactions-and-recovery:workload}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/crash_all.txt}{Una caída tras cada una de las 23 escrituras en el disco, recuperada cada vez: siempre las escrituras de las transacciones confirmadas y ninguna otra. Antes de la recuperación solo eran correctos los dos discos más antiguos. Una segunda caída durante el deshacer, en cada uno de los 59 puntos, también se recupera.}\label{out:b3:transactions-and-recovery:crash}
+
+\begin{theorem}[La recuperación es correcta]\label{thm:b3:transactions-and-recovery:recovery}
+Supóngase que las transacciones mantienen sus cerrojos exclusivos hasta el final, como en el \omterm{def:b3:transactions-and-recovery:2pl}{bloqueo de dos fases estricto}, y que se cumplen las reglas WAL y de confirmación. Tras una caída en cualquier instante, el análisis, el rehacer y el deshacer dejan a cada elemento con el valor de la última escritura sobre él realizada por una transacción cuyo registro de confirmación está en disco, o con su valor inicial si no hay ninguna.
+\end{theorem}
+
+\begin{proof}
+\emph{Tras el rehacer, cada página contiene el efecto de cada actualización y CLR duradero, en orden de registro.} Una página en disco contiene el efecto de los registros con LSN no mayor que su LSN de página, todos duraderos por la regla WAL. Un registro duradero $r$ de la página $P$ que no está en disco tiene $\mathit{lsn}(r)$ por encima del LSN de página de $P$, así que $P$ estaba sucia desde $r$ en adelante: o bien $P$ estaba en la \omterm{def:b3:virtual-memory:paging}{tabla de páginas} sucias del \omterm{def:b3:transactions-and-recovery:wal}{punto de control} con un recLSN no mayor que $\mathit{lsn}(r)$, o bien estaba limpia en el \omterm{def:b3:transactions-and-recovery:wal}{punto de control}, $r$ es posterior, y el análisis añade $P$ con un recLSN no mayor que $\mathit{lsn}(r)$. El rehacer lee desde el menor recLSN, encuentra $r$ y lo aplica, ya que el LSN de página de $P$ está por debajo de $\mathit{lsn}(r)$; los registros que ya están en la página se omiten con la misma prueba. Los registros que no estaban en disco en el momento de la caída tampoco llegaron a ninguna página, por la regla WAL.
+
+\emph{Las transacciones perdedoras son exactamente las que tienen actualizaciones duraderas y ningún registro de confirmación ni de fin duradero.} Esto es lo que calcula el análisis a partir de la tabla del \omterm{def:b3:transactions-and-recovery:wal}{punto de control} y de los registros posteriores a él.
+
+\emph{Tras el deshacer, cada elemento tiene su valor correcto.} Considérese un elemento $x$. Como los cerrojos exclusivos se mantienen hasta el final, las escrituras sobre $x$ llegan en bloques, una transacción cada vez, terminando cada bloque en la confirmación de esa transacción o en su deshacer completo mediante CLR, antes de que nadie más escriba $x$. Tras el rehacer, $x$ contiene la última escritura duradera sobre él. Si esa escritura pertenece a una transacción confirmada, o a un deshacer ya terminado, $x$ es correcto: un deshacer terminado restauró el valor anterior a su bloque. En otro caso, el último bloque pertenece a una perdedora $L$, quizá ya deshecha en parte. El deshacer sigue la cadena de $L$ desde su último registro; el \code{undo_next} de un CLR salta las actualizaciones ya deshechas, y cada actualización restante de $x$ se deshace en orden decreciente de LSN, terminando con el valor anterior a la primera escritura de $L$ sobre $x$: el valor que dejó el bloque anterior, que es correcto por el mismo argumento. Deshacer varias transacciones perdedoras, siempre empezando por el registro más reciente, nunca se entrelaza de forma incorrecta, pues sus escrituras tocan elementos disjuntos mientras están activas.
+\end{proof}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/recovery_trace.txt}{El registro durable en el momento de la caída 22, tras escribirse la página 3, las cuatro páginas en disco y las tres pasadas. El rehacer vuelve a aplicar el único registro que no está en disco, la escritura confirmada de $T_2$ sobre $d$; el deshacer cancela $T_4$ y $T_5$.}\label{out:b3:transactions-and-recovery:trace}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=0.78cm, y=1cm, rec/.style={draw, minimum width=0.7cm, minimum height=0.55cm, inner sep=0pt}]
+  \foreach \i/\k in {1/u1,2/u2,3/u1,4/c1,5/e1,6/u3,7/u2,8/ck,9/u4,10/u3,11/clr,12/clr,13/e3,14/c2,15/e2,16/u5,17/u4} {
+    \node[rec] (r\i) at (\i,0) {\i};
+    \node[below=1pt of r\i] {\k};
+  }
+  \node[rec, fill=omDef!25] at (8,0) {8};
+  \draw[very thick, omThm] (17.55,-0.6) -- (17.55,0.6) node[above] {caída};
+  \draw[-{Stealth}, thick] (8,0.45) -- node[above] {análisis} (17,0.45);
+  \draw[-{Stealth}, thick, omDef] (1,1.3) -- node[above] {rehacer desde el menor recLSN, 1: solo se vuelve a aplicar el registro 7} (17,1.3);
+  \draw[omDef] (1,1.3) -- (1,0.3);
+  \draw[-{Stealth}, thick, omThm] (17,-0.75) to[bend left=40] (16,-0.75);
+  \draw[-{Stealth}, thick, omThm] (16,-0.75) to[bend left=12] node[below] {deshacer: registros 17 ($T_4$), 16 ($T_5$), 9 ($T_4$)} (9,-0.75);
+\end{tikzpicture}
+\par\smallskip{\small Registro de la traza de recuperación, registro a registro: $u_i$ una actualización de $T_i$, $c_i$ una confirmación, $e_i$ un registro de fin, \textit{ck} el \omterm{def:b3:transactions-and-recovery:wal}{punto de control} (sombreado), \textit{clr} los registros de compensación del deshacer de $T_3$. El análisis lee desde el \omterm{def:b3:transactions-and-recovery:wal}{punto de control}, el rehacer desde el LSN 1, y el deshacer recorre hacia atrás las actualizaciones de las transacciones perdedoras 17, 16 y 9.}
+\end{omfigure}
+
+La traza muestra por qué el rehacer también repite la historia de las transacciones perdedoras. El registro 9, la escritura de $T_4$ sobre $g$, ya está en disco, y también el registro 16; si faltara cualquiera de los dos, el rehacer lo habría vuelto a aplicar, de modo que el deshacer, que escribe los valores antiguos que $T_4$ y $T_5$ registraron, parte del estado que describe el registro. Un rehacer que los omitiera funcionaría aquí, pero el ejercicio~\ref{exo:b3:transactions-and-recovery:5} encuentra la única caída en la que omitir un registro de compensación de una transacción perdedora deja un valor incorrecto.
+
+\section{Ejercicios}\label{sec:b3:transactions-and-recovery:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:1}
+Dibújese el \omterm{def:b3:transactions-and-recovery:schedule}{grafo de precedencia} de cada planificación e indíquese si es seriable por conflictos; si lo es, dése un orden \omterm{def:b3:transactions-and-recovery:schedule}{en serie} equivalente.\newline (a)~$R_1(A)\,R_2(B)\,W_1(B)\,W_2(A)$.\newline (b)~$R_1(A)\,W_1(A)\,R_2(A)\,R_1(B)\,W_1(B)\,W_2(B)$.\newline (c)~$R_2(A)\,R_1(B)\,W_2(A)\,R_3(A)\,W_1(B)\,W_3(B)\,R_2(B)$.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:2}
+¿Cuáles de estas planificaciones puede ejecutar exactamente tal como están escritas el planificador de \omterm{def:b3:transactions-and-recovery:2pl}{bloqueo de dos fases estricto} del \cref{lst:b3:transactions-and-recovery:twopl}, siendo $C_i$ el commit de $T_i$? (a)~$R_1(A)\,R_2(A)\,W_1(B)\,W_2(C)\,C_1\,C_2$. (b)~$R_1(A)\,W_2(A)\,C_1\,C_2$. (c)~$W_1(A)\,C_1\,R_2(A)\,W_2(A)\,C_2$. (d)~la planificación \emph{entrelazada} de la \cref{out:b3:transactions-and-recovery:schedules} seguida de $C_1\,C_2$. ¿Qué muestra (d) sobre el teorema del \omterm{def:b3:transactions-and-recovery:2pl}{bloqueo de dos fases}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:3}
+Indíquese la anomalía que muestra cada traza, siendo $x$ e $y$ iguales a 10 al principio. (a)~$T_1$ escribe $x = 20$; $T_2$ lee $x = 20$; $T_1$ deshace. (b)~$T_1$ lee $x = 10$; $T_2$ escribe $x = 20$ y hace commit; $T_1$ lee $x = 20$. (c)~$T_1$ cuenta las filas con \code{copies > 0}: 3; $T_2$ inserta una fila así y hace commit; $T_1$ vuelve a contar: 4. (d)~$T_1$ y $T_2$ leen cada uno $x + y = 20$, que debe mantenerse en al menos 10, y cada una reduce en 10 un elemento distinto; ambas hacen commit.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:4}
+Sin mirar la \cref{out:b3:transactions-and-recovery:sqlite}, anticípese para cada modo de diario qué pasos del \cref{lst:b3:transactions-and-recovery:sqlite} fallan y qué devuelven las tres lecturas de B. Explíquese cada fallo por los cerrojos de SQLite, y por qué el commit de A se reintenta en un solo modo.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:5}
+\code{ex5_redo.py} recupera con una pasada de rehacer que solo vuelve a aplicar los registros de las transacciones con commit, ya que las demás se van a deshacer de todos modos. Ejecútese en cada punto de caída del \cref{lst:b3:transactions-and-recovery:workload}. ¿En qué caída falla, qué elemento queda con un valor incorrecto y por qué? ¿Por qué el atajo sería correcto si las páginas nunca se robaran?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:6}
+Escríbase \code{WaitDie}, una subclase del planificador del \cref{lst:b3:transactions-and-recovery:twopl} cuyo \code{on_wait} aplique esperar–morir, siendo el número de una transacción su marca de tiempo. Compruébese, con programas aleatorios, que toda espera permitida es de una transacción más antigua a una más joven, y cuéntense los \omterm{def:b3:file-systems:raid}{entrelazados} del problema de los médicos en los que se aborta una transacción.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:7}
+Muéstrese que la planificación de \emph{escrituras ciegas} de la \cref{out:b3:transactions-and-recovery:schedules} es seriable por vistas pero no seriable por conflictos. Después pruébese que toda planificación seriable por conflictos es seriable por vistas.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:8}
+Dos transacciones leen y luego escriben, cada una, los elementos $x_1, \ldots, x_k$ en este orden. Cuéntense a mano sus \omterm{def:b3:file-systems:raid}{entrelazados} seriables para $k = 1$. Pruébese que un \omterm{def:b3:file-systems:raid}{entrelazado} es seriable por conflictos exactamente cuando, en cada elemento, las dos operaciones de una transacción preceden a las dos de la otra, y la misma transacción va primero en todos los elementos. Cuéntense con un programa para $k \le 4$.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:9}
+Pruébese que toda planificación producida por el \omterm{def:b3:transactions-and-recovery:2pl}{bloqueo de dos fases estricto} es recuperable y no contiene ningún \omterm{def:b3:transactions-and-recovery:2pl}{aborto en cascada}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:transactions-and-recovery:10}
+Pruébese que esperar–morir nunca permite que se forme un \omterm{def:b3:concurrency:deadlock}{interbloqueo}, y que si una transacción abortada se reinicia con su marca de tiempo original, toda transacción acaba haciendo commit, bajo la hipótesis de que cada transacción, una vez que tiene todos sus cerrojos, termina en tiempo finito. ¿Se cumple lo mismo para herir–esperar?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:transactions-and-recovery:11}
+Pruébese que la recuperación es \omterm{def:b3:file-systems:consistency}{idempotente} ante caídas durante la propia recuperación: si la propia recuperación cae después de escribir algunos registros de compensación, una nueva recuperación desde el registro ampliado da el mismo resultado que una sola recuperación sin interrupciones. \code{crash_all.py} lo comprueba en 59 puntos.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:transactions-and-recovery:12}
+Pruébese que el \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea} nunca permite una actualización perdida: dos transacciones concurrentes que leen y escriben un mismo elemento no pueden hacer commit ambas. Muéstrese con la planificación de los médicos que sí permite una anomalía de escritura sesgada. Después pruébese la condición en la que se basa el \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea serializable}: si una ejecución bajo \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea} no es serializable, alguna transacción tiene una antidependencia de lectura–escritura entrante y otra saliente, y ambas con transacciones concurrentes.
+\end{exercise}
+
+\section{Problema de fin de semana}\label{sec:b3:transactions-and-recovery:problem}
+
+\begin{problem}[{Problema de fin de semana --- Dos médicos de guardia en la clínica de Brenmoor}]\label{pb:b3:transactions-and-recovery:1}
+La regla de la clínica de Brenmoor es que al menos uno de sus dos médicos, Alice y Bob, esté de guardia por la noche. El cuadrante es una tabla con una fila por médico; un médico que sale de guardia ejecuta una transacción de cuatro pasos: lee la fila de Alice, lee la fila de Bob, marca su propia fila como fuera de guardia si ambos estaban de guardia, y hace commit. Una tarde, ambos médicos piden salir de guardia en el mismo momento. Este problema ejecuta todos los \omterm{def:b3:file-systems:raid}{entrelazados} de sus dos transacciones bajo varios protocolos y cuenta las noches en que se incumple la regla.
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/doctors.py}{18}{37}{Un \omterm{def:b3:file-systems:raid}{entrelazado} bajo \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea}; con \code{materialise}, ambas transacciones también escriben una fila compartida.}\label{lst:b3:transactions-and-recovery:doctors}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/doctors.txt}{Todos los \omterm{def:b3:file-systems:raid}{entrelazados} de las dos transacciones bajo cuatro protocolos: cuántas veces no queda nadie de guardia y cuántas veces se aborta una transacción.}\label{out:b3:transactions-and-recovery:doctors}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- El invariante.}
+\begin{enumerate}
+  \item Escríbanse las dos transacciones como planificaciones de lecturas y escrituras, $T_1$ para Alice y $T_2$ para Bob, siendo condicional la escritura.
+  \item Muéstrese que cada transacción por sí sola mantiene la regla.
+  \item Muéstrese que ambos órdenes \omterm{def:b3:transactions-and-recovery:schedule}{en serie} mantienen la regla, e indíquese qué encuentra cada médico en cada uno.
+  \item ¿Cuántos \omterm{def:b3:file-systems:raid}{entrelazados} de las dos transacciones hay, contados como órdenes de sus ocho pasos?
+  \item ¿Cuántos de ellos son \omterm{def:b3:transactions-and-recovery:schedule}{en serie}?
+  \item Dibújese el \omterm{def:b3:transactions-and-recovery:schedule}{grafo de precedencia} del \omterm{def:b3:file-systems:raid}{entrelazado} $R_1(A)\,R_2(A)\,R_1(B)\,R_2(B)\,W_1(A)\,W_2(B)$. ¿Es serializable?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- Todos los entrelazados.}
+\begin{enumerate}[resume]
+  \item Bajo \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea}, ¿en qué \omterm{def:b3:file-systems:raid}{entrelazados} ve cada médico a ambos de guardia?
+  \item ¿Por qué nunca se activa aquí la regla «gana el primero en hacer commit»?
+  \item ¿Cuántos \omterm{def:b3:file-systems:raid}{entrelazados} incumplen la regla bajo \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea}, según la \cref{out:b3:transactions-and-recovery:doctors}? Explíquese el número.
+  \item Bajo \omterm{def:b3:transactions-and-recovery:2pl}{bloqueo de dos fases estricto}, ¿por qué ningún \omterm{def:b3:file-systems:raid}{entrelazado} incumple la regla?
+  \item ¿En qué \omterm{def:b3:file-systems:raid}{entrelazados} se produce un \omterm{def:b3:concurrency:deadlock}{interbloqueo}, y cuántos son?
+  \item ¿Por qué los demás \omterm{def:b3:file-systems:raid}{entrelazados} se ejecutan sin \omterm{def:b3:concurrency:deadlock}{interbloqueo}?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- La anomalía.}
+\begin{enumerate}[resume]
+  \item Nómbrese la anomalía e indíquense las dos antidependencias de lectura–escritura de una noche en que se incumple la regla.
+  \item ¿Por qué no la detecta la comprobación de lectura sucia, de lectura no repetible y de lectura fantasma de un nivel de aislamiento?
+  \item ¿Lo permitiría SQLite en modo WAL, con cada transacción iniciada con un simple \code{BEGIN}? ¿Y con \code{BEGIN IMMEDIATE}?
+  \item ¿Cómo se comportaría un \omterm{def:b3:transactions-and-recovery:trigger}{disparador} como el del \cref{lst:b3:transactions-and-recovery:trigger} frente a esta anomalía bajo \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea}?
+  \item Supóngase que la regla se comprueba con una consulta \code{count(*) WHERE on_call} y que puede insertarse un tercer médico. ¿Qué anomalía pasaría por alto un cerrojo sobre las dos filas existentes?
+  \item ¿Qué cerrojo la detendría?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Las soluciones.}
+\begin{enumerate}[resume]
+  \item Materialícese el conflicto: ambas transacciones escriben también una fila compartida del cuadrante. ¿Por qué el \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea} aborta ahora 68 \omterm{def:b3:file-systems:raid}{entrelazados} y no incumple ninguno?
+  \item El \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea serializable} aborta los mismos 68 sin la fila adicional. ¿Qué transacción aborta \code{mvcc.py}, y por qué?
+  \item Compárese con el \omterm{def:b3:transactions-and-recovery:2pl}{bloqueo de dos fases}: 48 abortos. ¿Por qué son menos?
+  \item Bajo esperar–morir, el ejercicio~\ref{exo:b3:transactions-and-recovery:6} cuenta 52. ¿Por qué más que 48?
+  \item ¿Qué solución se elegiría para la clínica, que ejecuta esta transacción dos veces por noche?
+  \item Resúmase: de los 70 \omterm{def:b3:file-systems:raid}{entrelazados}, ¿cuántos incumple el \omterm{def:b3:transactions-and-recovery:mvcc}{aislamiento por instantánea}, cuántos incumplen las soluciones y cuánto cuestan en abortos?
+\end{enumerate}
+\end{problem}

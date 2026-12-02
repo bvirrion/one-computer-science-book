@@ -1,0 +1,597 @@
+% Book 4, Year 2, chapter 12 -- Caches and the memory hierarchy.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 12.
+\chapter{Cachés y jerarquía de memoria}\label{ch:b2:caches}
+
+Aquí hay un programa que suma dos veces los $4096 \times 4096$ enteros de una matriz: una vez fila por fila y otra vez columna por
+columna. Los dos bucles realizan las mismas sumas sobre los mismos números e imprimen la misma suma.
+
+\omcode{code/bachelor-2/12-caches/listings/rows_cols.c}{23}{35}{La misma suma, en dos órdenes}
+
+\omoutput{code/bachelor-2/12-caches/outputs/rows_cols.txt}{Una ejecución en el portátil del autor, compilada con
+\code{-O2}.}\label{out:b2:caches:hook}
+
+El orden por columnas es unas treinta veces más lento. Nada en las instrucciones lo explica: ambos bucles ejecutan una carga
+y una suma por elemento. La diferencia está en el lugar del que proceden los enteros cargados. Una carga que encuentra su palabra
+en una memoria pequeña junto al procesador tarda aproximadamente un nanosegundo; una carga que debe ir a los módulos de memoria de la
+placa base tarda más de cien. Este capítulo explica qué son estas memorias pequeñas, cómo deciden qué conservar,
+cómo contar sus \omterm{def:b2:caches:cache}{fallos} con un simulador alimentado por \code{rv} y cómo escribir código que las aproveche bien.
+
+\begin{recall}
+Libro~1: la memoria RAM guarda los programas en ejecución y sus datos, y se vacía cuando se corta la corriente; un disco
+guarda los archivos. Libro~3: la memoria de un proceso es una secuencia de bytes con direcciones; un arreglo bidimensional de C se almacena
+fila tras fila, de modo que \code{a[i][j]} de un arreglo de $n \times m$ está en la posición $(i m + j)$ multiplicado por el tamaño de un
+elemento. El \cref{ch:b2:assembly-and-calling-convention}: \code{lw} y \code{sw} calculan una dirección y acceden a una
+palabra. El \cref{ch:b2:processor-and-pipelining}: la etapa de memoria del cauce se suponía que duraba un solo ciclo.
+\end{recall}
+
+\section{Localidad y jerarquía de memoria}\label{sec:b2:caches:hierarchy}
+
+El capítulo anterior suponía que una carga dura un ciclo. Una memoria que sea a la vez tan grande y tan rápida no puede
+construirse: una memoria mayor tiene cables más largos y más celdas entre las que elegir, y los chips de memoria están a centímetros
+del procesador. Lo que sí puede construirse es una memoria pequeña y rápida junto a otra grande y lenta. Compensa, porque los programas
+no usan sus direcciones al azar.
+
+\begin{definition}[Localidad temporal, localidad espacial]\label{def:b2:caches:locality}
+Un programa tiene \emph{localidad temporal}\index{localidad temporal} cuando es probable que una dirección que acaba de usar
+vuelva a usarse pronto, y tiene \emph{localidad espacial}\index{localidad espacial} cuando las direcciones cercanas a una dirección que acaba de
+usar tienden a usarse pronto.
+\end{definition}
+
+Un bucle tiene las dos: sus instrucciones se vuelven a captar en cada vuelta (temporal), y un recorrido por un arreglo usa
+direcciones consecutivas (espacial). La suma por filas del ejemplo inicial tiene \omterm{def:b2:caches:locality}{localidad espacial}; el orden por columnas salta
+$4096 \times 4 = 16\,384$ bytes en cada paso y no tiene ninguna, mientras una columna no quepa en la memoria rápida.
+
+\begin{definition}[Jerarquía de memoria]\label{def:b2:caches:hierarchy}
+Una \emph{jerarquía de memoria}\index{jerarquía de memoria} es una secuencia de memorias, cada una mayor y más lenta que la
+anterior, en la que cada nivel guarda copias de las partes del nivel siguiente que se usaron recientemente. Desde el procesador
+hacia fuera: los registros, dos o tres niveles de \omterm{def:b2:caches:cache}{caché}, la memoria principal y los discos.
+\end{definition}
+
+Los niveles pueden medirse desde un programa. El truco consiste en hacer que cada carga dependa de la anterior, de modo que el
+procesador no pueda solaparlas: un búfer se llena con punteros que forman un único ciclo aleatorio que recorre sus
+bloques de 64 bytes, y el programa sigue los punteros. El tiempo por paso es entonces el de una carga, y depende de
+qué nivel contiene el búfer.
+
+\omcode{code/bachelor-2/12-caches/listings/sweep.c}{23}{47}{Recorrido de un ciclo aleatorio de punteros por búferes de
+tamaño creciente}
+
+\omoutput{code/bachelor-2/12-caches/outputs/sweep.txt}{Una ejecución en el portátil del autor: el tiempo de una carga, en función del tamaño
+del búfer del que procede.}\label{out:b2:caches:sweep}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[omrecord, width=0.9\linewidth, height=6cm, xmode=log, log basis x=2, ymode=log,
+    xlabel={tamaño del búfer (KiB)}, ylabel={ns por carga},
+    xtick={4,32,256,2048,16384,131072}, xticklabels={4,32,256,2\,048,16\,384,131\,072},
+    ytick={1,2,5,10,20,50,100,200}, yticklabels={1,2,5,10,20,50,100,200}, ymin=0.7, ymax=300]
+  \addplot[omDef, thick, mark=*, mark size=1.3pt] table[x=kib, y=ns]
+    {code/bachelor-2/12-caches/figures/sweep.dat};
+  \draw[omThm, dashed] (axis cs:48,0.7) -- (axis cs:48,300) node[pos=0.93, left, font=\scriptsize] {L1};
+  \draw[omThm, dashed] (axis cs:2048,0.7) -- (axis cs:2048,300) node[pos=0.93, left, font=\scriptsize] {L2};
+  \draw[omThm, dashed] (axis cs:24576,0.7) -- (axis cs:24576,300) node[pos=0.93, left, font=\scriptsize] {L3};
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Las mediciones de la \cref{out:b2:caches:sweep}, en escalas logarítmicas. Las líneas discontinuas son las
+capacidades de las tres \omterm{def:b2:caches:cache}{cachés} del portátil, tal como las indica \code{getconf} más abajo. Cada vez que el búfer supera un
+nivel, el tiempo de una carga sube al del siguiente.}
+\end{omfigure}
+
+La curva tiene cuatro mesetas. Hasta 32 KiB, una carga tarda aproximadamente un nanosegundo; de 64 KiB a 1 MiB, unos cuatro;
+alrededor de 4 MiB, unos veinte; más allá de 16 MiB, unos 150. Un escalón no tiene por qué caer exactamente en una capacidad: una \omterm{def:b2:caches:cache}{caché} se comparte
+con otros programas, y cuando las direcciones aleatorias cubren miles de páginas de memoria, la traducción de direcciones del procesador,
+tema de los sistemas operativos, añade \omterm{def:b2:caches:cache}{fallos} propios. Los registros no aparecen en el barrido: se
+leen dentro del ciclo de la instrucción que los nombra. Los discos son todavía mucho más lentos, y un programa llega a ellos
+solo a través del sistema operativo, como muestra el \cref{ch:b2:files-pipes-signals}.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, lev/.style={draw, fill=omDef!#1, minimum height=8mm, align=center}]
+\node[lev=40, minimum width=2.6cm] (r) at (0,4.0) {registros};
+\node[lev=30, minimum width=4.0cm] (l1) at (0,3.2) {caché L1, 48 KiB};
+\node[lev=22, minimum width=5.4cm] (l2) at (0,2.4) {caché L2, 2 MiB};
+\node[lev=15, minimum width=6.8cm] (l3) at (0,1.6) {caché L3, 24 MiB};
+\node[lev=8, minimum width=8.2cm] (m) at (0,0.8) {memoria principal, gigabytes};
+\node[lev=3, minimum width=9.6cm] (d) at (0,0) {unidad de estado sólido o disco duro};
+\node[anchor=west, font=\scriptsize] at (5.2,4.0) {dentro del ciclo};
+\node[anchor=west, font=\scriptsize] at (5.2,3.2) {unos 1 ns};
+\node[anchor=west, font=\scriptsize] at (5.2,2.4) {unos 4 ns};
+\node[anchor=west, font=\scriptsize] at (5.2,1.6) {unos 20 ns};
+\node[anchor=west, font=\scriptsize] at (5.2,0.8) {unos 150 ns};
+\node[anchor=west, font=\scriptsize] at (5.2,0) {a través del sistema};
+\draw[-{Stealth}] (-5.4,4.2) -- node[left, align=right, font=\scriptsize] {más pequeña,\\ más rápida} (-5.4,2.6);
+\draw[-{Stealth}] (-5.4,1.8) -- node[left, align=right, font=\scriptsize] {más grande,\\ más lenta} (-5.4,0.0);
+\end{tikzpicture}
+\par\smallskip{\small La \omterm{def:b2:caches:hierarchy}{jerarquía de memoria} del portátil del autor. Las capacidades son las de \code{getconf}; los
+tiempos son las mesetas de la \cref{out:b2:caches:sweep}, el tiempo de una carga atendida por ese nivel.}
+\end{omfigure}
+
+\omimg{book4/memory-modules-rear.jpg}{0.5\linewidth}{La parte trasera de dos módulos de memoria de portátil de 8\,GB cada uno. Los
+contactos dorados a lo largo del borde inferior encajan en la placa base; un acceso que produce \omterm{def:b2:caches:cache}{fallo} en todas las \omterm{def:b2:caches:cache}{cachés} lo atienden módulos
+como estos. Fotografía: ITEagle Europe -- Sebastiaan Broekhoven, CC BY-SA 4.0.}
+
+% ledger: b2:cache-wilkes, b2:cache-360-85
+\begin{history}[Una memoria esclava]
+En abril de 1965 M.~V.~Wilkes publicó un artículo de dos páginas que proponía una pequeña «memoria esclava» rápida que guardaría copias
+de las palabras de una memoria principal grande y lenta que se usaron más recientemente, de modo que la mayoría de los accesos fueran tan rápidos como los de la pequeña
+memoria. En 1968 una descripción de una gran computadora comercial, la IBM System/360 Model 85, llamó a ese búfer una
+\emph{\omterm{def:b2:caches:cache}{caché}}, y el término se conservó.
+\end{history}
+
+\section{Cachés de correspondencia directa}\label{sec:b2:caches:direct}
+
+\begin{definition}[Caché, línea, acierto, fallo]\label{def:b2:caches:cache}
+Una \emph{caché}\index{caché} es una memoria pequeña y rápida que guarda copias de bloques de una memoria mayor. El bloque que
+transfiere de una vez, $B$ bytes con $B$ una potencia de dos en una dirección múltiplo de $B$, es una
+\emph{línea de caché}\index{línea de caché}. Un acceso cuya línea está en la caché es un \emph{acierto}\index{acierto}; si no, es un \emph{fallo}\index{fallo},
+y la línea se trae del nivel siguiente. La \emph{tasa de aciertos}\index{tasa de aciertos} de una ejecución es su número de aciertos
+dividido por su número de accesos, y la \emph{tasa de fallos} es uno menos la tasa de aciertos.
+\end{definition}
+
+El portátil del ejemplo de apertura tiene líneas de 64 bytes: la primera carga de una fila trae 16 enteros, y las 15 cargas siguientes aciertan. Eso
+explica por qué la suma en orden de filas es rápida: falla una vez cada 16 enteros. Una \omterm{def:b2:caches:cache}{caché} debe decidir, para cada línea, dónde
+puede guardarse y cómo volver a encontrarla. La regla más sencilla asigna a cada línea exactamente un lugar.
+
+\begin{definition}[Campos de etiqueta, de índice y de desplazamiento]\label{def:b2:caches:fields}
+En una \omterm{def:b2:caches:cache}{caché} de $S$ conjuntos de líneas de $B$ bytes, con $S$ y $B$ potencias de dos, una dirección se divide en tres campos:
+el \emph{campo de desplazamiento}\index{campo de desplazamiento}, sus $\log_2 B$ bits menos significativos, que seleccionan un byte de la línea; el
+\emph{campo de índice}\index{campo de índice}, los $\log_2 S$ bits siguientes, que seleccionan el conjunto; y el \emph{campo de
+etiqueta}\index{campo de etiqueta}, los bits altos restantes, almacenados junto a la línea para saber cuál de las muchas líneas que comparten
+el conjunto está allí.
+\end{definition}
+
+\begin{definition}[De correspondencia directa, asociativa por conjuntos, totalmente asociativa]\label{def:b2:caches:mapping}
+Una \omterm{def:b2:caches:cache}{caché} es \emph{de correspondencia directa}\index{caché de correspondencia directa} cuando cada conjunto contiene una sola línea, de modo que una línea solo pueda estar en
+un único lugar; \emph{asociativa por conjuntos de $A$ vías}\index{caché asociativa por conjuntos} cuando cada conjunto contiene $A$ líneas, cualquiera de
+las cuales puede recibir una línea de ese conjunto; y \emph{totalmente asociativa}\index{caché totalmente asociativa} cuando hay un único
+conjunto, de modo que cualquier línea puede ir a cualquier parte.
+\end{definition}
+
+\begin{proposition}[Anchuras de los campos]\label{prop:b2:caches:fields}
+Una \omterm{def:b2:caches:cache}{caché} de $C$ bytes, asociativa por conjuntos de $A$ vías y líneas de $B$ bytes, con todos los parámetros potencias de dos, tiene $S = C / (A B)$ conjuntos.
+Con direcciones de $w$ bits, su \omterm{def:b2:caches:fields}{campo de desplazamiento} tiene $\log_2 B$ bits, su \omterm{def:b2:caches:fields}{campo de índice} $\log_2 S$ bits, y su \omterm{def:b2:caches:fields}{campo de etiqueta}
+$w - \log_2 S - \log_2 B$ bits.
+\end{proposition}
+
+\begin{proof}
+La \omterm{def:b2:caches:cache}{caché} contiene $C / B$ líneas, agrupadas $A$ por conjunto, de ahí $S = C/(AB)$ conjuntos. Un byte de una línea de $B = 2^b$ bytes se
+designa con $b$ bits, un conjunto entre $S = 2^s$ con $s$ bits, y la etiqueta conserva todos los demás bits, porque dos líneas que
+comparten índice solo se diferencian ahí: conociendo el conjunto y la etiqueta, la dirección de la línea es la etiqueta, luego el índice y luego
+$b$ bits a cero.
+\end{proof}
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=0.95em, bitheight=6mm]{32}
+\bitheader[endianness=big]{0,4,5,8,9,31} \\
+\bitbox{23}{etiqueta: 23 bits restantes} & \bitbox{4}{índice} & \bitbox{5}{\tiny desplazamiento}
+\end{bytefield}
+\par\smallskip{\small Los campos de una dirección de 32 bits para una \omterm{def:b2:caches:mapping}{caché de correspondencia directa} de 512 bytes con líneas de 32 bytes:
+16 conjuntos, por tanto 4 bits de índice y 5 de desplazamiento. La misma dirección dividida para otra \omterm{def:b2:caches:cache}{caché} da otros campos.}
+\end{omfigure}
+
+El simulador \code{cache.py} implementa los tres tipos a la vez: \code{ways = 1} da una \omterm{def:b2:caches:mapping}{caché de correspondencia directa},
+\code{ways} igual al número de líneas da una \omterm{def:b2:caches:mapping}{totalmente asociativa}. Cada conjunto es un diccionario ordenado de etiquetas a un
+indicador de «sucia», mantenido en el orden de último uso; el indicador y el orden se usan en la sección siguiente.
+
+\omcode{code/bachelor-2/12-caches/listings/cache.py}{5}{17}{La estructura de la \omterm{def:b2:caches:cache}{caché}}\label{lst:b2:caches:shape}
+
+\omcode{code/bachelor-2/12-caches/listings/cache.py}{19}{46}{División de una dirección y de un
+acceso}\label{lst:b2:caches:access}
+
+\begin{method}[Seguimiento a mano de una caché de correspondencia directa]\label{met:b2:caches:trace}
+Se parte de una \omterm{def:b2:caches:cache}{caché} vacía. Para cada dirección, se escribe en binario y se divide en etiqueta, índice y desplazamiento; se mira el
+conjunto indicado por el índice; si contiene la misma etiqueta, es un \omterm{def:b2:caches:cache}{acierto}; si no, es un \omterm{def:b2:caches:cache}{fallo}, y el conjunto pasa a contener la nueva
+etiqueta, sea cual sea lo que contuviera antes. Se mantiene una tabla con una fila por conjunto y se actualiza en cada \omterm{def:b2:caches:cache}{fallo}.
+\end{method}
+
+Una \omterm{def:b2:caches:cache}{caché} de 256 bytes con líneas de 16 bytes tiene 16 conjuntos: 4 bits de desplazamiento y 4 bits de índice. Aquí hay una traza de ocho
+accesos:
+
+\omoutput{code/bachelor-2/12-caches/outputs/run_hand_trace.txt}{Una \omterm{def:b2:caches:mapping}{caché de correspondencia directa}, acceso a acceso; la
+última línea da la etiqueta que guarda cada conjunto válido.}\label{out:b2:caches:hand}
+
+\code{0x004} es un \omterm{def:b2:caches:cache}{acierto} porque \code{0x000} trajo la línea completa, de \code{0x000} a \code{0x00f}. \code{0x100} tiene el
+mismo índice que \code{0x000} y otra etiqueta: lo desaloja, y el \code{0x000} siguiente vuelve a fallar, aunque la
+\omterm{def:b2:caches:cache}{caché} tiene catorce conjuntos vacíos. Dos líneas que se desalojan mutuamente mientras hay espacio libre en otra parte son la
+debilidad de la correspondencia directa.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, cell/.style={draw, minimum height=4.6mm, inner sep=1pt}]
+\foreach \i in {0,...,15} {
+  \node[cell, minimum width=8mm] at (0,-0.46*\i) {\i};
+  \node[cell, minimum width=8mm] at (0.8,-0.46*\i) {\ifnum\i<2 1\else 0\fi};
+  \node[cell, minimum width=10mm] at (1.7,-0.46*\i) {\ifnum\i=0 2\else\ifnum\i=1 0\else --\fi\fi};
+  \node[cell, minimum width=34mm] at (3.9,-0.46*\i)
+    {\ifnum\i=0 bytes \texttt{0x200}--\texttt{0x20f}\else\ifnum\i=1 bytes \texttt{0x010}--\texttt{0x01f}\else\fi\fi};
+}
+\node[above] at (0,0.25) {conjunto}; \node[above] at (0.8,0.25) {válido}; \node[above] at (1.7,0.25) {etiqueta};
+\node[above] at (3.9,0.25) {los 16 bytes de la línea};
+\node[anchor=west, align=left, text width=4.6cm] at (6.1,-1.0) {el conjunto 0 contuvo la etiqueta 0, luego la 1, luego la 0 y luego la 2: cada
+fallo de una línea de índice 0 desalojó la anterior.\\[3pt] el conjunto 1 contuvo la etiqueta 0, luego la 1, luego la 0 otra vez.};
+\end{tikzpicture}
+\par\smallskip{\small La \omterm{def:b2:caches:cache}{caché} tras la traza de la \cref{out:b2:caches:hand}. Solo dos de sus dieciséis conjuntos
+llegaron a usarse; el bit de validez distingue un conjunto vacío de uno que contiene la etiqueta 0.}
+\end{omfigure}
+
+El mismo simulador puede alimentarse con programas reales. \code{matrix_sum.S} llena una matriz de $32 \times 32$ palabras y
+la suma en el orden que indica su entrada; \code{trace_demo.py} la ejecuta sobre \code{rv} y guarda la dirección de cada
+carga, mediante la devolución de llamada \code{trace} vista en el \cref{ch:b2:processor-and-pipelining}. Como los programas cortos
+del \cref{ch:b2:assembly-and-calling-convention}, su \code{main} usa los registros \code{s} sin guardarlos, algo que solo
+\code{rv}, donde nada se ejecuta después de \code{main}, tolera.
+
+\omcode{code/bachelor-2/12-caches/listings/matrix_sum.S}{25}{40}{La suma: \code{s2} elige qué contador es el
+de filas}
+
+\omcode{code/bachelor-2/12-caches/listings/trace_demo.py}{6}{21}{Las cargas de una ejecución, a través de una \omterm{def:b2:caches:mapping}{caché de correspondencia directa} de 1 KiB
+con líneas de 32 bytes}
+
+\omoutput{code/bachelor-2/12-caches/outputs/run_trace.txt}{Orden por filas y orden por columnas en el
+simulador.}\label{out:b2:caches:trace}
+
+En orden por filas las direcciones avanzan de 4 en 4 y cada línea de 32 bytes atiende 8 cargas: 128 \omterm{def:b2:caches:cache}{fallos} en 1024 cargas, con una tasa de \omterm{def:b2:caches:cache}{fallos}
+de $1/8$. En orden por columnas las direcciones saltan 128 bytes, es decir, una fila entera; cada carga falla. Sin embargo, las 32 filas de la matriz necesitan solo
+32 líneas en una columna, y la \omterm{def:b2:caches:cache}{caché} tiene 32 líneas. En la \cref{sec:b2:caches:three-c} se explica por qué no permanecen.
+
+\section{Cachés asociativas y políticas de escritura}\label{sec:b2:caches:associative}
+
+Una \omterm{def:b2:caches:mapping}{caché asociativa por conjuntos} de $A$ vías permite que $A$ líneas con el mismo índice convivan en ella. Ante un \omterm{def:b2:caches:cache}{fallo} en un conjunto lleno, una de ellas debe salir.
+
+\begin{definition}[Política de reemplazo, LRU]\label{def:b2:caches:lru}
+La \emph{política de reemplazo}\index{política de reemplazo} de una \omterm{def:b2:caches:mapping}{caché asociativa por conjuntos} elige qué línea de un conjunto lleno
+expulsa ante un \omterm{def:b2:caches:cache}{fallo}. La política \emph{menos recientemente usado}\index{menos recientemente usado} (LRU) expulsa la línea cuyo último
+acceso es el más antiguo.
+\end{definition}
+
+En hardware, un conjunto de 2 vías necesita un bit para recordar cuál de sus dos líneas es la más antigua; el simulador guarda las
+etiquetas de cada conjunto en orden de uso y mueve una etiqueta al final en cada \omterm{def:b2:caches:cache}{acierto} (\code{move_to_end}), de modo que la primera etiqueta sea siempre
+la que se expulsa (\code{popitem(last=False)}).
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, c/.style={draw, minimum width=9mm, minimum height=5mm, inner sep=1pt},
+  hd/.style={font=\scriptsize\bfseries}]
+\node[hd] at (0,0.6) {acceso}; \node[hd] at (1.3,0.6) {etiqueta}; \node[hd] at (2.5,0.6) {vía 0};
+\node[hd] at (3.6,0.6) {vía 1}; \node[hd] at (4.8,0.6) {LRU}; \node[hd] at (6.0,0.6) {resultado};
+\foreach [count=\r] \a/\t/\wa/\wb/\l/\res in {
+    0x000/0/0/--/1/fallo, 0x080/1/0/1/0/fallo, 0x000/0/0/1/1/acierto, 0x100/2/0/2/0/fallo,
+    0x080/1/1/2/1/fallo, 0x000/0/1/0/0/fallo, 0x100/2/2/0/1/fallo} {
+  \node at (0,-0.55*\r+0.55) {\texttt{\a}}; \node at (1.3,-0.55*\r+0.55) {\t};
+  \node[c] at (2.5,-0.55*\r+0.55) {\wa}; \node[c] at (3.6,-0.55*\r+0.55) {\wb};
+  \node at (4.8,-0.55*\r+0.55) {vía \l}; \node at (6.0,-0.55*\r+0.55) {\res};
+}
+\end{tikzpicture}
+\par\smallskip{\small Conjunto 0 de una \omterm{def:b2:caches:cache}{caché} de 256 bytes de 2 vías con líneas de 16 bytes (8 conjuntos, de modo que la etiqueta es la dirección desplazada
+7 posiciones a la derecha), tras cada acceso de una traza. El bit LRU indica la vía que debe expulsarse en el siguiente \omterm{def:b2:caches:cache}{fallo}. El tercer acceso
+acierta; desde entonces cada línea se expulsa justo antes de que se necesite de nuevo.}
+\end{omfigure}
+
+Las escrituras plantean una segunda cuestión: cuando la \omterm{def:b2:caches:cache}{caché} guarda una copia de una línea, una escritura cambia la copia, y la memoria inferior
+debe acabar viendo el cambio.
+
+\begin{definition}[Escritura directa, escritura diferida, asignación en escritura]\label{def:b2:caches:write}
+Una \omterm{def:b2:caches:cache}{caché} de \emph{escritura directa}\index{escritura directa} envía también cada escritura al nivel siguiente. Una
+\omterm{def:b2:caches:cache}{caché} de \emph{escritura diferida}\index{escritura diferida} solo modifica su copia y marca la línea como \emph{sucia}; una línea sucia se
+escribe en el nivel siguiente cuando se expulsa. Una \omterm{def:b2:caches:cache}{caché} tiene \emph{asignación en escritura}\index{asignación en escritura} cuando una escritura
+que falla primero trae la línea a la \omterm{def:b2:caches:cache}{caché}; si no, la escritura va al nivel siguiente y la \omterm{def:b2:caches:cache}{caché} queda
+sin cambios.
+\end{definition}
+
+La \omterm{def:b2:caches:write}{escritura diferida} ahorra tráfico cuando una línea se escribe muchas veces antes de salir: un bucle que suma en el mismo contador un
+millón de veces escribe en memoria una sola vez. La \omterm{def:b2:caches:write}{escritura directa} mantiene siempre actualizado el nivel siguiente, a costa de una escritura en memoria
+por cada escritura. En \code{cache.py}, el valor almacenado en el diccionario de un conjunto es el indicador de línea sucia: una expulsión lo suma a
+\code{memory_writes}, y una \omterm{def:b2:caches:cache}{caché} de \omterm{def:b2:caches:write}{escritura directa} suma una en cada escritura.
+
+\section{Tres tipos de fallos}\label{sec:b2:caches:three-c}
+
+\begin{definition}[Fallos obligatorios, de capacidad y de conflicto]\label{def:b2:caches:three-c}
+Un \emph{fallo obligatorio}\index{fallo obligatorio} ocurre cuando su línea nunca se había accedido antes: todas las \omterm{def:b2:caches:cache}{cachés} fallan en él.
+Es un \emph{fallo de capacidad}\index{fallo de capacidad} cuando una \omterm{def:b2:caches:cache}{caché} LRU \omterm{def:b2:caches:mapping}{totalmente asociativa} del mismo tamaño también fallaría
+en él: el programa usó más líneas distintas desde el último uso de esta que las que la \omterm{def:b2:caches:cache}{caché} puede contener. En otro caso
+es un \emph{fallo de conflicto}\index{fallo de conflicto}: solo la correspondencia de líneas a conjuntos lo causó.
+\end{definition}
+
+La definición es un procedimiento: se ejecuta la traza sobre la \omterm{def:b2:caches:cache}{caché} y, a su lado, sobre una \omterm{def:b2:caches:cache}{caché} «sombra» \omterm{def:b2:caches:mapping}{totalmente asociativa} del
+mismo tamaño, y se clasifica cada \omterm{def:b2:caches:cache}{fallo} según lo que hizo la sombra. El \cref{exo:b2:caches:7} escribe el clasificador; aquí está su
+veredicto sobre la suma en orden por columnas, y sobre un bucle que recorre 33 líneas una y otra vez por una \omterm{def:b2:caches:cache}{caché} de 32.
+
+\omoutput{code/bachelor-2/12-caches/outputs/run_three_c.txt}{\omterm{def:b2:caches:cache}{Fallos} clasificados, para tres \omterm{def:b2:caches:cache}{cachés} de 1 KiB con
+líneas de 32 bytes.}\label{out:b2:caches:three-c}
+
+En orden por columnas, 896 de los 1024 \omterm{def:b2:caches:cache}{fallos} son de conflicto. Una columna visita direcciones separadas 128 bytes; con líneas de 32 bytes
+y 32 conjuntos, el índice son los bits de 5 a 9 de la dirección, y sumar 128 le suma 4: las 32 líneas de una columna caen en
+los 8 conjuntos cuyo índice es múltiplo de 4 (la primera línea de la columna decide qué múltiplo), y los otros 24 conjuntos
+quedan vacíos. Dos vías no ayudan: con 16 conjuntos de dos vías, las 32 líneas caen entonces en 4 conjuntos, 8 sitios para 32 líneas. Una \omterm{def:b2:caches:mapping}{caché totalmente asociativa} del mismo
+tamaño conserva las 32 líneas y solo falla en el primer uso. El barrido cíclico muestra el caso opuesto.
+
+\begin{proposition}[Un barrido cíclico vence a LRU]\label{prop:b2:caches:cyclic}
+Una \omterm{def:b2:caches:cache}{caché} LRU \omterm{def:b2:caches:mapping}{totalmente asociativa} de $C$ líneas, a la que se accede cíclicamente sobre $C + 1$ líneas distintas $\ell_0, \ell_1,
+\dots, \ell_C, \ell_0, \ell_1, \dots$, falla en cada acceso.
+\end{proposition}
+
+La demostración está en el \cref{exo:b2:caches:8}; el simulador la comprueba para varios $C$ en las pruebas del capítulo, y la salida
+anterior lo muestra para $C = 32$: 330 accesos, 330 \omterm{def:b2:caches:cache}{fallos}. La \omterm{def:b2:caches:mapping}{caché de correspondencia directa} se comporta mejor en este barrido, con 51 \omterm{def:b2:caches:cache}{fallos},
+porque solo expulsa la línea que comparte conjunto con la recién llegada: las líneas $\ell_0$ y $\ell_{32}$ compiten por el conjunto 0,
+y las otras 31 permanecen. LRU, una buena política para la mayoría de los programas, es la peor posible para un bucle apenas demasiado grande para la
+\omterm{def:b2:caches:cache}{caché}. El remedio es que los datos del bucle quepan: los 18 \omterm{def:b2:caches:cache}{fallos} que quedan incluso en la \omterm{def:b2:caches:mapping}{caché de correspondencia directa} siguen siendo
+\omterm{def:b2:caches:three-c}{fallos de capacidad}.
+
+\begin{proposition}[Orden por filas y por columnas]\label{prop:b2:caches:traversal}
+Sea una matriz $N \times N$ de elementos de $w$ bytes almacenada fila tras fila, con cada fila un número entero de líneas de
+$B$ bytes, y leída una sola vez desde una \omterm{def:b2:caches:cache}{caché} LRU \omterm{def:b2:caches:mapping}{totalmente asociativa} fría de $C$ líneas. En orden por filas las lecturas fallan
+$N^2 w / B$ veces. En orden por columnas fallan $N^2 w / B$ veces si $C \ge N$, y $N^2$ veces, en cada lectura, si
+$C < N$.
+\end{proposition}
+
+\begin{proof}
+Una línea contiene $B/w$ elementos consecutivos de una fila. En orden por filas cada línea se lee en $B/w$ accesos consecutivos: el
+primero es un \omterm{def:b2:caches:three-c}{fallo obligatorio} y los demás aciertan, pues entre ellos no se interpone nada. Eso da un \omterm{def:b2:caches:cache}{fallo} por línea, y
+la matriz tiene $N^2 w / B$ líneas.
+En orden por columnas, el elemento $(i, j)$ y el siguiente elemento de su línea, $(i, j + 1)$, se leen a $N$ accesos de distancia.
+Entre ambos se intercalan los elementos $(i + 1, j), \dots, (N - 1, j)$ y $(0, j + 1), \dots, (i - 1, j + 1)$: $N - 1$
+elementos de $N - 1$ otras filas, por tanto de $N - 1$ líneas distintas, cada una leída una vez. Con LRU, la línea de $(i, j)$ sigue
+presente tras ellas si y solo si la \omterm{def:b2:caches:cache}{caché} contiene al menos $N$ líneas. Si $C \ge N$, cada línea falla solo en
+su primer acceso; si $C < N$, cada acceso encuentra su línea expulsada.
+\end{proof}
+
+La matriz del ejemplo de apertura tiene $N = 4096$ filas; una columna necesita 4096 líneas de 64 bytes, 256 KiB, más que los 48 KiB de la L1. Por
+la proposición anterior, cada carga del orden por columnas falla en la L1, frente a una de cada 16 en el orden por filas. En la \omterm{def:b2:caches:cache}{caché} del simulador
+\omterm{def:b2:caches:mapping}{de correspondencia directa} de la \cref{out:b2:caches:trace}, $C = N = 32$, pero los conflictos dieron al orden por columnas el peor caso
+aun así.
+
+\section{Código que respeta la caché}\label{sec:b2:caches:code}
+
+\begin{definition}[Intercambio de bucles, bloqueo de bucles]\label{def:b2:caches:blocking}
+\emph{Intercambio de bucles}\index{intercambio de bucles} intercambia dos bucles anidados de modo que el bucle interior recorra
+direcciones consecutivas. \emph{Bloqueo de bucles}\index{bloqueo de bucles}, o \emph{mosaicado}\index{mosaicado}, divide un arreglo en teselas lo bastante pequeñas para
+permanecer juntas en la \omterm{def:b2:caches:cache}{caché}, y hace todo el trabajo sobre una tesela, o sobre unas pocas, antes de pasar a la siguiente.
+\end{definition}
+
+El producto de dos matrices $n \times n$, $C_{ij} = \sum_k A_{ik} B_{kj}$, es el caso clásico. Escrito como en la
+fórmula, su bucle interior recorre $B$ por una columna: $n$ valores de doble precisión, separados $8n$ bytes. Al intercambiar los dos bucles interiores
+hace que cada recorrido interior sea un recorrido por filas, con las mismas sumas en otro orden.
+
+\omcode{code/bachelor-2/12-caches/listings/matmul.c}{17}{36}{El producto tal como está escrito, y con sus bucles
+intercambiados}
+
+\omcode{code/bachelor-2/12-caches/listings/matmul.c}{38}{49}{El producto con bucles intercambiados en $64 \times 64$
+teselas}\label{lst:b2:caches:blocked}
+
+\omoutput{code/bachelor-2/12-caches/outputs/matmul.txt}{Una ejecución en el portátil del autor: tres órdenes de bucles, dos
+tamaños. La comprobación es una suma de elementos de $C$, la misma para cada orden.}\label{out:b2:caches:matmul}
+
+El \omterm{def:b2:caches:blocking}{intercambio de bucles} por sí solo hace que el producto de $1024 \times 1024$ sea unas diez veces más rápido. El bloqueo es más lento que el
+bucle intercambiado simple a este tamaño: las tres matrices ocupan 8 MiB cada una, $B$ cabe en la L3 de 24 MiB, y el procesador
+captura por adelantado las líneas siguientes de un recorrido por filas, antes de las cargas que las necesitan (\emph{captura anticipada}), de modo que los recorridos por filas
+de \code{ikj} rara vez esperan. Con $n = 2048$ cada matriz ocupa 32 MiB, más que la L3. Entonces \code{ikj} lee todo
+$B$ desde memoria por cada fila de $A$: su tiempo crece unas diecinueve veces para ocho veces más aritmética. La
+versión en teselas reutiliza cada tesela de $B$ para 64 filas de $A$ mientras está en la \omterm{def:b2:caches:cache}{caché}, y su tiempo crece unas ocho veces, como la
+aritmética. El bloqueo compensa cuando los datos ya no caben.
+
+\begin{omfigure}
+\begin{tikzpicture}[scale=0.42, font=\scriptsize]
+\foreach \ox/\name in {0/C, 9/A, 18/B} {
+  \draw[step=2, black!25] (\ox,0) grid (\ox+8,8); \draw (\ox,0) rectangle (\ox+8,8);
+  \node at (\ox+4,8.7) {$\name$};
+}
+\fill[omThm!45] (2,4) rectangle (4,6); \draw[thick] (2,4) rectangle (4,6);
+\fill[omDef!35] (9,4) rectangle (17,6); \fill[omDef!70] (13,4) rectangle (15,6); \draw[thick] (9,4) rectangle (17,6);
+\fill[omProp!30] (20,0) rectangle (22,8); \fill[omProp!70] (20,2) rectangle (22,4); \draw[thick] (20,0) rectangle (22,8);
+\node at (8.5,4) {$=$}; \node at (17.5,4) {$\times$};
+\node[align=center, anchor=north] at (3,-0.3) {tesela $(ii, jj)$};
+\node[align=center, anchor=north] at (13,-0.3) {fila de teselas $ii$,\\ tesela $kk$ oscura};
+\node[align=center, anchor=north] at (21,-0.3) {columna de teselas $jj$,\\ tesela $kk$ oscura};
+\end{tikzpicture}
+\par\smallskip{\small Bloqueo del producto. La tesela de $C$ en $(ii, jj)$ acumula los productos de las teselas de
+$A$ en la fila $ii$ por las teselas de $B$ en la columna $jj$; en cada paso $kk$ solo están en uso tres teselas, $3 \times 64 \times
+64$ valores de doble precisión, 96 KiB, que permanecen en la L2 mientras se reutilizan 64 veces.}
+\end{omfigure}
+
+Los registros plantean la misma cuestión a otra escala. Un catálogo de libros almacenado como arreglo de estructuras reúne los campos de cada
+libro juntos; una estructura de arreglos guarda cada campo en su propio arreglo. Un bucle que lee un campo de
+cada registro usa la línea completa en la segunda disposición y una octava parte de ella en la primera.
+
+\omcode{code/bachelor-2/12-caches/listings/aos_soa.c}{9}{11}{Los mismos registros, en dos disposiciones}
+
+\omcode{code/bachelor-2/12-caches/listings/aos_soa.c}{32}{40}{El precio medio, leído de cada disposición}
+
+\omoutput{code/bachelor-2/12-caches/outputs/aos_soa.txt}{Una ejecución en el portátil del autor, para $2^{22}$ libros.}
+
+Cada estructura ocupa 64 bytes, el tamaño de una línea, de los que el bucle lee 8: mueve ocho veces más bytes desde
+la memoria que la disposición de arreglos, y la razón medida es de unas cuatro. El bucle de arreglos está frenado por su propia cadena de
+sumas, cada una esperando a la anterior (el compilador no puede reordenar una suma en coma flotante), y no por
+la memoria: 2.85\,ms para $2^{22}$ sumas son unos 0.7\,ns cada una, mientras que el bucle sobre estructuras mueve 256\,MiB en
+12.39\,ms, unos 22\,GB/s, una cifra de ancho de banda. El arreglo de estructuras es la disposición adecuada cuando cada uso de un registro lee la mayor parte de sus campos,
+como cuando se muestra un libro; la estructura de arreglos cuando los bucles leen un campo de muchos registros.
+
+Un programa que se ajusta a la \omterm{def:b2:caches:cache}{caché} necesita sus parámetros, y en Linux la biblioteca C los proporciona.
+
+\begin{dated}{2026}
+Las \omterm{def:b2:caches:cache}{cachés} del portátil del autor, tal como las proporciona la biblioteca C (tamaños en bytes):
+\omoutput{code/bachelor-2/12-caches/outputs/cache_params.txt}{Los parámetros de la \omterm{def:b2:caches:cache}{caché}, obtenidos mediante
+\code{getconf}.}\label{out:b2:caches:getconf}
+Por la \cref{prop:b2:caches:fields}, su \omterm{def:b2:caches:cache}{caché} de datos L1 tiene $49\,152 / (12 \times 64) = 64$ conjuntos, así que 6 bits de desplazamiento y
+6 bits de índice; la L2 tiene 2048 conjuntos y la L3 32\,768. Otro procesador tiene otros números; el comando los muestra.
+\end{dated}
+
+\begin{inpractice}[Medir antes de ajustar]
+Un bucle que es lento por culpa de las \omterm{def:b2:caches:cache}{cachés} tiene, en el código fuente, exactamente el mismo aspecto que uno que no lo es. Primero se mide, con
+el tamaño real de los datos: el producto de matrices de arriba necesitó bloqueo con un tamaño y no con el otro. Después se prueban los
+cambios baratos, en este orden: recorrer los arreglos en el orden en que están almacenados, mantener pequeños y juntos los datos que lee un bucle, y solo
+entonces partir el trabajo en teselas, cuyo mejor tamaño depende de la máquina.
+\end{inpractice}
+
+\section{Tiempo medio de acceso a memoria}\label{sec:b2:caches:amat}
+
+\begin{definition}[Penalización por fallo, tiempo medio de acceso a memoria]\label{def:b2:caches:amat}
+El \emph{tiempo de acierto}\index{tiempo de acierto} de un nivel es el tiempo de un acceso que atiende; su \emph{penalización
+por fallo}\index{penalización por fallo} es el tiempo adicional de un acceso que falla en él, el tiempo para obtener la línea desde los niveles
+inferiores. El \emph{tiempo medio de acceso a memoria}\index{tiempo medio de acceso a memoria} (AMAT) de una ejecución es su tiempo total
+dedicado a accesos a memoria dividido por su número.
+\end{definition}
+
+\begin{proposition}[AMAT en varios niveles]\label{prop:b2:caches:amat}
+Sea una jerarquía con niveles de \omterm{def:b2:caches:cache}{caché} $1, \dots, k$ por encima de la memoria principal. Sea $h_i$ el tiempo adicional para alcanzar el nivel
+$i$ cuando el nivel $i - 1$ falló ($h_1$ es el \omterm{def:b2:caches:amat}{tiempo de acierto} de la L1), $m_i$ la tasa de \omterm{def:b2:caches:cache}{fallos} \emph{local} del nivel $i$, la
+fracción de los accesos que llegan al nivel $i$ que fallan allí, y $T$ el tiempo adicional de la memoria principal. Entonces
+\[
+\mathrm{AMAT} = h_1 + m_1\bigl(h_2 + m_2\bigl(h_3 + \cdots + m_{k-1}(h_k + m_k T)\cdots\bigr)\bigr).
+\]
+\end{proposition}
+
+\begin{proof}
+Por inducción sobre $k$. Sea $P_i$ el tiempo adicional medio de un acceso que llega al nivel $i$, contado desde ese
+nivel, con $P_{k+1} = T$. Cada acceso que llega al nivel $i$ paga $h_i$, y la fracción $m_i$ de ellos que fallan
+paga además $P_{i+1}$; promediando, $P_i = h_i + m_i P_{i+1}$. Todo acceso llega al nivel 1, así que $\mathrm{AMAT} = P_1$,
+y al desarrollar la recurrencia desde $P_1$ hasta $P_{k+1} = T$ se obtiene la fórmula.
+\end{proof}
+
+Con las mesetas de la \cref{out:b2:caches:sweep} redondeadas a 1, 4, 20 y 150\,ns, los tiempos adicionales son $h_1 = 1$,
+$h_2 = 3$, $h_3 = 16$ y $T = 130$\,ns. Para tasas de \omterm{def:b2:caches:cache}{fallos} locales de 5\,\%, 20\,\% y 30\,\%:
+\[
+\mathrm{AMAT} = 1 + 0.05\,\bigl(3 + 0.2\,(16 + 0.3 \times 130)\bigr) = 1 + 0.05\,(3 + 0.2 \times 55) = 1.7\ \text{ns}.
+\]
+Sin ninguna \omterm{def:b2:caches:cache}{caché}, cada acceso tardaría 150\,ns, unas noventa veces más. La fórmula indica también dónde conviene actuar:
+reducir a la mitad $m_1$ ahorra aquí $0.35$\,ns, casi lo mismo que eliminar por completo el viaje a la memoria principal ($T = 0$ ahorra
+$0.39$\,ns), y más del doble de lo que ahorraría eliminar el propio tiempo adicional de la L3, $h_3$ ($0.16$\,ns).
+
+\section{Ejercicios}\label{sec:b2:caches:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:caches:1}
+Una \omterm{def:b2:caches:mapping}{caché de correspondencia directa} de 128 bytes tiene líneas de 16 bytes. Indíquense su número de conjuntos y los campos de una dirección; después,
+recórranse los accesos \code{0x00}, \code{0x04}, \code{0x08}, \code{0x10}, \code{0x80}, \code{0x00}, \code{0x14},
+\code{0x90}, \code{0x1C}, \code{0x84} según el \cref{met:b2:caches:trace}. ¿Cuáles de los \omterm{def:b2:caches:cache}{fallos} son obligatorios?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:caches:2}
+Este simulador toma el índice de los bits altos de la dirección en lugar de los bits situados justo encima del desplazamiento. Explíquese
+su salida para un arreglo de 512 bytes leído dos veces a través de una \omterm{def:b2:caches:cache}{caché} de 1 KiB con líneas de 32 bytes.
+\omcode{code/bachelor-2/12-caches/listings/exo_wrong_bits.py}{5}{19}{El índice tomado de los bits incorrectos}
+\omoutput{code/bachelor-2/12-caches/outputs/run_wrong_bits.txt}{Correspondencia correcta y errónea.}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:caches:3}
+Escríbanse \code{dirty_lines(cache)}, el número de líneas que una \code{Cache} de \omterm{def:b2:caches:write}{escritura diferida} tendría que escribir todavía en memoria si
+se vaciara ahora, y \code{total_writes(cache)}. ¿Cuántas escrituras en memoria provocan diez almacenamientos en la misma palabra en una
+\omterm{def:b2:caches:cache}{caché} de \omterm{def:b2:caches:write}{escritura diferida}, y cuántas en una de \omterm{def:b2:caches:write}{escritura directa}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:caches:4}
+Indíquense los campos de una dirección de 32 bits para una \omterm{def:b2:caches:cache}{caché} de 32 KiB de 8 vías con líneas de 64 bytes, y para la L2 del portátil que aparece en
+la \cref{out:b2:caches:getconf}. ¿Cuántos bits de etiqueta almacena cada línea de esa L2?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:caches:5}
+Una \omterm{def:b2:caches:cache}{caché} LRU de 256 bytes y 2 vías tiene líneas de 16 bytes. Recórranse \code{0x000}, \code{0x100}, \code{0x000}, \code{0x200},
+\code{0x100}, \code{0x084}, \code{0x000}, \code{0x300}, \code{0x004}, indicando el contenido del conjunto 0 tras cada
+acceso. Después, recórranse las mismas direcciones por una \omterm{def:b2:caches:mapping}{caché de correspondencia directa} de 256 bytes. ¿Cuál se comporta mejor, y por qué?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:caches:6}
+Esta función suma cada columna de una cuadrícula de números de \omterm{def:b2:rust-ownership:borrow}{préstamos}, una fila por día y una columna por libro. Intercámbiense sus
+bucles y mídase.
+\omcode{code/bachelor-2/12-caches/listings/exo_colsums.c}{17}{24}{Sumas por columnas, columna a columna}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:caches:7}
+Escríbase \code{classify(addresses, size, line, ways)}, que devuelva el número de \omterm{def:b2:caches:cache}{fallos} de una traza y su separación en
+\omterm{def:b2:caches:three-c}{fallos obligatorios}, de capacidad y de conflicto, ejecutando una \omterm{def:b2:caches:cache}{caché} sombra \omterm{def:b2:caches:mapping}{totalmente asociativa} junto a la \omterm{def:b2:caches:cache}{caché}. Compruébese que
+las tres cantidades suman los \omterm{def:b2:caches:cache}{fallos}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:caches:8}
+Demuéstrese la \cref{prop:b2:caches:cyclic}. ¿Sigue valiendo para un recorrido de $C + 2$ líneas? ¿Y de $C$ líneas?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:caches:9}
+Una transposición escribe $b_{ji} = a_{ij}$. Explíquese por qué su versión simple es lenta sea cual sea el bucle interior, escríbase una
+versión por mosaicos y mídase para varios tamaños de mosaico.
+\omcode{code/bachelor-2/12-caches/listings/transpose.c}{16}{21}{La transposición simple de una matriz de $8192 \times 8192$
+de \code{int}}
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:caches:10}
+En la \omterm{def:b2:caches:mapping}{caché de correspondencia directa} de la \cref{out:b2:caches:trace}, $C = N = 32$, y aun así el orden por columnas falla siempre.
+Generalícese: para una matriz de $N \times N$ palabras de 4 bytes, con $N$ potencia de dos de al menos 8, leída por columnas a través de una
+\omterm{def:b2:caches:mapping}{caché de correspondencia directa} de $C$ líneas de $B$ bytes, con $C$ y $B$ potencias de dos, $B \le 4N$, ¿cuántos conjuntos usa una columna,
+y cuándo falla el orden por columnas en todas las lecturas? Compárese con la \cref{prop:b2:caches:traversal}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:caches:11}
+El simulador siguiente cuenta los \omterm{def:b2:caches:cache}{fallos} de una transposición con mosaicos de una matriz de \code{int} de $128 \times 128$, a través de
+una \omterm{def:b2:caches:cache}{caché} de 4 KiB de 4 vías con líneas de 64 bytes, para tamaños de mosaico de 1 a 128. Explíquese cada línea de su salida, en particular por qué los
+\omterm{def:b2:caches:cache}{fallos} bajan hasta el tamaño de mosaico 8 y vuelven a subir en 16. ¿Cuál es el menor número posible de \omterm{def:b2:caches:cache}{fallos}?
+\omcode{code/bachelor-2/12-caches/listings/exo_block_size.py}{8}{16}{Los \omterm{def:b2:caches:cache}{fallos} de un tamaño de mosaico}
+\omoutput{code/bachelor-2/12-caches/outputs/run_block_size.txt}{\omterm{def:b2:caches:cache}{Fallos} por tamaño de mosaico; el mosaico 1 es la transposición simple.}
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:caches:12}
+Una máquina tiene una L1 con \omterm{def:b2:caches:amat}{tiempo de acierto} de 1\,ns y tasa de \omterm{def:b2:caches:cache}{fallos} de 5\,\%, y una memoria principal a 100\,ns más de distancia. Se añade una L2,
+con un tiempo adicional de 4\,ns. ¿Por debajo de qué tasa de \omterm{def:b2:caches:cache}{fallos} local reduce la L2 el AMAT? Con una tasa de \omterm{def:b2:caches:cache}{fallos} local de
+25\,\%, se añade después una L3 con un tiempo adicional de 15\,ns: ¿por debajo de qué tasa de \omterm{def:b2:caches:cache}{fallos} local compensa? Calcúlense los tres
+AMAT para una tasa de \omterm{def:b2:caches:cache}{fallos} local de la L3 de 40\,\%.
+\end{exercise}
+
+\section{Problema: por qué es lento el filtro de imagen}\label{sec:b2:caches:problem}
+
+\begin{problem}[{Problema de fin de semana --- por qué es lento el filtro de imagen}]\label{pb:b2:caches:1}
+Un desenfoque de caja sustituye cada píxel de una imagen en escala de grises por la media de los $3 \times 3$ píxeles que lo rodean. La imagen es un
+cuadrado de $N \times N$ píxeles de 4 bytes, almacenado fila tras fila; el desenfoque lee la imagen de entrada y escribe una
+imagen de salida separada, y deja el borde sin cambios. Las líneas miden 64 bytes, así que una línea contiene 16 píxeles de una fila.
+\omcode{code/bachelor-2/12-caches/listings/blur.c}{17}{38}{Un píxel del desenfoque y dos órdenes de recorrido}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- Contar a mano.}\par\nopagebreak
+\begin{enumerate}
+\item ¿Cuántas lecturas de la entrada realiza el desenfoque de una imagen de $N \times N$? Dese el número para $N = 256$.
+\item En orden por filas, ¿qué filas de la entrada lee el cálculo de la fila de salida $y$? ¿Cuáles de ellas se leyeron para la fila
+$y - 1$?
+\item Demuéstrese que, si la \omterm{def:b2:caches:cache}{caché} contiene tres filas de la imagen, cada línea de la entrada falla exactamente una vez en orden por filas.
+\item Dedúzcase que el orden por filas falla una vez cada 16 píxeles: una tasa de \omterm{def:b2:caches:cache}{fallos} de $1/16$ por píxel de la imagen, y
+$1/144$ por lectura.
+\item Para $N = 256$ y una \omterm{def:b2:caches:cache}{caché} de 4 KiB, ¿cuántas líneas ocupa una fila, y caben tres filas?
+\item En orden por columnas, ¿cuántas líneas distintas lee una columna de la salida? ¿Puede la \omterm{def:b2:caches:cache}{caché} conservarlas hasta que
+las necesite la columna siguiente?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- El simulador.}\par\nopagebreak
+\omcode{code/bachelor-2/12-caches/listings/blur_sim.py}{19}{26}{Las lecturas del desenfoque a través de una \omterm{def:b2:caches:cache}{caché} de 4 KiB de 4 vías}
+\omoutput{code/bachelor-2/12-caches/outputs/run_blur_sim.txt}{Los \omterm{def:b2:caches:cache}{fallos} de cuatro órdenes de recorrido, $N = 256$; la
+última columna divide entre los $254^2$ píxeles de salida.}\label{out:b2:caches:blur-sim}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Compruébese el número de lecturas.
+\item Explíquense con exactitud los 4096 \omterm{def:b2:caches:cache}{fallos} del orden por filas, y por qué la última columna da $0.0635$ y no $1/16$.
+\item En orden por columnas, demuéstrese que cada nuevo píxel de salida trae una línea nueva, salvo cuando $x - 1$ y $x + 1$ caen en
+líneas distintas de $x$. Dedúzcase que hay unos $1 + 2/16$ \omterm{def:b2:caches:cache}{fallos} por píxel, y compárese con $1.1269$.
+\item ¿Qué tipo de \omterm{def:b2:caches:cache}{fallos}, en el sentido de la \cref{def:b2:caches:three-c}, son los del orden por columnas?
+\item ¿Haría mejor una \omterm{def:b2:caches:mapping}{caché totalmente asociativa} de 4 KiB en orden por columnas? Úsese la \cref{prop:b2:caches:traversal}.
+\item ¿Cuál es el menor número de \omterm{def:b2:caches:cache}{fallos} que puede tener cualquier orden aquí?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- Franjas.}\par\nopagebreak
+Algunos filtros deben recorrer las columnas, por ejemplo una pasada vertical escrita para una imagen almacenada por columnas. La
+solución consiste en recorrer una franja de $w$ columnas cada vez, fila a fila dentro de la franja.
+\omcode{code/bachelor-2/12-caches/listings/blur.c}{40}{46}{El desenfoque por franjas de $w$ columnas}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Para $w = 16$ con franjas alineadas con las líneas, ¿cuántas líneas lee una fila de una franja?
+\item Dedúzcanse los \omterm{def:b2:caches:cache}{fallos} de las franjas de 16 en función de $N$, y compruébese el valor 11\,776 del simulador.
+\item Hágase lo mismo para $w = 64$, y explíquese por qué el simulador obtiene $0.0873$ por píxel.
+\item Indíquese el número de \omterm{def:b2:caches:cache}{fallos} por píxel de las franjas de $w$ columnas, siendo $w$ múltiplo de 16, cuando la \omterm{def:b2:caches:cache}{caché} contiene tres filas de una
+franja, y su límite cuando $w$ crece.
+\item ¿Cuántas líneas debe contener la \omterm{def:b2:caches:cache}{caché} para tres filas de una franja de $w$? ¿Cuál es la franja más ancha que
+permiten 64 líneas? La \omterm{def:b2:caches:cache}{caché} tiene 16 conjuntos de 4 vías, y una fila de la imagen mide 16 líneas, así que las líneas de una franja caen en los
+mismos conjuntos en cada fila: ¿cuál es entonces la franja más ancha que sirve de esta forma?
+\item ¿Por qué una franja de 16 es peor que una de 64, aunque ambas usan líneas enteras?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Medido en el portátil.}\par\nopagebreak
+\omoutput{code/bachelor-2/12-caches/outputs/blur.txt}{Una ejecución en el portátil del autor: el desenfoque de una
+imagen generada de $4096 \times 4096$ en cuatro órdenes.}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Para $N = 4096$, ¿cuántos KiB ocupa una fila? ¿Caben tres filas en la L1 de 48 KiB del portátil? ¿Y las líneas de una columna?
+\item Según el simulador, ¿cuántas veces más \omterm{def:b2:caches:cache}{fallos} tiene el orden por columnas que el orden por filas? ¿Cuántas veces
+más lento es en el portátil?
+\item Explíquese la diferencia entre las dos razones con la jerarquía descrita en la \cref{sec:b2:caches:hierarchy}: ¿qué nivel atiende
+los \omterm{def:b2:caches:cache}{fallos} del orden por columnas?
+\item Compárense los tiempos medidos de las franjas de 16 y de 64 con el orden por filas. ¿Coincide el orden de los cuatro tiempos
+con el orden de las tasas de \omterm{def:b2:caches:cache}{fallos} predichas?
+\item Estímense, a partir del tiempo del orden por filas, el tiempo de un píxel y el tiempo de un \omterm{def:b2:caches:cache}{fallo} del orden por columnas,
+suponiendo que todo ese tiempo es cálculo aritmético.
+\item Enúnciese el resultado del problema.
+\end{enumerate}
+\end{problem}

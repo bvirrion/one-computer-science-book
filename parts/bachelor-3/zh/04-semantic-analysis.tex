@@ -1,0 +1,329 @@
+\chapter{抽象语法与语义分析}\label{ch:b3:semantic-analysis}
+
+语法分析器会接受 \code{var flag = count + true;} 而毫无异议：它是一条格式良好的语句。它也会接受对不存在函数的调用、在声明之前三行就被使用的变量，以及忘记返回值的 \code{int} 函数。这些问题语法都无法发现，因为每一个问题都依赖于程序中其他地方写下的内容：一条声明、一个类型、函数的其余部分。本章增加的阶段正是为了发现这些问题。它把每个名字的使用绑定到其声明上，为每个表达式赋予类型，检查语言的规则，并以程序员能够据此行动的方式报告错误。它还编写解释器，用来说明一个正确的 Moor 程序意味着什么，编译器之后的每个阶段都将以它为标准进行测试。
+
+\section{树必须携带的信息}\label{sec:b3:semantic-analysis:tree}
+
+\begin{recall}
+哈希表以期望常数时间把键映射到值，每次操作的期望时间为常数（一年级分册）。Moor 的\omterm{def:b3:top-down-parsing:ast}{抽象语法树}（第~\ref{ch:b3:top-down-parsing}~章）为每种构造设一个结点，每个结点带有一个跨度，且已经定型。Moor 的类型为 \code{int} 和 \code{bool}，与学校分册中的语言一样。
+\end{recall}
+
+此后的各阶段需要语法树本身并不保存的信息：一个名字指向哪个声明，每个表达式的类型，以及之后每个变量在内存中的位置。把这些信息附加到树上有两种方式。编译器可以在结点中添加字段，并在各阶段运行时填入（\emph{树内标注}）。也可以保持语法分析器所构造的树不变，把每条信息存入一张\emph{辅助表}，即从结点标识符到该信息的映射。Moor 的树已经定型，因此本书采用第二种方式，这就需要结点标识符。跨度可以免费提供这些标识符：两处名字的使用不会从源代码的同一字节开始，因此名字使用处或声明语句开始的字节偏移即可标识它。辅助表只以这些偏移为键：一般结点需要更多信息，因为表达式 \code{a + b} 与其左操作数 \code{a} 从同一字节开始。辅助表还使各阶段保持独立：\omterm{def:b3:semantic-analysis:static-semantics}{类型检查}器读取解析器的表，并写入自己的表，之后某个阶段在不再需要某张表时可将其丢弃。
+
+\begin{definition}[树遍历解释器]\label{def:b3:semantic-analysis:interpreter}
+\emph{树遍历解释器}\index{树遍历解释器}直接对程序的\omterm{def:b3:top-down-parsing:ast}{抽象语法树}逐个结点求值来运行程序，每一类结点对应一个递归函数。
+\end{definition}
+
+本章其余部分检查哪些程序是正确的。在检查之前，我们先确定正确的程序意味着什么。解释器 \code{interp.rs} 是对语法树的若干递归函数：\code{stmt} 执行语句，\code{expr} 对表达式求值，\code{call} 为被调用者入栈一个由块作用域组成的栈帧。它很慢，但它是标准：对于每个程序，第~\ref{ch:b3:code-generation}~章和第~\ref{ch:b3:program-optimisation}~章中编译器生成的 RISC-V 代码所打印的内容，都必须与解释器打印的内容一致，编译器才算正确。这使得解释器的每一个细节都是对语言的一项决定。整数为 32 位并会回绕，除法则遵循编译器所面向的机器（见\cref{lst:b3:semantic-analysis:arith}）：除数为零时商为 $-1$，余数为被除数，这样即使在这种情况下，编译后的程序与解释执行的程序也一致。
+
+\omcode{code/bachelor-3/04-semantic-analysis/listings/interp.rs}{200}{221}{解释器计算的 Moor 二元运算符：回绕的 32 位算术，以及 RISC-V 的除法。\code{&&} 和 \code{||} 永远不会进入这个函数：它们仅在需要时才对其右操作数求值。}\label{lst:b3:semantic-analysis:arith}
+
+\omoutput{code/bachelor-3/04-semantic-analysis/outputs/interp_demo.txt}{解释器运行 \code{sieve.moor}：打印 50 以下的素数，\code{main} 返回其个数，该个数即为退出状态。}\label{out:b3:semantic-analysis:interp}
+
+\section{作用域与符号表}\label{sec:b3:semantic-analysis:scopes}
+
+\begin{definition}[词法作用域、遮蔽与动态作用域]\label{def:b3:semantic-analysis:scope}
+在\emph{词法作用域}\index{词法作用域}（或称静态作用域）下，声明在它所属的程序文本区域内可见：在 Moor 中，从声明处直到其所在块的末尾（包括内层块）。内层块中的声明会\emph{遮蔽}\index{遮蔽}外层块中同名的声明：在内层块内，该名字指向内层的声明。在\emph{动态作用域}\index{动态作用域}下，名字指向代码运行时仍然有效的最近声明，这取决于调用链，而不取决于程序文本。
+\end{definition}
+
+两个函数即可看出这一区别。程序开头写有 \texttt{var x:\ int = 1;}，且有 \code{fn show() { print(x); }} 与 \code{fn main() { var x = 2; show(); }} 两个函数，则 Moor 打印 1：\code{x} 在 \code{show} 中指的是 \code{show} 的程序文本所能看到的那一个。若采用\omterm{def:b3:semantic-analysis:scope}{动态作用域}，则会打印 2，即调用者的 \code{x}。一些古老的语言以及某些 shell 和宏语言采用\omterm{def:b3:semantic-analysis:scope}{动态作用域}；它使函数的含义取决于谁调用它，并且无法在程序运行前进行检查。
+
+\begin{definition}[符号表]\label{def:b3:semantic-analysis:symbol-table}
+\emph{符号表}\index{符号表}把程序某处可见的名字映射到其声明。对于块结构，它支持四种操作：打开一个作用域，关闭作用域（遗忘其中的声明），在最内层作用域中声明一个名字，以及查找一个名字并找到最内层的声明。
+\end{definition}
+
+最简单的实现这一功能的表是由哈希表组成的栈（见\cref{lst:b3:semantic-analysis:scope}）。打开一个块时入栈一个空哈希表，关闭时出栈该哈希表，查找则从栈顶开始搜索。\omterm{def:b3:semantic-analysis:scope}{遮蔽}是自动发生的，因为内层哈希表先被搜索；关闭块时，外层声明即被恢复，因为它从未被移除。在同一块中两次声明同一名字会被拒绝，并返回第一次的声明，以便错误信息能指向它。哈希表探测次数的计数器将用于比较各种表。
+
+\omcode{code/bachelor-3/04-semantic-analysis/listings/scope.rs}{24}{43}{在最内层作用域中声明，以及从栈顶开始查找。}\label{lst:b3:semantic-analysis:scope}
+
+\Cref{out:b3:semantic-analysis:trace} 打印 \code{ok.moor} 每次声明之后的栈（见\cref{lst:b3:semantic-analysis:ok}）。第一个哈希表存放内置函数和程序中的各项；然后每个函数为其参数打开一个哈希表，每个块再各打开一个。下图画出了 \code{main} 中三个位置处的栈。
+
+\omcode{code/bachelor-3/04-semantic-analysis/listings/ok.moor}{1}{21}{待解析的程序：一个全局变量、两个在第二个函数声明之前即互相调用的函数，以及一个被\omterm{def:b3:semantic-analysis:scope}{遮蔽}的 \code{x}。}\label{lst:b3:semantic-analysis:ok}
+
+\omoutput{code/bachelor-3/04-semantic-analysis/outputs/scope_trace.txt}{每次声明之后的作用域栈，最外层在前，每个作用域中的名字已排序。\code{main} 的参数作用域为空。}\label{out:b3:semantic-analysis:trace}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, >=Stealth,
+  fr/.style={draw, minimum width=30mm, minimum height=5mm, fill=omDef!6, font=\ttfamily\scriptsize}]
+  \foreach \col/\lab/\items in {0/{之后第 15 行}/{x:15}, 1/{在第 18 行}/{x:15,x:17}, 2/{在第 20 行}/{x:15}} {
+    \node[fr] at (\col*3.6, 0) {全局变量、内置函数};
+    \node[fr] at (\col*3.6, 0.55) {main 的参数};
+    \foreach \it [count=\k from 2] in \items
+      \node[fr, fill=omMeth!10] at (\col*3.6, \k*0.55) {\it};
+    \node[font=\small] at (\col*3.6, -0.6) {\lab};
+  }
+  \node[font=\scriptsize, anchor=west, text=omThm] at (5.15,1.65) {$\leftarrow$ 查找 \texttt{x}};
+\end{tikzpicture}
+\par\smallskip{\small 三个位置处 \code{main} 的\omterm{def:b3:semantic-analysis:symbol-table}{符号表}，栈顶朝上；\texttt{x:15} 是第 15 行声明的 \code{x}。在第 18 行，对 \code{x} 的查找找到了内层的那个，它声明于第 17 行；在第 20 行，内层块已经出栈，外层的 \code{x} 重新可见。}
+\end{omfigure}
+
+由哈希表组成的栈并非唯一的选择。用一个由（名字，声明）对组成的列表，并为每个块设一个标记，会更简单，查找时从最新的一端开始扫描。用一个从每个名字映射到其可见声明栈的单一哈希表，则使每次查找只需一次探测，代价是退出时需要更加小心（练习~\ref{exo:b3:semantic-analysis:5}）。一种持久映射从不原地修改，而是每次插入时沿一条路径复制，这使得离开一个块不花任何代价，因为外层作用域就是旧版本（练习~\ref{exo:b3:semantic-analysis:11}）。周末问题计算了各自的代价。
+
+\section{名字解析}\label{sec:b3:semantic-analysis:resolution}
+
+\begin{definition}[名字解析、绑定出现]\label{def:b3:semantic-analysis:resolution}
+名字的\emph{绑定出现}\index{绑定出现}是它被声明的位置：参数、\code{var} 声明、函数或全局变量。\emph{名字解析}\index{名字解析}把其他每一次出现（即每一处使用）映射到按照作用域规则所指向的绑定出现，或报告不存在这样的绑定出现。
+\end{definition}
+
+Moor 的函数在各处都可见，因此 \code{even} 可以在 \code{odd} 声明之前调用 \code{odd}。解析器因此分两遍进行（见\cref{lst:b3:semantic-analysis:passes}）。第一遍在最外层作用域中声明程序中的每一项；第二遍遍历每个函数的函体，为其参数设一个作用域，每个块各设一个作用域。每个声明获得一个编号，两张辅助表把每一处使用，以及每个声明结点，映射到该编号。
+
+\omcode{code/bachelor-3/04-semantic-analysis/listings/resolve.rs}{54}{84}{两遍的过程。\code{later} 列出函数的局部声明，用于在名字先于其声明被使用时给出更好的错误信息。}\label{lst:b3:semantic-analysis:passes}
+
+\Cref{lst:b3:semantic-analysis:use} 处理使用及局部声明。\code{var} 的两行的顺序是语言的一条规则：先解析初始化式，再声明该名字，因此在 \code{var x = x + 1;} 中，右边的 \code{x} 是外层的那个，若没有外层的则为错误。查找失败时，解析器会在函数中查找之后同名的声明：若存在，则程序员很可能把语句的顺序写错了，错误信息会明示这一点。
+
+\omcode{code/bachelor-3/04-semantic-analysis/listings/resolve.rs}{104}{135}{一次使用：找到、在声明之前被使用，或未声明。块打开并关闭一个作用域；\code{var} 先解析其初始化式。}\label{lst:b3:semantic-analysis:use}
+
+\Cref{out:b3:semantic-analysis:check} 列出 \code{ok.moor} 的\omterm{def:b3:semantic-analysis:resolution}{名字解析}结果：共十三处使用，每处都有其声明的种类与位置，对于变量，还有下一节的检查器给出的类型。第 18 行和第 20 行的两个 \code{x} 指向不同的声明；下图画出了 \code{even} 的绑定。
+
+\omoutput{code/bachelor-3/04-semantic-analysis/outputs/check_demo.txt}{\code{ok.moor} 中的每一处使用，以及它所绑定的声明，按行号和列号给出。}\label{out:b3:semantic-analysis:check}
+
+\begin{omfigure}
+\frenchspacing
+\begin{tikzpicture}[font=\small, level distance=9mm, >=Stealth,
+  every node/.style={inner sep=1.5pt}, tk/.style={font=\ttfamily\small},
+  decl/.style={draw=omDef, fill=omDef!10, rounded corners=1pt, font=\ttfamily\small},
+  use/.style={draw=omThm, rounded corners=1pt, font=\ttfamily\small}]
+  \node[decl] (fn) {函数 even}
+    child[sibling distance=22mm] {node[decl] (n) {n: int}}
+    child[sibling distance=34mm] {node {块}
+      child[sibling distance=30mm] {node {if}
+        child[sibling distance=15mm] {node {==}
+          child[sibling distance=9mm] {node[use] (u1) {n}}
+          child[sibling distance=9mm] {node[tk] {0}}}
+        child[sibling distance=15mm] {node {返回 true}}}
+      child[sibling distance=30mm] {node {返回}
+        child {node[use] (call) {调用 odd}
+          child {node {$-$}
+            child[sibling distance=9mm] {node[use] (u2) {n}}
+            child[sibling distance=9mm] {node[tk] {1}}}}}};
+  \node[decl] (odd) at (6.6,0) {函数 odd};
+  \draw[->, omThm, densely dashed] (u1) to[out=150, in=250] (n);
+  \draw[->, omThm, densely dashed] (u2.west) to[out=170, in=280] (n);
+  \draw[->, omThm, densely dashed] (call.east) to[out=20, in=270] (odd);
+\end{tikzpicture}
+\par\smallskip{\small \code{even} 的语法树，其中的解析结果以箭头画出，从每处使用（红色）指向其声明（蓝色）。箭头不属于语法树：它们是辅助表 \code{uses} 中的条目。\code{odd} 声明在 \code{even} 之后，但因第一遍已经声明了它，所以能被找到。}
+\end{omfigure}
+
+\section{类型检查}\label{sec:b3:semantic-analysis:types}
+
+\begin{definition}[静态语义、类型检查]\label{def:b3:semantic-analysis:static-semantics}
+语言的\emph{静态语义}\index{静态语义}是程序在语法之外必须满足的一组规则，在运行前检查：每个名字都已声明，每个运算符所作用的操作数类型正确，每个函数在所有路径上都返回值。\emph{类型检查}\index{类型检查}是其中的一部分，它为程序中的每个表达式赋予类型，并检查每个构造所接收的操作数是否具有其所要求的类型。
+\end{definition}
+
+每条要求都写成一条类型规则，即一个推理：若横线上方的前提成立，则横线下方的结论成立。前提或结论 $\Gamma \vdash e : \tau$ 读作“在 $\Gamma$ 中各变量取其类型时，表达式 $e$ 的类型为 $\tau$”；第~\ref{ch:b3:type-systems}~章会将这些概念精确化。
+
+Moor 的表达式规则很简短，其中几条如下：
+\begin{mathpar}
+\inferrule{\Gamma(x) = \tau}{\Gamma \vdash x : \tau}
+\and
+\inferrule{\Gamma \vdash e_1 : \mathsf{int} \\ \Gamma \vdash e_2 : \mathsf{int}}{\Gamma \vdash e_1 + e_2 : \mathsf{int}}
+\and
+\inferrule{\Gamma \vdash e_1 : \mathsf{int} \\ \Gamma \vdash e_2 : \mathsf{int}}{\Gamma \vdash e_1 < e_2 : \mathsf{bool}}
+\and
+\inferrule{\Gamma \vdash e_1 : \tau \\ \Gamma \vdash e_2 : \tau \\ \tau \in \{\mathsf{int}, \mathsf{bool}\}}{\Gamma \vdash e_1 == e_2 : \mathsf{bool}}
+\and
+\inferrule{\Gamma \vdash e_1 : \mathsf{bool} \\ \Gamma \vdash e_2 : \mathsf{bool}}{\Gamma \vdash e_1\ \&\&\ e_2 : \mathsf{bool}}
+\and
+\inferrule{\Gamma(f) = (\tau_1, \dots, \tau_n) \to \tau \\ \Gamma \vdash e_i : \tau_i \ (1 \le i \le n)}{\Gamma \vdash f(e_1, \dots, e_n) : \tau}
+\end{mathpar}
+语句有其自己的判断 $\Gamma \vdash s \dashv \Gamma'$：语句在 $\Gamma$ 下正确，$\Gamma'$ 为该语句之后的上下文，\code{var} 会扩充它。记 $\rho$ 为所在函数的结果类型：
+\begin{mathpar}
+\inferrule{\Gamma \vdash e : \tau}{\Gamma \vdash \mathtt{var}\ x = e; \dashv \Gamma, x{:}\tau}
+\and
+\inferrule{\Gamma(x) = \tau \\ \Gamma \vdash e : \tau}{\Gamma \vdash x = e; \dashv \Gamma}
+\and
+\inferrule{\Gamma \vdash e : \mathsf{bool} \\ \Gamma \vdash B_1 \\ \Gamma \vdash B_2}{\Gamma \vdash \mathtt{if}\ e\ B_1\ \mathtt{else}\ B_2 \dashv \Gamma}
+\and
+\inferrule{\Gamma \vdash e : \rho}{\Gamma \vdash \mathtt{return}\ e; \dashv \Gamma}
+\end{mathpar}
+若每个函数体都存在推导，则程序是良类型的；下图是一个语句的推导。检查器不构造推导：它自底向上计算每个表达式的类型，每条规则变成一项测试。\Cref{lst:b3:semantic-analysis:binary} 给出二元运算符的规则：先看操作数的类型，再看运算符的要求。辅助函数 \code{expect} 会报告与所要求类型不符的类型，除非它是 \code{Error}，即已报告过的表达式的类型（\cref{sec:b3:semantic-analysis:messages}）。
+
+\begin{omfigure}
+\begin{tikzpicture}
+\node {\small$\inferrule*[right=if]
+  {\inferrule*[right=$<$]{\inferrule*{\Gamma(\mathtt{x}) = \mathsf{int}}{\Gamma \vdash \mathtt{x} : \mathsf{int}} \\ \inferrule*{\Gamma(\mathtt{limit}) = \mathsf{int}}{\Gamma \vdash \mathtt{limit} : \mathsf{int}}}{\Gamma \vdash \mathtt{x < limit} : \mathsf{bool}}
+   \\
+   \inferrule*[right=assign]{\Gamma(\mathtt{y}) = \mathsf{int} \\ \inferrule*[right=$+$]{\Gamma \vdash \mathtt{x} : \mathsf{int} \\ \Gamma \vdash \mathtt{1} : \mathsf{int}}{\Gamma \vdash \mathtt{x + 1} : \mathsf{int}}}{\Gamma \vdash \mathtt{\{\ y = x + 1;\ \}}}}
+  {\Gamma \vdash \mathtt{if\ x < limit\ \{\ y = x + 1;\ \}} \dashv \Gamma}$};
+\end{tikzpicture}
+\par\smallskip{\small 一个语句的类型推导，其中 $\Gamma = \mathtt{x}{:}\mathsf{int}, \mathtt{y}{:}\mathsf{int}, \mathtt{limit}{:}\mathsf{int}$。叶结点在 $\Gamma$ 中查找名字；每一条横线即一条规则。\code{if} 若不带 \code{else}，则规则与之相同，只是去掉 $B_2$。}
+\end{omfigure}
+
+\omcode{code/bachelor-3/04-semantic-analysis/listings/typecheck.rs}{202}{224}{二元运算符的类型规则，以代码形式给出。相等运算接受两个类型相同的操作数，即 \code{int} 或 \code{bool}。}\label{lst:b3:semantic-analysis:binary}
+
+有一条规则关乎路径而非类型：带有结果类型的函数必须在每条路径上都返回，否则调用者就会读取一个从未产生的值。检查器在语法树上判定这一点（\cref{lst:b3:semantic-analysis:returns}）：代码块只要其中某条语句返回即返回，\code{if} 则只有两个分支都返回时才返回。\code{while} 从不计入，即使是 \code{while true} 也不计：该检查偏于保守，它可能拒绝一个总是返回的函数，但绝不会接受一个会执行到末尾的函数（见练习~\ref{exo:b3:semantic-analysis:7}）。
+
+\omcode{code/bachelor-3/04-semantic-analysis/listings/typecheck.rs}{255}{262}{在语法树上判定每条路径都返回。}\label{lst:b3:semantic-analysis:returns}
+
+检查器带来什么好处？解释器在\cref{lst:b3:semantic-analysis:arith}中的算术运算不加检查，直接把操作数当作整数读取；若 \code{bool} 传到这里，解释器会因内部错误而停止，而编译后的代码会在没有任何警告的情况下把 0 或 1 相加。检查器排除了这种情况。
+
+\begin{theorem}[良类型的 Moor 程序从不对布尔值做加法]\label{thm:b3:semantic-analysis:sound}
+在良类型的 Moor 程序中，每当解释器求值 $e_1 + e_2$ 时，两个操作数的值都是整数。对于每一个算术运算符和比较运算符，结论同样成立；\code{&&}、\code{||} 和 \code{!} 的操作数求值为布尔值。
+\end{theorem}
+
+\begin{proof}
+只对不含调用的函数证明；调用见练习~\ref{exo:b3:semantic-analysis:10}。称环境\emph{符合}$\Gamma$，若每个变量 $x$（属于 $\Gamma$）所持值的类型为 $\Gamma(x)$，且数组元素均为整数。\emph{断言}：若 $\Gamma \vdash e : \tau$，环境符合 $\Gamma$，且 $e$ 的求值在没有运行时错误的情况下结束，则其值的类型为 $\tau$。对 $e$ 作归纳，沿求值过程进行，求值时先计算子表达式。字面量具有其类型。变量由规则其类型为 $\Gamma(x)$，由符合性知其持有该类型的值。数组元素由符合性为整数。对于 $e_1 + e_2$，规则给出 $\Gamma \vdash e_i : \mathsf{int}$，于是由归纳假设两个值都是整数，这正是定理对该结点的陈述，而二者回绕后的和也是整数。其他运算符同理，只需换用各自规则中的类型；对于 \code{&&} 和 \code{||}，右操作数可能不被求值，这不改变结论。
+
+\emph{每条语句都保持符合性。}\code{var x = e;} 将 $x{:}\tau$ 加入 $\Gamma$，而 $x$ 获得 $e$ 的值，由断言其类型为 $\tau$。赋值 $x = e$ 要求 $\Gamma \vdash e : \Gamma(x)$。数组赋值要求一个整数值。离开代码块时，从环境和 $\Gamma$ 中删去相同的名字。对执行的语句数作归纳，环境始终符合当前的 $\Gamma$，因此断言适用于每一个被求值的表达式，定理也随之成立。
+\end{proof}
+
+该定理是类型安全的一个小特例；第~\ref{ch:b3:type-systems}~章对整个语言陈述并证明了类型安全，并将规则形式化。
+
+\section{有用的错误信息}\label{sec:b3:semantic-analysis:messages}
+
+遇到第一个错误就停止的检查器，会让程序员每犯一个错误就得重新编译一次。而继续检查下去的检查器则必须避免相反的陷阱：当 \code{zz} 未声明时，表达式 \code{(zz + 1) * 2 < 3 && true} 可能在树的每一层都产生一条错误信息，而每条都只是第一个错误的后果。用户会学会只读第一条错误信息，其余都成了噪声。
+
+\begin{definition}[错误类型]\label{def:b3:semantic-analysis:error-type}
+\emph{错误类型}\index{错误类型}是赋给已被报告为错误的表达式的类型。每条规则都接受它以代替任何类型且不产生信息；当运算符的结果类型依赖于操作数时，若其操作数具有该错误类型，则运算符把它赋给自身的结果。
+\end{definition}
+
+有了\omterm{def:b3:semantic-analysis:error-type}{错误类型}，每个原因只给出一条错误信息。\code{zz} 由解析器报告一次；其类型为 \code{Error}；\code{zz + 1} 不再报告，其类型为 \code{int}，因为 \code{+} 总是得到整数；表达式的其余部分正常检查。下图比较了两种行为。好的错误信息还有几条同样简单的规则：指向正确的位置，并在列下方加一个插入符；说明期望的是什么、实际找到的是什么；添加一条注释，指向所涉及的另一处位置，例如同一名字被声明两次时的第一次声明；并按源代码的顺序报告所有错误。\Cref{out:b3:semantic-analysis:errors} 是\omterm{def:b3:lexical-analysis:phases}{前端}对 \code{errors.moor} 的输出：四个错误，其中两个附有注释。
+
+\omcode{code/bachelor-3/04-semantic-analysis/listings/errors.moor}{1}{11}{四处错误。}\label{lst:b3:semantic-analysis:errors}
+
+\omoutput{code/bachelor-3/04-semantic-analysis/outputs/errors_demo.txt}{四条错误信息按源代码顺序排列，各附其所在行和插入符；\code{count} 的第二次声明与 \code{total} 的提前使用都指向所涉及的另一行。}\label{out:b3:semantic-analysis:errors}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, level distance=8.5mm, sibling distance=13mm,
+  every node/.style={inner sep=1.5pt},
+  bad/.style={draw=omSafe, fill=omSafe!12, rounded corners=1pt},
+  err/.style={draw=omRecall, fill=omRecall!10, rounded corners=1pt}]
+  \begin{scope}
+  \node[bad] {\&\&}
+    child {node[bad] {<}
+      child {node[bad] {*} child {node[bad] {+} child {node[bad] {zz}} child {node {1}}} child {node {2}}}
+      child {node {3}}}
+    child {node {true}};
+  \node at (0,-4.2) {无错误类型：5 条错误信息};
+  \end{scope}
+  \begin{scope}[xshift=7.2cm]
+  \node {\&\&}
+    child {node {<}
+      child {node {*} child {node {+} child {node[bad] {zz : Error}} child {node {1}}} child {node {2}}}
+      child {node {3}}}
+    child {node {true}};
+  \node at (0,-4.2) {有错误类型：1 条错误信息};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small 表达式 \texttt{(zz + 1) * 2 < 3 \&\& true} 中 \code{zz} 未声明。若未知名字使其上方的每条规则都失效，则每个运算符都会对无法确定类型的操作数报错（红色）。有了\omterm{def:b3:semantic-analysis:error-type}{错误类型}，只报告原因；\code{+} 仍得到 \code{int}，语法树的其余部分正常检查。}
+\end{omfigure}
+
+\begin{inpractice}[错误信息是给匆忙的人看的]
+最好的编译器在错误信息上花的代码，与在检查上花的一样多。错误信息应按程序员所写的样子称呼语法结构（\code{'+'}，而非 \code{BinOp::Add}），且第一行应已足够。顺序很重要：按位置排序后，第一条错误信息就是最早的原因；测试应固定错误信息的确切文字，如本章的测试所做，这样改动措辞就是一项有意的决定，而不是意外。
+\end{inpractice}
+
+\begin{history}[代码块]
+1960 年 5 月发表的 ALGOL 60 报告定义了代码块：即一串语句，开头为仅在其内部有效的声明，这些声明可以\omterm{def:b3:semantic-analysis:scope}{遮蔽}块外同名的声明。 % ledger: b3:algol60-1960
+此后大多数语言中的代码块结构与\omterm{def:b3:semantic-analysis:scope}{词法作用域}（如本章所述）都源自该报告。
+\end{history}
+
+\section{练习}\label{sec:b3:semantic-analysis:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:semantic-analysis:1}
+下面的程序中，第 3、5、6、8 行出现的每个 \code{n} 和 \code{m} 分别指向哪一个声明？它输出什么？
+\begin{center}\small\ttfamily\frenchspacing\begin{tabular}{rl}
+1 & var n: int = 1;\\
+2 & fn f(n: int) -> int \{\\
+3 & \quad var m = n;\\
+4 & \quad \{\\
+5 & \quad\quad var n = m + 1;\\
+6 & \quad\quad m = n;\\
+7 & \quad \}\\
+8 & \quad return n + m;\\
+9 & \}\\
+10 & fn main() \{ print(f(5)); \}
+\end{tabular}\end{center}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:semantic-analysis:2}
+按顺序列出检查器对这个程序给出的错误信息，并说明为什么没有更多：
+\begin{center}\small\ttfamily\frenchspacing fn f(a: int) -> bool \{ return a; \}\\ fn main() \{ var b = f(1) + 2; if 3 \{ print(true); \} while f(0) == 1 \{ \} \}\end{center}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:semantic-analysis:3}
+写出 \code{while} 的类型规则，仿照 \code{if} 的类型规则。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:semantic-analysis:4}
+给定 \texttt{var x:\ int = 1;}、\code{fn show() { print(x); }} 和 \code{fn main() { var x = 2; show(); }}，在\omterm{def:b3:semantic-analysis:scope}{词法作用域}下和在\omterm{def:b3:semantic-analysis:scope}{动态作用域}下，程序分别输出什么？两种作用域中，哪一种能让编译器在程序运行前检查未声明的名字？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:semantic-analysis:5}
+\Cref{lst:b3:semantic-analysis:flat} 把整个\omterm{def:b3:semantic-analysis:symbol-table}{符号表}放在一个哈希表中，每个代码块各保存一个它所声明名字的列表，代码块结束时删除该列表。\Cref{out:b3:semantic-analysis:flat} 显示了出错的情况。解释其原因，并修改数据结构，使每次查找仍然只需一次探测。
+\omcode{code/bachelor-3/04-semantic-analysis/listings/scope_bug.rs}{14}{22}{在单哈希表中声明并关闭一个代码块。}\label{lst:b3:semantic-analysis:flat}
+\omoutput{code/bachelor-3/04-semantic-analysis/outputs/scope_bug.txt}{第 15 行声明、第 17 行被\omterm{def:b3:semantic-analysis:scope}{遮蔽}的 \code{x}。}\label{out:b3:semantic-analysis:flat}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:semantic-analysis:6}
+编写 \code{unused(p, r)}（写在 \code{exercises/ex6_unused.rs} 中）：对每个从未被读取的局部变量或形参给出警告。对变量赋值不算读取该变量。用 \code{exercises/ex6.moor} 对其进行测试。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:semantic-analysis:7}
+证明 \cref{lst:b3:semantic-analysis:returns} 中的检查是可靠的：若 \code{returns(B)} 成立，则 $B$ 的每一次不以运行时错误结束的执行，都以 \code{return} 结束，绝不会运行到 $B$ 的末尾。给出一个函数，它总是返回，但检查却拒绝它。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:semantic-analysis:8}
+某次使用位于函数的 $d$ 层嵌套代码块之中，函数体计为第一层。若使用解析器的哈希表栈，则当该名字是最内层代码块的局部变量、形参、全局变量或未声明的名字时，其查找各需要多少次哈希表探测？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:semantic-analysis:9}
+逐行预测解释器对 \code{exercises/ex9.moor} 的输出，以及它的退出状态：
+\begin{center}\small\ttfamily\frenchspacing fn f(n: int) -> int \{\\ if n <= 1 \{ print(n); return n; \}\\ var a = f(n - 1); print(n); return a + f(n - 2); \}\\ fn main() -> int \{ return f(4); \}\end{center}
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:semantic-analysis:10}
+将 \cref{thm:b3:semantic-analysis:sound} 的证明推广到含调用的程序：证明调用 $f(e_1, \dots, e_n)$（类型为 $\tau$）若能返回，则产生一个类型为 $\tau$ 的值。对“每条路径都返回”的检查，以及 \code{return} 的规则，你需要它们提供什么？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:semantic-analysis:11}
+在 \code{exercises/ex11_persistent.rs} 中实现持久作用域：作用域是一棵不可变的平衡查找树，声明一个名字时，构造一棵新树，它与旧树除一条路径之外的所有部分共享。进入代码块时保留旧的根；离开代码块时回到该根。统计每次声明所分配的结点数，以及每次查找的比较次数，并与哈希表栈进行比较。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:semantic-analysis:12}
+为 Moor 扩展不带初始化式的局部声明 \texttt{var x:\ int;}，并设计规则，禁止在变量赋值之前读取它：对函数的每个点，计算在该点处\emph{确定已赋值}的变量集合。给出赋值、\code{if}（带与不带 \code{else}）、\code{while} 和 \code{return} 的规则，并证明它们是可靠的：集合中的变量在到达该点的每条路径上都已被赋值。
+\end{exercise}
+
+\section{周末问题}\label{sec:b3:semantic-analysis:problem}
+
+\begin{problem}[{周末问题——教区登记簿脚本}]\label{pb:b3:semantic-analysis:1}
+Brenmoor 镇的教区用嵌套记录保存登记册，一位职员的程序把它们写成生成的 Moor 脚本：$d$ 层嵌套代码块，每层 $m$ 条声明，每条声明 \code{var v}$_{i,j}$\code{ = reg + }$j$\code{;} 读取在最外层代码块中最先声明的登记项 \code{reg}。有些脚本深达 1\,000 层代码块。文件 \code{exercises/pb_register.rs} 写出这些脚本（\code{script(d, m, None)}），并用三张\omterm{def:b3:semantic-analysis:symbol-table}{符号表}对其进行解析，同时统计工作量。记 $n = dm$。
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——手工推演作用域。}
+\begin{enumerate}
+\item 写出 $d = m = 2$ 时的脚本，并画出每次声明之后的哈希表栈。
+\item 每次使用 \code{reg} 指向哪一个声明？为什么必须在每个代码块中都能找到它？
+\item 若第二个代码块先声明了自己的 \code{reg}，哪些使用的绑定会改变？
+\item 在一个已经能看到 \code{v} 的代码块中，哪个 \code{v} 会被 \code{var v = v + 1;} 读取？
+\item 若 Moor 采用\omterm{def:b3:semantic-analysis:scope}{动态作用域}，任何答案会改变吗？对这个脚本而言，为什么不会？
+\item 一个脚本中有多少条声明、多少次使用？分别表示为 $d$ 和 $m$ 的函数。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——三张表。}
+\begin{enumerate}[resume]
+\item 若用由（名字，声明）对组成的列表，从最新的一端开始搜索，则在脚本的第 $k$ 个声明处，查找 \code{reg} 需要多少次名字比较？
+\item 推算整个脚本的总次数。它是否依赖于 $d$？
+\item 使用解析器的哈希表栈，在深度 $i$ 处查找 \code{reg} 需要多少次探测？推算总数。
+\item 若用单一哈希表，把每个名字映射到其声明的栈（见练习~\ref{exo:b3:semantic-analysis:5}），查找的代价是多少？离开一个代码块的代价又是多少？
+\item 在脚本最深处，每张表各占用多少内存？
+\item 当 $d = 1$ 时，比较三个总数。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——计数。}
+\begin{enumerate}[resume]
+\item 取 $n = 10\,000$，对 $d = 1$、10、100 和 1\,000 分别进行计数，并把三个总数填入表中。
+\item 由第 8 题说明为什么列表的那一列不随之改变。
+\item 当 $d = 1\,000$ 时，列表与哈希表栈的比值是多少？当 $d = 1$ 时呢？
+\item 真实的程序很少超过十层代码块，并且大多数使用都指向附近声明的名字。对 Moor 的编译器，你会选择哪一张表？许多编译器为什么仍然使用哈希表栈？
+\item 这里计数的是探测次数，而不是时间。为什么哈希表中的一次探测只在期望意义上是“常数时间”的？
+\item 为什么本书统计的是操作次数，而不是为它们计时？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——错误计数。}
+\begin{enumerate}[resume]
+\item 一位职员在 $d = 5$、$m = 4$ 的脚本的第 3 个代码块中，把 \code{reg} 误写为 \code{rge}。\omterm{def:b3:lexical-analysis:phases}{前端}会给出多少条错误信息？
+\item 为什么没有关于出现误拼名字的那个 \code{+} 的错误信息？
+\item 若未声明的名字被赋予类型 \code{int}，而不是\omterm{def:b3:semantic-analysis:error-type}{错误类型}，这个脚本的计数会改变吗？给出一个会使计数改变的语句。
+\item 你会如何修改解析器，使函数中每个误拼名字只给出一条错误信息？那么这个脚本将得到多少条？
+\item 对于有 $n$ 个声明、深度为 $d$ 的脚本，总结三张表的代价，并说明哪一张表使解析的代价与脚本规模成线性关系。
+\end{enumerate}
+\end{problem}

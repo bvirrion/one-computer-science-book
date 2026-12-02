@@ -85,6 +85,8 @@ BASE_PROTECT = [
     r'\\omcode\{[^{}]*\}\{[^{}]*\}\{[^{}]*\}',
     r'\\omcodes\{[^{}]*\}\{[^{}]*\}',
     r'\\omoutput(?:\[[^\]]*\])?\{[^{}]*\}',
+    # typing drills are English text the reader types (2026-11-29: the fr linker linked three words in them)
+    r'\\ompassage\{[^{}]*\}\{' + GROUP2 + r'*\}',
     r'\\begin\{(?:forest|bytefield|circuitikz|lstlisting)\}.*?\\end\{(?:forest|bytefield|circuitikz|lstlisting)\}',
     # inline TikZ (Book 1 report, 2026-10-23): \tikz[...]{...} or \tikz ...; is
     # drawing code; a link inside it breaks the build

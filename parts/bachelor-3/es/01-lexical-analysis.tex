@@ -1,0 +1,369 @@
+\chapter{Análisis léxico}\label{ch:b3:lexical-analysis}
+
+Escríbase \code{if n<=0} en un compilador y este verá siete caracteres: \code{i}, \code{f}, un espacio, \code{n}, \code{<}, \code{=}, \code{0}. Todavía no sabe que \code{if} es una palabra clave, que \code{<=} es un único operador y no dos, ni que el espacio importaba solo porque impedía que \code{if} se uniera a \code{n}: \code{ifn<=0} habría sido un único nombre seguido de un operador y un número. La primera tarea de un compilador es trocear los caracteres en palabras. Este capítulo construye la parte que lo hace, dos veces: una a mano, como suelen escribirse los compiladores de producción, y otra a partir de expresiones regulares, como lo hace un \omterm{def:b3:lexical-analysis:generator}{generador de analizadores léxicos}, y comprueba que ambas coinciden en miles de entradas. Por el camino aparece la regla que decide dónde termina una palabra, un conjunto de \omterm{def:b3:lexical-analysis:token}{tokens} sobre el que esa regla hace que el analizador lea un número cuadrático de caracteres, y una solución para ello.
+
+La parte I completa construye un único compilador, para un lenguaje pequeño llamado Moor (por la localidad de Brenmoor), en Rust. Cada capítulo añade un módulo y nunca modifica los anteriores: los archivos de este capítulo los incluye sin cambios cada uno de los siguientes.
+
+\section{Las fases de un compilador}\label{sec:b3:lexical-analysis:phases}
+
+\begin{recall}
+Compilar un archivo de C ejecuta un preprocesador, el compilador propiamente dicho, un ensamblador y un enlazador, cada uno un programa aparte con su propia entrada y salida (volumen del primer año, \emph{De código fuente a un programa en ejecución}). Una expresión regular denota un conjunto de cadenas; la construcción de Thompson la convierte en un autómata con transiciones espontáneas, la construcción por subconjuntos hace determinista ese autómata, y el algoritmo de Moore lo minimiza (volumen del segundo año, \emph{Autómatas finitos} y \emph{Expresiones regulares y los límites de los lenguajes regulares}).
+\end{recall}
+
+El compilador propiamente dicho es en sí mismo una tubería. Cada etapa lee la salida de la etapa anterior, comprueba un tipo de corrección y entrega una forma del programa que está un poco más lejos del texto y un poco más cerca de la máquina.
+
+\begin{definition}[Fases del compilador]\label{def:b3:lexical-analysis:phases}
+Una \emph{fase de compilación}\index{fase de compilación} es una etapa de un compilador: una función que pasa de una representación del programa a la siguiente, y que puede rechazar el programa con un error. Las fases que dependen del lenguaje fuente y no de la máquina destino (el troceado en \omterm{def:b3:lexical-analysis:token}{tokens}, el análisis sintáctico, la comprobación de nombres y tipos) forman el \emph{front end}\index{front end}; las que dependen de la máquina destino y no del lenguaje fuente (la elección de instrucciones, la asignación de registros, la disposición del marco de pila) forman el \emph{back end}\index{back end}.
+\end{definition}
+
+Entre ambos, la mayoría de los compiladores tienen un tramo intermedio: fases que reescriben una forma intermedia que no pertenece ni al lenguaje ni a la máquina, para que el programa sea más rápido. La división se paga sola en cuanto hay dos lenguajes o dos máquinas: $m$ \omterm{def:b3:lexical-analysis:phases}{front ends} y $n$ \omterm{def:b3:lexical-analysis:phases}{back ends} que comparten una forma intermedia producen $m n$ compiladores a partir de $m + n$ piezas. La figura siguiente sigue una sentencia de Moor a través de las fases que este libro escribe, con el capítulo que escribe cada una.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,
+  ph/.style={draw, rounded corners=2pt, fill=omDef!8, minimum width=36mm, minimum height=6.5mm, align=center},
+  fm/.style={font=\ttfamily\scriptsize, anchor=west},
+  ar/.style={-{Stealth[length=2mm]}, thick}]
+  \node[fm, anchor=center] (src) at (0,0) {total = price + rate * 60;};
+  \foreach \k/\name in {1/analizador léxico (cap.~1), 2/analizador sintáctico (cap.~2--3), 3/análisis semántico (cap.~4),
+                        4/generación de RI (cap.~7), 5/optimizador (cap.~8), 6/generador de código (cap.~7--8)}
+    \node[ph] (p\k) at (0,-1.25*\k) {\name};
+  \draw[ar] (src) -- (p1);
+  \foreach \a/\b in {1/2,2/3,3/4,4/5,5/6} \draw[ar] (p\a) -- (p\b);
+  \draw[ar] (p6) -- ++(0,-0.9) node[below, font=\ttfamily\scriptsize] {li t0, 60 \quad mul t0, a1, t0 \quad add a2, a0, t0};
+  \node[fm] at (0.25,-1.875) {ID(total) = ID(price) + ID(rate) * NUM(60) ;};
+  \node[fm] at (0.25,-3.125) {Assign(total, Add(price, Mul(rate, 60)))};
+  \node[fm] at (0.25,-4.375) {el mismo árbol, nombres resueltos, nodos con tipo int};
+  \node[fm] at (0.25,-5.625) {t1 = rate * 60 \quad t2 = price + t1 \quad total = t2};
+  \node[fm] at (0.25,-6.875) {t1 = rate * 60 \quad total = price + t1};
+  \draw[decorate, decoration={brace, amplitude=4pt, mirror}, thick]
+    (-2.1,-0.95) -- node[left=5pt, align=right] {front\\end} (-2.1,-3.95);
+  \draw[decorate, decoration={brace, amplitude=4pt, mirror}, thick]
+    (-2.1,-4.55) -- node[left=5pt, align=right] {medio} (-2.1,-6.55);
+  \draw[decorate, decoration={brace, amplitude=4pt, mirror}, thick]
+    (-2.1,-7.15) -- node[left=5pt, align=right] {back\\end} (-2.1,-7.85);
+\end{tikzpicture}
+\par\smallskip{\small Las fases del compilador de Moor, con el aspecto que tiene la sentencia entre dos de ellas (\code{ID} y \code{NUM} designan un \omterm{def:b3:lexical-analysis:token}{token} de identificador y de número). Las fases intermedias trabajan con código de tres direcciones, que no pertenece a ningún lenguaje; aquí el optimizador elimina una copia innecesaria, y el generador de código mantiene \code{price}, \code{rate} y \code{total} en registros.}
+\end{omfigure}
+
+Cada fase puede rechazar el programa, y el tipo de error indica qué fase lo encontró. El \omterm{def:b3:lexical-analysis:scanner}{analizador léxico} rechaza un carácter que no inicia ninguna palabra (\texttt{\#} en Moor). El analizador sintáctico rechaza palabras en un orden imposible (\code{total = = 3}). El análisis semántico rechaza una frase bien formada que no significa nada (\code{total = true + 1}, o un nombre que no se declara en ningún sitio). Nada posterior a él debería rechazar un programa que llegó hasta allí: el \omterm{def:b3:lexical-analysis:phases}{back end} puede ser lento o ingenioso, pero no debe fallar.
+
+Moor es pequeño a propósito: cada característica está ahí porque algún capítulo la necesita. El programa siguiente es el ejemplo de referencia de esta parte; el resto del lenguaje está en los capítulos que lo compilan.
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/hello.moor}{1}{9}{El ejemplo de referencia: una función, una variable, un \texttt{if}, operadores de uno y dos caracteres.}\label{lst:b3:lexical-analysis:hello}
+
+\section{Tokens, lexemas e intervalos}\label{sec:b3:lexical-analysis:tokens}
+
+La salida del \omterm{def:b3:lexical-analysis:scanner}{analizador léxico} es una secuencia de \omterm{def:b3:lexical-analysis:token}{tokens}. Las palabras requieren cuidado, porque tres cosas distintas suelen llamarse todas «\omterm{def:b3:lexical-analysis:token}{token}».
+
+\begin{definition}[Token, lexema, clase de token]\label{def:b3:lexical-analysis:token}
+Una \emph{clase de token}\index{clase de token} es un conjunto de cadenas, dado por un patrón (en la práctica, una expresión regular), que el analizador sintáctico trata por igual: \emph{identificador}, \emph{número}, la palabra clave \code{while}, el operador \code{<=}. Un \emph{lexema}\index{lexema} es una subcadena del código fuente que pertenece a una clase de token. Un \emph{token}\index{token} es el par formado por una clase de token y la información que las fases posteriores necesitan sobre el lexema: su valor, en el caso de un número; su escritura, en el de un identificador; nada más, en el de una palabra clave o de un operador.
+\end{definition}
+
+En \code{var n = 7;} los \omterm{def:b3:lexical-analysis:token}{lexemas} son \code{var}, \code{n}, \code{=}, \code{7} y \code{;}; los \omterm{def:b3:lexical-analysis:token}{tokens} son la palabra clave \code{var}, un identificador escrito \code{n}, el operador \code{=}, el número 7 y el punto y coma. El analizador sintáctico nunca ve los espacios. Una palabra clave es una \omterm{def:b3:lexical-analysis:token}{clase de token} propia, no un identificador con una escritura especial: la gramática del capítulo siguiente dice «\code{while}, después una expresión, después un bloque», y eso solo es sencillo si \code{while} llega como un tipo de \omterm{def:b3:lexical-analysis:token}{token} propio.
+
+La \cref{lst:b3:lexical-analysis:token} es el tipo de \omterm{def:b3:lexical-analysis:token}{token} de Moor. Cada variante de \code{TokenKind} es una \omterm{def:b3:lexical-analysis:token}{clase de token}; dos de ellas llevan datos. Un \omterm{def:b3:lexical-analysis:token}{token} también registra de dónde procede.
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/token.rs}{5}{37}{Los \omterm{def:b3:lexical-analysis:token}{tokens} de Moor. Congelado: todos los capítulos posteriores incluyen este archivo.}\label{lst:b3:lexical-analysis:token}
+
+\begin{definition}[Analizador léxico, intervalo]\label{def:b3:lexical-analysis:scanner}
+Un \emph{analizador léxico}\index{analizador léxico} (o lexer) es la fase que convierte los caracteres de un archivo fuente en una secuencia de \omterm{def:b3:lexical-analysis:token}{tokens}, descartando los espacios en blanco y los comentarios. El \emph{intervalo}\index{intervalo} de un \omterm{def:b3:lexical-analysis:token}{token} es el lugar donde su \omterm{def:b3:lexical-analysis:token}{lexema} se encuentra en el código fuente: sus desplazamientos de byte de inicio y de fin (el primero más allá del último), y la línea y la columna de su primer carácter, contadas ambas desde~1.
+\end{definition}
+
+El \omterm{def:b3:lexical-analysis:scanner}{intervalo} se arrastra a través de todas las fases posteriores, de modo que un error de tipo encontrado en el capítulo~4 pueda seguir señalando una columna del código fuente. Los desplazamientos de byte permiten que una fase recorte el \omterm{def:b3:lexical-analysis:token}{lexema} del código fuente en tiempo constante; la línea y la columna son para las personas. Se calculan una sola vez, a medida que avanza el analizador, en lugar de recalcularse a partir de un desplazamiento, lo que supondría contar los saltos de línea desde el principio del archivo en cada error.
+
+\section{De las expresiones regulares a un analizador léxico}\label{sec:b3:lexical-analysis:regex}
+
+{\sloppy Cada \omterm{def:b3:lexical-analysis:token}{clase de token} de Moor es un lenguaje regular. Los identificadores son \code{[A-Za-z_][A-Za-z0-9_]*}, los números \code{[0-9]+}, y cada palabra clave y cada operador es una cadena fija. Por tanto, el analizador podría generarse: se escribe una expresión regular por clase, se construye un autómata y se ejecuta.\par}
+
+\begin{definition}[Generador de analizadores léxicos]\label{def:b3:lexical-analysis:generator}
+Un \emph{generador de analizadores léxicos}\index{generador de analizadores léxicos} es un programa que lee una lista ordenada de reglas, cada una una expresión regular con la \omterm{def:b3:lexical-analysis:token}{clase de token} que denota, y escribe un analizador para ellas: un autómata determinista almacenado como tabla, y el código que lo ejecuta.
+\end{definition}
+
+El primer paso es convertir cada regla en un autómata. La \cref{lst:b3:lexical-analysis:thompson} es la construcción de Thompson sobre una expresión regular ya analizada (el analizador es las primeras noventa líneas del archivo, un descenso recursivo pequeño del tipo que estudia el capítulo siguiente). Cada caso construye un fragmento con una entrada y una salida.
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/regex_nfa.rs}{150}{189}{Construcción de Thompson. La concatenación une dos fragmentos mediante un movimiento espontáneo; cada uno de los demás casos añade dos estados.}\label{lst:b3:lexical-analysis:thompson}
+
+\begin{proposition}[Tamaño de un autómata de Thompson]\label{prop:b3:lexical-analysis:thompson-size}
+Para una expresión regular con $s$ conjuntos de caracteres y $o$ operadores entre \code{|}, \code{*}, \code{+}, \code{?}, el fragmento de la \cref{lst:b3:lexical-analysis:thompson} tiene exactamente $2(s + o)$ estados.
+\end{proposition}
+
+\begin{proof}
+Por inducción sobre la expresión. Un conjunto de caracteres (y la palabra vacía) construye dos estados. Una alternancia, una estrella, un más o una opción añaden dos estados nuevos a los estados de sus operandos. Una concatenación no añade ninguno: une la salida de su fragmento izquierdo con la entrada del derecho mediante un movimiento espontáneo. Así, cada conjunto y cada operador distinto de la concatenación aporta exactamente dos estados.
+\end{proof}
+
+Un analizador tiene muchas reglas, y debe indicar cuál ha coincidido. La construcción las une bajo un nuevo estado inicial.
+
+\begin{method}[El autómata de analizador de una lista de reglas]\label{met:b3:lexical-analysis:union}
+Dadas las reglas $r_0, r_1, \dots, r_{k-1}$ en orden: se construye un fragmento para cada una; se añade un estado inicial con un movimiento espontáneo a la entrada de cada fragmento; se marca la salida del fragmento $i$ como de aceptación para la regla $i$. Después se aplica la construcción por subconjuntos, y se etiqueta cada estado determinista con el índice de regla \emph{más pequeño} entre los estados de aceptación que contiene, si los hay.
+\end{method}
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/regex_nfa.rs}{191}{202}{La unión de las reglas, con una etiqueta en cada salida.}\label{lst:b3:lexical-analysis:union}
+
+La figura siguiente es el autómata para dos reglas: la palabra clave \code{if} (regla 0) y los identificadores \code{[a-z][a-z0-9]*} (regla 1). Tras leer \code{if}, el autómata está en los estados 4 y 8 a la vez: ambas reglas han coincidido. Etiquetar por el índice más pequeño hace que gane la palabra clave.
+
+\begin{omfigure}
+\begin{tikzpicture}[shorten >=1pt, node distance=15mm, on grid, font=\small,
+  every state/.style={minimum size=6.5mm, inner sep=0pt, fill=omDef!6}, >={Stealth[length=2mm]},
+  lab/.style={font=\scriptsize\ttfamily}]
+  \node[state, initial, initial text=] (0) {0};
+  \node[state] (1) [above right=11mm and 16mm of 0] {1};
+  \node[state] (2) [right=of 1] {2};
+  \node[state] (3) [right=of 2] {3};
+  \node[state, accepting, label={[font=\scriptsize]right:acepta la regla 0 (\code{if})}] (4) [right=of 3] {4};
+  \node[state] (5) [below right=11mm and 16mm of 0] {5};
+  \node[state] (6) [right=of 5] {6};
+  \node[state] (7) [right=of 6] {7};
+  \node[state] (9) [right=of 7] {9};
+  \node[state] (10) [right=20mm of 9] {10};
+  \node[state, accepting, label={[font=\scriptsize]right:acepta la regla 1 (identificador)}] (8) [right=of 10] {8};
+  \path[->]
+    (0) edge node[above left] {$\varepsilon$} (1)
+    (0) edge node[below left] {$\varepsilon$} (5)
+    (1) edge node[above, lab] {i} (2)
+    (2) edge node[above] {$\varepsilon$} (3)
+    (3) edge node[above, lab] {f} (4)
+    (5) edge node[above, lab] {a-z} (6)
+    (6) edge node[above] {$\varepsilon$} (7)
+    (7) edge node[above] {$\varepsilon$} (9)
+    (9) edge node[below, lab] {a-z0-9} (10)
+    (10) edge node[above] {$\varepsilon$} (8)
+    (7) edge[bend right=35] node[below] {$\varepsilon$} (8)
+    (10) edge[bend right=45] node[above] {$\varepsilon$} (9);
+\end{tikzpicture}
+\par\smallskip{\small Autómata de Thompson para las reglas \code{if} y \code{[a-z][a-z0-9]*}, unidas bajo un nuevo estado inicial~0; los números de estado son el orden en que la \cref{lst:b3:lexical-analysis:thompson} los crea. Once estados: uno para la unión, $2 \times 2$ para \code{if}, $2 \times 3$ para la regla de identificadores.}
+\end{omfigure}
+
+El \cref{lst:b3:lexical-analysis:subset} es la construcción de subconjuntos con ese etiquetado. Es la construcción del segundo año con una línea añadida, la que calcula \code{rule}.
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/scanner_dfa.rs}{27}{64}{La construcción de subconjuntos sobre los 128 caracteres ASCII; la etiqueta de un estado es la primera regla que acepta.}\label{lst:b3:lexical-analysis:subset}
+
+La minimización necesita el mismo cuidado. El algoritmo de Moore parte de una partición en estados de aceptación y estados de no aceptación, y la refina. En un \omterm{def:b3:lexical-analysis:scanner}{analizador léxico}, la primera partición debe juntar dos estados solo si aceptan la \emph{misma regla}: un estado que acepta \code{if} y otro que acepta un identificador reconocen las mismas continuaciones, pero mezclarlos haría olvidar qué clase se encontró. La función \code{minimise} del mismo archivo parte de esa partición; lo demás es el algoritmo de Moore sin cambios.
+
+El \cref{lst:b3:lexical-analysis:table} construye el analizador para cuatro reglas e imprime su tabla minimal, con cada fila y los caracteres que salen de ese estado, agrupados en rangos.
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/dfa_table.rs}{8}{9}{Las cuatro reglas de la tabla (el resto del archivo la imprime).}\label{lst:b3:lexical-analysis:table}
+\omoutput{code/bachelor-3/01-lexical-analysis/outputs/dfa_table.txt}{El AFD del analizador para las cuatro reglas: 19 estados del AFN, 7 estados de subconjuntos, 6 tras la minimización.}\label{out:b3:lexical-analysis:table}
+
+La minimización mezcló dos estados: el que se alcanza tras una sola letra distinta de \code{i}, y el que se alcanza tras dos o más caracteres de un identificador. Ambos aceptan un identificador y ambos siguen siendo identificadores con cualquier letra o dígito. El estado 4, alcanzado con \code{i}, es distinto: una \code{f} desde allí lleva a la palabra clave. La figura siguiente dibuja la misma tabla.
+
+\begin{omfigure}
+\begin{tikzpicture}[shorten >=1pt, font=\small,
+  every state/.style={minimum size=7mm, inner sep=0pt, fill=omDef!6}, >={Stealth[length=2mm]},
+  lab/.style={font=\scriptsize\ttfamily}, cls/.style={font=\scriptsize, text=omDef!80!black}]
+  \node[state, initial, initial text=] (0) at (0,0) {0};
+  \node[state, accepting, label={[cls]above:ident}] (4) at (3.2,0) {4};
+  \node[state, accepting, label={[cls]right:\code{if}}] (5) at (6.4,0) {5};
+  \node[state, accepting, label={[cls]below:ident}] (3) at (3.2,-2.4) {3};
+  \node[state, accepting, label={[cls]above:number}] (2) at (3.2,2.1) {2};
+  \node[state, accepting, label={[cls]left:space}] (1) at (0,-2.4) {1};
+  \path[->]
+    (0) edge node[above, lab] {i} (4)
+    (4) edge node[above, lab] {f} (5)
+    (0) edge node[below left, lab, pos=.55] {a-h j-z} (3)
+    (4) edge node[right, font=\scriptsize] {otro} (3)
+    (5) edge node[below right, lab] {a-z0-9} (3)
+    (0) edge node[above left, lab] {0-9} (2)
+    (0) edge node[left, lab] {\textvisiblespace\ \textbackslash n} (1)
+    (1) edge[loop right] node[right, lab] {\textvisiblespace\ \textbackslash n} ()
+    (2) edge[loop right] node[right, lab] {0-9} ()
+    (3) edge[loop right] node[right, lab] {a-z0-9} ();
+\end{tikzpicture}
+\par\smallskip{\small El autómata minimal del \omterm{def:b3:lexical-analysis:scanner}{analizador léxico} de la \cref{out:b3:lexical-analysis:table}. Cada estado de aceptación lleva como etiqueta su \omterm{def:b3:lexical-analysis:token}{clase de token}; «otro» en la arista que sale de 4 es \code{0-9}, \code{a-e} y \code{g-z}, y \textvisiblespace{} es un espacio.}
+\end{omfigure}
+
+\begin{history}[Thompson, lex y los primeros compiladores]
+El primer compilador de Fortran se entregó para la IBM 704 en 1957; sus autores escribieron a mano cada parte, incluida la que partía una sentencia en palabras. % ledger: b3:fortran-1957, b3:nasa-704-photo
+Ken Thompson publicó su construcción en junio de 1968, como una búsqueda por expresiones regulares que compilaba la expresión en código máquina para una IBM 7094. % ledger: b3:thompson-1968
+Lex, escrito por Mike Lesk y Eric Schmidt en Bell Laboratories para Unix, convirtió una tabla de reglas en un \omterm{def:b3:lexical-analysis:scanner}{analizador léxico} determinista y fijó las dos reglas que usa este capítulo: se prefiere la coincidencia más larga y, entre coincidencias de igual longitud, la regla escrita primero. % ledger: b3:lex-rules
+\end{history}
+
+\omimg{images/book5/b3-01-ibm704.jpg}{0.72\linewidth}{Una IBM 704 en un laboratorio de investigación, marzo de 1957: la consola en el centro, el armario de cableado abierto a la izquierda, un lector de tarjetas delante.}
+
+\section{La coincidencia más larga}\label{sec:b3:lexical-analysis:munch}
+
+Una tabla responde a «¿a qué clase pertenece esta cadena?». Un \omterm{def:b3:lexical-analysis:scanner}{analizador léxico} tiene una pregunta más difícil: ¿dónde \emph{termina} el siguiente \omterm{def:b3:lexical-analysis:token}{token}? En \code{<=} el prefijo \code{<} ya es un \omterm{def:b3:lexical-analysis:token}{token}; en \code{iffy} el prefijo \code{if} ya es una palabra clave. En ambos casos la respuesta correcta es la más larga.
+
+\begin{definition}[Munch máximo, regla de prioridad]\label{def:b3:lexical-analysis:munch}
+\emph{Munch máximo}\index{munch máximo} (o la coincidencia más larga) es la regla según la cual el siguiente \omterm{def:b3:lexical-analysis:token}{token} es el prefijo más largo de la entrada restante que pertenece a alguna \omterm{def:b3:lexical-analysis:token}{clase de token}. La \emph{regla de prioridad}\index{regla de prioridad} resuelve los empates restantes: cuando ese prefijo más largo pertenece a varias clases, gana la clase de la regla escrita primero.
+\end{definition}
+
+Así, \code{iffy} es un identificador (cuatro caracteres ganan a dos), \code{if} es la palabra clave (empate de dos caracteres, resuelto por el orden de las reglas), y \code{<=} es un solo operador. El orden de las reglas solo importa en los empates: un \omterm{def:b3:lexical-analysis:generator}{generador de analizadores léxicos} que listara la regla de identificadores antes que las palabras clave nunca produciría una palabra clave (el ejercicio~\ref{exo:b3:lexical-analysis:7} demuestra el enunciado general).
+
+\begin{method}[Munch máximo con una tabla]\label{met:b3:lexical-analysis:munch}
+Desde la posición actual, se ejecuta el autómata carácter a carácter, recordando la última posición en la que estuvo en un estado de aceptación, y su etiqueta. Se detiene cuando el autómata no tiene transición o la entrada termina. Si se vio un estado de aceptación, el \omterm{def:b3:lexical-analysis:token}{token} termina en la posición recordada y tiene la clase recordada; se continúa desde allí. Si no se vio ninguno, se informa un error en la posición actual.
+\end{method}
+
+El autómata puede leer más allá del final del \omterm{def:b3:lexical-analysis:token}{token} que devuelve: con \code{12:3x} y una regla para horas \code{[0-9][0-9]:[0-9][0-9]} lee cinco caracteres esperando una hora, y luego vuelve a \code{12}. El \cref{lst:b3:lexical-analysis:longest} es el método, con un contador de los caracteres leídos, incluidos los retrocedidos.
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/scanner_dfa.rs}{103}{132}{\omterm{def:b3:lexical-analysis:munch}{Munch máximo}: la coincidencia más larga desde una posición y el recorrido de una entrada completa.}\label{lst:b3:lexical-analysis:longest}
+
+Retroceder suele ser barato: un \omterm{def:b3:lexical-analysis:scanner}{analizador léxico} lee uno o dos caracteres de más y retrocede. Con algunos conjuntos de \omterm{def:b3:lexical-analysis:token}{tokens} no lo es.
+
+\begin{proposition}[El munch máximo puede ser cuadrático]\label{prop:b3:lexical-analysis:quadratic}
+Con las dos reglas \code{a} y \code{a*b}, el \omterm{def:b3:lexical-analysis:munch}{munch máximo} lee $n(n+1)/2$ caracteres para cortar $a^n$ en $n$ \omterm{def:b3:lexical-analysis:token}{tokens}. Con cualquier conjunto de \omterm{def:b3:lexical-analysis:token}{tokens}, lee como máximo $n(n+1)/2$ caracteres en una entrada de longitud $n$, así que el primer ejemplo es el peor caso.
+\end{proposition}
+
+\begin{proof}
+Desde la posición $i$ el autómata aún puede alcanzar el estado de aceptación de \code{a*b}, así que nunca se detiene antes: lee los $n - i$ caracteres restantes, no encuentra ninguna \code{b} y devuelve el \omterm{def:b3:lexical-analysis:token}{token} de un carácter \code{a} que aceptó primero. El recorrido comienza de nuevo en $i + 1$. En total lee $n + (n-1) + \dots + 1 = n(n+1)/2$ caracteres. Para la cota: cada recorrido devuelve un \omterm{def:b3:lexical-analysis:token}{token} de al menos un carácter, así que los recorridos comienzan en posiciones $i$ distintas, y un recorrido desde $i$ lee como mucho los $n - i$ caracteres restantes, incluido el carácter en el que el autómata no tiene transición. El total es, como mucho, $\sum_{i=0}^{n-1}(n - i) = n(n+1)/2$.
+\end{proof}
+
+El \cref{lst:b3:lexical-analysis:munch} lo mide; la figura siguiente a la salida, tras la salida, muestra los primeros recorridos de $a^4$.
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/munch.rs}{8}{21}{Conteo de los caracteres que lee el \omterm{def:b3:lexical-analysis:munch}{munch máximo} sobre $a^n$.}\label{lst:b3:lexical-analysis:munch}
+\omoutput{code/bachelor-3/01-lexical-analysis/outputs/munch.txt}{Exactamente $n(n+1)/2$ caracteres leídos para $a^n$; una \code{b} al final lo hace lineal.}\label{out:b3:lexical-analysis:munch}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=9mm, y=7mm]
+  \foreach \i in {0,...,3} \node[draw, minimum size=6mm] at (\i+0.5, 0.9) {\code{a}};
+  \foreach \i in {0,...,4} \node[font=\scriptsize, text=black!60] at (\i, 1.55) {\i};
+  \foreach \st in {0,1,2,3} {
+    \pgfmathsetmacro{\yy}{-\st}
+    \pgfmathtruncatemacro{\rd}{4-\st}
+    \fill[omDef!20] (\st, \yy-0.25) rectangle (\st+1, \yy+0.25);
+    \draw[-{Stealth[length=2mm]}, thick] (\st, \yy) -- (4, \yy);
+    \ifnum\st<3 \draw[-{Stealth[length=2mm]}, omExo, thick] (4, \yy-0.15) to[bend left=20] (\st+1, \yy-0.15);\fi
+    \node[anchor=west, font=\scriptsize] at (4.3, \yy) {recorrido desde \st: lee \rd, conserva \code{a}};
+  }
+  \node[anchor=west, font=\scriptsize] at (4.3, -4) {total $4+3+2+1 = 10 = 4 \cdot 5/2$};
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b3:lexical-analysis:munch}{Munch máximo} sobre $a^4$ con las reglas \code{a} y \code{a*b}. Cada recorrido lee hasta el final de la entrada esperando una \code{b} (flecha negra) y luego retrocede hasta el final del \omterm{def:b3:lexical-analysis:token}{token} de un carácter que ya había aceptado (flecha roja, \omterm{def:b3:lexical-analysis:token}{token} sombreado).}
+\end{omfigure}
+
+El remedio consiste en recordar el fracaso. Un recorrido que termina en la posición $e$ ha visitado pares (estado, posición) más allá de $e$ desde los que nunca se alcanzó un estado de aceptación; alcanzar otra vez el mismo par solo puede fallar del mismo modo. Thomas Reps demostró en 1998 que una tabla de estos pares hace lineal el \omterm{def:b3:lexical-analysis:munch}{munch máximo} para todo conjunto de \omterm{def:b3:lexical-analysis:token}{tokens}; el ejercicio~\ref{exo:b3:lexical-analysis:12} lo construye, y el problema de fin de semana lo mide. % ledger: b3:reps-1998
+
+Los \omterm{def:b3:lexical-analysis:scanner}{analizadores léxicos} reales evitan el problema de otra forma. Un analizador escrito a mano conoce su conjunto de \omterm{def:b3:lexical-analysis:token}{tokens} y lee por adelantado una cantidad fija: el \cref{lst:b3:lexical-analysis:next} lee un identificador o un número en un único bucle, y resuelve un operador de dos caracteres mirando un carácter más adelante.
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/lexer.rs}{53}{79}{La función principal del analizador escrito a mano: un identificador o una palabra clave, un número o un símbolo.}\label{lst:b3:lexical-analysis:next}
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/lexer.rs}{81}{98}{Símbolos: los operadores de dos caracteres se prueban primero, que es la coincidencia más larga para este conjunto de \omterm{def:b3:lexical-analysis:token}{tokens}.}\label{lst:b3:lexical-analysis:symbol}
+
+Las palabras clave no son reglas propias en el \cref{lst:b3:lexical-analysis:next}. El bucle lee el identificador más largo, y una búsqueda en la lista de palabras clave (\code{keyword} en el \cref{lst:b3:lexical-analysis:token}) convierte \code{while} en una palabra clave y deja \code{whilst} como identificador. Es el \omterm{def:b3:lexical-analysis:munch}{munch máximo} y la \omterm{def:b3:lexical-analysis:munch}{regla de prioridad} otra vez, resueltos en un orden distinto; además mantiene pequeño el autómata (el ejercicio~\ref{exo:b3:lexical-analysis:9} cuenta cuán pequeño).
+
+\begin{remark}[Dos analizadores, una prueba]\label{rem:b3:lexical-analysis:agree}
+Las pruebas del capítulo construyen un analizador generado a partir de las 40 reglas de Moor (primero once palabras clave, luego identificadores, números, veinticinco operadores, espacios en blanco y comentarios) y comparan sus \omterm{def:b3:lexical-analysis:token}{tokens} con los del analizador escrito a mano sobre 2\,000 líneas generadas. Coinciden. Un analizador escrito a mano es más rápido de ejecutar y más fácil de dar buenos mensajes de error; el generado es la especificación frente a la que se prueba.
+\end{remark}
+
+En la \cref{out:b3:lexical-analysis:demo} se ejecuta el analizador escrito a mano sobre el \cref{lst:b3:lexical-analysis:hello}, que imprime la línea, la columna, la clase y el \omterm{def:b3:lexical-analysis:token}{lexema} de cada \omterm{def:b3:lexical-analysis:token}{token}.
+
+\omoutput[1-17,47-51]{code/bachelor-3/01-lexical-analysis/outputs/lex_demo.txt}{Flujo de \omterm{def:b3:lexical-analysis:token}{tokens} de \texttt{hello.moor}: se han eliminado el comentario y los espacios, y \code{->} es un solo \omterm{def:b3:lexical-analysis:token}{token}.}\label{out:b3:lexical-analysis:demo}
+
+\section{Errores y sus posiciones}\label{sec:b3:lexical-analysis:errors}
+
+Un \omterm{def:b3:lexical-analysis:scanner}{analizador léxico} encuentra tres tipos de error en Moor: un carácter que no inicia ningún \omterm{def:b3:lexical-analysis:token}{token} (\texttt{\#}, \code{é}), un carácter que inicia un \omterm{def:b3:lexical-analysis:token}{token} solo con un compañero que le falta (un \texttt{\&} suelto), y un \omterm{def:b3:lexical-analysis:token}{lexema} que la clase rechaza aunque el patrón coincida (un número mayor que $2^{31} - 1$). Cada uno se informa en el \omterm{def:b3:lexical-analysis:scanner}{intervalo} del \omterm{def:b3:lexical-analysis:token}{lexema} infractor, y el informe muestra la línea con un acento circunflejo bajo la columna.
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/lexer.rs}{160}{170}{El mensaje, la línea y un acento circunflejo. Los tabuladores anteriores a la columna se copian, de modo que el acento queda alineado sea cual sea la anchura que la terminal del lector asigne a un tabulador.}\label{lst:b3:lexical-analysis:show}
+
+Una columna cuenta caracteres, no bytes ni posiciones de pantalla: \code{é} ocupa dos bytes y una columna, y un tabulador ocupa una columna y cuatro u ocho posiciones en pantalla. Copiar los tabuladores en la línea del acento circunflejo es el truco que hace coincidir ambas medidas sin conocer la anchura del tabulador. La línea 2 del archivo siguiente empieza con un tabulador, que es la columna~1.
+
+\begin{method}[Recuperación saltando un carácter]\label{met:b3:lexical-analysis:recover}
+Tras un error, se salta el carácter infractor (todos sus bytes) y se sigue analizando, acumulando los errores en una lista; se informan todos al final. Los \omterm{def:b3:lexical-analysis:token}{tokens} producidos después de un error se conservan, de manera que las fases posteriores puedan seguir buscando errores propios.
+\end{method}
+
+Saltar un solo carácter es la recuperación más sencilla que siempre avanza, y para un analizador suele bastar: un carácter extraño rara vez confunde lo que viene después. El analizador sintáctico necesitará algo más fuerte (capítulo~2).
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/lex_error.rs}{8}{16}{Análisis con recuperación, y después se muestran todos los errores.}\label{lst:b3:lexical-analysis:errors}
+\omoutput{code/bachelor-3/01-lexical-analysis/outputs/lex_error.txt}{Tres errores en \texttt{bad.moor}, uno por tipo; el acento circunflejo del primero queda bajo el número, aunque la línea empiece con un tabulador.}\label{out:b3:lexical-analysis:errors}
+
+\begin{inpractice}[Lo que el analizador deja al analizador sintáctico]
+Un \omterm{def:b3:lexical-analysis:scanner}{analizador léxico} comprueba solo lo que puede comprobar un lenguaje regular. Acepta \code{) ) (}, \code{var var} y \code{x = = 1}: cada \omterm{def:b3:lexical-analysis:token}{lexema} es correcto, el orden es incorrecto, y el orden es asunto del analizador sintáctico. No puede emparejar paréntesis, ya que los paréntesis balanceados no forman un lenguaje regular (volumen de segundo año, el lema de bombeo). Cuando un lenguaje tiene comentarios anidados, el analizador mantiene un contador, que ya no es un autómata finito (ejercicio~\ref{exo:b3:lexical-analysis:11}).
+\end{inpractice}
+
+\section{Ejercicios}\label{sec:b3:lexical-analysis:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:lexical-analysis:1}
+Escríbase el flujo de \omterm{def:b3:lexical-analysis:token}{tokens} que produce el analizador de este capítulo para la línea \code{while i<=n{i=i+1;}//done}, como una lista de clases con sus \omterm{def:b3:lexical-analysis:token}{lexemas}. ¿Cuántos \omterm{def:b3:lexical-analysis:token}{tokens} hay, contando el \omterm{def:b3:lexical-analysis:token}{token} de fin de archivo?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:lexical-analysis:2}
+Para cada entrada, indíquese qué \omterm{def:b3:lexical-analysis:token}{tokens} devuelve el analizador y qué regla lo decide: \code{iffy}, \code{if}, \code{if2}, \code{<=}, \code{<==}, \code{1x}, \code{->-}, \code{a--b}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:lexical-analysis:3}
+Escríbase una expresión regular, con la sintaxis del analizador del \cref{lst:b3:lexical-analysis:thompson}, para los comentarios de Moor, desde \code{//} hasta el final de la línea. ¿Debe el salto de línea pertenecer al comentario? ¿Cuántos estados le asigna la construcción de Thompson a su expresión?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:lexical-analysis:4}
+¿Cuántos estados construye la construcción de Thompson, como en el \cref{lst:b3:lexical-analysis:thompson}, para \code{(a|b)*abb}? ¿Y para \texttt{[0-9]+(\textbackslash.[0-9]+)?}? Compruébese el primero con las pruebas del capítulo.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:lexical-analysis:5}
+El \cref{lst:b3:lexical-analysis:wordsbug} es un primer intento de analizador para palabras y números, y la \cref{out:b3:lexical-analysis:wordsbug} muestra lo que imprime. Encuéntrese el error, explíquese por qué la primera llamada lo oculta, y corríjase.
+\omcode{code/bachelor-3/01-lexical-analysis/listings/words_bug.rs}{2}{19}{Un analizador con un error.}\label{lst:b3:lexical-analysis:wordsbug}
+\omoutput{code/bachelor-3/01-lexical-analysis/outputs/words_bug.txt}{La misma línea, con y sin sus dos últimos caracteres.}\label{out:b3:lexical-analysis:wordsbug}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:lexical-analysis:6}
+Añádanse literales hexadecimales a los números de Moor: \code{0xff} y \code{0XFF} valen 255. Escríbase una función que lea un literal numérico al inicio de una rebanada de bytes y devuelva su valor y su longitud, con un error para \code{0x} solo, para una letra pegada a los dígitos (\code{0x1g}, \code{12ab}), y para un valor que no quepa. ¿Qué valores debe aceptar un literal hexadecimal que uno decimal no acepta, en una máquina de 32 bits, y por qué?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:lexical-analysis:7}
+Demuéstrese que el etiquetado propuesto en el \cref{met:b3:lexical-analysis:union} es correcto: para toda cadena $w$, el estado determinista alcanzado con $w$ lleva la etiqueta $i$ si y solo si $w$ cumple la regla $i$ y ninguna regla anterior. Dedúzcase que una regla $r_j$ cuyo lenguaje está incluido en el de una regla anterior nunca etiqueta ningún estado.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:lexical-analysis:8}
+Una línea de un archivo de Moor es un tabulador seguido de \texttt{var x = 3 \# 4;}. ¿En qué línea y columna informa el analizador el error? Un editor muestra los tabuladores como ocho espacios: ¿en qué columna de pantalla aparece el \texttt{\#}? ¿Cómo sería allí una línea de acento circunflejo formada solo por espacios, y por qué el \cref{lst:b3:lexical-analysis:show} no tiene ese problema?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:lexical-analysis:9}
+Constrúyase el autómata mínimo del analizador (con el \cref{lst:b3:lexical-analysis:subset} y \code{minimise}) solo para los identificadores de Moor, y después para las once palabras clave como reglas anteriores a la regla de identificadores. ¿Cuántos estados tiene cada uno? ¿Qué dice esto sobre tratar las palabras clave como una búsqueda después de haber leído el identificador?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:lexical-analysis:10}
+Demuéstrese que, para todo conjunto de \omterm{def:b3:lexical-analysis:token}{tokens}, el \omterm{def:b3:lexical-analysis:munch}{munch máximo} lee $O(n^2)$ caracteres en una entrada de longitud $n$, y que la cota solo se alcanza con conjuntos de \omterm{def:b3:lexical-analysis:token}{tokens} cuyo autómata puede leer arbitrariamente lejos más allá del final del \omterm{def:b3:lexical-analysis:token}{token} que devuelve. Establézcase esa condición con precisión en términos del autómata mínimo, y decídase para el conjunto de \omterm{def:b3:lexical-analysis:token}{tokens} de Moor y para las reglas \code{-} y \code{-+>}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:lexical-analysis:11}
+Hay lenguajes con comentarios que se anidan: \code{/* a /* b */ c */} es un único comentario. Úsese el teorema de Myhill--Nerode (volumen de segundo año) para demostrar que el conjunto de comentarios anidados no es regular, de modo que ninguna regla de un \omterm{def:b3:lexical-analysis:generator}{generador de analizadores léxicos} puede describirlo. Después escríbase una función que salte un comentario anidado con un contador de profundidad y devuelva su longitud, y pruébese.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:lexical-analysis:12}
+Implemétese el \omterm{def:b3:lexical-analysis:munch}{munch máximo} con una tabla de pares fallidos (estado, posición): tras un análisis que devuelve un \omterm{def:b3:lexical-analysis:token}{token} que termina en $e$, márquese cada par visitado en una posición posterior a $e$; deténgase un análisis posterior en cuanto alcance un par marcado. Demuéstrese que devuelve los mismos \omterm{def:b3:lexical-analysis:token}{tokens} que el \cref{lst:b3:lexical-analysis:longest}, que lee como mucho $(|Q| + 2)\,n$ caracteres para un autómata con $|Q|$ estados, y que sobre $a^n$ con las reglas \code{a} y \code{a*b} lee exactamente $3n - 3$ para $n \ge 2$.
+\end{exercise}
+
+\section{Problema de fin de semana}\label{sec:b3:lexical-analysis:problem}
+
+\begin{problem}[{Problema de fin de semana --- El lector de horarios del ayuntamiento}]\label{pb:b3:lexical-analysis:1}
+El ayuntamiento de Brenmoor publica sus horarios de apertura como archivos de texto plano. Una línea tiene este aspecto: \code{Library 09:45-12:30 room 3}; una fila de guiones separa los días, y una flecha \texttt{-{}-{}>} apunta de un lugar a una hora. El programador del pueblo escribe un analizador para estos archivos con siete reglas, en este orden:
+\code{time} \code{[0-9][0-9]:[0-9][0-9]}, \code{number} \code{[0-9]+}, \code{name} \code{[A-Z][a-z]*}, \code{word} \code{[a-z]+}, \code{arrow} \code{-+>}, \code{dash} \code{-}, \code{space} \texttt{[\textvisiblespace\textbackslash n]+}.
+El archivo \code{exercises/pb_timetable.rs} construye este analizador con los módulos del capítulo; razónese cada respuesta antes de comprobarla.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- Reglas y conflictos.}
+\begin{enumerate}
+\item Escríbanse los \omterm{def:b3:lexical-analysis:token}{tokens} de \code{Library 09:45-12:30 room 3}, con sus clases.
+\item ¿Qué reglas casan con un prefijo de \code{09:45}? ¿Qué \omterm{def:b3:lexical-analysis:token}{token} devuelve el \omterm{def:b3:lexical-analysis:munch}{munch máximo}, y cuál para \code{0945}?
+\item Demuéstrese que ningún \omterm{def:b3:lexical-analysis:token}{lexema} casa con dos reglas de esta lista. ¿Qué se deduce para el orden de las reglas?
+\item El programador mueve \code{number} antes de \code{time}. ¿Cambia algún \omterm{def:b3:lexical-analysis:token}{token}? ¿Y si \code{dash} se mueve antes de \code{arrow}?
+\item Sobre \code{12:3x}, ¿cuántos caracteres lee el autómata antes de devolver su primer \omterm{def:b3:lexical-analysis:token}{token}, qué \omterm{def:b3:lexical-analysis:token}{token} es y dónde se informa el error?
+\item Un empleado escribe \code{9:45}. ¿Qué hace el analizador? Propóngase un cambio en una regla que lo acepte, y dígase qué cuesta para \code{number}.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- El autómata, a mano y por programa.}
+\begin{enumerate}[resume]
+\item Cuéntense los estados del fragmento de Thompson de cada regla, y del autómata completo, con la \cref{prop:b3:lexical-analysis:thompson-size}.
+\item Síguase la construcción por subconjuntos desde el estado inicial sobre los dígitos: ¿qué estados deterministas visita \code{09:45}, y cuáles de ellos aceptan?
+\item La construcción da 14 estados deterministas y la minimización 13. ¿Qué dos estados se fusionan, y por qué no podría fusionarse ningún otro par?
+\item ¿Cuántos de los 13 estados aceptan? ¿Qué estados aceptan \code{number}, y por qué son más de uno?
+\item ¿Por qué la minimización debe partir de una partición por clases? Déense dos estados de este autómata que una partición en «aceptadores» y «no aceptadores» fusionaría mal.
+\item Dos caracteres son equivalentes cuando todo estado avanza con ellos al mismo lugar. ¿Cuántas clases de caracteres tiene la tabla mínima? Enumérense.
+\item La tabla guarda una entrada de 4 bytes por estado y carácter. ¿Cuántos bytes ocupa con 128 columnas, y con una columna por clase más un mapa de 128 bytes de caracteres a clases?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- Lo que cuesta el munch máximo.}
+\begin{enumerate}[resume]
+\item ¿Cuántos caracteres lee el analizador sobre \texttt{-{}-{}-{}>}, y cuántos \omterm{def:b3:lexical-analysis:token}{tokens} devuelve?
+\item Cada día termina con una línea de regla de $n$ guiones. Demuéstrese que el analizador devuelve $n$ \omterm{def:b3:lexical-analysis:token}{tokens} \code{dash} y lee $n(n+1)/2$ caracteres.
+\item ¿Cuántos caracteres lee sobre una línea de regla de 80 guiones? El archivo tiene 365 de estas líneas y 2\,000 otras líneas de 30 caracteres: ¿qué parte de todas las lecturas causan las líneas de regla?
+\item Demuéstrese que, sea cual sea la entrada, la regla \code{time} puede hacer que el analizador lea como mucho 3 caracteres más allá del final del \omterm{def:b3:lexical-analysis:token}{token} que devuelve, incluido el carácter que falla.
+\item Dedúzcase una cota para las lecturas de un analizador con solo las reglas \code{time}, \code{number}, \code{name}, \code{word} y \code{space}, sobre cualquier entrada de longitud $n$.
+\item Reescríbase el conjunto de \omterm{def:b3:lexical-analysis:token}{tokens} de modo que ninguna línea de regla cueste más que tiempo lineal sin una tabla de memorización, y dígase qué debe hacer entonces el analizador sintáctico para reconocer una flecha.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- El analizador memorizado.}
+\begin{enumerate}[resume]
+\item Ejecútese a mano el analizador memorizado del ejercicio~\ref{exo:b3:lexical-analysis:12} sobre cinco guiones: enumérense los pares que marca y los caracteres que lee cada análisis.
+\item Demuéstrese que, sobre $n \ge 2$ guiones, lee exactamente $3n - 3$ caracteres.
+\item ¿Cuántos pares marca sobre $n$ guiones? Compárese con las $13n$ entradas que puede contener su tabla.
+\item Compruébese con el programa que ambos analizadores devuelven los mismos \omterm{def:b3:lexical-analysis:token}{tokens} en 500 líneas aleatorias construidas con guiones, flechas, horas, números y nombres, y que el memorizado nunca lee más de $(|Q| + 2)n$ caracteres.
+\item Enúnciese el resultado para la línea de regla de 80 guiones: caracteres leídos por cada analizador, y el factor entre ellos.
+\end{enumerate}
+\end{problem}

@@ -1,0 +1,344 @@
+\chapter{Virtueel geheugen}\label{ch:b3:virtual-memory}
+
+Elk proces op een laptop denkt dat het het hele geheugen bezit, vanaf adres 0 omhoog, en twee processen kunnen allebei op adres \code{0x10000000} iets opslaan zonder elkaar te storen. Geen van beide is waar voor de hardware: er is één fysiek geheugen, gedeeld door alle processen en door de kernel. Dit hoofdstuk bouwt de vertaling op die deze schijn waarmaakt, de paginatabellen, doorloopt die in C precies zoals een RISC-V-processor dat doet, meet de cache die het snel maakt, en gebruikt het daarna voor meer dan isolatie: programma's draaien die groter zijn dan het geheugen, \omterm{def:b3:virtual-memory:paging}{pagina's} worden gedeeld tussen processen tot een van hen schrijft, en bestanden worden gelezen met gewone lees- en schrijfbewerkingen. Onderweg komt het een van de vreemdste feiten uit de systemen tegen, een vervangingsbeleid dat meer \omterm{def:b3:virtual-memory:fault}{paginafouten} geeft naarmate het meer geheugen krijgt, en bewijst welke vervangingsbeleidsregels dat niet kunnen vermijden.
+
+\begin{recall}
+In het deel over jaar~2 houdt een cache kopieën van recent gebruikte blokken geheugen dicht bij de processor, en is snel omdat programma's lokaliteit hebben: ze hergebruiken wat ze recent gebruikten, en gebruiken wat ernaast ligt. Wanneer een cache vol is, kiest een vervangingsbeleid het blok dat wordt verwijderd; het minst recent gebruikt-beleid (LRU) verwijdert het blok dat het langst ongebruikt is. Een proces wordt aangemaakt door \code{fork}, dat een kopie maakt van het aanroepende proces.
+\end{recall}
+
+\section{Adresruimten}\label{sec:b3:virtual-memory:spaces}
+
+\begin{definition}[Virtueel geheugen, adresruimte, virtuele en fysieke adressen]\label{def:b3:virtual-memory:space}
+\emph{Virtueel geheugen}\index{virtueel geheugen} geeft elk proces zijn eigen \emph{adresruimte}\index{adresruimte}, de verzameling adressen die het kan gebruiken, en vertaalt elk adres dat het gebruikt, een \emph{virtueel adres}\index{virtueel adres}, naar een \emph{fysiek adres}\index{fysiek adres}, een locatie in de geheugenchips, via een koppeling die de kernel beheert en de processor bij elke toegang toepast.
+\end{definition}
+
+De vertaling doet drie dingen tegelijk. Ze isoleert: een proces kan alleen het fysieke geheugen \omterm{def:b3:lexical-analysis:scanner}{bereiken} dat in zijn koppeling zit, dus het kan het geheugen van een ander niet lezen of beschadigen. Ze maakt verplaatsing mogelijk: elk programma kan zo gelinkt worden dat het op dezelfde adressen draait, waar zijn geheugen ook werkelijk ligt. En ze laat de kernel nuttig liegen: een adres kan nog aan niets gekoppeld zijn en pas geheugen krijgen wanneer het voor het eerst wordt gebruikt, of aan hetzelfde fysieke geheugen gekoppeld worden als een adres van een ander proces.
+
+\begin{definition}[Pagina, paginaframe, paginatabel, paginatabelingang, meerniveau-paginatabel]\label{def:b3:virtual-memory:paging}
+\emph{Paginering} verdeelt de virtuele \omterm{def:b3:virtual-memory:space}{adresruimte} in \emph{pagina's}\index{pagina}, blokken van vaste grootte, en het fysieke geheugen in \emph{paginaframes}\index{paginaframe} van dezelfde grootte. Een \emph{paginatabel}\index{paginatabel} koppelt elk virtueel paginanummer aan een framenummer; zijn ingangen, \emph{paginatabelingangen}\index{paginatabelingang}, bevatten ook de rechtenbits (leesbaar, schrijfbaar, uitvoerbaar, toegankelijk vanuit de gebruikersmodus) en een geldigheidsbit. Een \emph{meerniveau-paginatabel}\index{meerniveau-paginatabel} is een boom van kleine tabellen: de hoge bits van het paginanummer indexeren de wortel, waarvan de ingang naar een tabel wijst die wordt geïndexeerd door de volgende bits, enzovoort.
+\end{definition}
+
+De offset binnen een \omterm{def:b3:virtual-memory:paging}{pagina} wordt niet vertaald: een \omterm{def:b3:virtual-memory:space}{virtueel adres} is een paginanummer en een offset, en zijn fysieke adres is het framenummer met dezelfde offset. Een oudere methode, \emph{segmentatie}, vertaalde segmenten van variabele grootte (code, data, stack) door een basis op te tellen en een limiet te controleren; ze heeft geen tabellen nodig, maar de segmenten moeten elk een contigu gat in het fysieke geheugen vinden, met de \omterm{def:b3:garbage-collection:fragmentation}{externe fragmentatie} uit hoofdstuk~\ref{ch:b3:garbage-collection}. \omterm{def:b3:virtual-memory:paging}{Pagina's} van één grootte fragmenteren het fysieke geheugen op die manier nooit: elk vrij frame past bij elke \omterm{def:b3:virtual-memory:paging}{pagina}.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=5mm, >=Stealth,
+  pg/.style={draw, minimum width=14mm, minimum height=5mm, inner sep=0pt}]
+  \node[font=\small] at (0.7, 6.2) {proces A};
+  \node[font=\small] at (4.2, 6.2) {fysieke frames};
+  \node[font=\small] at (7.7, 6.2) {proces B};
+  \foreach \y/\l/\c in {5/code/omDef!12, 4/gegevens/omThm!12, 3/{}/white, 2/{}/white, 1/stapel/omMeth!12}
+    \node[pg, fill=\c] (a\y) at (0.7, \y) {\l};
+  \foreach \y/\l/\c in {5/code/omDef!12, 4/{}/white, 3/gegevens/omThm!25, 2/{}/white, 1/stapel/omMeth!25}
+    \node[pg, fill=\c] (b\y) at (7.7, \y) {\l};
+  \foreach \y/\l/\c in {6/{}/white, 5/{}/white, 4/gegevens A/omThm!12, 3/code/omDef!12, 2/stapel B/omMeth!25, 1/gegevens B/omThm!25, 0/stapel A/omMeth!12}
+    \node[pg, fill=\c] (f\y) at (4.2, \y - 0.5) {\l};
+  \draw[->] (a5.east) -- (f3.west);
+  \draw[->] (a4.east) -- (f4.west);
+  \draw[->] (a1.east) -- (f0.west);
+  \draw[->] (b5.west) -- (f3.east);
+  \draw[->] (b3.west) -- (f1.east);
+  \draw[->] (b1.west) -- (f2.east);
+  \node[align=center, font=\scriptsize, black!60] at (0.7, -0.4) {niet-toegewezen\\geen frame};
+\end{tikzpicture}
+\par\smallskip{\small Twee \omterm{def:b3:virtual-memory:space}{adresruimten} boven één fysiek geheugen. Elke \omterm{def:b3:virtual-memory:paging}{pagina} van een proces wordt gekoppeld aan elk vrij frame; de twee kopieën van hetzelfde programma delen het frame van hun code, dat geen van beide kan schrijven; \omterm{def:b3:virtual-memory:paging}{pagina's} die niet gekoppeld zijn, gebruiken helemaal geen geheugen.}
+\end{omfigure}
+
+\section{Paginering en meerniveau-paginatabellen}\label{sec:b3:virtual-memory:tables}
+
+De Sv32-modus van RISC-V, voor 32-bitprocessors, gebruikt \omterm{def:b3:virtual-memory:paging}{pagina's} van 4~KiB. Een \omterm{def:b3:virtual-memory:space}{virtueel adres} is een 20-bit virtueel paginanummer, gesplitst in twee 10-bit indices, en een 12-bit offset. % ledger: b3:sv32-va
+Het 20-bit paginanummer wordt vertaald naar een 22-bit fysiek paginanummer, zodat een 32-bitprocessor meer dan 4~GiB fysiek geheugen kan adresseren. % ledger: b3:sv32-ppn
+Elke \omterm{def:b3:virtual-memory:paging}{paginatabel} bevat $2^{10}$ ingangen van vier bytes, precies één \omterm{def:b3:virtual-memory:paging}{pagina}, en het fysieke paginanummer van de roottabel wordt bewaard in het register \code{satp}. % ledger: b3:sv32-table
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=3.2mm, y=6mm, >=Stealth]
+  \foreach \a/\b/\n/\l/\c in {0/10/{VPN[1]}/{31--22}/omDef!15, 10/20/{VPN[0]}/{21--12}/omThm!15, 20/32/{offset}/{11--0}/black!6}
+    { \draw[fill=\c] (\a, 0) rectangle (\b, 1);
+      \node at ({(\a + \b) / 2}, 0.5) {\n};
+      \node[above, black!60] at ({(\a + \b) / 2}, 1) {bits \l}; }
+  \node[anchor=east] at (-0.3, 0.5) {virtueel adres};
+  \node[draw, fill=black!6, minimum width=14mm] (satp) at (-4, -2.2) {\code{satp}};
+  \draw[fill=omDef!8] (2, -4.6) rectangle (8, -1.6); \node[below] at (5, -4.6) {roottabel};
+  \draw[fill=omDef!25] (2, -3.4) rectangle (8, -2.9); \node[font=\tiny] at (5, -3.15) {wijzer};
+  \draw[fill=omThm!8] (14, -4.6) rectangle (20, -1.6); \node[below] at (17, -4.6) {niveau-0-tabel};
+  \draw[fill=omThm!30] (14, -2.6) rectangle (20, -2.1); \node[font=\tiny] at (17, -2.35) {blad};
+  \draw[fill=black!5] (26, -4.6) rectangle (32, -1.6); \node[below] at (29, -4.6) {paginaframe};
+  \draw[fill=black!20] (26, -3.9) rectangle (32, -3.5); \node[font=\tiny] at (29, -3.7) {de byte};
+  \draw[->] (satp.east) -- (2, -2.2);
+  \draw[->, omDef] (5, 0) -- (5, -2.9);
+  \draw[->, omThm] (15, 0) -- (15, -1.6);
+  \draw[->, black!60] (26, 0) -- (27, -3.5);
+  \draw[->] (8, -3.15) -- (14, -3.15);
+  \draw[->] (20, -2.35) -- (26, -2.35);
+\end{tikzpicture}
+\par\smallskip{\small Een Sv32-vertaling. \code{satp} lokaliseert de roottabel; VPN[1] kiest een van de 1\,024 ingangen daarvan, die verwijst naar een niveau-0-tabel; VPN[0] kiest de ingang daar, een blad, die het frame en de rechten bevat; de offset kiest de byte in het frame. Voor elke toegang die het programma doet, zijn twee geheugenlezingen nodig.}
+\end{omfigure}
+
+Een ingang is geldig wanneer haar bit V is gezet. Zijn de bits R, W en X allemaal 0, dan verwijst ze naar het volgende niveau; anders is het een blad, en die bits geven aan of de \omterm{def:b3:virtual-memory:paging}{pagina} gelezen, geschreven en uitgevoerd mag worden. Een \omterm{def:b3:virtual-memory:paging}{pagina} kan niet schrijfbaar zijn zonder leesbaar te zijn. % ledger: b3:sv32-rwx
+Het fysieke paginanummer van de ingang vult de bovenste 22 bits; daaronder volgen twee bits die aan de software worden overgelaten, dan D, A, G, U, X, W, R en V. % ledger: b3:sv32-pte
+U staat toegang toe vanuit de gebruikersmodus, en G markeert een koppeling die in elke \omterm{def:b3:virtual-memory:space}{adresruimte} aanwezig is. A, de \emph{geraadpleegd}-bit, legt vast dat de \omterm{def:b3:virtual-memory:paging}{pagina} is gebruikt sinds A voor het laatst is gewist, en D, de \emph{vuile}-bit, dat er naar is geschreven. % ledger: b3:sv32-ad
+Een blad kan ook direct in de roottabel staan en dan in één keer een hele \emph{megapagina} van 4~MiB koppelen. % ledger: b3:sv32-megapage
+
+\Cref{lst:b3:virtual-memory:map,lst:b3:virtual-memory:walk} implementeren de tabellen over een bytearray van 1~MiB dat het fysieke geheugen voorstelt: \code{map} installeert één \omterm{def:b3:virtual-memory:paging}{pagina} en maakt de niveau-0-tabel aan wanneer de eerste \omterm{def:b3:virtual-memory:paging}{pagina} van een gebied van 4~MiB wordt gekoppeld; \code{translate} doorloopt de tabellen zoals de specificatie beschrijft en drukt elke stap af.
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/sv32.c}{16}{29}{De indices en \code{map}. Een ingang is een framenummer, naar links verschoven over 10 bits, en met zijn bits gecombineerd via OR.}\label{lst:b3:virtual-memory:map}
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/sv32.c}{31}{70}{De doorloop. Een ontbrekende ingang of een verboden toegang is een \omterm{def:b3:virtual-memory:fault}{paginafout}; een geslaagde toegang zet A, en D bij een schrijfactie.}\label{lst:b3:virtual-memory:walk}
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/sv32_demo.c}{7}{22}{Een proces van drie \omterm{def:b3:virtual-memory:paging}{pagina's} en vier toegangen.}\label{lst:b3:virtual-memory:demo}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/sv32_demo.txt}{Drie vertalingen en twee fouten. De schrijfactie naar de codepagina mislukt op de rechten, na een doorloop die wel slaagde; de lezing op \code{0x40000000} stopt bij de wortel. De ophaalactie zette de A-bit: de ingang van de codepagina is \code{0x85b} geworden.}\label{out:b3:virtual-memory:demo}
+
+Waarom twee niveaus? Een tabel met één niveau zou voor elk van de $2^{20}$ \omterm{def:b3:virtual-memory:paging}{pagina's} een ingang nodig hebben, 4~MiB per proces, gekoppeld of niet. Met twee kost een gebied van de \omterm{def:b3:virtual-memory:space}{adresruimte} dat niet wordt gebruikt één lege ingang in de wortel, en niveau-0-tabellen bestaan alleen voor de gebieden van 4~MiB die iets bevatten. \Cref{out:b3:virtual-memory:size} telt de kosten voor drie indelingen.
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/table_size.py}{1}{29}{Paginatabelgeheugen voor drie indelingen: een klein programma, een grote array, en \omterm{def:b3:virtual-memory:paging}{pagina's} verspreid met één per 4~MiB.}\label{lst:b3:virtual-memory:size}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/table_size.txt}{Tabellen, met inbegrip van de wortel, en hun bytes, in totaal en per gekoppelde \omterm{def:b3:virtual-memory:paging}{pagina}.}\label{out:b3:virtual-memory:size}
+
+Het kleine programma, met code, heap, bibliotheken en stack ver uit elkaar, heeft vijf tabellen nodig, 20~KiB, tegenover de 4~MiB van één niveau. Een grote dichte array kost 4 bytes per \omterm{def:b3:virtual-memory:paging}{pagina}, de grootte van zijn ingangen. De verspreide indeling is het slechtste geval: elke \omterm{def:b3:virtual-memory:paging}{pagina} brengt een eigen tabel mee, 4\,160 bytes aan tabellen per \omterm{def:b3:virtual-memory:paging}{pagina} aan data. Bij 64-bitadressen wordt het verschil groter: RISC-V's Sv39 gebruikt drie niveaus voor een \omterm{def:b3:virtual-memory:space}{adresruimte} van 39 bit, % ledger: b3:sv39
+en de Sv48- en Sv57-modi er vier en vijf. % ledger: b3:sv48-sv57
+ Sommige processors gebruikten in plaats daarvan een \emph{omgekeerde} \omterm{def:b3:virtual-memory:paging}{paginatabel}, één ingang per fysiek frame, doorzocht met hashing van het virtuele paginanummer: de grootte volgt het fysieke geheugen, niet de \omterm{def:b3:virtual-memory:space}{adresruimte}, maar het delen van een frame tussen twee processen wordt lastig.
+
+\section{De translation lookaside buffer}\label{sec:b3:virtual-memory:tlb}
+
+Twee extra geheugenlezingen bij elke toegang zouden een programma dat bij elke stap geheugen leest tot wel drie keer zo traag maken. Programma's hebben lokaliteit, en dezelfde enkele \omterm{def:b3:virtual-memory:paging}{pagina's} worden steeds opnieuw vertaald; de processor bewaart de recente vertalingen in een kleine cache.
+
+\begin{definition}[translation lookaside buffer, TLB-bereik, adresruimte-identificatie]\label{def:b3:virtual-memory:tlb}
+Een \emph{translation lookaside buffer}\index{translation lookaside buffer} (TLB\index{TLB}) is een cache van recente vertalingen, van virtueel paginanummer naar \omterm{def:b3:virtual-memory:paging}{paginatabelingang}, die bij elke toegang wordt doorzocht. Bij een hit gebruikt de toegang de gecachte vertaling; bij een miss doorloopt de processor (of, op sommige processors, de kernel) de \omterm{def:b3:virtual-memory:paging}{paginatabel} en slaat het resultaat op. Het \emph{TLB-bereik}\index{TLB-bereik} is het geheugen dat zijn ingangen tegelijk bestrijken: het aantal ingangen maal de paginagrootte. Een \emph{adresruimte-identificatie}\index{adresruimte-identificatie} (ASID) is een getal dat elke ingang labelt met de \omterm{def:b3:virtual-memory:space}{adresruimte} waartoe ze behoort.
+\end{definition}
+
+Met een TLB-hitrate $h$, een geheugentoegangstijd $m$ en een doorloop van $L$ lezingen bij een miss, is de gemiddelde tijd van een toegang
+\[ m + (1 - h)\, L\, m, \]
+dus bij twee niveaus en $h = 0.99$ kost een toegang 2~\% meer dan zonder vertaling. De hitrate hangt af van de volgorde van de toegangen. \Cref{lst:b3:virtual-memory:tlb} simuleert een \omterm{def:b3:virtual-memory:tlb}{TLB} van 16 tot 128 ingangen terwijl een matrix van $1\,024 \times 1\,024$ getallen van 4 bytes wordt opgeteld, waarbij elke rij precies één \omterm{def:b3:virtual-memory:paging}{pagina} vult.
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/tlb.c}{10}{25}{Een volledig associatieve \omterm{def:b3:virtual-memory:tlb}{TLB} met LRU-vervanging: \code{access_page} geeft een hit of vult één ingang opnieuw.}\label{lst:b3:virtual-memory:tlb}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/tlb.txt}{Hitrates van de \omterm{def:b3:virtual-memory:tlb}{TLB} voor drie volgordes van dezelfde som, per aantal ingangen.}\label{out:b3:virtual-memory:tlb}
+
+Per rij wordt elke \omterm{def:b3:virtual-memory:paging}{pagina} 1\,024 keer achter elkaar gebruikt: één miss per \omterm{def:b3:virtual-memory:paging}{pagina}, ongeacht de grootte. Per kolom raakt elke toegang de volgende rij aan, een nieuwe \omterm{def:b3:virtual-memory:paging}{pagina}, en de 1\,024 \omterm{def:b3:virtual-memory:paging}{pagina's} komen pas weer terug nadat alle andere zijn geweest: elke toegang is een miss, zelfs met 128 ingangen, omdat de \omterm{def:b3:virtual-memory:paging}{pagina's} in gebruik het \omterm{def:b3:virtual-memory:tlb}{TLB-bereik}, 512~KiB, ver overschrijden. In stroken van 32 rijen hergebruikt het programma 32 \omterm{def:b3:virtual-memory:paging}{pagina's} voordat het verder gaat: een \omterm{def:b3:virtual-memory:tlb}{TLB} van 32 ingangen of meer houdt ze allemaal vast, en een van 16 mist elke keer. Grote \omterm{def:b3:virtual-memory:paging}{pagina's} verhogen het \omterm{def:b3:lexical-analysis:scanner}{bereik}: één megapage-ingang bestrijkt evenveel als 1\,024 kleine.
+
+Een \omterm{def:b3:kernel-and-scheduling:switch}{contextwisseling} verandert \code{satp}, en daarmee elke vertaling. Zonder tags moet de kernel de hele \omterm{def:b3:virtual-memory:tlb}{TLB} flushen, en het volgende proces begint met misses. Met een ASID, die naast de wortelpaginatabel in \code{satp} wordt bewaard en in Sv32 tot 9 bits breed is, bestaan de ingangen van meerdere processen naast elkaar. % ledger: b3:rv-asid
+Wanneer de kernel een \omterm{def:b3:virtual-memory:paging}{paginatabel} wijzigt, moet de processor dat ook worden meegedeeld: op RISC-V maakt de instructie \code{sfence.vma} gecachte vertalingen ongeldig, voor één adres of voor alle, voor één ASID of voor alle. % ledger: b3:rv-sfence
+
+\section{Paginering op verzoek en paginavervanging}\label{sec:b3:virtual-memory:replacement}
+
+\begin{definition}[Paginafout, paginering op verzoek]\label{def:b3:virtual-memory:fault}
+Een \emph{paginafout}\index{paginafout} is de exceptie die de processor veroorzaakt wanneer een vertaling mislukt: er is geen geldige ingang, of de ingang staat de toegang niet toe. Bij \emph{paginering op verzoek}\index{paginering op verzoek} koppelt de kernel een \omterm{def:b3:virtual-memory:paging}{pagina} pas wanneer het programma haar voor het eerst aanraakt: de fout is het verzoek.
+\end{definition}
+
+De foutafhandelaar van de kernel haalt het foutieve adres uit een register dat de trap heeft gevuld, \code{stval} op RISC-V, % ledger: b3:rv-stval
+vindt bij welk gebied van het proces het hoort, en beslist. Een adres in geen enkel gebied is een fout: het proces krijgt een signaal, meestal fataal, de bekende segmentation fault. Anders vindt de afhandelaar een vrij frame, vult het (met nullen voor een nieuwe heap- of stackpagina, uit het bestand voor een \omterm{def:b3:virtual-memory:paging}{pagina} met code of met een \omterm{def:b3:virtual-memory:cow}{in geheugen geprojecteerd bestand}, uit het swapgebied voor een eerder verwijderde \omterm{def:b3:virtual-memory:paging}{pagina}), schrijft de ingang, en keert terug naar de foutieve instructie, die opnieuw wordt uitgevoerd en slaagt. Een fout die geen schijf nodig heeft is een \emph{minor}-fout; een die op de schijf moet wachten is een \emph{major}-fout, en kost milliseconden in plaats van microseconden.
+
+Als er geen frame vrij is, moet er een van een \omterm{def:b3:virtual-memory:paging}{pagina} worden ontruimd, die eerst naar de schijf wordt teruggeschreven als het een vuile \omterm{def:b3:virtual-memory:paging}{pagina} is. Welke \omterm{def:b3:virtual-memory:paging}{pagina}? De keuze is een vervangingsbeleid, zoals bij een cache, maar \omterm{def:b3:virtual-memory:fault}{paginafouten} kosten zoveel dat de kernel zich het nadenken kan veroorloven. LRU, hierboven al besproken, geldt voor \omterm{def:b3:virtual-memory:paging}{pagina's} die niet zijn gewijzigd.
+
+\begin{definition}[Optimale vervanging, klokalgoritme, tweede-kans-bit]\label{def:b3:virtual-memory:replacement}
+\emph{Optimale vervanging}\index{optimale vervanging} (OPT) verwijdert de \omterm{def:b3:virtual-memory:paging}{pagina} waarvan het volgende gebruik het verst in de toekomst ligt. Het \emph{klokalgoritme}\index{klokalgoritme} houdt de frames in een cirkel met een wijzer; elk frame heeft een \emph{tweede-kans-bit}\index{tweede-kans-bit}, die wordt gezet wanneer zijn \omterm{def:b3:virtual-memory:paging}{pagina} wordt gebruikt. Om te verwijderen, schuift de wijzer door: een frame waarvan het bit gezet is, krijgt het bit gewist en wordt overgeslagen; het eerste frame waarvan het bit ongezet is, wordt verwijderd.
+\end{definition}
+
+OPT heeft de toekomst nodig, dus geen enkele kernel kan het uitvoeren; het is de maatstaf waartegen de andere worden gemeten, en het is optimaal (oefening~\ref{exo:b3:virtual-memory:7}). LRU heeft bij elke toegang een tijdstempel nodig, die alleen de hardware zou kunnen bijhouden. Het \omterm{def:b3:virtual-memory:replacement}{klokalgoritme} heeft één bit per \omterm{def:b3:virtual-memory:paging}{pagina} nodig, dat de hardware gratis zet: het is het A-bit van de \omterm{def:b3:virtual-memory:paging}{paginatabelingang}. Het benadert LRU: een \omterm{def:b3:virtual-memory:paging}{pagina} die sinds de wijzer haar het laatst passeerde is gebruikt, overleeft nog één ronde.
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/replace.py}{5}{27}{FIFO verwijdert de eerst geladen \omterm{def:b3:virtual-memory:paging}{pagina}; LRU de \omterm{def:b3:virtual-memory:paging}{pagina} die het minst recent is gebruikt.}\label{lst:b3:virtual-memory:fifo}
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/replace.py}{29}{54}{\omterm{def:b3:virtual-memory:replacement}{Klokalgoritme} en OPT.}\label{lst:b3:virtual-memory:clock}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/replace.txt}{\omterm{def:b3:virtual-memory:fault}{Paginafouten} van elk vervangingsbeleid met 1 tot 5 \omterm{def:b3:virtual-memory:paging}{paginaframes}, op twee referentiestrings.}\label{out:b3:virtual-memory:replace}
+
+De eerste referentiestring is de reeks die L.~A. Belady, R.~A. Nelson en G.~S. Shedler in 1969 publiceerden. % ledger: b3:belady-nelson-shedler-1969
+FIFO maakt 9 fouten met 3 \omterm{def:b3:virtual-memory:paging}{paginaframes} en 10 met 4. Meer geheugen, meer fouten.
+
+\begin{definition}[Anomalie van Belady, stapelalgoritme]\label{def:b3:virtual-memory:belady}
+\emph{Anomalie van Belady}\index{anomalie van Belady} is een referentiestring waarop een vervangingsbeleid met $f + 1$ \omterm{def:b3:virtual-memory:paging}{paginaframes} meer fouten maakt dan met $f$. Een vervangingsbeleid is een \emph{stapelalgoritme}\index{stapelalgoritme} als, bij elke referentiestring en op elk moment, de verzameling \omterm{def:b3:virtual-memory:paging}{pagina's} die het met $f$ \omterm{def:b3:virtual-memory:paging}{paginaframes} vasthoudt, vervat is in de verzameling die het met $f + 1$ \omterm{def:b3:virtual-memory:paging}{paginaframes} vasthoudt.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.72\linewidth, height=5.2cm, xmin=0.7, xmax=5.3, ymin=4, ymax=13,
+      xtick={1, 2, 3, 4, 5}, xlabel={paginaframes}, ylabel={paginafouten}, legend pos=south west,
+      legend cell align=left]
+    \addplot[omThm, thick, mark=*] table[x=frames, y=FIFO]
+      {code/bachelor-3/11-virtual-memory/figures/faults.dat};
+    \addlegendentry{FIFO (en klokalgoritme)}
+    \addplot[omDef, thick, mark=square*] table[x=frames, y=LRU]
+      {code/bachelor-3/11-virtual-memory/figures/faults.dat};
+    \addlegendentry{LRU}
+    \addplot[omMeth, thick, mark=triangle*] table[x=frames, y=OPT]
+      {code/bachelor-3/11-virtual-memory/figures/faults.dat};
+    \addlegendentry{OPT}
+    \node[omThm, font=\scriptsize, anchor=south] at (axis cs:4, 10.2) {anomalie: 9 $\to$ 10};
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b3:virtual-memory:fault}{Paginafouten} op de referentiestring van Belady 1 2 3 4 1 2 5 1 2 3 4 5, uit \cref{out:b3:virtual-memory:replace}. LRU en OPT maken nooit meer fouten met meer \omterm{def:b3:virtual-memory:paging}{paginaframes}; FIFO, en het \omterm{def:b3:virtual-memory:replacement}{klokalgoritme} daarmee, maakt één fout meer met 4 \omterm{def:b3:virtual-memory:paging}{paginaframes} dan met 3.}
+\end{omfigure}
+
+\begin{theorem}[Stapelalgoritmen hebben geen anomalie]\label{thm:b3:virtual-memory:stack}
+Een \omterm{def:b3:virtual-memory:belady}{stapelalgoritme} maakt nooit meer fouten met $f + 1$ \omterm{def:b3:virtual-memory:paging}{paginaframes} dan met $f$, bij welke referentiestring ook.
+\end{theorem}
+
+\begin{proof}
+Een verwijzing die met $f$ \omterm{def:b3:virtual-memory:paging}{paginaframes} een hit oplevert, vindt haar \omterm{def:b3:virtual-memory:paging}{pagina} onder de \omterm{def:b3:virtual-memory:paging}{pagina's} die met $f$ \omterm{def:b3:virtual-memory:paging}{paginaframes} worden vastgehouden, en dus, door inclusie, onder die met $f + 1$: daar is het ook een hit. Dus zijn de fouten met $f + 1$ \omterm{def:b3:virtual-memory:paging}{paginaframes} een deel van de fouten met $f$.
+\end{proof}
+
+LRU is een \omterm{def:b3:virtual-memory:belady}{stapelalgoritme}: met $f$ \omterm{def:b3:virtual-memory:paging}{paginaframes} houdt het de $f$ meest recent gebruikte \omterm{def:b3:virtual-memory:paging}{pagina's} vast, die tot de $f + 1$ meest recent gebruikte behoren (oefening~\ref{exo:b3:virtual-memory:10} schrijft het bewijs volledig uit). OPT is er ook een. FIFO niet: na 1~2~3~4~1~2~5 houdt FIFO $\{1, 2, 5\}$ vast met 3 \omterm{def:b3:virtual-memory:paging}{paginaframes} en $\{2, 3, 4, 5\}$ met 4. \omterm{def:b3:virtual-memory:belady}{Stapelalgoritmen} zijn gedefinieerd door R.~L. Mattson, J. Gecsei, D.~R. Slutz en I.~L. Traiger in 1970, in een artikel over het evalueren van opslaghiërarchieën. % ledger: b3:mattson-1970
+
+\begin{definition}[Werkset, thrashing]\label{def:b3:virtual-memory:working-set}
+De \emph{werkset}\index{werkset} van een proces op tijdstip $t$, voor een venster $\Delta$, is de verzameling \omterm{def:b3:virtual-memory:paging}{pagina's} die het in de laatste $\Delta$ verwijzingen heeft gebruikt. \emph{Thrashing}\index{thrashing} is de instorting van een systeem waarvan de processen niet allemaal hun werkset in het geheugen hebben: elk verwijdert \omterm{def:b3:virtual-memory:paging}{pagina's} die een ander meteen nodig zal hebben, en de machine besteedt haar tijd aan \omterm{def:b3:virtual-memory:fault}{paginafouten} in plaats van aan werk.
+\end{definition}
+
+De tweede referentiestring van \cref{out:b3:virtual-memory:replace} toont de steile val in het klein: een lus over 5 \omterm{def:b3:virtual-memory:paging}{pagina's} veroorzaakt bij elke verwijzing een fout met 4 \omterm{def:b3:virtual-memory:paging}{paginaframes} of minder, bij FIFO, LRU en het \omterm{def:b3:virtual-memory:replacement}{klokalgoritme} gelijk, en veroorzaakt slechts 5 fouten zodra 5 \omterm{def:b3:virtual-memory:paging}{paginaframes} de lus vasthouden. Het middel tegen \omterm{def:b3:virtual-memory:working-set}{thrashing} is niet een beter beleid maar minder processen: de kernel pauzeert er enkele totdat de \omterm{def:b3:virtual-memory:working-set}{werksets} van de andere passen. Peter Denning stelde het werksetmodel voor in 1968. % ledger: b3:denning-1968
+
+\section{Kopiëren bij schrijven en in geheugen geprojecteerde bestanden}\label{sec:b3:virtual-memory:cow}
+
+\begin{definition}[Kopiëren bij schrijven, in geheugen geprojecteerd bestand]\label{def:b3:virtual-memory:cow}
+\emph{Kopiëren bij schrijven}\index{kopiëren bij schrijven} deelt een \omterm{def:b3:virtual-memory:paging}{pagina} tussen twee \omterm{def:b3:virtual-memory:space}{adresruimten}, in beide alleen-lezen geprojecteerd, en kopieert ze pas wanneer een van beide schrijft, in de afhandelaar van de \omterm{def:b3:virtual-memory:fault}{paginafout}. Een \emph{in geheugen geprojecteerd bestand}\index{in geheugen geprojecteerd bestand} is een bestand waarvan de bytes in een \omterm{def:b3:virtual-memory:space}{adresruimte} zijn geprojecteerd: leesacties lezen het bestand, en schrijfacties wijzigen het bij een gedeelde projectie.
+\end{definition}
+
+\code{fork} kopieert de \omterm{def:b3:virtual-memory:space}{adresruimte} van een proces; elke \omterm{def:b3:virtual-memory:paging}{pagina} kopiëren zou het traag maken en, wanneer het kind meteen zijn programma vervangt, nutteloos. Linux implementeert \code{fork} met \omterm{def:b3:virtual-memory:cow}{kopiëren bij schrijven}: wat het dupliceert zijn de paginatabellen. % ledger: b3:linux-fork-cow
+Met \cref{lst:b3:virtual-memory:cow} wordt dat gemeten aan de hand van het aantal minor page faults, de fouten die zonder enige schijfactiviteit worden afgehandeld, dat \code{getrusage} per proces bijhoudt. % ledger: b3:linux-minflt
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/cow.c}{26}{51}{Een ouder raakt 4\,096 \omterm{def:b3:virtual-memory:paging}{pagina's} aan, roept fork aan, en het kind leest ze, schrijft ze en schrijft ze nog een keer.}\label{lst:b3:virtual-memory:cow}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/cow.txt}{Minor page faults op de laptop. De eerste aanraking van een \omterm{def:b3:virtual-memory:paging}{pagina} veroorzaakt één fout, \omterm{def:b3:virtual-memory:fault}{paginering op verzoek}; een gedeelde \omterm{def:b3:virtual-memory:paging}{pagina} lezen kost niets; de eerste schrijfactie naar elke \omterm{def:b3:virtual-memory:paging}{pagina} kopieert haar; de tweede schrijfactie kost niets.}\label{out:b3:virtual-memory:cow}
+
+De 4\,097 fouten van de ouder zijn de 4\,096 \omterm{def:b3:virtual-memory:paging}{pagina's}, elk bij de eerste aanraking geprojecteerd, en één extra elders in het programma. Het lezen van het kind veroorzaakt nul fouten: \code{fork} kopieerde de ingangen, die nog naar de frames van de ouder wijzen. De schrijfacties van het kind veroorzaken één fout per \omterm{def:b3:virtual-memory:paging}{pagina}, en elke fout kopieert één \omterm{def:b3:virtual-memory:paging}{pagina}. De ouder leest nog steeds 1: de schrijfacties van het kind gingen naar hun eigen kopieën.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=6mm, >=Stealth,
+  e/.style={draw, minimum width=15mm, minimum height=5mm, inner sep=1pt},
+  f/.style={draw, minimum width=13mm, minimum height=6mm, align=center}]
+  \begin{scope}
+    \node[font=\small] at (1.6, 2.4) {na \code{fork}};
+    \node[e, fill=omDef!10] (p) at (0, 1) {ouder: R};
+    \node[e, fill=omThm!10] (c) at (0, -0.2) {kind: R};
+    \node[f, fill=black!6] (fr) at (3, 0.4) {paginaframe 7\\1 1 1 \dots};
+    \draw[->] (p.east) -- (fr.west); \draw[->] (c.east) -- (fr.west);
+  \end{scope}
+  \draw[->, thick] (4.2, 0.4) -- node[above, align=center] {kind schrijft:\\paginafout} (6.2, 0.4);
+  \begin{scope}[xshift=75mm]
+    \node[font=\small] at (1.6, 2.4) {na de kopie};
+    \node[e, fill=omDef!10] (p2) at (0, 1) {ouder: R};
+    \node[e, fill=omThm!10] (c2) at (0, -0.2) {kind: RW};
+    \node[f, fill=black!6] (f7) at (3, 1.2) {paginaframe 7\\1 1 1 \dots};
+    \node[f, fill=omThm!12] (f9) at (3, -0.4) {paginaframe 9\\2 1 1 \dots};
+    \draw[->] (p2.east) -- (f7.west); \draw[->] (c2.east) -- (f9.west);
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b3:virtual-memory:cow}{Kopiëren bij schrijven}, voor één \omterm{def:b3:virtual-memory:paging}{pagina}. Na \code{fork} wijzen beide ingangen naar hetzelfde frame, alleen-lezen. De schrijfactie van het kind veroorzaakt een fout; de afhandelaar kopieert het frame, laat de ingang van het kind naar de kopie wijzen, schrijfbaar, en de schrijfactie wordt opnieuw uitgevoerd. De ingang van de ouder blijft alleen-lezen: zijn volgende schrijfactie veroorzaakt ook een fout, en de afhandelaar, die ziet dat het frame niet meer gedeeld is, maakt de ingang schrijfbaar zonder te kopiëren.}
+\end{omfigure}
+
+Een gedeelde koppeling van een bestand maakt van het bestand geheugen: \code{mmap} geeft een adres terug, de \omterm{def:b3:virtual-memory:paging}{pagina's} worden bij de eerste aanraking uit het bestand gevuld, en een schrijfactie naar een \omterm{def:b3:virtual-memory:paging}{pagina} markeert die als vuil; de kernel schrijft vuile \omterm{def:b3:virtual-memory:paging}{pagina's} terug naar het bestand, uiterlijk wanneer \code{msync} daarom vraagt. % ledger: b3:linux-map-shared
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/mmap_file.c}{10}{32}{Een bestand dat ter plaatse wordt bewerkt door schrijfacties naar het geheugen.}\label{lst:b3:virtual-memory:mmap}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/mmap_file.txt}{Het bestand, teruggelezen met \code{read}, bevat de wijzigingen.}\label{out:b3:virtual-memory:mmap}
+
+Hetzelfde mechanisme laadt programma's: de kernel koppelt de codepagina's van het programmabestand, en die komen pas van de schijf wanneer ze worden uitgevoerd; en twee processen die dezelfde bibliotheek koppelen, delen de \omterm{def:b3:virtual-memory:paging}{paginaframes} ervan.
+
+\begin{history}[Paginering]
+L.~A. Belady publiceerde in 1966 een studie over vervangingsalgoritmen voor een computer met \omterm{def:b3:virtual-memory:space}{virtueel geheugen}. % ledger: b3:belady-1966
+Peter Denning publiceerde het werksetmodel in mei 1968. % ledger: b3:denning-1968
+Belady, Nelson en Shedler beschreven de anomalie in juni 1969, % ledger: b3:belady-nelson-shedler-1969
+en Mattson, Gecsei, Slutz en Traiger de \omterm{def:b3:virtual-memory:belady}{stapelalgoritmen} in 1970. % ledger: b3:mattson-1970
+\end{history}
+
+\section{Oefeningen}\label{sec:b3:virtual-memory:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtual-memory:1}
+Splits het Sv32-virtuele adres \code{0x7ffff123}. In het proces van \cref{lst:b3:virtual-memory:demo} (wortel in \omterm{def:b3:virtual-memory:paging}{paginaframe} 1, de stackpagina in \omterm{def:b3:virtual-memory:paging}{paginaframe} 6, de tabel van niveau 0 ervan in \omterm{def:b3:virtual-memory:paging}{paginaframe} 7), welke twee ingangsadressen leest de doorloop, en wat is het fysieke adres?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtual-memory:2}
+Een geheugentoegang duurt 80~ns, een TLB-opzoeking kost geen extra tijd, en een TLB-miss kost een doorloop van twee geheugenlezingen. Wat is de gemiddelde toegangstijd bij een hitrate van 99~\%, en bij 99.9~\%? Welke hitrate houdt de vertraging onder 5~\%?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtual-memory:3}
+Tel de \omterm{def:b3:virtual-memory:fault}{paginafouten} van LRU met 3 \omterm{def:b3:virtual-memory:paging}{paginaframes} op de verwijzingsreeks 7 0 1 2 0 3 0 4 2 3.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtual-memory:4}
+In \cref{lst:b3:virtual-memory:demo} wordt de regel \code{translate(root, 0x10001000, 'r', &pa);} toegevoegd. Voorspel wat het afdrukt.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:5}
+Een eerste versie van \code{sv32.c} definieerde de index ervan zoals hieronder. Lezingen uit het eerste kilobyte van een gekoppelde \omterm{def:b3:virtual-memory:paging}{pagina} werken; een lezing uit \code{0x10000abc} veroorzaakt een \omterm{def:b3:virtual-memory:fault}{paginafout}, hoewel de \omterm{def:b3:virtual-memory:paging}{pagina} \code{0x10000000} gekoppeld is. Verklaar de fout en verhelp die.
+
+\omcode{code/bachelor-3/11-virtual-memory/exercises/ex5_vpn_bug.h}{2}{2}{De index zoals eerst geschreven.}\label{lst:b3:virtual-memory:vpnbug}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:6}
+Schrijf het \omterm{def:b3:virtual-memory:replacement}{klokalgoritme} met een vuilbit: de verwijzingen zijn (\omterm{def:b3:virtual-memory:paging}{pagina}, \code{'r'} of \code{'w'}); om te verwijderen kijkt de wijzer eerst, over één volledige ronde zonder iets te veranderen, naar een \omterm{def:b3:virtual-memory:paging}{pagina} die noch gebruikt noch vuil is; lukt dat niet, dan zoekt hij over nog een ronde naar een \omterm{def:b3:virtual-memory:paging}{pagina} die niet gebruikt is, en wist de bits van de \omterm{def:b3:virtual-memory:paging}{pagina's} die hij passeert; en herhaalt dat. Tel de \omterm{def:b3:virtual-memory:fault}{paginafouten} en de write-backs. Bij (1, w), (2, r), (3, r), (4, r) met 3 \omterm{def:b3:virtual-memory:paging}{paginaframes}, welke \omterm{def:b3:virtual-memory:paging}{pagina} verwijdert dit algoritme, en welke verwijdert het gewone \omterm{def:b3:virtual-memory:replacement}{klokalgoritme}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:7}
+Bewijs dat OPT bij elke verwijzingsreeks en bij elk aantal \omterm{def:b3:virtual-memory:paging}{paginaframes} het kleinst mogelijke aantal \omterm{def:b3:virtual-memory:fault}{paginafouten} maakt.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:8}
+Een proces heeft 64~KiB aan code op \code{0x00400000}, 8~MiB aan heap op \code{0x20000000}, en 64~KiB aan stack vlak onder \code{0x80000000}. Hoeveel \omterm{def:b3:virtual-memory:paging}{pagina's} met Sv32-paginatabellen heeft het nodig?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:9}
+In \cref{lst:b3:virtual-memory:cow} schrijft het kind eerst om de andere \omterm{def:b3:virtual-memory:paging}{pagina}, dan leest het elke \omterm{def:b3:virtual-memory:paging}{pagina}, dan schrijft het elke \omterm{def:b3:virtual-memory:paging}{pagina}. Voorspel de drie aantallen minor faults.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:virtual-memory:10}
+Bewijs dat LRU een \omterm{def:b3:virtual-memory:belady}{stapelalgoritme} is.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:virtual-memory:11}
+Bouw voor elke $k$ een verwijzingsreeks waarop het \omterm{def:b3:virtual-memory:replacement}{klokalgoritme} ongeveer $k$ keer zoveel \omterm{def:b3:virtual-memory:fault}{paginafouten} maakt als LRU met hetzelfde aantal \omterm{def:b3:virtual-memory:paging}{paginaframes}; kies de reeks zelf.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:virtual-memory:12}
+Sv39 vertaalt 39-bit virtuele adressen met \omterm{def:b3:virtual-memory:paging}{pagina's} van 4~KiB via drie niveaus van tabellen van $2^9$ ingangen van acht byte, en staat ook megapagina's van 2~MiB en gigapagina's van 1~GiB toe. % ledger: b3:sv39
+Bereken het \omterm{def:b3:virtual-memory:tlb}{TLB-bereik} van 64 ingangen bij elke paginagrootte, en het aantal \omterm{def:b3:virtual-memory:paging}{pagina's} met tabellen dat nodig is om een array van 1~GiB, uitgelijnd op 1~GiB, te koppelen met kleine \omterm{def:b3:virtual-memory:paging}{pagina's}, met megapagina's en met één gigapagina. Vergelijk met Sv32 in \cref{out:b3:virtual-memory:size}.
+\end{exercise}
+
+\section{Weekendprobleem}\label{sec:b3:virtual-memory:problem}
+
+\begin{problem}[{Weekendprobleem --- Anomalie van Belady}]\label{pb:b3:virtual-memory:1}
+Meer geheugen mag nooit schaden. Dit probleem controleert met de hand de bewering voor FIFO, definieert wat een vervangingsbeleid veilig maakt, doorzoekt elke korte verwijzingsreeks op tegenvoorbeelden, en bewijst dat de veilige vervangingsbeleidsregels veilig zijn.
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/belady_search.py}{5}{37}{Elke reeks tot op hernoeming na, één verwijzing per keer uitgebreid, met de toestand van FIFO en LRU met 3 en met 4 \omterm{def:b3:virtual-memory:paging}{paginaframes} meegevoerd.}\label{lst:b3:virtual-memory:search}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/belady_search.txt}{De zoektocht, lengtes 1 tot 12, en de gevonden anomale reeksen.}\label{out:b3:virtual-memory:search}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel I --- FIFO met de hand.}
+\begin{enumerate}
+\item Voer FIFO uit met 3 \omterm{def:b3:virtual-memory:paging}{paginaframes} op 1 2 3 4 1 2 5 1 2 3 4 5 en schrijf na elke verwijzing de \omterm{def:b3:virtual-memory:paging}{paginaframes} uit. Tel de \omterm{def:b3:virtual-memory:fault}{paginafouten}.
+\item Doe hetzelfde met 4 \omterm{def:b3:virtual-memory:paging}{paginaframes}.
+\item Vanaf welke verwijzing bevat de uitvoering met 4 \omterm{def:b3:virtual-memory:paging}{paginaframes} \omterm{def:b3:virtual-memory:paging}{pagina's} die de uitvoering met 3 \omterm{def:b3:virtual-memory:paging}{paginaframes} heeft verwijderd, en welke verwijzingen geven dan alleen met 4 \omterm{def:b3:virtual-memory:paging}{paginaframes} een fout?
+\item Het \omterm{def:b3:virtual-memory:replacement}{klokalgoritme} komt in \cref{out:b3:virtual-memory:replace} op dezelfde aantallen uit. Waarom gedraagt het \omterm{def:b3:virtual-memory:replacement}{klokalgoritme} zich op deze reeks met 3 \omterm{def:b3:virtual-memory:paging}{paginaframes} precies als FIFO?
+\item Voer OPT met de hand uit met 3 \omterm{def:b3:virtual-memory:paging}{paginaframes}: welke \omterm{def:b3:virtual-memory:paging}{pagina} verwijdert het bij elke \omterm{def:b3:virtual-memory:fault}{paginafout}?
+\item Wat is het kleinste aantal \omterm{def:b3:virtual-memory:fault}{paginafouten} dat elk vervangingsbeleid op deze reeks kan maken, ongeacht het aantal \omterm{def:b3:virtual-memory:paging}{paginaframes}, en waarom?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel II --- De stapeleigenschap.}
+\begin{enumerate}[resume]
+\item Geef de \omterm{def:b3:virtual-memory:paging}{pagina's} van FIFO met 3 en met 4 \omterm{def:b3:virtual-memory:paging}{paginaframes} na 1 2 3 4 1 2 5. Is de inclusie uit de definitie waar?
+\item Geef de \omterm{def:b3:virtual-memory:paging}{pagina's} van LRU op hetzelfde moment.
+\item Toon aan dat de inclusie op elk moment impliceert dat elke hit met $f$ \omterm{def:b3:virtual-memory:paging}{paginaframes} ook een hit met $f + 1$ \omterm{def:b3:virtual-memory:paging}{paginaframes} is.
+\item Kan het \omterm{def:b3:virtual-memory:replacement}{klokalgoritme} een \omterm{def:b3:virtual-memory:belady}{stapelalgoritme} zijn? Beantwoord dit aan de hand van \cref{out:b3:virtual-memory:replace}.
+\item LRU houdt de $f$ \omterm{def:b3:virtual-memory:paging}{pagina's} die het meest recent gebruikt zijn. Beschrijf de \omterm{def:b3:virtual-memory:paging}{pagina's} van FIFO op dezelfde manier en leg uit waarom die beschrijving van $f$ afhangt.
+\item Leg uit hoe één doorloop over een reeks dan de \omterm{def:b3:virtual-memory:fault}{paginafouten} van LRU voor elk aantal \omterm{def:b3:virtual-memory:paging}{paginaframes} tegelijk kan geven.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel III --- De zoektocht.}
+\begin{enumerate}[resume]
+\item Waarom mag de zoektocht alleen reeksen beschouwen waarin \omterm{def:b3:virtual-memory:paging}{pagina} $k + 1$ voor het eerst na \omterm{def:b3:virtual-memory:paging}{pagina} $k$ verschijnt?
+\item Het aantal reeksen is 1, 2, 5, 15, 52, \dots: controleer de eerste vier door de reeksen op te schrijven.
+\item Wat is de lengte van de kortste anomale reeks voor FIFO met 3 en met 4 \omterm{def:b3:virtual-memory:paging}{paginaframes}, en hoeveel \omterm{def:b3:virtual-memory:paging}{pagina's} gebruikt die?
+\item Hoeveel anomale reeksen van die lengte zijn er, en wat hebben ze gemeen?
+\item Sommige anomale reeksen gebruiken 6 of 7 \omterm{def:b3:virtual-memory:paging}{pagina's}. Wat doen de extra \omterm{def:b3:virtual-memory:paging}{pagina's}?
+\item Wat toont de kolom van LRU, en waarom is dat geen verrassing?
+\item Het aantal reeksen groeit sneller dan elke macht van een vaste basis. Waarom kan de zoektocht toch lengte 12 aan?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel IV --- Het bewijs.}
+\begin{enumerate}[resume]
+\item Bewijs \cref{thm:b3:virtual-memory:stack} uitgaande van vraag 9.
+\item Leid af dat LRU nooit de anomalie vertoont, met behulp van oefening~\ref{exo:b3:virtual-memory:10}.
+\item Waarom bewijst de zoektocht niet dat FIFO met 2 en met 3 \omterm{def:b3:virtual-memory:paging}{paginaframes} geen anomalie vertoont?
+\item Waarom is FIFO geen \omterm{def:b3:virtual-memory:belady}{stapelalgoritme}? Antwoord in één zin.
+\item Het \omterm{def:b3:virtual-memory:replacement}{klokalgoritme} vertoont de anomalie, en toch gebruiken kernels het liever dan LRU. Waarom?
+\item Vat samen: welke vervangingsbeleidsregels kunnen de anomalie vertonen, hoe kort kan een anomale reeks zijn, en waarom kan LRU nooit een anomale reeks vertonen?
+\end{enumerate}
+\end{problem}

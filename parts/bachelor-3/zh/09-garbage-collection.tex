@@ -1,0 +1,336 @@
+\chapter{内存管理与垃圾回收}\label{ch:b3:garbage-collection}
+
+C 程序用 \code{malloc} 申请内存，再用 \code{free} 归还；Python、Java 或 Lisp 程序只管申请，何时可以复用一块内存则由别的东西决定。本章打开这两只“盒子”。本章先编写 \code{malloc} 背后的\omterm{def:b3:garbage-collection:allocator}{分配器}，并度量其空闲内存如何碎裂成小块；随后给出寻找程序已不能再使用的块的三种经典方法（\omterm{def:b3:garbage-collection:refcount}{引用计数}、从根出发追踪，以及复制），证明各自保证什么，并在镇上服务器的模型上度量各自的代价。最后一节讨论没有回收器的语言（如 Rust）付出的是什么代价。
+
+\begin{recall}
+第~1~册中的堆是程序运行时 \code{malloc} 分配块的那片区域；\code{free} 归还一块。程序再也无法访问、却从未释放的块是内存泄漏；块被释放之后仍被使用的指针是悬空指针。
+\end{recall}
+
+\omimg{images/book5/b3-09-core-memory.jpg}{0.5\linewidth}{磁芯存储器平面：导线交叉处有 32 × 32 个铁氧体环，每个环存一位，共 1024 位，即 128 字节。在运行中构建列表和树的程序必须复用内存：整个平面只能容纳本章所用的八个链表结点。} % ledger: b3:core-plane-bits
+
+\section{分配器}\label{sec:b3:garbage-collection:allocators}
+
+\begin{definition}[分配器、空闲链表、首次适应、最佳适应、边界标记]\label{def:b3:garbage-collection:allocator}
+\emph{分配器}\index{分配器}管理一块内存区域：按请求分配块，用完后再收回。其\emph{空闲链表}\index{空闲链表}是全部空闲块的集合，可以按地址次序遍历所有块得到，也可以由空闲块自身相互链接得到。对于一个请求，\emph{首次适应}\index{首次适应}按地址次序取第一个足够大的空闲块；\emph{最佳适应}\index{最佳适应}取足够大的最小空闲块。\emph{边界标记}\index{边界标记}是块两端各一个字，记录该块的大小以及它是否正在使用。
+\end{definition}
+
+\Cref{lst:b3:garbage-collection:tags} 给出内存区的布局：各块从一端到另一端首尾相接，因此块头部中的大小可指向下一块，而其末尾的尾部则让后面的块能找到本块的起点。内存区两端各有一个已用字，即序言与尾声，使每次遍历都无需检查边界。
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/arena.c}{1}{17}{\omterm{def:b3:garbage-collection:allocator}{边界标记}。大小都是 16 字节的倍数，因此标记的最低位可以空出来，用以表示该块是否正在使用。}\label{lst:b3:garbage-collection:tags}
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/arena.c}{19}{40}{空内存区，以及两种放置策略，二者都是对各块的一次遍历。}\label{lst:b3:garbage-collection:fits}
+
+请求 $n$ 字节时，需要一个块，其大小为 $n$ 加两个标记，并向上取整到 16 字节。若所选空闲块更大，\omterm{def:b3:garbage-collection:allocator}{分配器}便将其切分，剩余部分仍为空闲；若剩余部分连它自己的标记和少量有效载荷都容纳不下，则整个块都分给该请求（见\cref{lst:b3:garbage-collection:allocfree}）。
+
+\begin{definition}[分片、空闲块合并]\label{def:b3:garbage-collection:fragmentation}
+\emph{内部碎片}\index{内部碎片}是已用块内程序并未请求的内存，即标记与取整所占用的内存。\emph{外部碎片}\index{外部碎片}是被切成若干块的空闲内存，每块都太小而无法满足请求，尽管它们的总和足够；我们用 $1 - \text{最大空闲块}/\text{空闲总量}$ 来度量它。\emph{空闲块合并}\index{空闲块合并}把被释放的块与其在内存中相邻的空闲块合并，使得任意两个空闲块都不相接。
+\end{definition}
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/arena.c}{48}{71}{分配时切分，释放时与两侧合并。位于 $i - 1$ 处的尾部标记给出前一块的大小，从而可在常数时间内求出其起点。}\label{lst:b3:garbage-collection:allocfree}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1mm, y=1mm,
+  u/.style={draw, fill=omDef!25, minimum height=6mm, inner sep=0pt},
+  f/.style={draw, fill=white, minimum height=6mm, inner sep=0pt},
+  t/.style={draw, fill=black!20, minimum width=2mm, minimum height=6mm, inner sep=0pt}]
+  \newcommand{\blk}[4]{% x, width, style, label
+    \node[t, anchor=west] at (#1, 0) {};
+    \node[#3, anchor=west, minimum width=#2 mm - 4mm] at (#1 + 2, 0) {#4};
+    \node[t, anchor=west] at (#1 + #2 - 2, 0) {};}
+  \begin{scope}[yshift=12mm]
+    \node[anchor=east] at (-2, 0) {之前};
+    \blk{0}{24}{u}{used 96}
+    \blk{24}{20}{f}{free 64}
+    \blk{44}{24}{u}{freed: 96}
+    \blk{68}{28}{f}{free 128}
+    \blk{96}{20}{u}{used 64}
+  \end{scope}
+  \node[anchor=east] at (-2, 0) {之后};
+  \blk{0}{24}{u}{used 96}
+  \blk{24}{72}{f}{free $64 + 96 + 128 = 288$}
+  \blk{96}{20}{u}{used 64}
+  \draw[->, >=Stealth, omThm] (56, 8.5) -- (56, 3.5);
+  \node[font=\scriptsize, text=omThm, anchor=west] at (57, 6) {\code{arena_free}：两端各一个标记};
+\end{tikzpicture}
+\par\smallskip{\small 释放中间那个 96 字节的块。它两侧的邻居都是空闲的：其前面的尾部标记给出 64 字节块的起点，而它自身的大小给出 128 字节块的头部。三者合为一个 288 字节的块；位于其两端的灰色\omterm{def:b3:garbage-collection:allocator}{边界标记}被重写，中间的标记则被直接舍弃。}
+\end{omfigure}
+
+\Cref{out:b3:garbage-collection:frag} 在两种策略下各运行一次带种子的负载，共 20\,000 步：280 个槽位，每个或为空、或持有一块，被随机地分配与释放，请求大多较小，五分之一为 400 至 2\,000 字节的缓冲区，内存区大小为 64~KiB。
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/frag.txt}{\omterm{def:b3:garbage-collection:allocator}{首次适应}与\omterm{def:b3:garbage-collection:allocator}{最佳适应}下的同一负载：找不到足够大空闲块的请求，以及结束时的内存区。}\label{out:b3:garbage-collection:frag}
+
+\omterm{def:b3:garbage-collection:allocator}{最佳适应}拒绝了 11 个请求，\omterm{def:b3:garbage-collection:allocator}{首次适应}拒绝了 17 个，且全部为至多 2\,016 字节的缓冲区，然而每次都至少有 6\,208 字节处于空闲：这是\omterm{def:b3:garbage-collection:fragmentation}{外部碎片}，而非内存不足。\omterm{def:b3:garbage-collection:allocator}{首次适应}结束时留下 17 个不足 64 字节的空闲块，几乎无法满足任何请求，只是细小的残片。\omterm{def:b3:garbage-collection:fragmentation}{内部碎片}低于 10~\%，即标记与取整的代价。真正的\omterm{def:b3:garbage-collection:allocator}{分配器}会为每个大小类维护单独的\omterm{def:b3:garbage-collection:allocator}{空闲链表}（\emph{分类\omterm{def:b3:garbage-collection:allocator}{空闲链表}}），使小请求永远不必搜索大块，并使同一大小的块聚在一起；对于给定类别的请求，其搜索耗时为常数。
+
+\section{引用计数}\label{sec:b3:garbage-collection:refcount}
+
+从此处起，程序不再调用 \code{free}：运行时必须自行判断，一个块何时永远不会再被使用。
+
+\begin{definition}[引用计数]\label{def:b3:garbage-collection:refcount}
+\emph{引用计数}\index{引用计数}在每个对象中保存其\emph{引用计数值}\index{引用计数值}，即由变量和其他对象所持有的、指向该对象的引用个数。每复制一个引用，其目标的计数便加 1；每覆盖或丢弃一个引用，计数便减 1；计数降为 0 的对象立即被释放，并使其所引用的对象的计数相应减 1。
+\end{definition}
+
+CPython 使用\omterm{def:b3:garbage-collection:refcount}{引用计数}。\code{sys.getrefcount} 显示的计数比预期高 1，因为它自己的实参在运行期间也是一个引用（见\cref{lst:b3:garbage-collection:refcount}）。 % ledger: b3:py-getrefcount-plus-one
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/refcount.py}{1}{33}{计数的升降、计数降为 0 时对象立即被释放，以及一个\omterm{def:b3:garbage-collection:refcount}{引用计数}无法释放的环。}\label{lst:b3:garbage-collection:refcount}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/refcount.txt}{\code{Dune} 被 \code{del a} 释放，发生在下一行运行之前。\code{Emma} 与 \code{Ulysses} 在各自的名字被删除之后仍然存活：二者各自使对方的计数保持为 1，直到环回收器发现它们不\omterm{def:b3:garbage-collection:reachability}{可达}为止。}\label{out:b3:garbage-collection:refcount}
+
+\omterm{def:b3:garbage-collection:refcount}{引用计数}的好处体现在输出的前半部分：内存在已知的时刻、以小步的方式归还，且没有停顿。坏处在后半部分：相互引用的两个对象会使各自的计数永远高于 0，无论程序是否还能访问它们。因此 CPython 另外加入了一个专门处理环的追踪式回收器，即下一节的主题；\code{gc.collect} 则报告它找到的不\omterm{def:b3:garbage-collection:reachability}{可达}对象个数。 % ledger: b3:py-gc-collect-returns
+\omterm{def:b3:garbage-collection:refcount}{引用计数}还有另外两项代价：每次赋值一个引用都要写两个计数，当多个线程共享对象时这尤其昂贵；释放一个长列表时，其链表结点会一口气依次释放。\emph{延迟计数}忽略局部变量中持有的引用，只是不时检查计数是否为零；\emph{加权计数}则在引用的各副本之间分割一个权重，使得复制引用时不必触及目标。
+
+\section{追踪：标记-清除}\label{sec:b3:garbage-collection:tracing}
+
+\begin{definition}[根集合、可达对象、垃圾]\label{def:b3:garbage-collection:reachability}
+运行中程序的\emph{根集合}\index{根集合}是它在堆之外持有的引用的集合：位于其变量、寄存器和调用栈中。若存在一条由引用构成、从某个根出发通向某对象的路径，则称该对象为\emph{可达}\index{可达}的。不可达的堆对象称为\emph{垃圾}\index{垃圾}：程序此后的任何步骤都不可能读取它。
+\end{definition}
+
+\omterm{def:b3:garbage-collection:reachability}{垃圾}是对“不再被使用”的一个安全近似：不\omterm{def:b3:garbage-collection:reachability}{可达}对象必定不再被使用，而\omterm{def:b3:garbage-collection:reachability}{可达}对象则可能会被使用，也可能不会。回收器只释放\omterm{def:b3:garbage-collection:reachability}{垃圾}，因此它绝不会释放程序将要使用的对象。
+
+本章的回收器管理一个由\emph{链表结点}（\code{heap.h}）组成的堆，每个链表结点含一个整数和两个引用，这足以表示列表、树以及任意的图。它们所运行的程序是镇上服务器（\code{server.h}）的模型：每个请求先建立一个存放短期工作量的列表，然后建立一个会话，即由几个链表结点组成的列表，保存在记录最近会话的表中，这张表即是根。程序跨越一次分配仍需保留的每个引用，都必须放在该表中，因为分配可能引发回收。
+
+\begin{definition}[垃圾回收、标记-清除、三色不变式]\label{def:b3:garbage-collection:marksweep}
+\emph{垃圾回收}\index{垃圾回收}是自动释放\omterm{def:b3:garbage-collection:reachability}{垃圾}的过程。\emph{标记-清除}\index{标记-清除}回收器标记从根出发\omterm{def:b3:garbage-collection:reachability}{可达}的每个对象，然后扫描整个堆，释放所有未被标记的对象。标记期间，尚未被访问到的对象为\emph{白色}，已被访问到但其引用尚未检查的对象为\emph{灰色}，已被访问到且其全部引用均已检查的对象为\emph{黑色}。\emph{三色不变式}\index{三色不变式}是指：没有黑色对象指向白色对象。
+\end{definition}
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/marksweep.c}{24}{56}{以显式栈进行标记：灰色链表结点即仍在栈上的已标记链表结点。清除阶段访问堆中的每个链表结点。}\label{lst:b3:garbage-collection:marksweep}
+
+\begin{theorem}[标记的正确性]\label{thm:b3:garbage-collection:tricolour}
+\cref{lst:b3:garbage-collection:marksweep} 中的标记循环始终保持\omterm{def:b3:garbage-collection:marksweep}{三色不变式}，并且在终止时，每个\omterm{def:b3:garbage-collection:reachability}{可达}链表结点均为黑色，其他每个链表结点均为白色。
+\end{theorem}
+
+\begin{proof}
+灰色链表结点恰好就是栈上的链表结点：一个链表结点在入栈时被标记，在出栈并检查其两个引用后变为黑色。开始时没有黑色链表结点。每一次迭代弹出一个灰色链表结点 $c$ 并检查其引用；每个白色引用都被标记并入栈，从而变为灰色。此后 $c$ 为黑色，且不指向任何白色链表结点；其余黑色链表结点都不受影响，因为颜色只会由白变灰、再由灰变黑。因此不变式在每次迭代之后都成立。每个链表结点至多入栈一次，即在它不再为白色之时，所以循环终止，此时栈为空，即不存在灰色链表结点。任取一个\omterm{def:b3:garbage-collection:reachability}{可达}链表结点 $x$ 及一条从根出发的路径 $r = x_0, x_1, \dots, x_k = x$。$x_0$ 已由第一个循环变为灰色，因此在结束时为黑色。若 $x_i$ 为黑色，则由不变式 $x_{i+1}$ 不为白色；又因已无灰色链表结点留下，它也不为灰色，故为黑色。由归纳法，$x$ 为黑色。反之，链表结点只有在从根或从某个灰色链表结点被访问到时才变为灰色，故每个被标记的链表结点都是\omterm{def:b3:garbage-collection:reachability}{可达}的。
+\end{proof}
+
+正是这一不变式使标记可以与程序交错进行，这也是与程序同时运行的回收器的主题：标记进行期间程序可能改变引用，此时它绝不能在不通知回收器的情况下，把指向白色链表结点的引用存入黑色链表结点（练习~\ref{exo:b3:garbage-collection:11} 以另一种形式处理了同一约束）。显式栈可以容纳堆中的每个链表结点；若无力负担这样大的栈，回收器则使用一个有界的栈进行标记，当栈溢出时，便重新扫描堆，寻找那些引用仍指向白色链表结点的已标记链表结点。
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/ms_demo.txt}{服务器运行于含 3\,000 个链表结点的堆之上：150 个会话，每个会话含 8 个链表结点并首尾相接成环，每个请求另有 24 个链表结点的工作量。在稳态下，一次回收标记 1\,208 个存活链表结点，并清除其余的 1\,792 个。}\label{out:b3:garbage-collection:ms}
+
+每个会话都是一个环，但回收器仍会将它们释放，因为任何根都无法到达的环，与其他链表结点一样，都是\omterm{def:b3:garbage-collection:reachability}{垃圾}。一次回收的代价，是标记\omterm{def:b3:garbage-collection:reachability}{可达}链表结点的个数，加上清除时整个堆的大小；两次回收之间，程序则重新分配那些被清除的链表结点。
+
+\section{复制式与分代回收}\label{sec:b3:garbage-collection:copying}
+
+\begin{definition}[复制式回收器、转发指针]\label{def:b3:garbage-collection:copying}
+\emph{复制式回收器}\index{复制式回收器}将堆分为两半：一半是\emph{源空间}，程序在其中分配内存；另一半是\emph{目标空间}，始终保持为空。一次回收将源空间中每个\omterm{def:b3:garbage-collection:reachability}{可达}的链表结点复制到目标空间，更新每个引用使其指向副本，然后交换两半的角色。复制某个链表结点时，其原位置存放一个\emph{转发指针}\index{转发指针}，即副本的地址，此后指向它的引用便被重定向，而不会将其复制两次。
+\end{definition}
+
+切尼算法不用栈，以广度优先的方式进行：被复制到目标空间的链表结点构成一个队列。两个索引在目标空间中移动：\code{next} 指向下一个副本的存放位置，\code{scan} 指向第一个尚未更新引用的已复制链表结点。\code{scan} 之前的链表结点为黑色，\code{scan} 与 \code{next} 之间的为灰色，源空间中没有\omterm{def:b3:garbage-collection:copying}{转发指针}的链表结点为白色（\cref{lst:b3:garbage-collection:cheney}）。
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/cheney.c}{22}{46}{切尼算法：先转发根，再扫描目标空间，直到 scan 索引追上 free 索引。}\label{lst:b3:garbage-collection:cheney}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=9mm, y=8mm, >=Stealth,
+  c/.style={draw, minimum width=8mm, minimum height=5mm, inner sep=0pt}]
+  \node[anchor=east] at (-0.6, 2) {源};
+  \foreach \n/\x/\col in {D/0/white, C/1/black!8, B/2/black!8, A/3/black!8, E/4/white} {
+    \node[c, fill=\col] (f\n) at (\x, 2) {};
+    \node[font=\tiny, above] at (f\n.north) {\n};
+  }
+  \node at (fA) {$\to 0$};
+  \node at (fB) {$\to 1$};
+  \node at (fC) {$\to 2$};
+  \node at (fD) {D};
+  \node at (fE) {\textcolor{black!50}{垃圾}};
+  \node[anchor=east] at (-0.6, 0) {目标};
+  \foreach \n/\x/\col in {A/0/black!45, B/1/black!20, C/2/black!20, e1/3/white, e2/4/white, e3/5/white}
+    \node[c, fill=\col] (t\n) at (\x, 0) {};
+  \node at (tA) {A}; \node at (tB) {B}; \node at (tC) {C};
+  \draw[->] (0.5, -0.9) node[below] {\code{scan}} -- (0.5, -0.3);
+  \draw[->] (2.5, -0.9) node[below] {\code{next}} -- (2.5, -0.3);
+  \draw[->, omThm, densely dashed] (fA.south) -- (tA.north);
+  \draw[->, omThm, densely dashed] (fB.south) -- (tB.north);
+  \draw[->, omThm, densely dashed] (fC.south) -- (tC.north);
+  \node[anchor=west, align=left] at (6, 0.9) {黑色：A（已扫描）\\灰色：B、C（已复制）\\白色：D（尚未到达）};
+\end{tikzpicture}
+\par\smallskip{\small 练习~\ref{exo:b3:garbage-collection:8} 中图上的切尼算法，此时根 A 已被复制并扫描。A 的引用已被转发：B 与 C 被复制，其原位置存放\omterm{def:b3:garbage-collection:copying}{转发指针}（指向链表结点 1 和 2）。\omterm{def:b3:garbage-collection:reachability}{垃圾} E 从未被触及。接下来扫描 B 时，将把 D 复制到链表结点 3 处。}
+\end{omfigure}
+
+\begin{theorem}[切尼算法]\label{thm:b3:garbage-collection:cheney}
+一次回收恰好复制从根\omterm{def:b3:garbage-collection:reachability}{可达}的每个链表结点一次，不复制其他链表结点，使每个引用都指向其目标的副本，其工作量与\omterm{def:b3:garbage-collection:reachability}{可达}链表结点个数加上根的个数成正比。
+\end{theorem}
+
+\begin{proof}
+链表结点只会被 \code{forward} 复制，且仅在其第一次被转发引用时发生；它留下的\omterm{def:b3:garbage-collection:copying}{转发指针}使此后的每次调用都返回同一副本。每个副本在 \code{scan} 越过时被扫描一次，其两个引用随之被转发，因此被复制的链表结点集合对引用封闭，并包含各根的目标：它包含每个\omterm{def:b3:garbage-collection:reachability}{可达}链表结点。反之，一个链表结点只有在某个根或某个已复制链表结点指向它时才被复制，因此每个被复制的链表结点都是\omterm{def:b3:garbage-collection:reachability}{可达}的。目标空间中的每个引用以及每个根都已被转发，因此都指向副本。工作量为每个根一次转发、每个已复制链表结点两次转发，每次都耗时常数。\omterm{def:b3:garbage-collection:reachability}{垃圾}从不被检查。
+\end{proof}
+
+这是\omterm{def:b3:garbage-collection:copying}{复制式回收器}的一大优点：其代价不取决于\omterm{def:b3:garbage-collection:reachability}{垃圾}的数量。\Cref{out:b3:garbage-collection:cheney} 在相同的 3\,000 个链表结点上，以它运行 \cref{out:b3:garbage-collection:ms} 中服务器的工作负载。
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/cheney_demo.txt}{同一工作负载运行于含 3\,000 个链表结点的复制式堆上，每半 1\,500 个。一次回收只复制存活的链表结点，而不复制其他内容。}\label{out:b3:garbage-collection:cheney}
+
+在相同的内存上，\omterm{def:b3:garbage-collection:copying}{复制式回收器}运行 211 次回收，而非 34 次，因为程序只能使用其中一半：复制完 1\,204 个存活链表结点后，源空间中只有 296 个链表结点空闲。周末问题为这一半定价：练习~\ref{exo:b3:garbage-collection:10} 证明，若存活的链表结点有 $L$ 个、堆的大小为 $H$，则\omterm{def:b3:garbage-collection:copying}{复制式回收器}每分配一个链表结点，便复制 $L/(H/2 - L)$ 个链表结点。
+
+大多数对象都会早早死去：一个请求的工作列表在请求结束前便已成为\omterm{def:b3:garbage-collection:reachability}{垃圾}。\emph{分代}回收器押注于这一\emph{分代假说}：频繁回收年轻对象而罕见回收老对象，则在存活对象上花费的时间很少。
+
+\begin{definition}[分代回收、写屏障、记忆集]\label{def:b3:garbage-collection:generational}
+\emph{分代回收器}\index{分代回收}在一个小的\emph{新生代}中分配对象，并以\emph{次要}回收仅回收它，该回收将存活者移入老年代（\emph{晋升}）；\emph{主要}回收则回收整个堆。\emph{记忆集}\index{记忆集}保存可能指向新生代对象的老对象；次要回收将它们当作根来处理。\emph{写屏障}\index{写屏障}是每当向对象存入引用时运行的代码；此处，当老对象接收到指向年轻对象的引用时，它把该对象加入记忆集。
+\end{definition}
+
+若没有\omterm{def:b3:garbage-collection:generational}{记忆集}，次要回收就得遍历整个老年代以找出指向新生代的引用，那便不再是次要回收了。在 \code{gen.c} 中，次要回收就是只作用于新生代的切尼循环，并复制到老年代空闲的一端（\cref{lst:b3:garbage-collection:gen}）；指向老链表结点的引用保持不变。
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/gen.c}{30}{58}{\omterm{def:b3:garbage-collection:generational}{分代回收器}由两段切尼算法组成：\code{copy} 仅在链表结点年轻或处于主要回收时才移动它；次要回收则从\omterm{def:b3:garbage-collection:generational}{记忆集}中的链表结点和根开始。}\label{lst:b3:garbage-collection:gen}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=10mm, >=Stealth,
+  c/.style={draw, circle, minimum size=5mm, inner sep=0pt, fill=white}]
+  \draw[fill=black!6] (0, 0) rectangle (6, 1.6);
+  \node[anchor=north west] at (0, 1.6) {老年代};
+  \draw[fill=omDef!10] (6.4, 0) rectangle (9, 1.6);
+  \node[anchor=north west] at (6.4, 1.6) {新生代};
+  \node[c] (o1) at (1, 0.6) {};
+  \node[c] (o2) at (2.5, 0.6) {};
+  \node[c, fill=omThm!25] (o3) at (4.5, 0.6) {$s$};
+  \node[c] (y1) at (7.2, 0.6) {$y$};
+  \node[c, fill=black!30] (y2) at (8.3, 0.6) {};
+  \draw[->] (o1) -- (o2);
+  \draw[->, thick, omThm] (o3) to[bend left=15] (y1);
+  \node[font=\scriptsize, text=omThm] at (6.2, 1.85) {\code{gc_write}};
+  \node[draw, rounded corners, anchor=north, align=left] (rs) at (4.5, -0.5) {记忆集：$\{s\}$};
+  \draw[->, densely dashed] (rs.north) -- (o3.south);
+  \node[anchor=west] at (9.2, 0.6) {灰色：垃圾};
+  \draw[->] (-0.8, 1.2) node[left] {根} -- (o1);
+\end{tikzpicture}
+\par\smallskip{\small 两代。将指向年轻链表结点 $y$ 的引用存入老链表结点 $s$，须经过\omterm{def:b3:garbage-collection:generational}{写屏障}，\omterm{def:b3:garbage-collection:generational}{写屏障}把 $s$ 加入\omterm{def:b3:garbage-collection:generational}{记忆集}。下一次次要回收从根和 $s$ 出发，因此将 $y$ 晋升；灰色链表结点无任何引用指向它，因而从不被检查。}
+\end{omfigure}
+
+此处运行的工作负载没有循环会话，因此服务器在创建链表结点之后从不再向其中存入引用：新链表结点只能指向更老的链表结点，其\omterm{def:b3:garbage-collection:generational}{记忆集}始终为空；练习~\ref{exo:b3:garbage-collection:11} 为确实存入引用的程序写出了\omterm{def:b3:garbage-collection:generational}{写屏障}。\Cref{out:b3:garbage-collection:gen} 在共 12\,000 个链表结点的\omterm{def:b3:garbage-collection:generational}{分代回收器}之下，运行周末问题的工作负载，存活链表结点为 2\,000 个。
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/gen_demo.txt}{\omterm{def:b3:garbage-collection:generational}{分代回收器}在新生代大小为 250 至 2\,000 个链表结点时的运行情况：次要回收与主要回收的次数，由次要回收晋升和由主要回收复制的链表结点数，以及每分配一个链表结点的复制总数。}\label{out:b3:garbage-collection:gen}
+
+同样 12\,000 个链表结点上，\omterm{def:b3:garbage-collection:copying}{复制式回收器}每分配一个链表结点复制 0.492 个链表结点（见下文 \cref{out:b3:garbage-collection:pbcopy}）；\omterm{def:b3:garbage-collection:generational}{分代回收器}则为 0.390 至 0.427 个。收益有限，是因为此处假说仅约四分之三成立：每 16 个链表结点中有 4 个属于某个会话，而会话会存活接下来的 500 个请求，因此每次次要回收都会将它们晋升，老年代便被那些在其中死去的会话填满。当几乎所有对象都早早死去时，次要回收几乎不复制任何东西，收益便很大；这取决于程序本身。
+
+\section{无回收器的内存安全}\label{sec:b3:garbage-collection:ownership}
+
+第~2~册讲的 Rust 在其唯一所有者离开作用域时释放该值，这一点由编译器检查：既无计数，也无追踪，更无停顿。对于有多个所有者的值，Rust 提供 \code{Rc}（即\omterm{def:b3:garbage-collection:refcount}{引用计数}指针），它带有任何计数都有的弱点：\code{Rc} 指针之间的环永远无法被释放。其补救办法是 \code{Weak}，即一种不计数的引用：值消失之后，\code{Weak::upgrade} 便返回 \code{None}（\cref{lst:b3:garbage-collection:rc}）。% ledger: b3:rust-rc-cycle
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/rc_cycle.rs}{21}{44}{两名互为朋友的成员永远不会被释放。通过 \code{Weak} 指针持有其担保人的成员，并不会让她保持存活。}\label{lst:b3:garbage-collection:rc}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/rc_cycle.txt}{安妮与鲍勃发生内存泄漏：其作用域结束时不输出任何内容。克 Leo 与丹在克 Leo 的最后一个强\omterm{def:b3:garbage-collection:refcount}{引用计数}归零时即被释放。}\label{out:b3:garbage-collection:rc}
+
+Rust 的文档为树给出了一条规则：父结点指向子结点用强指针，子结点指回父结点用弱指针。第三种方式则完全避免了逐对象的释放：即\emph{竞技场}，一块区域，计算在其中自由分配，并在计算结束时一步释放，正如编译器对整棵语法树所做的那样。\Cref{tab:b3:garbage-collection:costs} 概括了各种策略的代价。% ledger: b3:rust-rc-cycle
+
+\begin{table}[ht]
+\centering\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{22mm}>{\raggedright\arraybackslash}p{28mm}>{\raggedright\arraybackslash}p{34mm}>{\raggedright\arraybackslash}p{22mm}>{\raggedright\arraybackslash}p{26mm}@{}}
+\hline
+策略 & 每次指针存储的代价 & 回收的代价 & 环 & 内存何时归还 \\
+\hline
+手动 \code{free} & 无 & 每块代价恒定 & 由程序员负责 & 程序要求时 \\
+\omterm{def:b3:garbage-collection:refcount}{引用计数} & 更新两个计数 & 每对象代价恒定 & 泄漏 & 立即 \\
+\omterm{def:b3:garbage-collection:marksweep}{标记-清除} & 无 & 存活对象加整个堆 & 可释放 & 回收时 \\
+复制式 & 无 & 仅存活对象；一半内存闲置 & 可释放 & 回收时 \\
+分代 & \omterm{def:b3:garbage-collection:generational}{写屏障} & 存活的年轻对象，主要回收很少 & 可释放 & 回收时 \\
+所有权 & 无（由编译器检查） & 每对象代价恒定 & 无 \code{Rc} 则不可能 & 所有者作用域结束时 \\
+竞技场 & 无 & 对整个竞技场一步完成 & 随之释放 & 竞技场结束时 \\
+\hline
+\end{tabular}
+\caption{各种管理内存的方式各自的代价，以及何时归还内存。}\label{tab:b3:garbage-collection:costs}
+\end{table}
+
+\begin{history}[回收器]
+1960 年关于列表处理的两篇论文位于这一领域的开端：约翰·麦卡锡的 \emph{Recursive functions of symbolic expressions and their computation by machine} 发表于 4 月，乔治·柯林斯的 \emph{A method for overlapping and erasure of lists} 发表于 12 月。 % ledger: b3:mccarthy-1960, b3:collins-1960
+C.~J.~切尼于 1970 年 11 月发表了他的非递归列表压缩算法。 % ledger: b3:cheney-1970
+迪杰斯特拉、莱斯利·兰伯特、A.~J.~马丁、C.~S.~肖尔滕和 E.~F.~M.~斯特芬斯于 1978 年发表了关于即时\omterm{def:b3:garbage-collection:marksweep}{垃圾回收}的论文。 % ledger: b3:dijkstra-onthefly-1978
+亨利·利伯曼和卡尔·休伊特于 1983 年描述了一种基于对象生存期的实时\omterm{def:b3:garbage-collection:marksweep}{垃圾回收}器，大卫·昂加尔于 1984 年提出了分代清扫。 % ledger: b3:lieberman-hewitt-1983, b3:ungar-1984
+\end{history}
+
+\section{练习}\label{sec:b3:garbage-collection:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:1}
+一个竞技场中按地址顺序依次排列着大小分别为 96、48、160 和 64 字节的空闲块，它们之间由已用块隔开，末尾是一个很大的空闲块。请求依次到达，大小分别为 40、24、130 和 80 字节；每个请求需要一个块，其大小为请求大小加上 16 字节标记，再向上取整到 16 的倍数。按\omterm{def:b3:garbage-collection:allocator}{首次适应}与\omterm{def:b3:garbage-collection:allocator}{最佳适应}，每个请求各取哪一个块？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:2}
+在 \texttt{a = O(); b = a; c = [a, b]; d = \{\textquotesingle{}k\textquotesingle{}:\ a\}; del a; b = None; c.append(c[0]); d[\textquotesingle{}k\textquotesingle{}] = None} 之后，该对象的\omterm{def:b3:garbage-collection:refcount}{引用计数}是多少？\code{sys.getrefcount(c[0])} 会打印什么？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:3}
+根为 $r_1 \to A$ 和 $r_2 \to D$。引用为 $A \to B$、$B \to C$、$C \to A$、$E \to F$、$F \to E$、$G \to D$。哪些对象是\omterm{def:b3:garbage-collection:reachability}{垃圾}？其中哪些会被\omterm{def:b3:garbage-collection:refcount}{引用计数}释放？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:4}
+在\cref{lst:b3:garbage-collection:rc}中，使安妮成为鲍勃朋友的那一行改为 \code{*bob.sponsor.borrow_mut() = Rc::downgrade(&ann);}。预测输出的第一块。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:5}
+\code{exercises/ex5_sweep_bug.c} 是缺了一行的 \code{marksweep.c}。在\cref{out:b3:garbage-collection:ms}所示的负载下，它标记的单元越来越少，清扫的单元也越来越少，并在第 367 次请求时耗尽内存。找出那一行，并解释这次运行的情况。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:6}
+编写下次适应：为 \code{arena.c} 设计一种放置策略，每次查找都从上一次停止的块开始，到末尾后绕回开头。为什么在 \code{arena_free} 之后，它保存的位置可能失效？又该如何保证其正确？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:7}
+利用\omterm{def:b3:garbage-collection:marksweep}{三色不变式}，证明在 \code{mark} 与 \code{sweep} 之后，\omterm{def:b3:garbage-collection:allocator}{空闲链表}恰好包含此前为\omterm{def:b3:garbage-collection:reachability}{垃圾}或空闲的单元，并且每个单元都重新变为白色。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:8}
+堆中依次分配了单元 D、C、B、A、E，其引用关系为 $A \to B, C$；$B \to D, A$；$C \to D$；$E \to A$。只有 A 是根。按顺序列出切尼算法复制的单元，并写出每个引用的新值。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:9}
+在一个依次含有两个空闲块（大小分别为 2\,000 和 1\,504 字节）的竞技场上，找出一段较短的请求序列，使\omterm{def:b3:garbage-collection:allocator}{首次适应}能全部满足，而\omterm{def:b3:garbage-collection:allocator}{最佳适应}不能。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:garbage-collection:10}
+一个程序始终恰好保持 $L$ 个单元存活，并不断分配内存，所用的是一个含 $H$ 个单元的复制式堆，其中 $H/2 > L$。证明在稳态下，回收器每分配一个单元平均复制 $L/(H/2 - L)$ 个单元。\omterm{def:b3:garbage-collection:marksweep}{标记-清除}的对应代价是多少？这里每标记一个单元计一个单位，每清扫一个单元也计一个单位。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:garbage-collection:11}
+编写 \code{gc_write(c, k, v)}（供 \code{gen.c} 使用），它带\omterm{def:b3:garbage-collection:generational}{写屏障}地把引用 $v$ 存入字段 $k$，该字段属于单元 $c$。并测试：老单元若接收了指向年轻单元的引用，则在一次次要回收中会使其保持存活；而若没有\omterm{def:b3:garbage-collection:generational}{写屏障}，年轻单元就会丢失。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:garbage-collection:12}
+证明\omterm{def:b3:garbage-collection:refcount}{引用计数}恰好释放那些无法从\omterm{def:b3:garbage-collection:reachability}{垃圾}环中到达的\omterm{def:b3:garbage-collection:reachability}{垃圾}对象。
+\end{exercise}
+
+\section{周末问题}\label{sec:b3:garbage-collection:problem}
+
+\begin{problem}[{周末问题——为小镇服务器选择堆的大小}]\label{pb:b3:garbage-collection:1}
+小镇的服务器保存最近 500 次请求的会话，每个会话占 4 个单元；每次请求还会构造 12 个工作单元，它们随请求一同消亡（见\cref{lst:b3:garbage-collection:server}）。它应分配多少内存？\Cref{out:b3:garbage-collection:pbcopy}给出\omterm{def:b3:garbage-collection:copying}{复制式回收器}在堆大小 $H$ 个单元（从活数据 $L$ 的 2.5 倍到 16 倍）下，运行 20\,000 次请求的结果；\cref{out:b3:garbage-collection:pbms}则给出\omterm{def:b3:garbage-collection:marksweep}{标记-清除}在相同请求下的结果。
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/server.h}{24}{35}{服务器的一次请求：先构造工作单元，然后建立一个替换最旧会话的新会话。}\label{lst:b3:garbage-collection:server}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/pb_copying.txt}{\omterm{def:b3:garbage-collection:copying}{复制式回收器}：回收次数、复制的单元数、每分配一个单元复制的单元数，以及模型 $L/(H/2 - L)$，其中 $L$ 为一次回收平均复制的单元数。}\label{out:b3:garbage-collection:pbcopy}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/pb_marksweep.txt}{相同请求下的\omterm{def:b3:garbage-collection:marksweep}{标记-清除}：被标记和被清扫的单元数，每分配一个单元的工作量（标记的单元数加上每次回收所清扫的整个堆），以及模型 $(L + H)/(H - L)$。}\label{out:b3:garbage-collection:pbms}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——活数据与分配。}
+\begin{enumerate}
+\item 500 次请求运行之后，有多少个单元存活？在某次请求处理期间，至多还会多出多少个？
+\item 一次请求分配多少个单元？其中有多大比例在下一次请求结束时已成为\omterm{def:b3:garbage-collection:reachability}{垃圾}？
+\item 若每个单元为 16 字节，则存活的数据有多少字节？服务器在 20\,000 次请求中共分配了多少字节？
+\item 为什么一次回收所复制的单元数接近 $L$，却不总是恰好等于它？
+\item 分代假说：在再分配 16 个单元之前，有多大比例的单元已经消亡？在再分配 8\,000 个单元之前呢？
+\item 为什么正在构造的工作列表必须是根？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——复制模型。}
+\begin{enumerate}[resume]
+\item 一次回收之后，程序在下一次回收之前最多能分配多少个单元？
+\item 推导代价 $L/(H/2 - L)$，即每分配一个单元所复制的单元数。
+\item 当 $H$ 趋近于 $2L$ 时，代价会怎样变化？能够工作的最小堆是多大？
+\item 证明当 $H$ 远大于 $L$ 时，代价接近 $2L/H$，因此堆加倍，代价减半。
+\item 若 $L = 2\,000$，要使每分配一个单元复制一个单元，应取多大的堆？
+\item 程序从未使用的内存同样是一种代价。当 $H = 4L$ 时，复制式堆中有多大比例存放着存活数据？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——实测。}
+\begin{enumerate}[resume]
+\item 将模型与实测列对照，检验 $H = 2.5L$ 与 $H = 8L$ 两种情形。
+\item 对于较大的 $H$，实测值为何略低于模型？（请观察回收次数。）
+\item 按模型，$H = 32L$ 需要多少次回收？
+\item 从 $H = 4L$ 到 $H = 8L$，工作量下降了多少倍？从 $8L$ 到 $16L$ 呢？
+\item 当 $H = 16L$ 时，复制的总次数恰好是 2\,000 的 22 倍。请解释原因。
+\item 若复制一个单元耗时 20~ns，则在 20\,000 次请求中，回收器在 $H = 2.5L$ 和 $H = 6L$ 时各花费多少时间？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——\omterm{def:b3:garbage-collection:marksweep}{标记-清除}的比较。}
+\begin{enumerate}[resume]
+\item 推导\omterm{def:b3:garbage-collection:marksweep}{标记-清除}的模型 $(L + H)/(H - L)$。
+\item 在相同内存 $H = 4L$ 下比较两种回收器：若复制与清扫步骤同样计数，哪一种每个单元的工作量更少？
+\item 无论堆有多大，\omterm{def:b3:garbage-collection:marksweep}{标记-清除}的代价为什么永远不会低于 1？
+\item 清扫一步比复制便宜：它只读取一个单元，并可能将其链入\omterm{def:b3:garbage-collection:allocator}{空闲链表}。若清扫一步的代价是复制的四分之一，那么在 $H = 4L$ 和 $H = 16L$ 时，哪种回收器更占优？
+\item \omterm{def:b3:garbage-collection:copying}{复制式回收器}以闲置一半堆空间为代价，除速度外还得到了什么？
+\item 总结一下：你会为服务器分配多大的堆？为什么？
+\end{enumerate}
+\end{problem}

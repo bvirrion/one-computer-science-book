@@ -1,0 +1,588 @@
+% Book 4, Year 2, chapter 1 -- From C to C++: classes and resource management.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 1.
+\chapter{从 C 到 C++：类与资源管理}\label{ch:b2:cpp-classes-raii}
+
+Brenmoor 镇的气象站把读数写入日志文件，每个文件的第一行写着 \code{LOG v2}。
+一个 C 函数检查这个文件头：打开文件，读一行，若这一行不对就提前放弃。下面的
+程序对一个正确的日志调用它一次，对一个错误的日志调用十次，并在调用前后统计系统为该程序保持打开的
+文件数（\code{open_files} 未列出，它逐个询问系统 0 到 255 号文件编号；
+\cref{ch:b2:files-pipes-signals}说明了这些编号）。
+
+\omcodes{code/bachelor-2/01-cpp-classes-raii/listings/early_return.c}{6-20,32-40}{文件头检查，含两处
+提前返回}\label{lst:b2:cpp-classes-raii:early-return}
+
+\omoutput{code/bachelor-2/01-cpp-classes-raii/outputs/early_return.txt}{十次调用，十个文件仍保持打开，
+未被关闭。}\label{out:b2:cpp-classes-raii:early-return}
+
+开始时就已打开的三个文件是标准输入、标准输出和标准错误。对错误日志的每次调用都
+经由两条提前的 \code{return} 语句之一返回，两者都没有调用 \code{fclose}：十次调用留下了十个未关闭的文件。
+一个长期运行的服务器若这样做几千次，下一次 \code{fopen} 就会被拒绝。这个程序错误
+并不在某条写错的语句里，而在一条缺失的语句里，位于作者没有想到的路径上。本章转向 C++，它的\omterm{def:b2:cpp-classes-raii:class}{对象}在销毁时释放所持有的\omterm{def:b2:cpp-classes-raii:raii}{资源}，
+在函数的每一条退出路径上都如此，包括出错时走的
+那些路径。
+
+\begin{recall}
+在 C 中，声明在代码块中的变量是\emph{自动变量}：它从声明处起存在，直到代码块结束，
+位于正在运行的函数的栈帧中，函数返回时便消失。用 \code{malloc} 分配的内存
+一直有效，直到用 \code{free} 释放；无人再释放的内存块便是\emph{泄漏}，同一块内存释放两次则是未定义行为。
+谁释放什么，是写在注释里的约定，编译器无法检查。\emph{类}
+（Python 中的类，好比学校里的班级）把数据和使用这些数据的方法归在一起，其\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}负责
+构造每一个新实例。
+\end{recall}
+
+\section{把 C++ 当作更好的 C}\label{sec:b2:cpp-classes-raii:better-c}
+
+C++ 源自 C，大多数 C 程序也是 C++ 程序。本书使用的编译器是 \code{g++}，采用
+2020 年标准（\code{-std=c++20}）。本部分利用 C++ 相对于 C 新增的特性，
+以更安全的方式编写同类系统代码；接下来的四章依次讨论复制与移动、多态、模板和
+标准库。
+
+\begin{history}[带类的 C]
+% ledger: b2:cwc-1979
+% ledger: b2:cpp20-published
+本贾尼·斯特劳斯特鲁普于 1979 年开始了后来成为 C++ 的工作，最初名为“带类的 C”：他
+想以 Simula 语言的风格编写高效的系统程序，那种语言带有类。名为 C++ 的第一个版本于
+1983 年 8 月在 AT\&T 内部投入使用，同年晚些时候出现了 C++ 这一名称（C 加一）。该语言自 1998 年起为 ISO
+标准；本书所用的版本 C++20 于 2020 年 12 月发布。
+\end{history}
+
+\begin{definition}[引用]\label{def:b2:cpp-classes-raii:reference}
+类型为 \code{T &} 的\emph{引用}\index{引用 (C++)}，是对一个已存在的、类型为
+\code{T} 的\omterm{def:b2:cpp-classes-raii:class}{对象}的另一个名字。引用在声明时绑定一次，之后不再改绑；对引用的读取和赋值，就是对它所指\omterm{def:b2:cpp-classes-raii:class}{对象}的读取和赋值。
+引用不能为空。\emph{const 引用}\code{const T &}指名该\omterm{def:b2:cpp-classes-raii:class}{对象}，
+但只允许读取它。
+\end{definition}
+
+\omterm{def:b2:cpp-classes-raii:reference}{引用}的作用与 C 中的指针相同，但不必在每次使用时写 \code{*} 和 \code{&}，也没有空
+指针的情况。作为形参传递时，\code{T &} 允许函数改变调用者的变量，\code{const T &} 允许
+它读取大\omterm{def:b2:cpp-classes-raii:class}{对象}而不复制它。
+
+\begin{definition}[命名空间]\label{def:b2:cpp-classes-raii:namespace}
+\emph{命名空间}\index{命名空间}是一个有名字的声明区域。名字 \code{n} 若声明在
+命名空间 \code{ns} 中，则在其外写作 \code{ns::n}，这样两个库都可以声明 \code{area} 而不冲突。
+标准库把所有内容都声明在命名空间 \code{std} 中。
+\end{definition}
+
+C++ 还允许\emph{重载}：只要形参表不同，两个函数便可以同名，编译器
+根据每次调用的实参，挑选形参与之相匹配的那一个。标准库类型 \code{std::string}
+（一个拥有自己字符、按需增长的字符串）和 \code{std::vector<T>}（一个按需增长的 \code{T} 数组）
+在本章中都当作黑盒使用，在\cref{ch:b2:cpp-standard-library}中再来剖析它们。输出通过 \code{std::cout <<} 进行，
+它对每种可以输出的类型都有重载。
+
+\omcode{code/bachelor-2/01-cpp-classes-raii/listings/references.cpp}{6}{38}{\omterm{def:b2:cpp-classes-raii:reference}{引用}、重载、\omterm{def:b2:cpp-classes-raii:namespace}{命名空间}、
+字符串与向量}\label{lst:b2:cpp-classes-raii:references}
+
+\omoutput{code/bachelor-2/01-cpp-classes-raii/outputs/references.txt}{交换借助了
+这些\omterm{def:b2:cpp-classes-raii:reference}{引用}。}\label{out:b2:cpp-classes-raii:references}
+
+\begin{example}[沿着引用追踪]\label{ex:b2:cpp-classes-raii:references}
+语句 \code{int &r = x;} 使 \code{r} 成为 \code{x} 的第二个名字，因此 \code{r = 10} 把 \code{x} 设为 10。在
+\code{swap_ints(x, y)} 中，形参 \code{a} 和 \code{b} 直接绑定到 \code{x} 和 \code{y} 本身：函数交换了调用者的值，
+\code{main} 打印 \code{x = 2, y = 10}。两次 \code{area} 调用进入两个不同的函数，
+分别对应 $3 \times 3$ 和 $2 \times 4.5$，面积都是 9。在 \code{total_length} 中，形参
+\code{const std::vector<std::string> &words} 读取调用者的向量，而不复制其中的四个字符串，它们的
+长度 $9 + 12 + 14 + 7$ 之和为 42。
+\end{example}
+
+\code{const} \omterm{def:b2:cpp-classes-raii:reference}{引用}承诺函数不会改变该\omterm{def:b2:cpp-classes-raii:class}{对象}。这一承诺由
+编译器检查，因此违反它是错误，而不是运行时的意外。
+
+\omcode{code/bachelor-2/01-cpp-classes-raii/listings/const_error.cpp}{4}{15}{通过 const \omterm{def:b2:cpp-classes-raii:reference}{引用}写入
+（故意制造的错误）}\label{lst:b2:cpp-classes-raii:const-error}
+
+\omoutput{code/bachelor-2/01-cpp-classes-raii/outputs/const_error.txt}{编译器拒绝编译，并指出出错的行
+与所涉及的\omterm{def:b2:cpp-classes-raii:reference}{引用}。}\label{out:b2:cpp-classes-raii:const-error}
+
+\section{类}\label{sec:b2:cpp-classes-raii:classes}
+
+C 的结构体把数据组合在一起，任何函数都可以改变其字段。C++ 的类把数据和
+允许访问它们的函数组合在一起，并决定谁可以调用什么。
+
+\begin{definition}[类、对象、成员]\label{def:b2:cpp-classes-raii:class}
+\emph{类}\index{类 (C++)}是用 \code{class} 或 \code{struct} 声明的类型，它把
+\emph{数据成员}\index{数据成员}（即其字段）和\emph{成员函数}\index{成员函数}
+（在其中声明的函数）。类的\emph{对象}\index{对象 (C++)}是一块内存区域，其中保存每个数据成员的
+一个值；成员函数通过某个对象来调用，写作 \code{obj.f(args)}，函数内部的成员名字
+指该对象的成员（对象本身即 \code{*this}）。
+\end{definition}
+
+\begin{definition}[访问说明符]\label{def:b2:cpp-classes-raii:access}
+\emph{访问说明符}\index{访问说明符} \code{public:} 和 \code{private:} 把类的
+声明分为两类：任何代码都可以使用的，以及只有类自身的\omterm{def:b2:cpp-classes-raii:class}{成员函数}才可以使用的。
+\code{class} 的成员与基类默认为私有，\code{struct} 则默认为公有；
+（见\cref{ch:b2:cpp-polymorphism}）；除此之外，两个关键字没有区别。
+\end{definition}
+
+\begin{definition}[构造函数，析构函数]\label{def:b2:cpp-classes-raii:constructor}
+类 \code{C} 的\emph{构造函数}\index{构造函数 (C++)}是名为 \code{C} 的\omterm{def:b2:cpp-classes-raii:class}{成员函数}，没有返回类型，
+编译器在每次创建 \code{C} 的\omterm{def:b2:cpp-classes-raii:class}{对象}时调用它；其\emph{成员初始化列表}
+（位于 \code{:} 之后）为每个\omterm{def:b2:cpp-classes-raii:class}{数据成员}赋予第一个值。\emph{析构函数}\index{析构函数}
+\code{~C()} 是\omterm{def:b2:cpp-classes-raii:class}{对象}生存期结束时编译器调用的\omterm{def:b2:cpp-classes-raii:class}{成员函数}；每个类恰有一个。
+\end{definition}
+
+\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}是唯一的入口：不存在任何一个未被\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}完成构建的 \code{C} \omterm{def:b2:cpp-classes-raii:class}{对象}。这
+正是下面这一定义有用之处。
+
+\begin{definition}[类不变式]\label{def:b2:cpp-classes-raii:class-invariant}
+\emph{类不变式}\index{类不变式}是\omterm{def:b2:cpp-classes-raii:class}{数据成员}的一条性质，每个\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}都能使其成立，
+每个公有\omterm{def:b2:cpp-classes-raii:class}{成员函数}都保持其成立。无法使其成立的\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}不返回：
+它报告失败（见\cref{sec:b2:cpp-classes-raii:exceptions}），也就不存在任何\omterm{def:b2:cpp-classes-raii:class}{对象}。
+\end{definition}
+
+若\omterm{def:b2:cpp-classes-raii:class}{数据成员}是私有的，则只有类自身的函数才能破坏该不变式，因此检查它
+只需阅读一个类，而无须阅读整个程序。下面的类以分母为正的
+既约形式保存一个分数，使得两个相等的分数成员也相等。
+
+\omcode{code/bachelor-2/01-cpp-classes-raii/listings/fraction.hpp}{6}{38}{始终以既约形式表示的
+分数}\label{lst:b2:cpp-classes-raii:fraction}
+
+\omcode{code/bachelor-2/01-cpp-classes-raii/listings/fraction_demo.cpp}{11}{27}{使用该类；\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}拒绝
+零分母}\label{lst:b2:cpp-classes-raii:fraction-demo}
+
+\omoutput{code/bachelor-2/01-cpp-classes-raii/outputs/fraction_demo.txt}{打印出的每个分数都满足
+不变式。}\label{out:b2:cpp-classes-raii:fraction-demo}
+
+\begin{example}[构造 $6/(-8)$]\label{ex:b2:cpp-classes-raii:fraction}
+初始化列表设置 \code{num_ = 6}，\code{den_ = -8}。函体检查 \code{den_} 非零且为负，因此
+两者同时取负，得 $-6/8$，然后同时除以 $\gcd(-6, 8) = 2$（\code{std::gcd} 返回非负结果）：
+得 $-3/4$。和 \code{a + b} 同样由\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}构造，其分子为 $(-3)\cdot 4 + 1 \cdot 4 = -8$，分母为 $16$，
+约化为 $-1/2$。表达式 \code{a + 1} 之所以可行，是因为 \code{Fraction(long whole)} 是带一个
+实参的\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}：编译器用它把 \code{1} 转换为 $1/1$。默认生成的 \code{operator==} 会
+逐个比较各成员，这只有在不变式保证表示唯一时才正确。
+\end{example}
+
+\begin{definition}[const 成员函数，const 正确性]\label{def:b2:cpp-classes-raii:const}
+在形参表之后带 \code{const} 声明的\omterm{def:b2:cpp-classes-raii:class}{成员函数}是\emph{const 成员函数}\index{const 成员函数}：
+它不能改变\omterm{def:b2:cpp-classes-raii:class}{对象}的\omterm{def:b2:cpp-classes-raii:class}{数据成员}，并且是唯一可以在 \code{const} \omterm{def:b2:cpp-classes-raii:class}{对象}上或通过 \code{const} \omterm{def:b2:cpp-classes-raii:reference}{引用}调用的
+\omterm{def:b2:cpp-classes-raii:class}{成员函数}。称一个程序是\emph{const 正确的}\index{const 正确性}，当
+其中每个不改变\omterm{def:b2:cpp-classes-raii:class}{对象}的函数都以 \code{const} 方式接收它，
+且每个不改变其\omterm{def:b2:cpp-classes-raii:class}{对象}的\omterm{def:b2:cpp-classes-raii:class}{成员函数}都是 \code{const} 的。
+\end{definition}
+
+在\cref{lst:b2:cpp-classes-raii:fraction}中，\code{num()}、\code{den()}、\code{operator+} 和 \code{operator*} 都是
+const 的：它们读取 \code{*this} 并构造一个新的分数。接受 \code{const Fraction &} 的函数只能调用
+它们，别无其他。\omterm{def:b2:cpp-classes-raii:const}{const 正确性}会层层扩散：一旦 \code{operator<<} 以 \code{const} \omterm{def:b2:cpp-classes-raii:reference}{引用}接收其分数，
+它所调用的访问器也必须是 const 的。
+
+\section{资源获取即初始化}\label{sec:b2:cpp-classes-raii:raii}
+
+类的自动\omterm{def:b2:cpp-classes-raii:class}{对象}从其声明处存活到所在代码块结束，与 C 变量一样；区别在于
+编译器会在该处调用其\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}。类 \code{Noisy} 在\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}中打印一行，在\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}中再打印一行，
+从而运行结果能显示每个生存期。
+
+\omcode{code/bachelor-2/01-cpp-classes-raii/listings/noisy.hpp}{6}{18}{报告自身的诞生与
+死亡的\omterm{def:b2:cpp-classes-raii:class}{对象}}\label{lst:b2:cpp-classes-raii:noisy}
+
+\omcode{code/bachelor-2/01-cpp-classes-raii/listings/lifetimes.cpp}{5}{26}{嵌套的作用域与
+循环}\label{lst:b2:cpp-classes-raii:lifetimes}
+
+\omoutput{code/bachelor-2/01-cpp-classes-raii/outputs/lifetimes.txt}{每个作用域在结束时销毁其\omterm{def:b2:cpp-classes-raii:class}{对象}，
+最后创建的先销毁。}\label{out:b2:cpp-classes-raii:lifetimes}
+
+语言规定了顺序：代码块结束时，其自动\omterm{def:b2:cpp-classes-raii:class}{对象}按与构造相反的顺序销毁，
+\omterm{def:b2:cpp-classes-raii:class}{对象}的成员在其\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}的函体执行之后销毁，
+且按与其声明相反的顺序销毁。
+% ledger: b2:cpp-dtor-order
+在所有函数之外声明的\omterm{def:b2:cpp-classes-raii:class}{对象}（全局\omterm{def:b2:cpp-classes-raii:class}{对象}）在 \code{main} 开始之前构造，并在
+它返回之后销毁，同样按逆序进行。
+
+\begin{proposition}[生存期嵌套]\label{prop:b2:cpp-classes-raii:reverse-order}
+设 $a$ 与 $b$ 为同一线程中的自动\omterm{def:b2:cpp-classes-raii:class}{对象}，$a$ 先于 $b$ 构造，且两者在某一时刻均存活。
+则 $b$ 先于 $a$ 销毁。换言之，自动\omterm{def:b2:cpp-classes-raii:class}{对象}的生存期是嵌套的区间：其中任意两个
+要么互不相交，要么一个包含另一个。
+\end{proposition}
+
+\begin{proof}
+设 $A$、$B$ 为分别声明 $a$ 与 $b$ 的代码块。代码块以嵌套的方式进入和离开：一个代码块
+只有在其内部进入的所有代码块都已离开之后才会离开（函数的调用与其花括号的工作方式正是如此）。在
+$b$ 构造的时刻，$a$ 仍存活，因此 $A$ 仍处于活动状态。若 $B = A$，则 $b$ 声明于 $a$ 之后，
+且二者位于同一代码块中，该代码块按逆序销毁它们，先销毁 $b$。若 $B \neq A$，则 $B$ 在
+$A$ 之后、且 $A$ 仍活动时进入，故 $B$ 先离开，$b$ 随 $B$ 的离开而销毁，而 $a$ 则等待 $A$ 离开。
+无论哪种情形，$b$ 都先销毁。
+\end{proof}
+
+上面的输出即是该命题的应用：\code{c} 在 \code{visit} 内诞生并销毁，\code{b2} 先于
+\code{b1} 销毁，而最先诞生的 \code{a} 最后销毁。下图将每个生存期画在一条时间轴上。
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.62cm, y=0.52cm, font=\footnotesize]
+\draw[->, black!60] (0,0) -- (17.4,0) node[right] {时间（输出行）};
+\foreach \t in {1,...,16} \draw[black!40] (\t,0.12) -- (\t,-0.12) node[below, font=\tiny] {\t};
+\foreach \name/\s/\e/\row/\col in {a/2/16/1/omDef, b1/3/10/2/omThm, b2/4/9/3/omThm,
+                                     c/5/7/4/omMeth, d0/11/12/3/omExo, d1/13/14/3/omExo} {
+  \fill[\col!25] (\s,\row) rectangle (\e,\row+0.6);
+  \draw[\col!80!black] (\s,\row) rectangle (\e,\row+0.6);
+  \node[anchor=east] at (\s-0.1,\row+0.3) {\texttt{\name}};
+}
+\draw[dashed, black!50] (4.5,5.2) -- (4.5,4.9) node[above, pos=0] {\scriptsize 进入 \texttt{visit}};
+\draw[dashed, black!50] (8.5,4.4) -- (8.5,0.2);
+\node[font=\scriptsize, black!60, anchor=south] at (8.5,4.4) {内层作用域结束};
+\end{tikzpicture}
+\par\smallskip{\small \cref{lst:b2:cpp-classes-raii:lifetimes}中的六个\omterm{def:b2:cpp-classes-raii:class}{对象}，各自从使其诞生的输出行
+画到使其销毁的那一行为止。任意两个条带要么不相交（\texttt{d0} 与 \texttt{d1}，诞生于
+循环的两次迭代中），要么嵌套（由内到外依次为 \texttt{c}、\texttt{b2}、\texttt{b1}、\texttt{a}）。}
+\end{omfigure}
+
+在已知时刻、于代码块的每一种离开方式下运行的\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}，正是开头
+那段头文件检查所缺少的。这一想法有了名字。
+
+\begin{definition}[资源，RAII]\label{def:b2:cpp-classes-raii:raii}
+\emph{资源}\index{资源}是程序获取且必须归还的任何东西：一块堆内存、一个
+打开的文件、一把锁、一个网络连接。
+\emph{资源获取即初始化}\index{资源获取即初始化（RAII）}（RAII）是这样一条规则：每个资源都由拥有它的\omterm{def:b2:cpp-classes-raii:class}{对象}的\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}获取，
+并由该\omterm{def:b2:cpp-classes-raii:class}{对象}的\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}释放。
+\end{definition}
+
+\begin{method}[用对象拥有资源]\label{met:b2:cpp-classes-raii:raii}
+使\omterm{def:b2:cpp-classes-raii:raii}{资源}安全的方法如下：
+\begin{enumerate}
+\item 编写一个类，其\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}获取\omterm{def:b2:cpp-classes-raii:raii}{资源}，无法获取时抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}（见\cref{sec:b2:cpp-classes-raii:exceptions}），
+从而该类的每个\omterm{def:b2:cpp-classes-raii:class}{对象}都持有一项\omterm{def:b2:cpp-classes-raii:raii}{资源}；
+\item 在\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}中释放\omterm{def:b2:cpp-classes-raii:raii}{资源}，且不在其他任何地方释放；
+\item 禁止复制（\code{= delete}），使每项\omterm{def:b2:cpp-classes-raii:raii}{资源}只有一个所有者（所有权
+可以转移的方式见\cref{ch:b2:cpp-copy-move}）；
+\item 为该类提供程序所需的操作，并将其用作自动\omterm{def:b2:cpp-classes-raii:class}{对象}或\omterm{def:b2:cpp-classes-raii:class}{数据成员}，
+而不在使用它的代码中直接调用裸的 \code{fopen}、\code{malloc} 或 \code{new}。
+\end{enumerate}
+\end{method}
+
+\omcode{code/bachelor-2/01-cpp-classes-raii/listings/file_handle.hpp}{8}{42}{由
+\omterm{def:b2:cpp-classes-raii:class}{对象}拥有的文件}\label{lst:b2:cpp-classes-raii:file}
+
+该类遵循四个步骤：\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}负责打开或抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}，\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}负责关闭，带有
+\code{= delete} 的两行删去了复制操作，\code{read_line}、\code{write} 与 \code{flush} 是该类的操作。
+\code{std::optional<std::string>} 或者持有一个字符串，或者什么也不持有，\code{read_line} 借此表示“文件
+结束”，无需特殊的字符串。下面再次给出头文件检查，其中文件由一个 \code{File} \omterm{def:b2:cpp-classes-raii:class}{对象}拥有。
+
+\omcode{code/bachelor-2/01-cpp-classes-raii/listings/file_demo.cpp}{7}{14}{采用 RAII 的头文件检查；\code{main}
+与 C 版本相同，并增加了缺失文件的情况}\label{lst:b2:cpp-classes-raii:file-demo}
+
+\omoutput{code/bachelor-2/01-cpp-classes-raii/outputs/file_demo.txt}{之前有三个文件打开，
+之后有三个。}\label{out:b2:cpp-classes-raii:file-demo}
+
+该函数与 C 版本有相同的两个出口，但两者都不调用 \code{fclose}：离开函数即结束
+\code{f} 的生存期，\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}在走过的任一路径上关闭文件。缺失文件不再是需要检查的
+返回值：\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}，\code{main} 捕获它，于是不存在没有文件的 \code{File} \omterm{def:b2:cpp-classes-raii:class}{对象}。
+图示给出了 \code{f} 在内存中的样子。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, node distance=4mm]
+\node[frame box, minimum width=4.4cm, minimum height=2.3cm, label={[font=\scriptsize]above:\texttt{header\_version} 的框架}] (fr) at (0,0) {};
+\node[cell, minimum width=2.6cm, anchor=north] (fobj) at (0,0.6) {\texttt{File f}};
+\node[cell, minimum width=2.6cm, below=0mm of fobj] (fptr) {\texttt{f\_} $\bullet$};
+\node[frame box, minimum width=4.4cm, minimum height=1.2cm, below=9mm of fr, label={[font=\scriptsize]below:frame of \texttt{main}}] (mainfr) {\texttt{int i}（循环计数器）};
+\node[draw, rounded corners=2pt, fill=omThm!8, align=center, minimum width=3.2cm, minimum height=1.6cm] (FILE) at (6.2,0.2)
+  {\texttt{FILE}（堆）\\[1pt] 缓冲区、位置、\\ 文件编号 3};
+\node[draw, rounded corners=2pt, fill=black!5, align=center, minimum width=2.8cm] (os) at (6.2,-2.3)
+  {已打开的文件 \texttt{good.log}\\ （由系统保管）};
+\draw[ptr] ([xshift=6mm]fptr.center) -- (FILE.west);
+\draw[ptr, black!60] (FILE.south) -- (os.north);
+\node[align=left, font=\scriptsize, text=omMeth!80!black] at (6.2,1.75) {\texttt{\textasciitilde File()} 调用 \texttt{fclose}：\\ 释放 \texttt{FILE}，关闭 3 号文件};
+\end{tikzpicture}
+\par\smallskip{\small \texttt{File} 是声明它的函数栈帧中的一个指针。它
+所指向的 \texttt{FILE} 位于堆上，指代操作系统保持打开的一个文件。栈帧
+出栈时，\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}释放这两者；开头的 C 代码让栈帧出栈却保留了它们。}
+\end{omfigure}
+
+\begin{proposition}[每条路径上都释放]\label{prop:b2:cpp-classes-raii:every-path}
+若函数的全部\omterm{def:b2:cpp-classes-raii:raii}{资源}都由自动 RAII \omterm{def:b2:cpp-classes-raii:class}{对象}（或此类\omterm{def:b2:cpp-classes-raii:class}{对象}的成员）所拥有，则每项
+被获取的\omterm{def:b2:cpp-classes-raii:raii}{资源}恰好被释放一次，无论函数经由哪条路径离开：\code{return}、函数体结束，
+或抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}（见\cref{sec:b2:cpp-classes-raii:exceptions}）。
+\end{proposition}
+
+\begin{proof}
+对代码块的嵌套深度作归纳。考虑一个代码块，其内层代码块满足结论，以及它直接
+获取的一项\omterm{def:b2:cpp-classes-raii:raii}{资源}：由上述方法，获取即是在该代码块中声明的\omterm{def:b2:cpp-classes-raii:class}{对象} $o$ 的
+构造。若构造失败，则 $o$ 从未存在，也未获取任何\omterm{def:b2:cpp-classes-raii:raii}{资源}，故无须释放。若其
+成功，则 $o$ 存活至该代码块离开为止；离开它的每一种方式（执行到末尾、\code{return}、
+\code{break}、\code{continue}、从其中 \code{goto} 跳出、\omterm{def:b2:cpp-classes-raii:exception}{异常}穿过它）都结束 $o$ 的生存期，
+编译器随即调用一次\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}，释放该\omterm{def:b2:cpp-classes-raii:raii}{资源}一次。复制已被删除，因此没有第二个\omterm{def:b2:cpp-classes-raii:class}{对象}释放它。
+在内层代码块中获取的\omterm{def:b2:cpp-classes-raii:raii}{资源}，由归纳假设在本代码块离开前释放；由 $o$ 的成员持有的
+\omterm{def:b2:cpp-classes-raii:raii}{资源}则在 $o$ 的成员被销毁时释放。最外层代码块即函数体，
+由此得出结论。
+\end{proof}
+
+\section{异常}\label{sec:b2:cpp-classes-raii:exceptions}
+
+\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}没有可用来报告失败的返回值，而深层的调用链使返回码
+要逐层传递，每一层都须记得检查它。C++ 用\omterm{def:b2:cpp-classes-raii:exception}{异常}报告错误。
+
+\begin{definition}[异常、throw、处理程序]\label{def:b2:cpp-classes-raii:exception}
+称\emph{异常}\index{异常（C++）}为报告错误的\omterm{def:b2:cpp-classes-raii:class}{对象}。一个\emph{throw
+表达式}\index{throw 表达式} \code{throw e;} 会终止当前函数，并开始寻找处理程序。
+\code{try} 块之后紧跟一个或多个\emph{处理程序}\index{处理程序（异常）}，形式为
+\code{catch (const T &x) {body}}：按顺序，第一个类型 \code{T} 为该异常的类型或其
+基类之一的处理程序捕获它。\code{catch (...)} 捕获任意异常，处理程序内的 \code{throw;} 则
+再次抛出同一异常。若没有处理程序捕获它，程序即结束。
+\end{definition}
+
+标准库中的\omterm{def:b2:cpp-classes-raii:exception}{异常}都是 \code{std::exception} 的派生类，其成员 \code{what()} 返回
+消息。这里有两族值得注意：\code{std::logic_error}，包括 \code{std::invalid_argument}、
+\code{std::domain_error}、\code{std::length_error} 与 \code{std::out_of_range}，用于程序本可避免的错误；
+\code{std::runtime_error} 则用于只有运行时才能发现的错误，例如缺失的文件。
+% ledger: b2:cpp-logic-error
+因此，针对 \code{const std::logic_error &} 的\omterm{def:b2:cpp-classes-raii:exception}{处理程序}也会捕获 \code{std::out_of_range}；
+派生类在\cref{ch:b2:cpp-polymorphism}中讲解。
+
+\begin{definition}[栈展开]\label{def:b2:cpp-classes-raii:unwinding}
+在 \code{throw} 与捕获它的\omterm{def:b2:cpp-classes-raii:exception}{处理程序}之间，程序会离开途经的每个代码块和每个
+函数。\emph{栈展开}\index{栈展开}即这一离开过程：每个被离开的栈帧都出栈，每个
+被离开代码块中的自动\omterm{def:b2:cpp-classes-raii:class}{对象}都按构造的逆序销毁，仿佛其代码块已经结束。
+\end{definition}
+
+\omcode{code/bachelor-2/01-cpp-classes-raii/listings/unwind.cpp}{6}{26}{一次 throw 穿过
+三层调用}\label{lst:b2:cpp-classes-raii:unwind}
+
+\omoutput{code/bachelor-2/01-cpp-classes-raii/outputs/unwind.txt}{\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}先于
+\omterm{def:b2:cpp-classes-raii:exception}{处理程序}运行。}\label{out:b2:cpp-classes-raii:unwind}
+
+两行 \code{never printed} 都没有出现：\code{parse(3)} 抛出了\omterm{def:b2:cpp-classes-raii:exception}{异常}，\code{parse(2)} 和 \code{parse(1)} 在
+函数体中途被离开，途中每个栈帧都销毁了它的 \code{Noisy}。\code{t} 位于
+\code{try} 块中，该块被离开，因此它也随之销毁；\code{m} 声明在 \code{try} 之外，一直存活到 \code{main} 返回。
+\Cref{prop:b2:cpp-classes-raii:every-path}说明其重要性：\omterm{def:b2:cpp-classes-raii:exception}{异常}
+只是离开块的又一种途径，\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}同样会处理它。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, y=0.9cm]
+\foreach \i/\name/\obj in {0/{main, 在 try 之外}/m, 1/{main, try 块}/t, 2/{parse(1)}/p1, 3/{parse(2)}/p2,
+                          4/{parse(3)}/p3} {
+  \node[frame box, minimum width=4.8cm, minimum height=0.7cm, anchor=west] (f\i) at (0,\i) {};
+  \node[anchor=west] at (0.1,\i) {\texttt{\name}};
+  \node[cell small, minimum width=0.9cm] at (4.3,\i) {\obj};
+}
+\node[omThm, font=\footnotesize\bfseries, anchor=west] (thr) at (5.2,4) {\texttt{throw}};
+\draw[->, thick, omThm] (5.6,3.75) -- (5.6,1.25) node[midway, right, align=left, font=\scriptsize]
+  {栈展开：\\ 析构 p3、p2、p1、t\\ （弹出三个栈帧，\\ 离开 try 块）};
+\node[omMeth!80!black, anchor=west, font=\footnotesize\bfseries] at (5.2,0.95) {\texttt{catch} 处理程序运行};
+\node[anchor=west, font=\scriptsize, black!60] at (5.2,0) {\texttt{m} 一直存活到 \texttt{main} 结束};
+\draw[->, black!40] (-0.4,-0.3) -- (-0.4,4.4) node[above, font=\scriptsize] {调用};
+\end{tikzpicture}
+\par\smallskip{\small \cref{lst:b2:cpp-classes-raii:unwind}中 \code{parse(3)} 抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}时的栈帧，最新的
+栈帧在最上方。展开时，自上而下弹出栈帧，直到找到其 \texttt{try} 块有匹配\omterm{def:b2:cpp-classes-raii:exception}{处理程序}的栈帧，
+沿途销毁经过的每个\omterm{def:b2:cpp-classes-raii:class}{对象}，然后执行该\omterm{def:b2:cpp-classes-raii:exception}{处理程序}。}
+\end{omfigure}
+
+\omterm{def:b2:cpp-classes-raii:exception}{异常}可能在操作进行到一半时打断它。该操作对此情形作出的承诺，是其
+规约的一部分，以三种标准形式之一给出。
+
+\begin{definition}[异常安全保证]\label{def:b2:cpp-classes-raii:guarantee}
+一个操作给出\emph{基本保证}\index{异常安全保证}，若其抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}时没有\omterm{def:b2:cpp-classes-raii:raii}{资源}被泄漏，
+且其所触及的每个\omterm{def:b2:cpp-classes-raii:class}{对象}仍满足其不变式（其值可能已改变）。它给出
+\emph{强保证}，若它抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}时状态与调用前完全相同（“要么提交，要么回滚”）。它
+给出\emph{不抛\omterm{def:b2:cpp-classes-raii:exception}{异常}保证}，若它从不抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}；函数用 \code{noexcept} 声明这一点。
+\end{definition}
+
+若\omterm{def:b2:cpp-classes-raii:exception}{异常}试图离开一个 \code{noexcept} 函数，则程序会被 \code{std::terminate} 终止；\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}
+默认为 \code{noexcept}，除非另有声明；这正是\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}决不能让\omterm{def:b2:cpp-classes-raii:exception}{异常}逸出的原因。
+% ledger: b2:cpp-noexcept-terminate
+下面两个\omterm{def:b2:cpp-classes-raii:class}{成员函数}向一份名单添加一批名字，该名单原本含有 Ada 和 Brendan，遇到空
+名字时失败。程序（未给出其 \code{main}）对两个版本都传入这批名字：Cora、Dev、空名字、Emil，
+并在失败后打印每份名单的大小。
+
+\omcode{code/bachelor-2/01-cpp-classes-raii/listings/guarantee.cpp}{7}{33}{同一操作的\omterm{def:b2:cpp-classes-raii:guarantee}{基本保证}与
+强保证两个版本}\label{lst:b2:cpp-classes-raii:guarantee}
+
+\omoutput{code/bachelor-2/01-cpp-classes-raii/outputs/guarantee.txt}{基本版本保留了四个新
+名字中的两个；强保证版本一个也没有保留。}\label{out:b2:cpp-classes-raii:guarantee}
+
+两个版本都不泄漏\omterm{def:b2:cpp-classes-raii:raii}{资源}（向量与字符串拥有各自的内存），并留下一份有效的名单，因此两者都给出
+\omterm{def:b2:cpp-classes-raii:guarantee}{基本保证}。第二个版本还给出强保证：它在一份副本上工作，对真正名单的唯一操作是
+\code{swap}，它交换两个向量的内部指针，且不会抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}。这一模式具有普遍性：先在旁边完成可能失败的工作，
+再用不会失败的操作提交结果。其代价是那份副本。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, x=1cm, y=0.8cm]
+\node[anchor=west, font=\footnotesize\bfseries] at (0,3) {调用前};
+\foreach \n/\x in {Ada/0, Brendan/1.5} \node[cell, minimum width=1.45cm, anchor=west] at (\x,2.2) {\scriptsize \n};
+\node[anchor=west, font=\footnotesize\bfseries] at (4.2,3) {抛出异常后};
+\node[anchor=west] at (4.2,2.2) {基本保证：};
+\foreach \n/\x in {Ada/5.6, Brendan/7.1, Cora/8.6, Dev/10.1} \node[cell, minimum width=1.45cm, anchor=west] at (\x,2.2) {\scriptsize \n};
+\node[anchor=west] at (4.2,1.0) {强保证：};
+\foreach \n/\x in {Ada/5.6, Brendan/7.1} \node[cell, minimum width=1.45cm, anchor=west] at (\x,1.0) {\scriptsize \n};
+\node[anchor=west] at (4.2,-0.2) {不抛异常：};
+\node[anchor=west, font=\scriptsize, black!70] at (5.9,-0.2) {不会失败：没有“抛出异常后”};
+\draw[->, thick, omThm] (3.0,2.2) -- (4.1,2.2);
+\node[font=\scriptsize, omThm, align=center] at (3.5,2.75) {空 \\ 名字};
+\end{tikzpicture}
+\par\smallskip{\small \cref{lst:b2:cpp-classes-raii:guarantee}中的名单，在调用前，以及因空名字抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}后：
+\omterm{def:b2:cpp-classes-raii:guarantee}{基本保证}留下某个有效状态，此处已添加 \texttt{Cora} 与 \texttt{Dev}；
+强保证则保留调用前的状态。}
+\end{omfigure}
+
+抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}并非没有代价。下面的程序对一个会失败的函数调用一百万次计时，一次用返回值报告失败，
+另一次用在上一层调用中被捕获的 throw 报告失败，并对没有任何失败时的同样调用计时。
+
+\omcodes{code/bachelor-2/01-cpp-classes-raii/listings/exception_cost.cpp}{6-12,27-33}{按两种方式报告失败的计时
+（\code{ns_per_call} 对其参数的一百万次调用计时）}\label{lst:b2:cpp-classes-raii:cost}
+
+\omoutput{code/bachelor-2/01-cpp-classes-raii/outputs/exception_cost.txt}{作者的笔记本上的一次运行；数字
+每次运行都会变化。}\label{out:b2:cpp-classes-raii:cost}
+
+无论函数是否可能抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}，成功路径的代价都相同：在本编译器下，处理\omterm{def:b2:cpp-classes-raii:exception}{异常}的代码
+与正常路径分开存放，只在有\omterm{def:b2:cpp-classes-raii:exception}{异常}被抛出时才运行。而 throw 本身则要花费数百纳秒：
+要分配\omterm{def:b2:cpp-classes-raii:exception}{异常}\omterm{def:b2:cpp-classes-raii:class}{对象}，要在栈帧中搜寻\omterm{def:b2:cpp-classes-raii:exception}{处理程序}，还要展开栈。
+因此，\omterm{def:b2:cpp-classes-raii:exception}{异常}应留给真正\omterm{def:b2:cpp-classes-raii:exception}{异常}的情形，
+而不应用于每次调用都会出现的结果。
+
+\begin{inpractice}[错误：异常还是返回值]
+当失败很少见，且能处理它的代码离检测它的代码较远时，应抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}，例如：\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}
+无法建立其不变式、配置文件缺失、磁盘已满。返回一个值（布尔值、
+\code{std::optional}、错误码）则用于失败属于正常结果、由紧邻的调用者决定如何处理的情形，例如
+搜索一无所获，或解析用户输入时常常失败。两种情形下，都应让每个\omterm{def:b2:cpp-classes-raii:raii}{资源}由一个\omterm{def:b2:cpp-classes-raii:class}{对象}拥有，
+使两条出路都是安全的。
+\end{inpractice}
+
+\section{练习}\label{sec:b2:cpp-classes-raii:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:cpp-classes-raii:1}
+预测下面程序打印的每一行（\code{Noisy} 见\cref{lst:b2:cpp-classes-raii:noisy}）。
+\omcode{code/bachelor-2/01-cpp-classes-raii/listings/exo_order.cpp}{5}{22}{谁被构造和析构，以及何时}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:cpp-classes-raii:2}
+函数 \code{longer} 应返回两个名字中较长的一个。编译器给出了警告，而程序运行时
+一点输出也没有，甚至连换行都没有。解释该警告，说明程序的行为为何属于未定义行为，
+并以最简单的方式修正该函数。
+\omcode{code/bachelor-2/01-cpp-classes-raii/listings/exo_dangling.cpp}{5}{16}{较长的名字}
+\omoutput{code/bachelor-2/01-cpp-classes-raii/outputs/exo_dangling.txt}{警告；其后的运行
+什么也不打印：它被信号 11 终止，即段错误，采集工具将其记录为状态 $-11$。}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:cpp-classes-raii:3}
+编写类 \code{IntArray}，它拥有一个堆数组，包含由\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}给出的 \code{n} 个 int，且全部置零：
+\code{size()}、\code{at(i)} 返回\omterm{def:b2:cpp-classes-raii:reference}{引用}（并为 const 数组提供 const 版本），
+在 $i \geq n$ 时抛出 \code{std::out_of_range}，且禁止复制。在 \cref{met:b2:cpp-classes-raii:raii} 中，
+类的每个部分各实现了其中的哪一步？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:cpp-classes-raii:4}
+函数含 $n$ 层嵌套代码块，代码块 $j$（$j = 1, \dots, n$，从最外层数起）先声明 $m$ 
+个 \code{Noisy} \omterm{def:b2:cpp-classes-raii:class}{对象}，名为 \code{j.1}、\dots、\code{j.m}，然后才打开代码块 $j+1$。一次调用
+会打印多少行？给出前三行和最后三行 \code{drop} 输出，并用
+\cref{prop:b2:cpp-classes-raii:reverse-order} 证明你的答案。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-classes-raii:5}
+预测下面程序的输出。该程序对每个 $k$ 抛出不同的\omterm{def:b2:cpp-classes-raii:exception}{异常}，并经过三层
+\omterm{def:b2:cpp-classes-raii:exception}{处理程序}。对每个 $k$，指出捕获它的\omterm{def:b2:cpp-classes-raii:exception}{处理程序}以及决定捕获的规则。
+\omcode{code/bachelor-2/01-cpp-classes-raii/listings/exo_handlers.cpp}{5}{37}{三层\omterm{def:b2:cpp-classes-raii:exception}{处理程序}}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-classes-raii:6}
+类 \code{Merger} 在\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}中打开两个文件，在\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}中关闭它们。解释输出，
+再用 \cref{met:b2:cpp-classes-raii:raii} 修正该类，且不编写\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}。
+\omcode{code/bachelor-2/01-cpp-classes-raii/listings/exo_two_files.cpp}{7}{24}{获取两个
+\omterm{def:b2:cpp-classes-raii:raii}{资源}的\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}}
+\omoutput{code/bachelor-2/01-cpp-classes-raii/outputs/exo_two_files.txt}{五次失败。}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-classes-raii:7}
+编写类模板 \code{ScopeGuard<F>}，其\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}接受一个可调用\omterm{def:b2:cpp-classes-raii:class}{对象} \code{action}，其\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}
+在守卫的作用域结束时调用它，除非事先调用过 \code{dismiss()}。守卫不可复制。说明如何
+让一个 C 风格函数（两次 \code{malloc}，一次 \code{fopen}）在每条路径上都恰好执行一次清理，以及为何
+\code{dismiss} 在函数成功并把\omterm{def:b2:cpp-classes-raii:raii}{资源}交给调用者时才需要。（可写为
+\code{ScopeGuard g([&] {free(p);});}：C++17 可推导出 \code{F}。）
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-classes-raii:8}
+函数依次获取 $r$ 个\omterm{def:b2:cpp-classes-raii:raii}{资源}，并包含 $k$ 个检查，检查 $i$ 位于前 $a_i$ 次获取之后，
+（$0 \le a_1 \le \dots \le a_k \le r$），每次检查失败都提前返回。证明它有 $k + 1$ 条
+通过 return 的退出路径。若用 C 编写，作者须写多少次释放调用，才能不泄漏？若为每个\omterm{def:b2:cpp-classes-raii:raii}{资源}用一个 RAII \omterm{def:b2:cpp-classes-raii:class}{对象}，
+需要多少个，以及为何 \cref{prop:b2:cpp-classes-raii:every-path} 能保证这一计数正确？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-classes-raii:9}
+编写 \code{BoundedStack<T, N>}，即至多含 $N$ 个类型为 \code{T} 的元素的栈，提供 \code{push}、\code{pop}、
+\code{top} 与 \code{size}。栈满时 \code{push} 抛出 \code{std::length_error}；\code{push} 必须
+给出强保证，即使复制 \code{T} 时抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}。说明你的实现为何能做到。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:cpp-classes-raii:10}
+编写类 \code{TxnFile}，即一个要么完整出现、要么完全不出现的文件：\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}创建 \code{path.tmp}，
+\code{write} 向其追加内容，\code{commit()} 关闭它并将其重命名为 \code{path}。若\omterm{def:b2:cpp-classes-raii:class}{对象}在未提交的情况下销毁
+（尤其在\omterm{def:b2:cpp-classes-raii:unwinding}{栈展开}期间）时，临时文件被删除，\code{path} 保持不变。哪一
+种保证由通过 \code{TxnFile} 写报告的函数提供？在关闭与重命名之间
+仍可能出什么问题？\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}为何不能抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:cpp-classes-raii:11}
+函数嵌套 $n$ 个代码块；代码块 $j$ 获取\omterm{def:b2:cpp-classes-raii:raii}{资源} $R_j$，方法是构造 RAII \omterm{def:b2:cpp-classes-raii:class}{对象} $o_j$，然后打开
+代码块 $j+1$。$o_k$ 的\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}（对于某个 $1 \le k \le n$），并由函数外的\omterm{def:b2:cpp-classes-raii:exception}{处理程序}捕获。证明
+哪些\omterm{def:b2:cpp-classes-raii:raii}{资源}被释放、以何种顺序释放，以及运行了多少次\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}。若\omterm{def:b2:cpp-classes-raii:exception}{异常}改为
+在 $o_n$ 构造之后、代码块 $n$ 内抛出，会有什么变化？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:cpp-classes-raii:12}
+编写类 \code{Matrix}，元素为 \code{double}，含 $r \geq 1$ 行与 $c \geq 1$ 列，按行存放于
+一个 \code{std::vector<double>} 中，其不变式为 \code{data.size() == rows * cols}。为其提供带检查的访问
+\code{m(i, j)}（const 与非 const 两个版本）、\code{transposed()}，以及在尺寸不匹配时抛出
+\code{std::invalid_argument} 的乘积运算。证明没有任何公有函数能破坏该不变式。
+\end{exercise}
+
+\section{问题：永不丢行的日志}\label{sec:b2:cpp-classes-raii:problem}
+
+\begin{problem}[{周末问题——永不丢行的日志}]\label{pb:b2:cpp-classes-raii:1}
+气象站用 \code{append_readings} 把每批读数追加到其日志中。C 版本检查
+四项内容，每项失败都提前返回。其 C++ 改写版用\omterm{def:b2:cpp-classes-raii:class}{对象}拥有所有\omterm{def:b2:cpp-classes-raii:raii}{资源}，并以抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}的方式报错。两个版本都在
+相同的四种情形下运行：日志位于不存在的目录中，一批数据含错误码 
+$-99.0$，一批正常数据，以及写入 \code{/dev/full} 的操作——这是一个 Linux 设备，其上每次写入都会失败，如同磁盘已满。
+
+\omcodes{code/bachelor-2/01-cpp-classes-raii/listings/logger.c}{6-25,35-45}{C~
+版本}\label{lst:b2:cpp-classes-raii:logger-c}
+\omoutput{code/bachelor-2/01-cpp-classes-raii/outputs/logger.txt}{C~版本在四种
+情形下的输出。}\label{out:b2:cpp-classes-raii:logger-c}
+\omcode{code/bachelor-2/01-cpp-classes-raii/listings/raii_logger.cpp}{10}{23}{C++ 版本；其 \code{main}
+函数在相同的四种情形下运行，并捕获 \code{std::exception}}\label{lst:b2:cpp-classes-raii:logger-cpp}
+\omoutput{code/bachelor-2/01-cpp-classes-raii/outputs/raii_logger.txt}{C++ 版本在相同
+情形下的输出。}\label{out:b2:cpp-classes-raii:logger-cpp}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——C 版本。}\par\nopagebreak
+\begin{enumerate}[beginpenalty=10000]
+\item 通过 \code{return} 的退出路径，在 C 版本的 \code{append_readings} 中共有多少条？
+\item 对每个 \code{return}，列出该时刻持有的\omterm{def:b2:cpp-classes-raii:raii}{资源}以及已释放的\omterm{def:b2:cpp-classes-raii:raii}{资源}。
+\item 解释 \cref{out:b2:cpp-classes-raii:logger-c} 中四个打开文件计数的来历。
+\item 四种情形申请而从未释放的堆内存共有多少字节？
+\item 改写 C 函数的末尾，使其只有一个出口，并用 \code{goto} 跳转到清理标号。需要多少个
+标号？它们应按什么顺序放置？
+\item 沿用 \cref{exo:b2:cpp-classes-raii:8} 的记号，给出该函数的 $r$、$k$ 及 $a_1, \dots, a_k$，
+以及作者应当写出的释放调用次数。作者实际写了多少次？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——C++ 版本。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item C++ 版本的 \code{append_readings} 中，哪些\omterm{def:b2:cpp-classes-raii:class}{对象}拥有\omterm{def:b2:cpp-classes-raii:raii}{资源}？各自拥有哪一种\omterm{def:b2:cpp-classes-raii:raii}{资源}？
+\item 为什么 \cref{out:b2:cpp-classes-raii:logger-cpp} 中每次打开文件的计数都保持为 3？
+\item C++ 版本在打开文件之前检查每个读数，并用一次 \code{write} 写入整批数据。
+若改为每个读数一经检查就立即写入，则第二种情形之后日志中可能含有什么？
+\item 列出 C++ 函数的全部退出方式：正常返回，以及每一次 throw，并注明所在行。
+\item 释放调用（\code{fclose}、\code{free}、\code{delete}）在 C++ 版本的 \code{append_readings} 中共出现多少次？
+这些释放写在哪里？
+\item 当 \code{flush} 在 \code{/dev/full} 上抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}时，哪些\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}会运行？按何种顺序运行？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——保证。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 当一批数据含 $-99.0$ 时，C++ 版本的 \code{append_readings} 提供哪一种\omterm{def:b2:cpp-classes-raii:guarantee}{异常安全保证}？
+\item 当刷新失败时，它提供哪一种保证？设想磁盘在写入半批数据之后才写满。
+\item \code{~File} 忽略 \code{fclose} 的返回值。它为何不能抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}，而该类又为何
+因此提供 \code{flush}？
+\item 借助 \cref{exo:b2:cpp-classes-raii:10} 中的 \code{TxnFile}，使该函数在所有情况下都提供强保证，描述
+其步骤，已知日志只能追加，而不能被替换。
+\item 设日志有 $L$ 字节，一批数据有 $b$ 字节，则每个版本各写入多少字节？
+\item 气象站的日志含 731 行每日读数，每行 5 字节（如 \code{18.5} 加一个换行符）；一批数据为 3
+行。强保证版本写入的字节数是原来的多少倍？每天写一次，值得吗？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}的代价。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 在 \cref{out:b2:cpp-classes-raii:cost} 中，比较使用\omterm{def:b2:cpp-classes-raii:exception}{异常}与不使用\omterm{def:b2:cpp-classes-raii:exception}{异常}时的成功路径。
+\item 比较失败路径。在该次运行中，相当于一次抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}代价的失败返回码有多少个？
+\item 气象站每分钟追加一批数据，其中 1\,\% 的批次失败。估算一年中抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}所花的
+时间，每次抛出按 1 微秒计。
+\item 一个校验器处理 $10^8$ 个字段，其中 30\,\% 无效，对每个无效字段抛出一次\omterm{def:b2:cpp-classes-raii:exception}{异常}。估算抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}所耗的
+时间，并与返回错误值的做法作比较。
+\item 依照“实践中”方框的建议，两个程序中哪一个应当用\omterm{def:b2:cpp-classes-raii:exception}{异常}处理其失败？
+\item 陈述本题的结论：具有 $k$ 个检查的函数的退出路径数、
+使用 RAII 时每条路径上的释放次数、手写的释放次数，以及实测的抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}代价。
+\end{enumerate}
+\end{problem}

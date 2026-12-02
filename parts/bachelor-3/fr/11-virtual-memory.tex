@@ -1,0 +1,344 @@
+\chapter{Mémoire virtuelle}\label{ch:b3:virtual-memory}
+
+Chaque processus sur un ordinateur portable croit posséder toute la mémoire, depuis l'adresse 0 vers le haut, et deux processus peuvent tous deux stocker une valeur à l'adresse \code{0x10000000} sans se perturber mutuellement. Rien de tout cela n'est vrai du point de vue du matériel~: il n'existe qu'une seule mémoire physique, partagée par tous les processus et par le noyau. Ce chapitre construit la traduction qui rend cette croyance vraie, parcourt les tables de \omterm{def:b3:virtual-memory:paging}{pages} en C exactement comme un processeur RISC-V les parcourt, mesure le cache qui la rend rapide, puis l'utilise pour bien plus que l'isolation~: exécuter des programmes plus grands que la mémoire, partager des \omterm{def:b3:virtual-memory:paging}{pages} entre processus jusqu'à ce que l'un d'eux écrive, et lire des fichiers avec des lectures et écritures ordinaires. Au passage, il rencontre l'un des faits les plus étranges des systèmes, une politique qui provoque davantage de défauts lorsqu'on lui donne davantage de mémoire, et démontre quelles politiques en sont incapables.
+
+\begin{recall}
+Dans le livre~2, un cache conserve des copies de blocs de mémoire récemment utilisés près du processeur, et il est rapide parce que les programmes ont de la localité~: ils réutilisent ce qu'ils ont utilisé récemment, et utilisent ce qui se trouve à côté. Lorsque le cache est plein, une politique de remplacement choisit le bloc à évincer~; la politique du moins récemment utilisé (LRU) évince le bloc inutilisé depuis le plus longtemps. Un processus est créé par \code{fork}, qui fait une copie du processus appelant.
+\end{recall}
+
+\section{Espaces d'adressage}\label{sec:b3:virtual-memory:spaces}
+
+\begin{definition}[Mémoire virtuelle, espace d'adressage, adresses virtuelles et physiques]\label{def:b3:virtual-memory:space}
+La \emph{mémoire virtuelle}\index{mémoire virtuelle} donne à chaque processus son propre \emph{espace d'adressage}\index{espace d'adressage}, l'ensemble des adresses qu'il peut utiliser, et traduit chaque adresse qu'il émet, une \emph{adresse virtuelle}\index{adresse virtuelle}, en une \emph{adresse physique}\index{adresse physique}, un emplacement dans les puces de mémoire, au moyen d'une correspondance que le noyau contrôle et que le processeur applique à chaque accès.
+\end{definition}
+
+La traduction remplit trois fonctions à la fois. Elle isole~: un processus ne peut atteindre que la mémoire physique incluse dans sa correspondance, si bien qu'il ne peut ni lire ni endommager celle d'un autre. Elle relocalise~: chaque programme peut être lié pour s'exécuter aux mêmes adresses, où que sa mémoire se trouve réellement. Et elle permet au noyau de mentir utilement~: une adresse peut n'être associée à rien pour l'instant, et ne recevoir de la mémoire que lorsqu'elle est utilisée pour la première fois, ou être associée à la même mémoire physique qu'une adresse d'un autre processus.
+
+\begin{definition}[Page, cadre de page, table des pages, entrée de la table des pages, table des pages multiniveau]\label{def:b3:virtual-memory:paging}
+La \emph{pagination} divise l'\omterm{def:b3:virtual-memory:space}{espace d'adressage} virtuel en \emph{pages}\index{page}, des blocs de taille fixe, et la mémoire physique en \emph{cadres de page}\index{cadre de page} de même taille. Une \emph{table des pages}\index{table des pages} associe à chaque numéro de page virtuelle un numéro de cadre~; ses entrées, les \emph{entrées de la table des pages}\index{entrée de la table des pages}, portent aussi des bits de permission (lisible, inscriptible, exécutable, \omterm{def:b3:garbage-collection:reachability}{accessible} en mode utilisateur) et un bit de validité. Une \emph{table des pages multiniveau}\index{table des pages multiniveau} est un arbre de petites tables~: les bits de poids fort du numéro de page indexent la racine, dont l'entrée pointe vers une table indexée par les bits suivants, et ainsi de suite.
+\end{definition}
+
+Le décalage à l'intérieur d'une \omterm{def:b3:virtual-memory:paging}{page} n'est pas traduit~: une \omterm{def:b3:virtual-memory:space}{adresse virtuelle} est un numéro de \omterm{def:b3:virtual-memory:paging}{page} et un décalage, et son \omterm{def:b3:virtual-memory:space}{adresse physique} est le numéro de cadre suivi du même décalage. Un schéma plus ancien, la \emph{segmentation}, traduisait des segments de taille variable (code, données, pile) en ajoutant une base et en vérifiant une limite~; il n'a besoin d'aucune table, mais chaque segment doit trouver un trou contigu dans la mémoire physique, avec la \omterm{def:b3:garbage-collection:fragmentation}{fragmentation externe} du chapitre~\ref{ch:b3:garbage-collection}. Des \omterm{def:b3:virtual-memory:paging}{pages} d'une même taille ne fragmentent jamais la mémoire physique de cette façon~: n'importe quel cadre libre convient à n'importe quelle \omterm{def:b3:virtual-memory:paging}{page}.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=5mm, >=Stealth,
+  pg/.style={draw, minimum width=14mm, minimum height=5mm, inner sep=0pt}]
+  \node[font=\small] at (0.7, 6.2) {processus A};
+  \node[font=\small] at (4.2, 6.2) {cadres physiques};
+  \node[font=\small] at (7.7, 6.2) {processus B};
+  \foreach \y/\l/\c in {5/code/omDef!12, 4/données/omThm!12, 3/{}/white, 2/{}/white, 1/pile/omMeth!12}
+    \node[pg, fill=\c] (a\y) at (0.7, \y) {\l};
+  \foreach \y/\l/\c in {5/code/omDef!12, 4/{}/white, 3/données/omThm!25, 2/{}/white, 1/pile/omMeth!25}
+    \node[pg, fill=\c] (b\y) at (7.7, \y) {\l};
+  \foreach \y/\l/\c in {6/{}/white, 5/{}/white, 4/données A/omThm!12, 3/code/omDef!12, 2/pile B/omMeth!25, 1/données B/omThm!25, 0/pile A/omMeth!12}
+    \node[pg, fill=\c] (f\y) at (4.2, \y - 0.5) {\l};
+  \draw[->] (a5.east) -- (f3.west);
+  \draw[->] (a4.east) -- (f4.west);
+  \draw[->] (a1.east) -- (f0.west);
+  \draw[->] (b5.west) -- (f3.east);
+  \draw[->] (b3.west) -- (f1.east);
+  \draw[->] (b1.west) -- (f2.east);
+  \node[align=center, font=\scriptsize, black!60] at (0.7, -0.4) {pages sans correspondance~:\\aucun cadre};
+\end{tikzpicture}
+\par\smallskip{\small Deux \omterm{def:b3:virtual-memory:space}{espaces d'adressage} sur une même mémoire physique. Chaque \omterm{def:b3:virtual-memory:paging}{page} d'un processus est associée à n'importe quel cadre libre~; les deux copies d'un même programme partagent le cadre de leur code, que ni l'un ni l'autre ne peut écrire~; les \omterm{def:b3:virtual-memory:paging}{pages} non associées n'utilisent aucune mémoire du tout.}
+\end{omfigure}
+
+\section{Pagination et tables des pages multiniveau}\label{sec:b3:virtual-memory:tables}
+
+Le mode Sv32 de RISC-V, destiné aux processeurs 32 bits, utilise des \omterm{def:b3:virtual-memory:paging}{pages} de 4~Kio. Une \omterm{def:b3:virtual-memory:space}{adresse virtuelle} est un numéro de \omterm{def:b3:virtual-memory:paging}{page} virtuelle de 20 bits, découpé en deux indices de 10 bits, et un décalage de 12 bits. % ledger: b3:sv32-va
+Le numéro de \omterm{def:b3:virtual-memory:paging}{page} de 20 bits est traduit en un numéro de \omterm{def:b3:virtual-memory:paging}{page} physique de 22 bits, si bien qu'un processeur 32 bits peut adresser plus de 4~Gio de mémoire physique. % ledger: b3:sv32-ppn
+Chaque \omterm{def:b3:virtual-memory:paging}{table des pages} contient $2^{10}$ entrées de quatre octets, soit exactement une \omterm{def:b3:virtual-memory:paging}{page}, et le numéro de \omterm{def:b3:virtual-memory:paging}{page} physique de la table racine est conservé dans le registre \code{satp}. % ledger: b3:sv32-table
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=3.2mm, y=6mm, >=Stealth]
+  \foreach \a/\b/\n/\l/\c in {0/10/{VPN[1]}/{31--22}/omDef!15, 10/20/{VPN[0]}/{21--12}/omThm!15, 20/32/{offset}/{11--0}/black!6}
+    { \draw[fill=\c] (\a, 0) rectangle (\b, 1);
+      \node at ({(\a + \b) / 2}, 0.5) {\n};
+      \node[above, black!60] at ({(\a + \b) / 2}, 1) {bits \l}; }
+  \node[anchor=east] at (-0.3, 0.5) {adresse virtuelle};
+  \node[draw, fill=black!6, minimum width=14mm] (satp) at (-4, -2.2) {\code{satp}};
+  \draw[fill=omDef!8] (2, -4.6) rectangle (8, -1.6); \node[below] at (5, -4.6) {table racine};
+  \draw[fill=omDef!25] (2, -3.4) rectangle (8, -2.9); \node[font=\tiny] at (5, -3.15) {pointeur};
+  \draw[fill=omThm!8] (14, -4.6) rectangle (20, -1.6); \node[below] at (17, -4.6) {table de niveau 0};
+  \draw[fill=omThm!30] (14, -2.6) rectangle (20, -2.1); \node[font=\tiny] at (17, -2.35) {feuille};
+  \draw[fill=black!5] (26, -4.6) rectangle (32, -1.6); \node[below] at (29, -4.6) {cadre de page};
+  \draw[fill=black!20] (26, -3.9) rectangle (32, -3.5); \node[font=\tiny] at (29, -3.7) {l'octet};
+  \draw[->] (satp.east) -- (2, -2.2);
+  \draw[->, omDef] (5, 0) -- (5, -2.9);
+  \draw[->, omThm] (15, 0) -- (15, -1.6);
+  \draw[->, black!60] (26, 0) -- (27, -3.5);
+  \draw[->] (8, -3.15) -- (14, -3.15);
+  \draw[->] (20, -2.35) -- (26, -2.35);
+\end{tikzpicture}
+\par\smallskip{\small Une traduction Sv32. \code{satp} localise la table racine~; VPN[1] sélectionne l'une de ses 1\,024 entrées, qui pointe vers une table de niveau 0~; VPN[0] sélectionne l'entrée qui s'y trouve, une feuille, qui contient le cadre et les permissions~; le décalage sélectionne l'octet dans le cadre. Deux lectures en mémoire précèdent chaque accès effectué par le programme.}
+\end{omfigure}
+
+Une entrée est valide lorsque son bit V vaut 1. Si ses bits R, W et X valent tous 0, elle pointe vers le niveau suivant~; sinon c'est une feuille, et ces bits indiquent si la \omterm{def:b3:virtual-memory:paging}{page} peut être lue, écrite et exécutée. Une \omterm{def:b3:virtual-memory:paging}{page} ne peut pas être inscriptible sans être lisible. % ledger: b3:sv32-rwx
+Le numéro de \omterm{def:b3:virtual-memory:paging}{page} physique de l'entrée occupe ses 22 bits de poids fort~; suivent deux bits réservés au logiciel, puis D, A, G, U, X, W, R et V. % ledger: b3:sv32-pte
+U autorise l'accès depuis le mode utilisateur, et G marque une correspondance présente dans chaque \omterm{def:b3:virtual-memory:space}{espace d'adressage}. A, le bit \emph{accédé}, enregistre que la \omterm{def:b3:virtual-memory:paging}{page} a été utilisée depuis la dernière remise à zéro de A, et D, le bit \emph{modifié}, indique qu'elle a été écrite. % ledger: b3:sv32-ad
+Une feuille peut aussi apparaître à la racine, en associant d'un coup une \emph{mégapage} entière de 4~Mio. % ledger: b3:sv32-megapage
+
+Les \Cref{lst:b3:virtual-memory:map,lst:b3:virtual-memory:walk} implémentent les tables sur un tableau d'octets de 1~Mio qui joue le rôle de la mémoire physique~: \code{map} installe une \omterm{def:b3:virtual-memory:paging}{page}, en créant sa table de niveau 0 lorsqu'on associe la première \omterm{def:b3:virtual-memory:paging}{page} d'une région de 4~Mio~; \code{translate} parcourt les tables comme le décrit la spécification, en affichant chaque étape.
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/sv32.c}{16}{29}{Les indices et \code{map}. Une entrée est un numéro de cadre décalé de 10 positions vers la gauche, combiné par OU avec ses bits.}\label{lst:b3:virtual-memory:map}
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/sv32.c}{31}{70}{Le parcours. Une entrée absente ou un accès interdit est un \omterm{def:b3:virtual-memory:fault}{défaut de page}~; un accès réussi met A à 1, et D à 1 pour une écriture.}\label{lst:b3:virtual-memory:walk}
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/sv32_demo.c}{7}{22}{Un processus de trois \omterm{def:b3:virtual-memory:paging}{pages}, et quatre accès.}\label{lst:b3:virtual-memory:demo}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/sv32_demo.txt}{Trois traductions et deux défauts. L'écriture dans la \omterm{def:b3:virtual-memory:paging}{page} de code échoue sur les permissions, après un parcours réussi~; la lecture à \code{0x40000000} s'arrête à la racine. Le chargement a positionné le bit A~: l'entrée de la \omterm{def:b3:virtual-memory:paging}{page} de code est devenue \code{0x85b}.}\label{out:b3:virtual-memory:demo}
+
+Pourquoi deux niveaux~? Une table à un seul niveau aurait besoin d'une entrée pour chacune des $2^{20}$ \omterm{def:b3:virtual-memory:paging}{pages}, soit 4~Mio par processus, qu'elles soient associées ou non. Avec deux niveaux, une région de l'\omterm{def:b3:virtual-memory:space}{espace d'adressage} qui n'est pas utilisée coûte une seule entrée vide dans la racine, et les tables de niveau 0 n'existent que pour les régions de 4~Mio qui contiennent quelque chose. La \Cref{out:b3:virtual-memory:size} compte le coût pour trois dispositions.
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/table_size.py}{1}{29}{Mémoire des tables de \omterm{def:b3:virtual-memory:paging}{pages} pour trois dispositions~: un petit programme, un grand tableau, et des \omterm{def:b3:virtual-memory:paging}{pages} dispersées, une par 4~Mio.}\label{lst:b3:virtual-memory:size}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/table_size.txt}{Tables, racine comprise, et leur taille en octets, au total et par \omterm{def:b3:virtual-memory:paging}{page} associée.}\label{out:b3:virtual-memory:size}
+
+Le petit programme, dont le code, le tas, les bibliothèques et la pile sont éloignés les uns des autres, a besoin de cinq tables, soit 20~Kio, contre les 4~Mio d'un seul niveau. Un grand tableau dense coûte 4 octets par \omterm{def:b3:virtual-memory:paging}{page}, la taille de ses entrées. La disposition dispersée est le pire cas~: chaque \omterm{def:b3:virtual-memory:paging}{page} apporte une table qui lui est propre, soit 4\,160 octets de tables par \omterm{def:b3:virtual-memory:paging}{page} de données. Avec des adresses de 64 bits, l'écart se creuse~: Sv39 de RISC-V utilise trois niveaux pour un \omterm{def:b3:virtual-memory:space}{espace d'adressage} de 39 bits, % ledger: b3:sv39
+et ses modes Sv48 et Sv57 en utilisent quatre et cinq. % ledger: b3:sv48-sv57
+ Certains processeurs utilisaient à la place une \omterm{def:b3:virtual-memory:paging}{table des pages} \emph{inversée}, une entrée par cadre physique, parcourue par hachage du numéro de \omterm{def:b3:virtual-memory:paging}{page} virtuelle~: sa taille suit la mémoire physique, et non l'\omterm{def:b3:virtual-memory:space}{espace d'adressage}, mais partager un cadre entre deux processus devient délicat.
+
+\section{Le cache de traduction d'adresses}\label{sec:b3:virtual-memory:tlb}
+
+Deux lectures de mémoire supplémentaires à chaque accès rendraient un programme qui lit la mémoire à chaque étape jusqu'à trois fois plus lent. Les programmes ont de la localité, et les mêmes quelques \omterm{def:b3:virtual-memory:paging}{pages} sont traduites encore et encore~; le processeur conserve les traductions récentes dans un petit cache.
+
+\begin{definition}[Cache de traduction d'adresses, portée du TLB, identifiant d'espace d'adressage]\label{def:b3:virtual-memory:tlb}
+Un \emph{cache de traduction d'adresses}\index{cache de traduction d'adresses} (TLB\index{TLB}) est un cache de traductions récentes, du numéro de \omterm{def:b3:virtual-memory:paging}{page} virtuelle vers l'\omterm{def:b3:virtual-memory:paging}{entrée de la table des pages}, interrogé à chaque accès. En cas de succès, l'accès utilise la traduction mise en cache~; en cas de défaut, le processeur (ou, sur certains processeurs, le noyau) parcourt la \omterm{def:b3:virtual-memory:paging}{table des pages} et enregistre le résultat. La \emph{portée du TLB}\index{portée du TLB} est la mémoire que ses entrées couvrent d'un coup~: le nombre d'entrées multiplié par la taille de \omterm{def:b3:virtual-memory:paging}{page}. Un \emph{identifiant d'espace d'adressage}\index{identifiant d'espace d'adressage} (ASID) est un numéro qui marque chaque entrée avec l'\omterm{def:b3:virtual-memory:space}{espace d'adressage} auquel elle appartient.
+\end{definition}
+
+Avec un taux de succès du \omterm{def:b3:virtual-memory:tlb}{TLB} $h$, un temps d'accès mémoire $m$ et un parcours de $L$ lectures en cas de défaut, le temps moyen d'un accès est
+\[ m + (1 - h)\, L\, m, \]
+Ainsi, avec deux niveaux et $h = 0.99$, un accès coûte 2~\% de plus que sans traduction. Le taux de succès dépend de l'ordre des accès. Le \Cref{lst:b3:virtual-memory:tlb} simule un \omterm{def:b3:virtual-memory:tlb}{TLB} de 16 à 128 entrées en calculant la somme d'une matrice de $1\,024 \times 1\,024$ nombres de 4 octets, chaque ligne remplissant exactement une \omterm{def:b3:virtual-memory:paging}{page}.
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/tlb.c}{10}{25}{Un \omterm{def:b3:virtual-memory:tlb}{TLB} totalement associatif avec remplacement LRU~: \code{access_page} trouve une entrée ou la recharge.}\label{lst:b3:virtual-memory:tlb}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/tlb.txt}{Taux de succès du \omterm{def:b3:virtual-memory:tlb}{TLB} pour trois ordres de parcours de la même somme, selon le nombre d'entrées.}\label{out:b3:virtual-memory:tlb}
+
+Par lignes, chaque \omterm{def:b3:virtual-memory:paging}{page} sert 1\,024 fois de suite~: un défaut par \omterm{def:b3:virtual-memory:paging}{page}, quelle que soit la taille du \omterm{def:b3:virtual-memory:tlb}{TLB}. Par colonnes, chaque accès touche la ligne suivante, donc une nouvelle \omterm{def:b3:virtual-memory:paging}{page}, et les 1\,024 \omterm{def:b3:virtual-memory:paging}{pages} ne reviennent qu'après toutes les autres~: chaque accès est un défaut, même avec 128 entrées, parce que les \omterm{def:b3:virtual-memory:paging}{pages} utilisées dépassent largement la portée, 512~Kio. Par bandes de 32 lignes, le programme réutilise 32 \omterm{def:b3:virtual-memory:paging}{pages} avant de passer à la suite~: un \omterm{def:b3:virtual-memory:tlb}{TLB} de 32 entrées ou plus les contient toutes, et un \omterm{def:b3:virtual-memory:tlb}{TLB} de 16 entrées rate à chaque fois. Les grandes \omterm{def:b3:virtual-memory:paging}{pages} augmentent la portée~: une entrée de mégapage couvre autant que 1\,024 petites \omterm{def:b3:virtual-memory:paging}{pages}.
+
+Un \omterm{def:b3:kernel-and-scheduling:switch}{changement de contexte} modifie \code{satp}, et avec lui toute traduction. Sans marquage, le noyau doit vider tout le \omterm{def:b3:virtual-memory:tlb}{TLB}, et le processus suivant commence par des défauts. Avec un ASID, conservé dans \code{satp} à côté de la racine de la \omterm{def:b3:virtual-memory:paging}{table des pages} et large de 9 bits au plus en Sv32, les entrées de plusieurs processus coexistent. % ledger: b3:rv-asid
+Quand le noyau modifie une \omterm{def:b3:virtual-memory:paging}{table des pages}, il doit aussi le signaler au processeur~: sur RISC-V, l'instruction \code{sfence.vma} invalide les traductions en cache, pour une adresse ou toutes, pour un ASID donné ou pour tous. % ledger: b3:rv-sfence
+
+\section{Pagination à la demande et remplacement de pages}\label{sec:b3:virtual-memory:replacement}
+
+\begin{definition}[Défaut de page, pagination à la demande]\label{def:b3:virtual-memory:fault}
+Un \emph{défaut de page}\index{défaut de page} est l'exception que lève le processeur lorsqu'une traduction échoue~: aucune entrée valide, ou un accès que l'entrée n'autorise pas. Avec la \emph{pagination à la demande}\index{pagination à la demande}, le noyau n'installe une \omterm{def:b3:virtual-memory:paging}{page} que lorsque le programme la touche pour la première fois~: le défaut est la requête.
+\end{definition}
+
+Le gestionnaire de défauts du noyau lit l'adresse fautive dans un registre que le \omterm{def:b3:kernel-and-scheduling:interrupt}{déroutement} a rempli, \code{stval} sur RISC-V, % ledger: b3:rv-stval
+trouve à quelle zone du processus elle appartient, et décide. Une adresse hors de toute zone est une erreur~: le processus reçoit un signal, en général fatal, la fameuse faute de segmentation. Sinon, le gestionnaire trouve un cadre libre, le remplit (de zéros pour une nouvelle \omterm{def:b3:virtual-memory:paging}{page} de tas ou de pile, depuis le fichier pour une \omterm{def:b3:virtual-memory:paging}{page} de code ou de \omterm{def:b3:virtual-memory:cow}{fichier projeté en mémoire}, depuis la zone d'échange pour une \omterm{def:b3:virtual-memory:paging}{page} évincée plus tôt), écrit l'entrée, et revient à l'instruction fautive, qui s'exécute de nouveau et réussit. Un défaut qui ne nécessite aucun accès au disque est un défaut \emph{mineur}~; celui qui doit attendre le disque est un défaut \emph{majeur}, et coûte des millisecondes au lieu de microsecondes.
+
+Quand aucun cadre n'est libre, il faut en reprendre un à une autre \omterm{def:b3:virtual-memory:paging}{page}, après l'avoir réécrite sur le disque si elle est modifiée. Laquelle~? Le choix relève d'une politique de remplacement, comme pour un cache, mais les \omterm{def:b3:virtual-memory:fault}{défauts de page} coûtent si cher que le noyau peut se permettre de réfléchir. LRU, rappelé plus haut, s'applique aux \omterm{def:b3:virtual-memory:paging}{pages} non modifiées.
+
+\begin{definition}[Remplacement optimal, algorithme de l'horloge, bit de seconde chance]\label{def:b3:virtual-memory:replacement}
+Le \emph{remplacement optimal}\index{remplacement optimal} (OPT) évince la \omterm{def:b3:virtual-memory:paging}{page} dont la prochaine utilisation est la plus lointaine dans le futur. L'\emph{algorithme de l'horloge}\index{algorithme de l'horloge} range les cadres en cercle, avec une aiguille~; chaque cadre possède un \emph{bit de seconde chance}\index{bit de seconde chance}, mis à 1 lorsque sa \omterm{def:b3:virtual-memory:paging}{page} est utilisée. Pour évincer, l'aiguille avance~: un cadre dont le bit est à 1 le voit remis à 0 et est ignoré~; le premier cadre dont le bit est à 0 est évincé.
+\end{definition}
+
+OPT exige de connaître le futur, donc aucun noyau ne peut l'exécuter~; c'est l'étalon auquel les autres sont comparés, et il est optimal (l'exercice~\ref{exo:b3:virtual-memory:7}). LRU demande une estampille à chaque accès, que seul le matériel pourrait tenir à jour. L'\omterm{def:b3:virtual-memory:replacement}{algorithme de l'horloge} exige un bit par \omterm{def:b3:virtual-memory:paging}{page}, que le matériel met à jour gratuitement~: c'est le bit A de l'\omterm{def:b3:virtual-memory:paging}{entrée de la table des pages}. Elle approche LRU~: une \omterm{def:b3:virtual-memory:paging}{page} utilisée depuis le dernier passage de l'aiguille survit à un tour de plus.
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/replace.py}{5}{27}{FIFO évince la \omterm{def:b3:virtual-memory:paging}{page} chargée en premier~; LRU la \omterm{def:b3:virtual-memory:paging}{page} utilisée le moins récemment.}\label{lst:b3:virtual-memory:fifo}
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/replace.py}{29}{54}{\omterm{def:b3:virtual-memory:replacement}{Algorithme de l'horloge} et OPT.}\label{lst:b3:virtual-memory:clock}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/replace.txt}{Défauts de chaque politique avec 1 à 5 cadres, sur deux suites de références.}\label{out:b3:virtual-memory:replace}
+
+La première suite est celle que L.~A. Belady, R.~A. Nelson et G.~S. Shedler ont publiée en 1969. % ledger: b3:belady-nelson-shedler-1969
+FIFO fait 9 défauts avec 3 cadres et 10 avec 4. Plus de mémoire, plus de défauts.
+
+\begin{definition}[Anomalie de Belady, algorithme à pile]\label{def:b3:virtual-memory:belady}
+L'\emph{anomalie de Belady}\index{anomalie de Belady} est une suite de références sur laquelle une politique fait plus de défauts avec $f + 1$ cadres qu'avec $f$. Une politique est un \emph{algorithme à pile}\index{algorithme à pile} si, pour toute suite de références et à chaque instant, l'ensemble des \omterm{def:b3:virtual-memory:paging}{pages} qu'elle détient avec $f$ cadres est contenu dans celui qu'elle détient avec $f + 1$ cadres.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.72\linewidth, height=5.2cm, xmin=0.7, xmax=5.3, ymin=4, ymax=13,
+      xtick={1, 2, 3, 4, 5}, xlabel={cadres}, ylabel={défauts de page}, legend pos=south west,
+      legend cell align=left]
+    \addplot[omThm, thick, mark=*] table[x=frames, y=FIFO]
+      {code/bachelor-3/11-virtual-memory/figures/faults.dat};
+    \addlegendentry{FIFO (et horloge)}
+    \addplot[omDef, thick, mark=square*] table[x=frames, y=LRU]
+      {code/bachelor-3/11-virtual-memory/figures/faults.dat};
+    \addlegendentry{LRU}
+    \addplot[omMeth, thick, mark=triangle*] table[x=frames, y=OPT]
+      {code/bachelor-3/11-virtual-memory/figures/faults.dat};
+    \addlegendentry{OPT}
+    \node[omThm, font=\scriptsize, anchor=south] at (axis cs:4, 10.2) {anomalie~: 9 $\to$ 10};
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Défauts sur la suite de Belady 1 2 3 4 1 2 5 1 2 3 4 5, issus de la \cref{out:b3:virtual-memory:replace}. LRU et OPT ne font jamais plus de défauts avec plus de cadres~; FIFO, et l'horloge avec lui, fait un défaut de plus avec 4 cadres qu'avec 3.}
+\end{omfigure}
+
+\begin{theorem}[Les algorithmes à pile sont exempts d'anomalie]\label{thm:b3:virtual-memory:stack}
+Un \omterm{def:b3:virtual-memory:belady}{algorithme à pile} ne fait jamais plus de défauts avec $f + 1$ cadres qu'avec $f$, quelle que soit la suite de références.
+\end{theorem}
+
+\begin{proof}
+Une référence qui ne fait pas défaut avec $f$ cadres trouve sa \omterm{def:b3:virtual-memory:paging}{page} parmi les \omterm{def:b3:virtual-memory:paging}{pages} détenues avec $f$ cadres, donc, par inclusion, parmi celles détenues avec $f + 1$~: elle ne fait pas défaut là non plus. Les défauts avec $f + 1$ cadres sont donc parmi ceux avec $f$.
+\end{proof}
+
+LRU est un \omterm{def:b3:virtual-memory:belady}{algorithme à pile}~: avec $f$ cadres, il détient les $f$ \omterm{def:b3:virtual-memory:paging}{pages} utilisées le plus récemment, qui sont parmi les $f + 1$ utilisées le plus récemment (l'exercice~\ref{exo:b3:virtual-memory:10} rédige la preuve complète). OPT en est un aussi. FIFO n'en est pas un~: après 1~2~3~4~1~2~5, FIFO détient $\{1, 2, 5\}$ avec 3 cadres et $\{2, 3, 4, 5\}$ avec 4. Les \omterm{def:b3:virtual-memory:belady}{algorithmes à pile} ont été définis par R.~L. Mattson, J. Gecsei, D.~R. Slutz et I.~L. Traiger en 1970, dans un article sur l'évaluation des hiérarchies de stockage. % ledger: b3:mattson-1970
+
+\begin{definition}[Ensemble de travail, écroulement]\label{def:b3:virtual-memory:working-set}
+L'\emph{ensemble de travail}\index{ensemble de travail} d'un processus à l'instant $t$, pour une fenêtre $\Delta$, est l'ensemble des \omterm{def:b3:virtual-memory:paging}{pages} qu'il a utilisées pendant les $\Delta$ dernières références. L'\emph{écroulement}\index{ecroulement@écroulement} est l'effondrement d'un système dont les processus n'ont pas tous leur ensemble de travail en mémoire~: chacun évince des \omterm{def:b3:virtual-memory:paging}{pages} qu'un autre va réclamer aussitôt, et la machine passe son temps à subir des \omterm{def:b3:virtual-memory:fault}{défauts de page} au lieu de travailler.
+\end{definition}
+
+La seconde suite de la \cref{out:b3:virtual-memory:replace} montre la falaise en miniature~: une boucle sur 5 \omterm{def:b3:virtual-memory:paging}{pages} fait un défaut à chaque référence avec 4 cadres ou moins, avec FIFO, LRU et l'horloge, et ne fait que 5 défauts dès que 5 cadres contiennent la boucle. Le remède à l'\omterm{def:b3:virtual-memory:working-set}{écroulement} n'est pas une meilleure politique mais moins de processus~: le noyau en suspend certains jusqu'à ce que les \omterm{def:b3:virtual-memory:working-set}{ensembles de travail} des autres tiennent en mémoire. Peter Denning a proposé le modèle de l'\omterm{def:b3:virtual-memory:working-set}{ensemble de travail} en 1968. % ledger: b3:denning-1968
+
+\section{Copie sur écriture et fichiers projetés en mémoire}\label{sec:b3:virtual-memory:cow}
+
+\begin{definition}[Copie sur écriture, fichier projeté en mémoire]\label{def:b3:virtual-memory:cow}
+La \emph{copie sur écriture}\index{copie sur écriture} partage une \omterm{def:b3:virtual-memory:paging}{page} entre deux \omterm{def:b3:virtual-memory:space}{espaces d'adressage}, projetée en lecture seule dans les deux, et ne la copie que lorsque l'un d'eux écrit, dans le gestionnaire de \omterm{def:b3:virtual-memory:fault}{défauts de page}. Un \emph{fichier projeté en mémoire}\index{fichier projeté en mémoire} est un fichier dont les octets sont projetés dans un \omterm{def:b3:virtual-memory:space}{espace d'adressage}~: les chargements lisent le fichier, et les écritures, dans une projection partagée, le modifient.
+\end{definition}
+
+\code{fork} copie l'\omterm{def:b3:virtual-memory:space}{espace d'adressage} d'un processus~; copier chaque \omterm{def:b3:virtual-memory:paging}{page} le rendrait lent et, lorsque l'enfant remplace son programme aussitôt, inutile. Linux implémente \code{fork} avec \omterm{def:b3:virtual-memory:cow}{copie sur écriture}~: ce qu'il duplique, ce sont les \omterm{def:b3:virtual-memory:paging}{tables des pages}. % ledger: b3:linux-fork-cow
+Le \Cref{lst:b3:virtual-memory:cow} mesure ce phénomène avec le nombre de \omterm{def:b3:virtual-memory:fault}{défauts de page} mineurs, c'est-à-dire ceux traités sans aucun accès au disque, que \code{getrusage} tient pour chaque processus. % ledger: b3:linux-minflt
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/cow.c}{26}{51}{Un parent touche 4\,096 \omterm{def:b3:virtual-memory:paging}{pages}, fait un fork, et l'enfant les lit, les écrit, puis les écrit de nouveau.}\label{lst:b3:virtual-memory:cow}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/cow.txt}{\omterm{def:b3:virtual-memory:fault}{Défauts de page} mineurs sur la machine laptop. Le premier accès à une \omterm{def:b3:virtual-memory:paging}{page} provoque un défaut (\omterm{def:b3:virtual-memory:fault}{pagination à la demande})~; la lecture d'une \omterm{def:b3:virtual-memory:paging}{page} partagée ne coûte rien~; la première écriture dans chaque \omterm{def:b3:virtual-memory:paging}{page} la copie~; la seconde écriture ne coûte rien.}\label{out:b3:virtual-memory:cow}
+
+Les 4\,097 défauts du parent sont ses 4\,096 \omterm{def:b3:virtual-memory:paging}{pages}, chacune installée au premier accès, plus un autre ailleurs dans le programme. Les lectures de l'enfant ne font aucun défaut~: \code{fork} a copié les entrées, qui pointent toujours vers les cadres du parent. Ses écritures font un défaut par \omterm{def:b3:virtual-memory:paging}{page}, et chaque défaut copie une \omterm{def:b3:virtual-memory:paging}{page}. Le parent lit toujours 1~: les écritures de l'enfant sont allées dans ses propres copies.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=6mm, >=Stealth,
+  e/.style={draw, minimum width=15mm, minimum height=5mm, inner sep=1pt},
+  f/.style={draw, minimum width=13mm, minimum height=6mm, align=center}]
+  \begin{scope}
+    \node[font=\small] at (1.6, 2.4) {après \code{fork}};
+    \node[e, fill=omDef!10] (p) at (0, 1) {parent~: R};
+    \node[e, fill=omThm!10] (c) at (0, -0.2) {enfant~: R};
+    \node[f, fill=black!6] (fr) at (3, 0.4) {cadre 7\\1 1 1 \dots};
+    \draw[->] (p.east) -- (fr.west); \draw[->] (c.east) -- (fr.west);
+  \end{scope}
+  \draw[->, thick] (4.2, 0.4) -- node[above, align=center] {écriture de l'enfant~:\\défaut de page} (6.2, 0.4);
+  \begin{scope}[xshift=75mm]
+    \node[font=\small] at (1.6, 2.4) {après la copie};
+    \node[e, fill=omDef!10] (p2) at (0, 1) {parent~: R};
+    \node[e, fill=omThm!10] (c2) at (0, -0.2) {enfant~: RW};
+    \node[f, fill=black!6] (f7) at (3, 1.2) {cadre 7\\1 1 1 \dots};
+    \node[f, fill=omThm!12] (f9) at (3, -0.4) {cadre 9\\2 1 1 \dots};
+    \draw[->] (p2.east) -- (f7.west); \draw[->] (c2.east) -- (f9.west);
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b3:virtual-memory:cow}{Copie sur écriture}, pour une \omterm{def:b3:virtual-memory:paging}{page}. Après \code{fork}, les deux entrées pointent vers le même cadre, en lecture seule. L'écriture de l'enfant provoque un défaut~; le gestionnaire copie le cadre, fait pointer l'entrée de l'enfant vers la copie, en écriture autorisée, et l'écriture s'exécute de nouveau. L'entrée du parent reste en lecture seule~: sa prochaine écriture provoque aussi un défaut, et le gestionnaire, constatant que le cadre n'est plus partagé, rend l'entrée inscriptible sans copier.}
+\end{omfigure}
+
+Une projection partagée d'un fichier transforme le fichier en mémoire~: \code{mmap} renvoie une adresse, les \omterm{def:b3:virtual-memory:paging}{pages} sont remplies à partir du fichier au premier accès, et une écriture dans une \omterm{def:b3:virtual-memory:paging}{page} la marque comme modifiée~; le noyau réécrit les \omterm{def:b3:virtual-memory:paging}{pages} modifiées dans le fichier, au plus tard lorsque \code{msync} le demande. % ledger: b3:linux-map-shared
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/mmap_file.c}{10}{32}{Un fichier modifié sur place par des écritures en mémoire.}\label{lst:b3:virtual-memory:mmap}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/mmap_file.txt}{Le fichier, relu avec \code{read}, contient les écritures.}\label{out:b3:virtual-memory:mmap}
+
+Le même mécanisme charge les programmes~: le noyau projette les \omterm{def:b3:virtual-memory:paging}{pages} de code du fichier du programme, qui ne sont lues sur le disque qu'au moment de leur exécution~; et deux processus qui projettent la même bibliothèque en partagent les cadres.
+
+\begin{history}[Pagination]
+L.~A. Belady publia en 1966 une étude sur les algorithmes de remplacement pour un ordinateur à \omterm{def:b3:virtual-memory:space}{mémoire virtuelle}. % ledger: b3:belady-1966
+Peter Denning publia le modèle de l'\omterm{def:b3:virtual-memory:working-set}{ensemble de travail} en mai 1968. % ledger: b3:denning-1968
+Belady, Nelson et Shedler décrivirent l'anomalie en juin 1969, % ledger: b3:belady-nelson-shedler-1969
+et Mattson, Gecsei, Slutz et Traiger les \omterm{def:b3:virtual-memory:belady}{algorithmes à pile} en 1970. % ledger: b3:mattson-1970
+\end{history}
+
+\section{Exercices}\label{sec:b3:virtual-memory:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtual-memory:1}
+Décomposer l'\omterm{def:b3:virtual-memory:space}{adresse virtuelle} Sv32 \code{0x7ffff123}. Dans le processus du \cref{lst:b3:virtual-memory:demo} (racine dans le cadre~1, la \omterm{def:b3:virtual-memory:paging}{page} de pile dans le cadre~6, sa table de niveau~0 dans le cadre~7), quelles sont les deux adresses d'entrée que la marche lit, et quelle est l'\omterm{def:b3:virtual-memory:space}{adresse physique}~?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtual-memory:2}
+Un accès mémoire prend 80~ns, une consultation du \omterm{def:b3:virtual-memory:tlb}{TLB} ne prend aucun temps supplémentaire, et un défaut du \omterm{def:b3:virtual-memory:tlb}{TLB} une marche de deux lectures en mémoire. Quel est le temps d'accès moyen avec un taux de succès de 99~\%, puis de 99.9~\%~? Quel taux de succès maintient le ralentissement sous 5~\%~?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtual-memory:3}
+Compter les défauts de LRU avec 3 cadres sur 7 0 1 2 0 3 0 4 2 3.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtual-memory:4}
+Le \Cref{lst:b3:virtual-memory:demo} ajoute la ligne \code{translate(root, 0x10001000, 'r', &pa);}. Prédire ce qu'elle affiche.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:5}
+Une première version de \code{sv32.c} définissait son indice comme ci-dessous. Les lectures dans le premier kilooctet d'une \omterm{def:b3:virtual-memory:paging}{page} projetée fonctionnent~; une lecture à partir de \code{0x10000abc} provoque un défaut bien que la \omterm{def:b3:virtual-memory:paging}{page} \code{0x10000000} soit projetée. Expliquer, puis corriger.
+
+\omcode{code/bachelor-3/11-virtual-memory/exercises/ex5_vpn_bug.h}{2}{2}{L'indice tel qu'il a d'abord été écrit.}\label{lst:b3:virtual-memory:vpnbug}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:6}
+Écrire clock avec un bit de modification~: les références sont (\omterm{def:b3:virtual-memory:paging}{page}, \code{'r'} ou \code{'w'})~; pour évincer, l'aiguille regarde d'abord, sur un tour complet et sans rien changer, une \omterm{def:b3:virtual-memory:paging}{page} ni utilisée ni modifiée~; à défaut, sur un tour de plus, une \omterm{def:b3:virtual-memory:paging}{page} non utilisée, en effaçant les bits des \omterm{def:b3:virtual-memory:paging}{pages} qu'elle traverse~; et elle recommence. Compter les défauts et les écritures différées. Sur (1, w), (2, r), (3, r), (4, r) avec 3 cadres, quelle \omterm{def:b3:virtual-memory:paging}{page} évince-t-il, et quelle \omterm{def:b3:virtual-memory:paging}{page} évince clock ordinaire~?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:7}
+Montrer que OPT fait le moins de défauts possible sur toute chaîne de références, pour tout nombre de cadres.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:8}
+Un processus a 64~Kio de code à \code{0x00400000}, 8~Mio de tas à \code{0x20000000}, et 64~Kio de pile juste sous \code{0x80000000}. Combien de \omterm{def:b3:virtual-memory:paging}{pages} de tables de \omterm{def:b3:virtual-memory:paging}{pages} Sv32 lui faut-il~?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:9}
+Dans le \cref{lst:b3:virtual-memory:cow}, le fils écrit d'abord une \omterm{def:b3:virtual-memory:paging}{page} sur deux, puis lit chaque \omterm{def:b3:virtual-memory:paging}{page}, puis écrit chaque \omterm{def:b3:virtual-memory:paging}{page}. Prédire les trois comptes de défauts mineurs.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:virtual-memory:10}
+Montrer que LRU est un \omterm{def:b3:virtual-memory:belady}{algorithme à pile}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:virtual-memory:11}
+Pour tout $k$, construire une chaîne de références sur laquelle clock fait environ $k$ fois plus de défauts que LRU avec le même nombre de cadres (on la choisit).
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:virtual-memory:12}
+Sv39 traduit des \omterm{def:b3:virtual-memory:space}{adresses virtuelles} de 39~bits avec des \omterm{def:b3:virtual-memory:paging}{pages} de 4~Kio à travers trois niveaux de tables de $2^9$ entrées de huit octets, et autorise aussi des mégapages de 2~Mio et des gigapages de 1~Gio. % ledger: b3:sv39
+Calculer la \omterm{def:b3:virtual-memory:tlb}{portée du TLB} de 64 entrées avec chaque taille de \omterm{def:b3:virtual-memory:paging}{page}, et les \omterm{def:b3:virtual-memory:paging}{pages} de tables nécessaires pour projeter un tableau de 1~Gio aligné sur 1~Gio avec de petites \omterm{def:b3:virtual-memory:paging}{pages}, avec des mégapages, et avec une seule gigapage. Comparer avec Sv32 dans la \cref{out:b3:virtual-memory:size}.
+\end{exercise}
+
+\section{Problème du week-end}\label{sec:b3:virtual-memory:problem}
+
+\begin{problem}[{Problème du week-end --- Anomalie de Belady}]\label{pb:b3:virtual-memory:1}
+Plus de mémoire ne devrait jamais nuire. Ce problème vérifie l'affirmation sur FIFO à la main, définit ce qui rend une politique sûre, cherche dans toutes les chaînes courtes des contre-exemples, et démontre que les politiques \omterm{def:b3:type-systems:safety}{sûres} le sont effectivement.
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/belady_search.py}{5}{37}{Toutes les chaînes à renommage près, \omterm{def:b3:lexical-analysis:scanner}{étendues} une référence à la fois, en gardant l'état de FIFO et de LRU à 3 et à 4 cadres.}\label{lst:b3:virtual-memory:search}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/belady_search.txt}{La recherche, de longueurs 1 à 12, et les chaînes anormales trouvées.}\label{out:b3:virtual-memory:search}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie I --- FIFO à la main.}
+\begin{enumerate}
+\item Exécuter FIFO avec 3 cadres sur 1 2 3 4 1 2 5 1 2 3 4 5, en écrivant les cadres après chaque référence. Compter les défauts.
+\item Recommencer avec 4 cadres.
+\item À partir de quelle référence l'exécution à 4 cadres détient-elle des \omterm{def:b3:virtual-memory:paging}{pages} que l'exécution à 3 cadres a évincées, et quelles références ne provoquent alors de défaut qu'avec 4 cadres~?
+\item Clock produit les mêmes comptes dans la \cref{out:b3:virtual-memory:replace}. Pourquoi clock se comporte-t-il exactement comme FIFO sur cette chaîne avec 3 cadres~?
+\item Exécuter OPT à la main avec 3 cadres~: quelle \omterm{def:b3:virtual-memory:paging}{page} évince-t-il à chaque défaut~?
+\item Quel est le plus petit nombre de défauts qu'une politique puisse faire sur cette chaîne, quel que soit le nombre de cadres, et pourquoi~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie II --- La propriété de pile.}
+\begin{enumerate}[resume]
+\item Donner les \omterm{def:b3:virtual-memory:paging}{pages} de FIFO avec 3 puis avec 4 cadres après 1 2 3 4 1 2 5. L'inclusion de la définition est-elle vraie~?
+\item Donner les \omterm{def:b3:virtual-memory:paging}{pages} de LRU au même instant.
+\item Montrer que l'inclusion à chaque instant implique que tout succès avec $f$ cadres est un succès avec $f + 1$.
+\item Clock peut-il être un \omterm{def:b3:virtual-memory:belady}{algorithme à pile}~? Répondre à partir de la \cref{out:b3:virtual-memory:replace}.
+\item LRU détient les $f$ \omterm{def:b3:virtual-memory:paging}{pages} utilisées le plus récemment. Décrire de la même façon les \omterm{def:b3:virtual-memory:paging}{pages} de FIFO, et dire pourquoi cette description dépend de $f$.
+\item Expliquer comment un seul passage sur une chaîne peut alors donner les défauts de LRU pour tous les nombres de cadres à la fois.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie III --- La recherche.}
+\begin{enumerate}[resume]
+\item Pourquoi la recherche ne peut-elle considérer que les chaînes dans lesquelles la \omterm{def:b3:virtual-memory:paging}{page} $k + 1$ apparaît pour la première fois après la \omterm{def:b3:virtual-memory:paging}{page} $k$~?
+\item Les nombres de chaînes sont 1, 2, 5, 15, 52, \dots~: vérifier les quatre premiers en listant les chaînes.
+\item Quelle est la longueur de la plus courte chaîne anormale pour FIFO avec 3 et 4 cadres, et combien de \omterm{def:b3:virtual-memory:paging}{pages} utilise-t-elle~?
+\item Combien de chaînes anormales de cette longueur existe-t-il, et que partagent-elles~?
+\item Certaines chaînes anormales utilisent 6 ou 7 \omterm{def:b3:virtual-memory:paging}{pages}. Que font les \omterm{def:b3:virtual-memory:paging}{pages} supplémentaires~?
+\item Que montre la colonne de LRU, et pourquoi n'est-ce pas une surprise~?
+\item Le nombre de chaînes croît plus vite que toute puissance d'une base fixe. Pourquoi la recherche peut-elle tout de même se permettre la longueur 12~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie IV --- La preuve.}
+\begin{enumerate}[resume]
+\item Démontrer le \cref{thm:b3:virtual-memory:stack} à partir de la question 9.
+\item En déduire que LRU ne présente jamais l'anomalie, en utilisant l'exercice~\ref{exo:b3:virtual-memory:10}.
+\item Pourquoi la recherche ne prouve-t-elle pas que FIFO ne présente aucune anomalie avec 2 et 3 cadres~?
+\item Pourquoi FIFO n'est-il pas un \omterm{def:b3:virtual-memory:belady}{algorithme à pile}, en une phrase~?
+\item Clock présente l'anomalie, et pourtant les noyaux utilisent clock plutôt que LRU. Pourquoi~?
+\item Résumer~: quelles politiques peuvent présenter l'anomalie, quelle est la longueur minimale d'une chaîne anormale, et pourquoi LRU ne peut jamais en présenter une~?
+\end{enumerate}
+\end{problem}

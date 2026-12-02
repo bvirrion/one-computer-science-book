@@ -1,0 +1,481 @@
+% Book 4, Year 2, chapter 20 -- The application layer: DNS, HTTP and TLS.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 20.
+\chapter{La couche application~: DNS, HTTP et TLS}\label{ch:b2:application-layer}
+
+Un programme demande la page à \code{http://www.brenmoor.test/}, comme le fait un navigateur lorsqu'on saisit une adresse~:
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/visit.txt}{Une première visite~: une recherche de nom, une connexion, une
+requête, une page.}\label{out:b2:application-layer:hook}
+
+Trois protocoles interviennent. Le \emph{système de noms} transforme le nom en adresse, TCP ouvre une connexion vers elle, et
+HTTP transporte la requête et la page. Les trois serveurs sont des programmes propres à ce chapitre, qui s'exécutent sur cette machine~:
+le serveur de noms écoute sur le port UDP 44202 et le serveur web sur le port TCP 44203. Ce chapitre les construit,
+en respectant les formats réels, puis ajoute la couche qui rend l'échange confidentiel, TLS, et compte
+ce que coûte une première visite en allers-retours.
+
+\begin{recall}
+Au livre~1, un nom comme \code{library.brenmoor.example} est recherché dans le système de noms, qui répond par une
+adresse. Au livre~2, une requête HTTP nomme une méthode et un chemin, et la réponse porte un statut, des en-têtes et un corps~; une
+connexion sécurisée utilise des clés et un certificat signé par une autorité de confiance. Du \cref{ch:b2:sockets}~: \omterm{def:b2:sockets:socket}{sockets} et
+ports. Du \cref{ch:b2:transport-layer}~: datagrammes UDP, la poignée de main de TCP et son \omterm{def:b2:application-layer:streams}{flux} d'octets.
+\end{recall}
+
+\section{Le système de noms}\label{sec:b2:application-layer:dns}
+
+% ledger: b2:test-tld
+% ledger: b2:dns-zone
+\begin{definition}[Nom de domaine, système de noms, zone]\label{def:b2:application-layer:dns}
+Un \emph{nom de domaine}\index{nom de domaine} est une suite d'étiquettes écrites du plus précis au plus général,
+comme \code{www.brenmoor.test}~; les noms forment un arbre dont la racine a le nom vide. Le \emph{système de noms de domaine}
+(DNS)\index{système de noms de domaine} est la base de données répartie qui associe des noms à des données, comme des adresses. Elle est découpée en
+\emph{zones}\index{zone (DNS)}~: une zone est une partie de l'arbre dont les données sont conservées par une organisation, et elle peut
+\emph{déléguer} un sous-arbre à une autre zone.
+\end{definition}
+
+Le nom \code{.test} est réservé aux tests, donc aucun vrai serveur ne répond pour lui~: la zone de la ville,
+\code{brenmoor.test}, vit uniquement dans les programmes de ce chapitre.
+
+\begin{definition}[Résolveur, serveur faisant autorité]\label{def:b2:application-layer:resolver}
+Un \emph{serveur faisant autorité}\index{serveur faisant autorité} d'une zone répond pour les noms de cette zone, et pour les
+noms d'un sous-arbre délégué, il répond par un \emph{renvoi}~: les noms et adresses des serveurs de ce sous-arbre. Un
+\emph{résolveur}\index{résolveur} trouve les données d'un nom. Dans la \emph{résolution itérative}, il interroge lui-même les serveurs,
+en suivant les renvois depuis la racine~; dans la \emph{résolution récursive}, il confie tout le travail à un autre
+résolveur, qui renvoie seulement la réponse finale.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, n/.style={draw, rounded corners=2pt, inner sep=2pt, fill=white},
+    q/.style={-{Stealth[length=1.6mm]}, omThm, thick}]
+\node[n] (root) at (4,3.3) {racine (nom vide)};
+\node[n] (ex) at (2.4,2.2) {\code{example}}; \node[n] (test) at (5.2,2.2) {\code{test}};
+\node[n] (bren) at (5.2,1.1) {\code{brenmoor.test}};
+\node[n] (www) at (2.4,0) {\code{www}}; \node[n] (mail) at (4.0,0) {\code{mail}};
+\node[n] (library) at (5.6,0) {\code{library}}; \node[n] (ns) at (7.2,0) {\code{ns}};
+\draw (root) -- (test); \draw (root) -- (ex); \draw (test) -- (bren);
+\foreach \l in {www, mail, library, ns} {\draw (bren) -- (\l);}
+\draw[omDef, dashed, rounded corners=6pt] (1.7,-0.8) rectangle (7.9,1.45);
+\node[text=omDef, anchor=south east] at (7.85,-0.77) {zone \code{brenmoor.test}};
+\node[n, fill=omDef!12] (res) at (10,2.2) {résolveur};
+\draw[q] (res) to[bend right=12] node[above, text=omThm] {1} (root.east);
+\draw[q] (res) -- node[above, text=omThm] {2} (test);
+\draw[q] (res) to[bend left=10] node[above, text=omThm] {3} (bren.east);
+\end{tikzpicture}
+\par\smallskip{\small Extrait de l'arbre des noms. Les serveurs de la racine renvoient le \omterm{def:b2:application-layer:resolver}{résolveur} vers ceux de \code{test} (requête 1),
+qui le renvoient vers ceux de \code{brenmoor.test} (requête 2), dont la zone détient la réponse (requête 3).}
+\end{omfigure}
+
+\begin{definition}[Enregistrement de ressource, durée de vie d'un enregistrement]\label{def:b2:application-layer:record}
+% ledger: b2:dns-types
+% ledger: b2:dns-aaaa
+Un \emph{enregistrement de ressource}\index{enregistrement de ressource} est une information sur un nom~: le nom, un type, une \emph{\omterm{def:b2:network-layer:ttl}{durée de vie}} (TTL),
+et des données. Les types courants sont A (une adresse IPv4, type 1), AAAA (une \omterm{def:b2:network-layer:ipv6}{adresse IPv6}, 28), NS (un
+serveur de noms de la zone, 2), CNAME (le nom est l'alias d'un autre, 5), MX (un serveur de messagerie, avec une préférence, 15) et
+TXT (texte, 16). Un \omterm{def:b2:application-layer:resolver}{résolveur} peut garder un enregistrement dans son cache pendant sa \omterm{def:b2:network-layer:ttl}{durée de vie}, en secondes, et pas davantage.
+\end{definition}
+
+\begin{method}[Résolution itérative]\label{met:b2:application-layer:resolve}
+Pour trouver les enregistrements de type $t$ d'un nom~: partir d'un serveur racine. Demander au serveur courant le nom et $t$. Si
+la réponse contient des résultats, les renvoyer (un alias, CNAME, s'accompagne des enregistrements de sa cible lorsque la zone les contient).
+Si elle indique que le nom n'existe pas, s'arrêter. Si c'est un renvoi, prendre l'un des serveurs nommés, avec son adresse tirée
+des enregistrements additionnels de la réponse (la \emph{colle}), et l'interroger à son tour.
+\end{method}
+
+\omoutput[1-1,9-23]{code/bachelor-2/20-application-layer/outputs/resolve.txt}{Résolution itérative sur un réseau d'exemple
+de trois serveurs, au format de transmission de la section suivante~: un alias, et un nom qui n'existe pas.}\label{out:b2:application-layer:resolve}
+
+Les serveurs de \code{zone.py} répondent à partir d'une liste d'enregistrements~; le renvoi provient d'un enregistrement NS dont le nom se trouve
+sous la zone propre au serveur. Chaque question coûte un aller-retour vers un serveur, si bien qu'un \omterm{def:b2:application-layer:resolver}{résolveur} qui ne retient rien
+paie trois allers-retours pour chaque nom de la ville.
+
+\subsection{Le format des messages}
+
+% ledger: b2:dns-header
+% ledger: b2:dns-port
+% ledger: b2:dns-limits
+Requêtes et réponses partagent un même format. Un en-tête de 12~octets contient un identifiant, que la réponse recopie afin que le client
+puisse le rapprocher de sa question, seize bits d'indicateurs et quatre compteurs~; viennent ensuite la question et trois listes de
+enregistrements~: les réponses, l'autorité (enregistrements NS d'un renvoi) et les enregistrements additionnels (colle). Un message voyage dans un
+datagramme UDP vers le port 53, ou sur TCP lorsqu'il dépasse 512~octets.
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=1.55em]{16}
+\bitheader{0,1,4,5,6,7,8,9,11,12,15} \\
+\bitbox{16}{\scriptsize identifiant} \\
+\bitbox{1}{\tiny QR} & \bitbox{4}{\scriptsize opcode} & \bitbox{1}{\tiny AA} & \bitbox{1}{\tiny TC} &
+\bitbox{1}{\tiny RD} & \bitbox{1}{\tiny RA} & \bitbox{3}{\scriptsize Z} & \bitbox{4}{\scriptsize RCODE} \\
+\bitbox{16}{\scriptsize QDCOUNT~: questions} \\
+\bitbox{16}{\scriptsize ANCOUNT~: réponses} \\
+\bitbox{16}{\scriptsize NSCOUNT~: enregistrements d'autorité} \\
+\bitbox{16}{\scriptsize ARCOUNT~: enregistrements additionnels}
+\end{bytefield}
+\par\smallskip{\small L'en-tête DNS, six champs de 16~bits. QR vaut 1 dans une réponse~; AA indique que le serveur fait autorité~;
+TC que le message a été tronqué~; RD que la récursivité est souhaitée, RA qu'elle est disponible~; RCODE 3 signifie que le nom
+n'existe pas.}
+\end{omfigure}
+
+% ledger: b2:dns-compression
+Un nom s'écrit comme la suite de ses étiquettes, chacune précédée de sa longueur (au plus 63), et se termine par un octet nul, l'étiquette
+vide de la racine. Comme les noms d'une même réponse répètent les mêmes suffixes, un nom peut se terminer par un \emph{pointeur}~: deux octets
+dont les deux premiers bits valent 1, les 14 autres donnant le décalage, depuis le début du message, d'un suffixe écrit
+plus tôt.
+
+\omcode{code/bachelor-2/20-application-layer/listings/dns_message.py}{10}{23}{Écriture d'un nom, avec
+compression}\label{lst:b2:application-layer:encode}
+
+\omcode{code/bachelor-2/20-application-layer/listings/dns_message.py}{26}{41}{Lecture d'un nom~: les pointeurs doivent aller
+en arrière}\label{lst:b2:application-layer:read}
+
+Un pointeur pourrait pointer n'importe où, y compris sur lui-même, et un lecteur négligent bouclerait alors indéfiniment sur un
+message de 14 octets venu de n'importe qui. Le lecteur ci-dessus refuse tout pointeur qui ne revient pas en arrière.
+
+\begin{proposition}[La compression termine]\label{prop:b2:application-layer:compression}
+Si chaque pointeur renvoie à un décalage strictement inférieur au début du segment d'étiquettes dans lequel il figure, la lecture
+d'un nom dans un message de $n$ octets se termine au plus après $n$ étapes.
+\end{proposition}
+
+\begin{proof}
+La lecture progresse par segments~: un segment commence à la position du nom ou à la cible d'un pointeur, et avance
+étiquette par étiquette jusqu'à un octet nul ou un pointeur. À l'intérieur d'un segment, chaque étape avance, et un segment se termine avant
+la fin du message. Un pointeur ouvre un nouveau segment à un décalage strictement inférieur au début du segment
+courant, donc les débuts des segments décroissent strictement. Chaque octet lu se situe à partir du début de son segment et
+avant le début du segment précédent (ou la fin du message pour le premier segment), donc les segments lisent
+des plages d'octets disjointes, et le nombre total d'étapes est au plus $n$.
+\end{proof}
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/dns_message.txt}{Une requête et une réponse, encodées puis décodées
+à nouveau}\label{out:b2:application-layer:message}
+
+Avec la compression, la réponse occupe 84 octets au lieu de 143. Sur une vraie \omterm{def:b2:sockets:socket}{socket}, le serveur de la zone répond aux requêtes portant sur n'importe lequel
+de ses enregistrements~; un nom qu'il ne possède pas reçoit RCODE 3, «~no such name~»~:
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/dns_demo.txt}{Cinq requêtes envoyées au serveur brenmoor.test sur
+127.0.0.1, port UDP 44200.}\label{out:b2:application-layer:demo}
+
+\subsection{Mise en cache}
+
+Les \omterm{def:b2:application-layer:resolver}{résolveurs} conservent les réponses et les renvois pendant leur \omterm{def:b2:network-layer:ttl}{durée de vie}. Une machine interroge un \omterm{def:b2:application-layer:resolver}{résolveur} proche, de façon récursive~; ce
+\omterm{def:b2:application-layer:resolver}{résolveur} résout de façon itérative, et son cache sert chaque machine derrière lui. Le gain dépend de la fréquence à laquelle un nom est
+demandé~: si les requêtes pour un nom arrivent au hasard à raison de $r$ par seconde et que son enregistrement vit $T$ secondes, la fraction
+des requêtes servies par le cache vaut $rT/(1 + rT)$ (\cref{exo:b2:application-layer:8}).
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/resolver_cache.txt}{La fraction des requêtes qu'un cache sert,
+simulée sur 200\,000 requêtes.}\label{out:b2:application-layer:cache}
+
+Un nom demandé une fois par heure, avec une \omterm{def:b2:network-layer:ttl}{durée de vie} d'une heure, économise encore la moitié des requêtes~; un nom très sollicité n'est presque jamais
+demandé en amont. Le prix à payer est la péremption~: un enregistrement modifié dans sa zone peut être servi par les caches pendant au plus son ancienne \omterm{def:b2:network-layer:ttl}{durée de vie},
+c'est pourquoi les \omterm{def:b2:application-layer:dns}{zones} abaissent la \omterm{def:b2:network-layer:ttl}{durée de vie} d'un enregistrement un certain temps avant de le modifier.
+
+\section{HTTP}\label{sec:b2:application-layer:http}
+
+% ledger: b2:http-ports
+Une requête HTTP est constituée de lignes de texte~: une méthode, un chemin et une version, puis des en-têtes, puis une ligne vide, et un corps pour
+les méthodes qui en envoient un. La réponse commence par une ligne d'état, puis des en-têtes et le corps. Le port par \omterm{def:b2:caches:cache}{défaut} est le 80, et
+le 443 pour HTTP sur TLS. Une requête saisie à la main, puis deux manières de récupérer vingt pages~:
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/http_demo.txt}{Une requête saisie à la main sur une \omterm{def:b2:sockets:socket}{socket}, puis vingt
+requêtes passant par deux bibliothèques clientes.}\label{out:b2:application-layer:http}
+
+\begin{definition}[Connexion persistante, blocage en tête de file]\label{def:b2:application-layer:persistent}
+% ledger: b2:http-persistent
+Une \emph{connexion persistante}\index{connexion persistante} transporte plusieurs requêtes et leurs réponses, l'une après
+l'autre, au lieu d'une seule~; c'est le comportement par \omterm{def:b2:caches:cache}{défaut} de HTTP/1.1, et un en-tête \code{Connection: close} annonce que la
+connexion sera fermée après la réponse. Le \emph{blocage en tête de file}\index{blocage en tête de file} est le retard subi par une
+réponse parce que quelque chose qui la précède sur la même connexion, ou dans le même \omterm{def:b2:application-layer:streams}{flux} ordonné, n'est pas encore terminé.
+\end{definition}
+
+Sur une \omterm{def:b2:application-layer:persistent}{connexion persistante}, le client doit savoir où se termine chaque corps~: le serveur envoie donc soit un
+en-tête \code{Content-Length}, ou, lorsqu'il ne connaît pas la longueur à l'avance, un corps \emph{découpé en morceaux}~: des morceaux, chacun
+précédé de sa taille en hexadécimal, et un dernier morceau de taille 0 (\cref{exo:b2:application-layer:5}). Le serveur de la ville
+lit les requêtes l'une après l'autre sur chaque connexion~:
+
+\omcode{code/bachelor-2/20-application-layer/listings/http_server.py}{11}{34}{Une connexion du serveur web, de
+la première requête à la fermeture}\label{lst:b2:application-layer:server}
+
+\code{urllib} demandait une fermeture à chaque fois, et payait donc une poignée de main TCP par page~; \code{http.client} gardait une
+connexion pour les vingt. Sur une connexion HTTP/1.1, toutefois, la seconde réponse ne peut pas commencer avant que la première soit
+complète. Les navigateurs ouvrent plusieurs connexions à la fois pour récupérer en parallèle les parties d'une page.
+
+\begin{definition}[Multiplexage de flux]\label{def:b2:application-layer:streams}
+% ledger: b2:http2-frame
+Dans HTTP/2, une connexion transporte des \emph{flux}\index{flux (HTTP/2)} numérotés, un par requête et sa réponse,
+dont les données voyagent dans des \emph{\omterm{def:b2:link-layer:frame}{trames}}~: chaque \omterm{def:b2:link-layer:frame}{trame} commence par un en-tête de 9 octets qui donne sa longueur, son type (par exemple DATA 0
+et HEADERS 1), ses indicateurs et le numéro de son flux. Les \omterm{def:b2:link-layer:frame}{trames} de flux différents peuvent être entrelacées, de sorte que les réponses
+progressent ensemble sur une même connexion~: c'est le \emph{multiplexage de flux}\index{multiplexage de flux}.
+\end{definition}
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=0.8em]{40}
+\bitheader{0,23,24,31,32,39} \\
+\bitbox{24}{\scriptsize longueur de la charge utile} & \bitbox{8}{\scriptsize type} & \bitbox{8}{\scriptsize indicateurs} \\
+\bitbox{1}{\tiny R} & \bitbox{31}{\scriptsize identifiant de flux} & \bitbox[]{8}{}
+\end{bytefield}
+\par\smallskip{\small L'en-tête de 9 octets d'une \omterm{def:b2:link-layer:frame}{trame} HTTP/2 (72 bits, dessiné sur deux lignes). La charge utile, par \omterm{def:b2:caches:cache}{défaut} au
+plus $2^{14}$ octets, suit.}
+\end{omfigure}
+
+Le multiplexage supprime le \omterm{def:b2:application-layer:persistent}{blocage en tête de file} entre les réponses, mais pas en dessous d'elles~: les \omterm{def:b2:link-layer:frame}{trames} voyagent encore dans un
+seul \omterm{def:b2:application-layer:streams}{flux} d'octets TCP, et un segment TCP perdu retient tout ce qui suit jusqu'à sa réémission. Un modèle de quatre pages de 8
+paquets chacune, avec un temps aller-retour de 50~ms, et le cinquième paquet perdu~:
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/hol_blocking.txt}{Quand chaque page est complète, dans un modèle avec
+un paquet perdu (\code{hol_blocking.py}).}\label{out:b2:application-layer:hol}
+
+HTTP/1.1 récupère les pages l'une après l'autre, et la perte les retarde toutes. HTTP/2 les récupère en parallèle, mais la perte
+retarde les quatre jusqu'à 107~ms, date d'arrivée de la copie du paquet perdu. Avec HTTP/3, chaque \omterm{def:b2:application-layer:streams}{flux} est ordonné pour lui-même, et
+seule la page qui a perdu un paquet attend (\cref{exo:b2:application-layer:10}).
+
+\begin{dated}{2026}
+% ledger: b2:http3
+HTTP/3, normalisé en juin 2022, transporte HTTP sur QUIC (voir au \cref{ch:b2:transport-layer})~: ses \omterm{def:b2:application-layer:streams}{flux} sont
+des \omterm{def:b2:application-layer:streams}{flux} QUIC, chacun ordonné pour lui-même, de sorte qu'une perte sur un \omterm{def:b2:application-layer:streams}{flux} ne retienne pas les autres. Il est utilisé
+aux côtés de HTTP/2 et HTTP/1.1, qui restent largement utilisés~; un serveur annonce qu'il parle HTTP/3 dans ses
+réponses HTTP/1.1 ou HTTP/2.
+\end{dated}
+
+\section{Courrier électronique}\label{sec:b2:application-layer:mail}
+
+% ledger: b2:smtp
+Le courrier circule entre serveurs par SMTP, sur le port 25 de TCP, dans un dialogue de lignes de texte. Pour remettre une lettre à
+\code{clerk@example.net}, un serveur consulte les enregistrements MX de \code{example.net}, essaie en premier celui dont la
+valeur de préférence est la plus faible, s'y connecte, et les deux échangent~:
+
+\begin{center}\small
+\begin{tabular}{@{}l l l@{}}
+\textbf{client} & \textbf{serveur} & \textbf{signification} \\
+& \code{220 mail.example.net} & prêt \\
+\code{EHLO post.example.org} & \code{250} & salutation \\
+\code{MAIL FROM:<ada@example.org>} & \code{250} & l'expéditeur \\
+\code{RCPT TO:<clerk@example.net>} & \code{250} & un destinataire (ou plusieurs) \\
+\code{DATA} & \code{354} & envoi de la lettre \\
+la lettre, puis une ligne ne contenant que \code{.} & \code{250} & acceptée \\
+\code{QUIT} & \code{221} & fermeture \\
+\end{tabular}
+\end{center}
+
+Les codes à trois chiffres sont destinés aux programmes, le texte qui les suit aux personnes~; le premier chiffre indique si la commande
+a réussi (2), attend la suite (3) ou a échoué (4 provisoirement, 5 définitivement). La lettre elle-même, avec ses lignes \code{From},
+\code{To} et \code{Subject}, n'est pour SMTP que des données~: rien dans le protocole ne vérifie que la ligne \code{From} est
+vraie, ce qui explique que les systèmes de messagerie aient ajouté leurs propres signatures et contrôles.
+
+\section{TLS}\label{sec:b2:application-layer:tls}
+
+Tout ce qui précède circulait sur le réseau en clair~: quiconque se trouvait sur le chemin pouvait lire la page ou la modifier. TLS ajoute une
+couche entre TCP et l'application.
+
+\begin{definition}[Transport Layer Security]\label{def:b2:application-layer:tls}
+% ledger: b2:tls13-record
+\emph{Transport Layer Security} (TLS)\index{Transport Layer Security} est une couche qui fonctionne au-dessus d'un \omterm{def:b2:application-layer:streams}{flux} d'octets fiable
+comme TCP, et fournit à l'application située au-dessus un \omterm{def:b2:application-layer:streams}{flux} d'octets confidentiel (chiffré), protégé contre
+toute modification, et rattaché à un nom vérifié. Il découpe les octets de l'application en \emph{enregistrements
+TLS}\index{enregistrement TLS}, chacun d'au plus $2^{14}$~octets de données, envoyé chiffré après un en-tête de 5~octets (un type de contenu,
+une version et une longueur).
+\end{definition}
+
+% ledger: b2:tls13-handshake
+Avant tout enregistrement de données, une \emph{poignée de main} se met d'accord sur des clés et prouve l'identité du serveur. Dans TLS 1.3, elle prend un
+aller-retour~:
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, w/.style={-{Stealth[length=1.8mm]}, thick}]
+\node[font=\small\bfseries] at (0,0.3) {client}; \node[font=\small\bfseries] at (9,0.3) {serveur};
+\draw[gray] (0,0) -- (0,-4.2); \draw[gray] (9,0) -- (9,-4.2);
+\draw[w, omDef] (0,-0.3) -- node[above, sloped] {ClientHello (versions, suites de chiffrement, une part de clé)} (9,-0.8);
+\draw[w, omDef] (9,-1.6) -- node[above, sloped, align=center] {ServerHello (une part de clé), puis chiffré~:\\
+EncryptedExtensions, Certificate, CertificateVerify, Finished} (0,-2.1);
+\draw[w, omDef] (0,-2.5) -- node[above, sloped] {Finished, puis la requête HTTP (chiffrée)} (9,-3.0);
+\draw[w, omThm] (9,-3.4) -- node[above, sloped] {la réponse (chiffrée)} (0,-3.9);
+\node[anchor=east, align=right] at (-0.1,-2.1) {clés connues,\\ serveur vérifié};
+\end{tikzpicture}
+\par\smallskip{\small La poignée de main TLS 1.3 sur une \omterm{def:b2:transport-layer:tcp}{connexion TCP} ouverte. Après le premier aller-retour, les deux parties ont les
+clés, et le client a vérifié le certificat du serveur et sa signature~; la requête part avec le
+Finished du client.}
+\end{omfigure}
+
+Le certificat lie la clé publique du serveur à son nom, et il est signé par une autorité à laquelle le client fait confiance~; les
+mathématiques des clés et des signatures relèvent du livre de mathématiques de troisième année. Le module \code{ssl} de Python fournit TLS sur un \omterm{def:b2:sockets:socket}{socket}. La
+session ci-dessous crée un certificat pour \code{www.brenmoor.test} avec \code{openssl} (un certificat auto-signé, que le
+client est invité à approuver), puis lance une paire écho et un client qui demande un autre nom~:
+
+\omoutput[1-7]{code/bachelor-2/20-application-layer/outputs/tls_demo.txt}{TLS sur 127.0.0.1~: une connexion vérifiée,
+puis un certificat présenté pour le mauvais nom.}\label{out:b2:application-layer:tls}
+
+Le second client refuse la connexion~: le certificat est valide, mais pas pour \code{mail.brenmoor.test}. Vérifier le nom
+est aussi important que vérifier la signature~; un client qui l'aurait omis accepterait tout serveur qui détient
+un certificat quelconque.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, b/.style={draw, minimum height=8mm, inner sep=2pt, align=center}]
+\node[b, minimum width=16mm, anchor=west] (ip) at (0,0) {en-tête IP\\ adresses};
+\node[b, minimum width=16mm, anchor=west] (tcp) at (ip.east) {en-tête TCP\\ ports};
+\node[b, minimum width=16mm, anchor=west] (tls) at (tcp.east) {en-tête d'enregistrement\\ TLS};
+\node[b, minimum width=50mm, anchor=west, fill=omDef!20] (data) at (tls.east) {requête ou réponse HTTP,\\
+type de contenu, balise d'authentification};
+\draw[decorate, decoration={brace, amplitude=4pt, mirror}] (ip.south west) -- node[below=4pt] {vu par chaque routeur
+sur le chemin} (tls.south east);
+\draw[decorate, decoration={brace, amplitude=4pt}] (data.north west) -- node[above=4pt] {chiffré~: seules les deux
+extrémités le lisent} (data.north east);
+\end{tikzpicture}
+\par\smallskip{\small Un paquet d'une connexion TLS. TLS cache le contenu et le protège contre toute modification, mais pas qui
+échange avec qui, quand, ni combien.}
+\end{omfigure}
+
+Ce que TLS ne cache pas compte aussi. Les adresses et les ports sont visibles de chaque \omterm{def:b2:network-layer:routing}{routeur}, ainsi que les tailles et
+les instants des enregistrements. La résolution du nom avant la connexion circule normalement en clair, et le ClientHello
+transporte en général le nom du site en clair, afin qu'un serveur hébergeant plusieurs sites puisse choisir le bon certificat.
+
+\subsection{Le coût d'une première visite}
+
+Chaque protocole de ce chapitre attend une réponse avant que le suivant puisse commencer, si bien qu'une première visite est une chaîne de
+allers-retours.
+
+\begin{proposition}[Allers-retours d'une visite]\label{prop:b2:application-layer:round-trips}
+Soit une page assez petite pour arriver en un aller-retour, et soit RTT le temps aller-retour jusqu'au serveur. Une première
+visite en HTTPS, avec TCP et TLS 1.3, prend le temps de la résolution du nom plus $3\,\mathrm{RTT}$. Une visite sur une nouvelle
+connexion avec le nom mis en cache sur la machine prend $3\,\mathrm{RTT}$, et une requête sur une connexion déjà ouverte
+prend $1\,\mathrm{RTT}$.
+\end{proposition}
+
+\begin{proof}
+Le client ne peut pas se connecter avant de connaître l'adresse. La poignée de main de TCP coûte un aller-retour~: le client ne peut envoyer
+qu'après l'arrivée du SYN+ACK (son dernier ACK voyage avec le ClientHello). Le client ne peut envoyer la requête
+qu'après l'arrivée du Finished du serveur, soit un aller-retour de plus. La réponse revient un aller-retour après le départ de la requête. Chacune
+de ces attentes dure un aller-retour complet et aucune ne peut chevaucher la suivante, ce qui donne $3\,\mathrm{RTT}$~; sur une connexion ouverte
+seule la dernière subsiste.
+\end{proof}
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/budget.txt}{Le budget avec un aller-retour de 80 ms jusqu'au
+serveur, 10 ms jusqu'au \omterm{def:b2:application-layer:resolver}{résolveur}, et 40 ms du \omterm{def:b2:application-layer:resolver}{résolveur} jusqu'à chaque serveur de noms.}\label{out:b2:application-layer:budget}
+
+Une première visite à froid consacre 130~ms de ses 370~ms au nom, ce qui explique pourquoi les \omterm{def:b2:application-layer:resolver}{résolveurs} mettent en cache, et le reste
+aux poignées de main, ce qui explique pourquoi les navigateurs gardent les connexions ouvertes et pourquoi TLS 1.3 a ramené la poignée de main à un aller-retour.
+
+\begin{inpractice}
+Ouvrir une page coûte en général davantage que cela~: une page désigne des dizaines d'autres \omterm{def:b2:cpp-classes-raii:raii}{ressources} (images, feuilles de style,
+scripts), souvent sur d'autres serveurs, chacune avec son propre nom à résoudre et sa propre connexion. Raccourcir la chaîne des
+allers-retours (\omterm{def:b2:application-layer:persistent}{connexions persistantes}, caches proches des utilisateurs, moins de serveurs par page) permet souvent de gagner plus de temps
+qu'une \omterm{def:b2:link-layer:frame}{liaison} plus rapide.
+\end{inpractice}
+
+\omimg{book4/ai/b2-application-layer-datacentre-aisle.jpg}{0.6\linewidth}{Une allée de serveurs dans un centre de données. Les sites très sollicités
+font tourner de nombreuses copies de leurs serveurs dans plusieurs de ces bâtiments, et le système de noms peut envoyer chaque utilisateur vers un
+bâtiment proche. Illustration par IA.}
+
+\section{Exercices}\label{sec:b2:application-layer:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:application-layer:1}
+Décoder l'en-tête DNS \code{2a 17 85 83 00 01 00 00 00 00 00 00}~: s'agit-il d'une question ou d'une réponse, quels indicateurs sont positionnés,
+et que dit-il du nom demandé~?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:application-layer:2}
+Un message contient, à partir du décalage 12, les octets \code{03 77 77 77 c0 0c}. Que fait avec lui un lecteur qui suit chaque pointeur~?
+Borner le nombre de pointeurs qu'un lecteur doit suivre dans un message de $n$ octets, avec ou sans la règle de la
+\cref{prop:b2:application-layer:compression}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:application-layer:3}
+Écrire, octet par octet, une requête d'identifiant \code{0b0e} qui demande les enregistrements AAAA de \code{www.brenmoor.test},
+avec la récursivité souhaitée.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:application-layer:4}
+Une machine demande à son \omterm{def:b2:application-layer:resolver}{résolveur} \code{mail.brenmoor.test}. Combien de requêtes le \omterm{def:b2:application-layer:resolver}{résolveur} envoie-t-il si son cache
+est vide, s'il détient le renvoi vers \code{brenmoor.test}, et s'il détient la réponse~? Combien d'allers-retours la machine
+attend-elle dans chaque cas~?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:5}
+Écrire \code{dechunk(data)}, qui décode un corps découpé en morceaux et le renvoie avec le nombre d'octets utilisés, et qui lève une
+erreur si le codage est interrompu.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:6}
+Ce serveur annonce 12 octets et en envoie 10. Que fait un client, et pourquoi~?
+\omcode{code/bachelor-2/20-application-layer/listings/exo_content_length.py}{9}{13}{Une longueur erronée}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:7}
+Une première version du serveur répondait à une requête par connexion et ne connaissait que \code{GET}. Écrire les modifications qui
+gardent la connexion ouverte, sauf si le client demande à la fermer ou parle HTTP/1.0, et qui traitent \code{HEAD}, lequel
+envoie les en-têtes de \code{GET} sans le corps.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:8}
+Les requêtes pour un nom arrivent selon un processus de Poisson de taux $r$, et un \omterm{def:b2:application-layer:resolver}{résolveur} met en cache la réponse pendant $T$ secondes après
+chaque requête qu'il envoie en amont. Montrer que la fraction des requêtes servies depuis le cache vaut $rT/(1 + rT)$.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:9}
+Écrire un \omterm{def:b2:application-layer:resolver}{résolveur} qui effectue une résolution itérative, conserve les réponses et les renvois pendant leur \omterm{def:b2:network-layer:ttl}{durée de vie}, et commence
+chaque résolution par la zone la plus proche dont il connaît les serveurs.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:application-layer:10}
+Dans le modèle de la \cref{out:b2:application-layer:hol}, les paquets partent un par milliseconde à partir de 25~ms, et la copie d'un paquet perdu
+arrive $3 \times 25$~ms après le troisième paquet qui le suit. Calculer le moment où chaque page est complète avec HTTP/2
+et avec HTTP/3, et expliquer pourquoi HTTP/1.1 est le plus lent.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:application-layer:11}
+Écrire une paire d'écho TLS sur 127.0.0.1~: le serveur utilise un certificat et une clé lus dans des fichiers, et le client ne fait confiance
+qu'à ce certificat et vérifie le nom du serveur.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:application-layer:12}
+Mesurer, après la poignée de main, le nombre d'octets qu'envoie TLS pour des messages de 1 octet à 100\,000 octets, et expliquer les
+octets supplémentaires par enregistrement. Quelle fraction du trafic constitue le surcoût pour des messages de 1, 100 et 16\,384 octets~?
+\end{exercise}
+
+\section{Problème~: Brenmoor se met en ligne}\label{sec:b2:application-layer:problem}
+
+\begin{problem}[{Problème du week-end --- Brenmoor se met en ligne}]\label{pb:b2:application-layer:1}
+La ville met en ligne son serveur de noms, son \omterm{def:b2:application-layer:resolver}{résolveur} et son site web, et veut savoir ce que coûte une première visite.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie I --- La zone et son serveur.}\par\nopagebreak
+\begin{enumerate}
+\item Lister, par type, les enregistrements de la zone de la ville dans \code{zone.py}, et dire à quoi sert chacun.
+\item Pourquoi la zone \code{test} doit-elle détenir l'adresse de \code{ns.brenmoor.test}, alors que le nom
+se trouve dans \code{brenmoor.test}~?
+\item Dans la \cref{out:b2:application-layer:demo}, pourquoi la réponse à la requête MX est-elle plus longue que la requête
+de seulement 21 octets~?
+\item Un enregistrement de \code{library} est un CNAME. Qu'envoie le serveur pour son enregistrement A, et pourquoi le tout dans une seule réponse~?
+\item Qu'indique le RCODE 3 à un \omterm{def:b2:application-layer:resolver}{résolveur} que ne signale pas une réponse vide avec le RCODE 0~?
+\item Pourquoi le serveur rejette-t-il un nom dont le pointeur ne revient pas en arrière, au lieu de le suivre~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie II --- Un résolveur avec un cache.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Combien de requêtes un \omterm{def:b2:application-layer:resolver}{résolveur} vide envoie-t-il pour \code{www}, puis pour \code{mail}, puis pour \code{www} à nouveau
+dans l'heure~?
+\item Après trois jours sans requête, combien en envoie-t-il pour \code{www}~?
+\item Le site de la ville est sollicité 1000 fois par jour. Avec une \omterm{def:b2:network-layer:ttl}{durée de vie} de 3600~s, quelle
+fraction des recherches atteint le serveur de la ville~?
+\item La ville déplace son serveur web. Combien de temps certains utilisateurs peuvent-ils encore atteindre
+l'ancienne adresse, et comment la ville peut-elle la raccourcir~?
+\item Pourquoi un \omterm{def:b2:application-layer:resolver}{résolveur} utilise-t-il la plus courte \omterm{def:b2:network-layer:ttl}{durée de vie} d'un ensemble d'enregistrements pour tout l'ensemble~?
+\item Pourquoi les machines demandent-elles à un \omterm{def:b2:application-layer:resolver}{résolveur} de façon récursive, plutôt que de résoudre elles-mêmes de façon itérative~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie III --- Un serveur web avec connexions persistantes.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Dans la \cref{out:b2:application-layer:http}, combien de poignées de main TCP chaque client a-t-il payées~?
+\item Avec un aller-retour de 80 ms, combien de temps la \omterm{def:b2:application-layer:persistent}{connexion persistante} a-t-elle fait gagner sur vingt pages~?
+\item Comment le serveur sait-il où finit une requête, et le client où finit une réponse~?
+\item Pourquoi le serveur ne peut-il pas répondre à la deuxième requête d'une connexion avant la première~?
+\item Dans la \cref{out:b2:application-layer:hol}, quelles pages le retard dû à la perte touche-t-il avec HTTP/2, et de combien~?
+\item Pourquoi HTTP/3 a-t-il besoin d'un transport autre que TCP pour éviter ce retard~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie IV --- Le coût d'un premier chargement de page.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item En utilisant la \cref{prop:b2:application-layer:round-trips}, combien de temps prend une première visite à froid
+dans la \cref{out:b2:application-layer:budget}, et quelle part en est due au nom~?
+\item Combien de temps prend une nouvelle visite sur une nouvelle connexion, et une visite sur une connexion ouverte~?
+\item Combien d'allers-retours une poignée de main TLS de deux allers-retours ajouterait-elle à chaque nouvelle connexion~?
+\item Une page a besoin de 30 \omterm{def:b2:cpp-classes-raii:raii}{ressources} provenant de 3 serveurs. Avec une connexion par serveur, maintenue ouverte, combien de
+poignées de main paie-t-elle~?
+\item Que cache TLS lors d'une telle visite, et que peut encore apprendre un observateur du réseau~?
+\item Énoncer le résultat~: le budget d'allers-retours d'une première visite (recherche du nom, connexion, poignée de main, requête) et d'une
+nouvelle visite.
+\end{enumerate}
+\end{problem}

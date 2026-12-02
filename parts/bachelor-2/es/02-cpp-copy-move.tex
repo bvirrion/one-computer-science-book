@@ -1,0 +1,575 @@
+% Book 4, Year 2, chapter 2 -- Copying, moving and smart pointers.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 2.
+\chapter{Copia, movimiento y punteros inteligentes}\label{ch:b2:cpp-copy-move}
+
+Una función construye un vector de un millón de lecturas y lo devuelve. En C la cuestión no surgiría: una función
+devuelve un puntero y quien llama libera el bloque. En C++ el vector es un objeto devuelto por valor, y un objeto
+devuelto por valor es, en principio, una copia. El programa siguiente cuenta. Su tipo de elemento \code{Tracked} (mostrado en
+la \cref{sec:b2:cpp-copy-move:moving}) suma uno a un contador global cada vez que uno de sus valores se copia o se mueve.
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/hook.cpp}{6}{26}{Un millón de valores devueltos por
+valor}\label{lst:b2:cpp-copy-move:hook}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/hook.txt}{Devolver no copió nada; pedir una copia copió un
+millón de valores.}\label{out:b2:cpp-copy-move:hook}
+
+Devolver el vector no copió ni movió nada: los elementos que conserva quien llama son justo los que la
+función construyó, en la misma dirección. Escribir \code{backup = r} copió el millón entero. Este capítulo explica ambas
+líneas: qué debe hacer la copia de un objeto que posee memoria, cómo C++ transfiere la memoria en lugar de copiarla cuando
+el origen está a punto de desaparecer, y cómo los \omterm{def:b2:cpp-copy-move:unique-ptr}{punteros inteligentes} estándar expresan quién es propietario de un objeto en el montículo.
+
+\begin{recall}
+Según el \cref{ch:b2:cpp-classes-raii}: un objeto que posee un recurso lo adquiere en su \omterm{def:b2:cpp-classes-raii:constructor}{constructor} y lo libera en su
+\omterm{def:b2:cpp-classes-raii:constructor}{destructor} (RAII), y copiar un objeto así estaba prohibido con \code{= delete} hasta este capítulo. Un arreglo dinámico
+(libro~3) mantiene $n$ elementos en un bloque de capacidad $c \geq n$; cuando está lleno, reserva un bloque mayor, traslada
+los $n$ elementos y libera el antiguo. Duplicar la capacidad hace constante el coste amortizado de añadir un elemento.
+\end{recall}
+
+\section{Copiar un objeto que posee memoria}\label{sec:b2:cpp-copy-move:copying}
+
+\begin{definition}[Constructor de copia, operador de asignación por copia]\label{def:b2:cpp-copy-move:copy}
+El \emph{constructor de copia}\index{constructor de copia} de una clase \code{T} es el \omterm{def:b2:cpp-classes-raii:constructor}{constructor} \code{T(const T &)}:
+construye un objeto nuevo a partir de uno existente, como en \code{T b = a;} o cuando \code{a} se pasa por valor. El \emph{operador de asignación
+por copia}\index{operador de asignación por copia} \code{T &operator=(const T &)} da a un objeto existente el valor
+de otro, como en \code{b = a;}. Si una clase no declara ninguna de las dos, el compilador las escribe: copian cada miembro a su vez.
+\end{definition}
+
+Para una clase cuyos miembros son números y cadenas de caracteres, la copia del compilador es correcta. Para una clase que guarda un
+puntero crudo a un bloque que posee, copia el puntero y no el bloque. El \code{Buffer} siguiente posee una copia en el montículo de un
+nombre de calle; tiene un \omterm{def:b2:cpp-classes-raii:constructor}{destructor} y deja que el compilador escriba su copia.
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/shallow.cpp}{6}{26}{Un buffer con la
+copia del compilador}\label{lst:b2:cpp-copy-move:shallow}
+
+\omoutput[1-6,11-15,18-21,24-26]{code/bachelor-2/02-cpp-copy-move/outputs/shallow.txt}{AddressSanitizer: el mismo
+bloque liberado dos veces.}\label{out:b2:cpp-copy-move:shallow}
+
+Falta la línea impresa por \code{main}: el flujo de salida no había sido vaciado cuando el sanitizador detuvo el
+programa. El informe en sí es exacto: el bloque reservado en la línea 22 (para \code{a}) fue liberado por un \omterm{def:b2:cpp-classes-raii:constructor}{destructor} llamado
+en la línea 26 (el de \code{b}, destruido primero) y luego de nuevo por el siguiente \omterm{def:b2:cpp-classes-raii:constructor}{destructor} (el de \code{a}). Sin el
+sanitizador, liberar un bloque dos veces es comportamiento indefinido, que en la práctica corrompe las listas del asignador y falla
+lejos de la causa.
+
+\begin{definition}[Copia superficial, copia profunda]\label{def:b2:cpp-copy-move:deep}
+Una \emph{copia superficial}\index{copia superficial} de un objeto copia sus punteros, de modo que la copia y el original comparten
+los bloques a los que apuntan. Una \emph{copia profunda}\index{copia profunda} reserva bloques nuevos para la copia y copia sus
+contenidos, de modo que los dos objetos no comparten nada y cada uno puede modificar o liberar sus bloques por su cuenta.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\node[font=\footnotesize\bfseries, anchor=west] at (-0.4,2.1) {copia superficial};
+\foreach \o/\y in {a/1.2, b/0} {
+  \node[cell, minimum width=1.1cm] (\o n) at (0.6,\y) {12};
+  \node[cell, minimum width=1.1cm, right=0mm of \o n] (\o p) {$\bullet$};
+  \node[anchor=east] at (0,\y) {\texttt{\o}};
+}
+\node[draw, fill=omThm!10, minimum width=2.8cm, minimum height=7mm, font=\ttfamily\scriptsize] (blk) at (4.6,0.6) {Harbour Road\textbackslash 0};
+\draw[ptr] (ap.center) -- (blk.west);
+\draw[ptr] (bp.center) -- (blk.west);
+\node[font=\scriptsize, text=omThm, align=left, anchor=north] at (4.6,0.1) {un bloque, dos propietarios:\\ liberado dos veces};
+\begin{scope}[xshift=7.6cm]
+\node[font=\footnotesize\bfseries, anchor=west] at (-0.4,2.1) {copia profunda};
+\foreach \o/\y in {a/1.2, b/0} {
+  \node[cell, minimum width=1.1cm] (\o n) at (0.6,\y) {12};
+  \node[cell, minimum width=1.1cm, right=0mm of \o n] (\o p) {$\bullet$};
+  \node[anchor=east] at (0,\y) {\texttt{\o}};
+  \node[draw, fill=omMeth!10, minimum width=2.8cm, minimum height=7mm, font=\ttfamily\scriptsize] (blk\o) at (4.3,\y) {Harbour Road\textbackslash 0};
+  \draw[ptr] (\o p.center) -- (blk\o.west);
+}
+\end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Dos objetos \code{Buffer} después de \code{Buffer b = a;}. Cada objeto guarda la longitud del
+texto, 12, y un puntero a un bloque de 13 bytes. A la izquierda, la copia del compilador: ambos punteros apuntan al
+mismo bloque. A la derecha, un \omterm{def:b2:cpp-copy-move:copy}{constructor de copia} que reserva memoria: cada objeto posee su bloque.}
+\end{omfigure}
+
+La solución escribe a mano el \omterm{def:b2:cpp-copy-move:copy}{constructor de copia} y el \omterm{def:b2:cpp-copy-move:copy}{operador de asignación por copia}. El \omterm{def:b2:cpp-classes-raii:constructor}{constructor} reserva un bloque
+propio y copia los caracteres; la asignación se escribe en la forma de la \cref{sec:b2:cpp-copy-move:value}.
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/buffer.hpp}{7}{32}{Un buffer con una
+\omterm{def:b2:cpp-copy-move:deep}{copia profunda}}\label{lst:b2:cpp-copy-move:buffer}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/deep_copy.txt}{Tres buffers, tres bloques; el sanitizador
+guarda silencio.}\label{out:b2:cpp-copy-move:deep-copy}
+
+Cambiar \code{b} dejó intacto a \code{a}, y el sanitizador no encontró nada que señalar. Las tres funciones escritas aquí,
+el \omterm{def:b2:cpp-classes-raii:constructor}{destructor}, el \omterm{def:b2:cpp-copy-move:copy}{constructor de copia} y el \omterm{def:b2:cpp-copy-move:copy}{operador de asignación por copia} van juntas: una clase que necesita uno de ellos casi
+siempre necesita los tres, ya que un \omterm{def:b2:cpp-classes-raii:constructor}{destructor} que libera implica un recurso crudo que una copia miembro a miembro compartiría.
+Esta es la \emph{regla del tres}, que completa la \cref{sec:b2:cpp-copy-move:rules}.
+
+\section{Semántica de valor}\label{sec:b2:cpp-copy-move:value}
+
+\begin{definition}[Semántica de valor, semántica de referencia]\label{def:b2:cpp-copy-move:value-semantics}
+Un tipo tiene \emph{semántica de valor}\index{semántica de valor} si una copia de un objeto es un objeto nuevo e independiente con
+el mismo valor: modificar uno nunca modifica el otro, como ocurre con \code{int}, \code{std::string} y el
+\code{Buffer} del \cref{lst:b2:cpp-copy-move:buffer}. Un tipo tiene
+\emph{semántica de referencia}\index{semántica de referencia} si copiar un objeto da un segundo nombre para los mismos datos subyacentes, como con un puntero o con cada
+objeto en Python.
+\end{definition}
+
+La biblioteca estándar de C++ dota a sus contenedores de \omterm{def:b2:cpp-copy-move:value-semantics}{semántica de valor}, y una clase que posee memoria debería hacer lo mismo
+salvo que haya una razón para no hacerlo. La asignación del \cref{lst:b2:cpp-copy-move:buffer} tiene un patrón propio,
+que toma su nombre de sus dos pasos.
+
+\begin{method}[Copiar e intercambiar]\label{met:b2:cpp-copy-move:copy-and-swap}
+Para escribir \code{T &operator=(const T &o)} en una clase que posee recursos:
+\begin{enumerate}
+\item se crea una copia local \code{tmp} de \code{o} con el \omterm{def:b2:cpp-copy-move:copy}{constructor de copia} (todo el trabajo que puede fallar ocurre aquí,
+antes de que se toque \code{*this});
+\item se intercambian los miembros de \code{*this} y \code{tmp}, con operaciones que no pueden lanzar excepciones (\code{std::swap} de
+punteros y números);
+\item se devuelve \code{*this}; al terminar la función, \code{tmp} se destruye y libera los recursos antiguos.
+\end{enumerate}
+\end{method}
+
+\begin{proposition}[Copiar e intercambiar da garantía fuerte]\label{prop:b2:cpp-copy-move:copy-and-swap}
+Una asignación escrita según el \cref{met:b2:cpp-copy-move:copy-and-swap} ofrece la garantía fuerte: si lanza una \omterm{def:b2:cpp-classes-raii:exception}{excepción}, el
+destino queda sin cambios. También es correcta cuando el origen y el destino son el mismo objeto.
+\end{proposition}
+
+\begin{proof}
+Solo el paso 1 puede lanzar una \omterm{def:b2:cpp-classes-raii:exception}{excepción}, pues los intercambios de punteros y enteros no pueden hacerlo. Si se lanza, el \omterm{def:b2:cpp-copy-move:copy}{constructor de copia} ha limpiado
+tras de sí (sus miembros parcialmente construidos se destruyen, véase el \cref{ch:b2:cpp-classes-raii}), y ninguna sentencia todavía ha
+modificado \code{*this}: el destino conserva su valor. Si el paso 1 tiene éxito, \code{tmp} guarda una copia independiente del
+valor de \code{o}; los intercambios dan ese valor a \code{*this} y los recursos antiguos a \code{tmp}, cuyo \omterm{def:b2:cpp-classes-raii:constructor}{destructor}
+los libera. Cuando \code{o} es \code{*this}, el paso 1 copia el valor propio del destino en bloques nuevos antes de que
+se libere nada, así que el resultado es de nuevo ese valor.
+\end{proof}
+
+El caso de autoasignación no es teórico: \code{v[i] = v[j]} con $i = j$ es uno, y una asignación escrita como
+«libera mi bloque, reserva uno nuevo, copia los caracteres del origen» lee memoria ya liberada en ese caso
+(el \cref{exo:b2:cpp-copy-move:2}). El precio de copiar e intercambiar es una reserva nueva incluso cuando el bloque del destino era
+suficientemente grande; los contenedores estándar reutilizan la memoria del destino cuando pueden y, a cambio, no prometen la
+garantía fuerte para su asignación.
+
+\section{Movimiento}\label{sec:b2:cpp-copy-move:moving}
+
+Una copia es el significado correcto de \code{b = a} cuando \code{a} se usa después. Cuando el origen es un temporal a punto
+de destruirse, copiar su bloque y luego liberar el original es trabajo desperdiciado: el destino podría quedarse con el bloque
+mismo. C++ distingue los dos casos según la categoría de la expresión que es el origen.
+
+\begin{definition}[Categoría de valor, lvalue, rvalue]\label{def:b2:cpp-copy-move:rvalue}
+Toda expresión tiene una \emph{categoría de valor}\index{categoría de valor}. Un \emph{lvalue}\index{lvalue} nombra un objeto
+que sobrevive a la expresión: una variable \code{a}, \code{*p}, \code{v[i]}. Un \emph{prvalue} calcula un valor que
+ningún nombre contiene todavía: \code{42}, \code{x + y}, una llamada \code{f()} que devuelve por valor, \code{Buffer("Quay")}. Un
+\emph{xvalue} nombra un objeto cuyos recursos pueden tomarse, como \code{std::move(a)}. Los prvalues y los xvalues, juntos,
+son los \emph{rvalues}\index{rvalue}.
+\end{definition}
+
+\begin{definition}[Referencia rvalue]\label{def:b2:cpp-copy-move:rvalue-reference}
+Una \emph{referencia rvalue}\index{referencia rvalue} \code{T &&} es una referencia que solo se liga a \omterm{def:b2:cpp-copy-move:rvalue}{rvalues}. Cuando una
+función está sobrecargada con \code{const T &} y \code{T &&}, una llamada con un \omterm{def:b2:cpp-copy-move:rvalue}{lvalue} elige la primera y una llamada con un
+\omterm{def:b2:cpp-copy-move:rvalue}{rvalue} elige la segunda. \code{std::move(a)} no mueve nada: es una conversión explícita del \omterm{def:b2:cpp-copy-move:rvalue}{lvalue} \code{a} a un xvalue,
+que indica a la resolución de sobrecarga que \code{a} puede vaciarse.
+\end{definition}
+
+\begin{definition}[Constructor de movimiento, operador de asignación por movimiento, objeto movido]\label{def:b2:cpp-copy-move:move}
+El \emph{constructor de movimiento}\index{constructor de movimiento} \code{T(T &&o)} y el \emph{operador de asignación por
+movimiento}\index{operador de asignación por movimiento} \code{T &operator=(T &&o)} construyen o asignan desde un \omterm{def:b2:cpp-copy-move:rvalue}{rvalue} tomando
+los recursos de \code{o} en lugar de copiarlos. Después, \code{o} es un
+\emph{objeto movido}\index{objeto movido }: debe seguir siendo válido, lo que significa que puede destruirse y asignársele un valor nuevo, pero su valor es
+no especificado salvo que su clase lo documente.
+\end{definition}
+
+% ledger: b2:cpp11-move
+Las \omterm{def:b2:cpp-copy-move:rvalue-reference}{referencias rvalue} y los movimientos llegaron con C++11. El \code{Buffer} siguiente tiene tanto un \omterm{def:b2:cpp-copy-move:copy}{constructor de copia} como uno de movimiento, cada uno de ellos
+anunciándose al ejecutarse; el movimiento toma el puntero y deja sin ninguno al origen.
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/move_demo.cpp}{14}{45}{Una copia, un movimiento y
+ninguna de las dos}\label{lst:b2:cpp-copy-move:move-demo}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/move_demo.txt}{El movimiento dejó \code{a}
+vacío.}\label{out:b2:cpp-copy-move:move-demo}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\node[font=\footnotesize\bfseries, anchor=west] at (-0.5,1.9) {antes \texttt{Buffer c = std::move(a);}};
+\node[anchor=east] at (0,1.0) {\texttt{a}};
+\node[cell, minimum width=1.0cm] (an) at (0.55,1.0) {9};
+\node[cell, minimum width=1.0cm, right=0mm of an] (ap) {$\bullet$};
+\node[draw, fill=omDef!10, minimum width=2.4cm, minimum height=7mm, font=\ttfamily\scriptsize] (blk) at (4.0,1.0) {Mill Lane\textbackslash 0};
+\draw[ptr] (ap.center) -- (blk.west);
+\begin{scope}[xshift=7.4cm]
+\node[font=\footnotesize\bfseries, anchor=west] at (-0.5,1.9) {después};
+\node[anchor=east] at (0,1.0) {\texttt{a}};
+\node[cell, minimum width=1.0cm] (an2) at (0.55,1.0) {0};
+\node[cell, minimum width=1.0cm, right=0mm of an2, font=\ttfamily\scriptsize] (ap2) {null};
+\node[anchor=east] at (0,0) {\texttt{c}};
+\node[cell, minimum width=1.0cm] (cn) at (0.55,0) {9};
+\node[cell, minimum width=1.0cm, right=0mm of cn] (cp) {$\bullet$};
+\node[draw, fill=omDef!10, minimum width=2.4cm, minimum height=7mm, font=\ttfamily\scriptsize] (blk2) at (4.0,0) {Mill Lane\textbackslash 0};
+\draw[ptr] (cp.center) -- (blk2.west);
+\node[font=\scriptsize, text=black!60, anchor=north] at (4.0,-0.45) {mismo bloque, nuevo propietario};
+\end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Un movimiento copia los dos miembros de \code{a} en \code{c} y después vacía \code{a}, de modo que
+exactamente un objeto sea propietario del bloque. No se reserva nada nuevo, y el costo no depende de la longitud del texto.}
+\end{omfigure}
+
+La tercera instrucción no imprimió ningún \omterm{def:b2:cpp-classes-raii:constructor}{constructor}: \code{label} devuelve el prvalue \code{Buffer(t)}, y C++17
+exige que se construya directamente en \code{d}.
+
+\begin{definition}[Elisión de copia]\label{def:b2:cpp-copy-move:elision}
+\emph{elisión de copia}\index{elisión de copia} es la construcción de un objeto directamente en su lugar final, lo que elimina una
+copia o un movimiento. Desde C++17 está garantizada cuando un objeto se inicializa a partir de un prvalue de su tipo: \code{T x =
+T(...)}, \code{T x = f()} con \code{f} que devuelve un prvalue, y \code{return T(...);}. Cuando una función devuelve un
+objeto local con nombre, el compilador puede también construirlo en el objeto del llamador (la \emph{optimización del valor de retorno
+nombrado}), pero no está obligado a hacerlo; si no lo hace, la devolución se realiza por movimiento.
+\end{definition}
+
+% ledger: b2:cpp17-elision
+Esta es la primera línea de la \cref{out:b2:cpp-copy-move:hook}: \code{make_readings} devuelve su vector local \code{v}
+por nombre, el compilador construyó \code{v} en \code{r}, el del llamador, y si no lo hubiera hecho, la devolución habría movido el
+vector, lo que copia tres punteros y no toca ningún elemento. La primera línea cuenta copias y movimientos de elementos, así que
+daría el mismo resultado en cualquiera de los dos casos: lo que muestra es que ningún elemento se copió, no cuál de las dos cosas ocurrió. Devolver un objeto grande por valor es, por tanto, barato en C++, y es la
+práctica habitual.
+
+\begin{inpractice}[Cuándo escribir std::move]
+Solo se escribe \code{std::move(x)} cuando \code{x} es un objeto con nombre que no se volverá a leer: al pasarlo a una
+función que lo conserva, o al introducirlo en un contenedor. No se escribe \code{return std::move(local);}: convierte el
+nombre devuelto en un xvalue, lo que impide la elisión y fuerza un movimiento. No se mueve desde un objeto \code{const}:
+\code{std::move} produce un \code{const T &&}, que solo se liga al \omterm{def:b2:cpp-copy-move:copy}{constructor de copia}, y el «movimiento» se convierte
+en una copia en silencio.
+\end{inpractice}
+
+Un vector que crece se enfrenta a la misma elección. Cuando traslada sus elementos a un bloque más grande, moverlos es más barato
+que copiarlos. Pero si un movimiento lanza una \omterm{def:b2:cpp-classes-raii:exception}{excepción} a medio camino, algunos elementos están en el bloque nuevo y otros, ya movidos
+desde el bloque antiguo, y se pierde la garantía fuerte de \code{push_back}. Por ello la biblioteca solo mueve si el
+\omterm{def:b2:cpp-copy-move:move}{constructor de movimiento} está declarado \code{noexcept}, y copia en caso contrario. \code{Tracked}, el tipo del ejemplo inicial, aparece
+en dos versiones que solo difieren en esa palabra.
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/tracked.hpp}{9}{31}{Un valor que cuenta sus copias y movimientos, en
+dos versiones}\label{lst:b2:cpp-copy-move:tracked}
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/growth.cpp}{6}{20}{Llenado de un vector desde
+vacío}\label{lst:b2:cpp-copy-move:growth}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/growth.txt}{Las mismas inserciones, movidas o copiadas en cada
+recrecimiento.}\label{out:b2:cpp-copy-move:growth}
+
+% ledger: b2:vector-nothrow-move
+Cada inserción mueve su temporal al vector, de ahí $n$ movimientos en cada línea. Con $n = 1000$ la capacidad pasó
+$1, 2, 4, \dots, 1024$ en 11 recrecimientos, que trasladaron $1 + 2 + \dots + 512 = 1023$ elementos: 1023 movimientos más con
+\code{noexcept}, y 1023 copias sin él. El recuento está acotado para cualquier factor de crecimiento.
+
+\begin{proposition}[Traslados de un arreglo creciente]\label{prop:b2:cpp-copy-move:growth-moves}
+Un arreglo comienza vacío y recibe $n \geq 2$ elementos mediante añadidos. Siempre que está lleno, se traslada a un bloque cuya
+capacidad es al menos $r$ veces la anterior, para un $r > 1$ fijo, y traslada todos sus elementos. Entonces el total
+de elementos trasladados es menor que $\frac{r}{r-1}(n-1)$. Para los elementos cuyo \omterm{def:b2:cpp-copy-move:move}{constructor de movimiento} es
+\code{noexcept}, cada traslado de un \code{std::vector} es un movimiento y ningún elemento se copia; en caso contrario, cada
+traslado es una copia.
+\end{proposition}
+
+\begin{proof}
+Sean $c_1 < c_2 < \dots < c_k$ las capacidades en las que el arreglo estaba lleno y creció de nuevo; el recrecimiento $j$ traslada $c_j$
+elementos. Como $c_{j+1} \geq r c_j$, se tiene $c_j \leq c_k / r^{k-j}$, y
+\[ \sum_{j=1}^{k} c_j \leq c_k \sum_{i=0}^{k-1} r^{-i} < c_k \cdot \frac{1}{1 - 1/r} = \frac{r}{r-1}\, c_k . \]
+El último recrecimiento ocurrió cuando el arreglo ya contenía $c_k$ elementos y recibió otro, así que $c_k + 1 \leq n$,
+y la suma es menor que $\frac{r}{r-1}(n-1)$. Si no hubo recrecimiento, la suma es $0$. La última frase es la regla
+de la biblioteca: traslada con el \omterm{def:b2:cpp-copy-move:move}{constructor de movimiento} exactamente cuando dicho \omterm{def:b2:cpp-classes-raii:constructor}{constructor} no puede lanzar excepciones, o cuando no hay
+\omterm{def:b2:cpp-copy-move:copy}{constructor de copia}.
+\end{proof}
+
+Para $r = 2$ la cota es $2(n-1)$; la ejecución hizo 1023 traslados para $n = 1000$, por debajo de 1998, y 2047 para $n = 1025$,
+por debajo de 2048. Con $n$ justo por encima de una potencia de dos, la cota se alcanza casi (véase el \cref{exo:b2:cpp-copy-move:11}). Si se suman
+a las $n$ inserciones mismas, un vector de $n$ elementos se llena con menos de $3n$ operaciones sobre elementos, que es
+el coste amortizado constante recordado al inicio, ahora contado exactamente.
+
+\section{La regla del cero y la regla del cinco}\label{sec:b2:cpp-copy-move:rules}
+
+Una clase puede declarar cinco miembros especiales además de sus \omterm{def:b2:cpp-classes-raii:constructor}{constructores} ordinarios: el \omterm{def:b2:cpp-classes-raii:constructor}{destructor}, el \omterm{def:b2:cpp-copy-move:copy}{constructor de copia},
+el \omterm{def:b2:cpp-copy-move:copy}{operador de asignación por copia}, el \omterm{def:b2:cpp-copy-move:move}{constructor de movimiento} y el \omterm{def:b2:cpp-copy-move:move}{operador de asignación por movimiento}. El compilador escribe los que falten, miembro a miembro, según
+reglas que se reducen a esto: declarar un \omterm{def:b2:cpp-classes-raii:constructor}{destructor} o una operación de copia impide que el compilador
+escriba los movimientos (en su lugar se usan copias), y declarar una operación de movimiento inhabilita las copias.
+
+\begin{definition}[Regla del cero, regla del cinco]\label{def:b2:cpp-copy-move:rules}
+La \emph{regla del cero}\index{regla del cero} establece que una clase cuyos miembros gestionan todos sus propios recursos (cadenas de caracteres,
+contenedores, \omterm{def:b2:cpp-copy-move:unique-ptr}{punteros inteligentes}) no debe declarar ninguno de los cinco miembros especiales: las versiones miembro a miembro que escribe el compilador
+son correctas. La \emph{regla del cinco}\index{regla del cinco} establece que una clase que gestiona por sí misma un recurso, y
+por tanto declara alguno de los cinco, debe declarar los cinco, cada uno escrito, o declarado explícitamente como \code{= default} o
+\code{= delete}.
+\end{definition}
+
+\begin{method}[Aplicación de la regla del cero]\label{met:b2:cpp-copy-move:rule-of-zero}
+Para dar a una clase copias y movimientos correctos:
+\begin{enumerate}
+\item guardar cada recurso en un miembro de un tipo que ya lo posee: \code{std::string}, \code{std::vector},
+\code{std::unique_ptr}, o una clase pequeña propia escrita una vez según la \omterm{def:b2:cpp-copy-move:rules}{regla del cinco};
+\item no declarar ninguno de los cinco miembros especiales en la propia clase;
+\item comprobar el resultado: la clase copia si copia cada miembro, y se mueve a bajo coste si cada miembro se mueve a bajo coste.
+\end{enumerate}
+\end{method}
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/rule_of_zero.cpp}{7}{30}{Dos clases que no declaran nada
+especial}\label{lst:b2:cpp-copy-move:rule-of-zero}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/rule_of_zero.txt}{La copia es profunda, el vector movido desde
+queda vacío, el sensor se movió.}\label{out:b2:cpp-copy-move:rule-of-zero}
+
+\code{Station} copia y mueve correctamente sin código alguno, porque \code{std::string} y \code{std::vector} lo hacen.
+\code{Sensor} no se puede copiar, porque un miembro no puede: un miembro que solo admite movimiento hace que su clase también solo admita movimiento. El
+\code{b.readings}, ya movido, imprimió 0, lo que deja el vector de la biblioteca, aunque solo
+se garantiza su validez. De los cinco miembros especiales, una clase que sigue la \omterm{def:b2:cpp-copy-move:rules}{regla del cero} no escribe ninguno; \code{Buffer}, que gestiona
+un bloque en bruto, es el tipo de clase que los escribe todos, una sola vez (véase el \cref{exo:b2:cpp-copy-move:3}).
+
+\section{Punteros inteligentes}\label{sec:b2:cpp-copy-move:smart}
+
+En C, un puntero devuelto por una función no dice nada sobre quién debe liberar el bloque. C++ separa los dos significados
+de un puntero: un \emph{puntero propietario}, cuyo poseedor debe liberar el objeto, y un puntero o referencia simple, que
+solo se refiere a un objeto que posee otro. Los punteros propietarios son objetos de la biblioteca estándar.
+
+\begin{definition}[Puntero inteligente, puntero único, propiedad única]\label{def:b2:cpp-copy-move:unique-ptr}
+Un \emph{puntero inteligente}\index{puntero inteligente} es una clase que guarda un puntero a un objeto en el montículo y libera el objeto
+en su \omterm{def:b2:cpp-classes-raii:constructor}{destructor}. El \emph{puntero único}\index{puntero único} \code{std::unique_ptr<T>} es el \emph{único}
+propietario de su objeto (\emph{propiedad única}\index{propiedad única}): no puede copiarse, sí puede moverse, lo que
+transfiere la propiedad y deja nulo el origen, y su \omterm{def:b2:cpp-classes-raii:constructor}{destructor} elimina el objeto si lo contiene.
+\code{std::make_unique<T>(args)} reserva y construye el objeto.
+\end{definition}
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/unique.cpp}{8}{30}{Fotografías que posee un
+álbum}\label{lst:b2:cpp-copy-move:unique}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/unique.txt}{Cada fotografía se libera cuando su propietario
+desaparece.}\label{out:b2:cpp-copy-move:unique}
+
+Un \code{std::unique_ptr} guarda un único puntero y nada más, así que su coste es el de un puntero simple. La regla que
+sigue es breve: \code{new} y \code{delete} ya no aparecen en el código de aplicación. Sin embargo, a veces un objeto
+tiene varios propietarios y ninguno sabe cuál terminará el último: una fotografía mostrada en dos álbumes, una página en caché retenida
+por varias peticiones.
+
+\begin{definition}[Puntero compartido, propiedad compartida, puntero débil]\label{def:b2:cpp-copy-move:shared-ptr}
+Un \emph{puntero compartido}\index{puntero compartido} \code{std::shared_ptr<T>} es uno de varios posibles propietarios de un
+objeto (\emph{propiedad compartida}\index{propiedad compartida}). El objeto va acompañado de un \emph{bloque de control} que cuenta sus
+punteros compartidos: copiar un \code{shared_ptr} suma uno, destruir o reiniciar uno resta uno, y el propietario que
+lleva la cuenta a cero elimina el objeto. Un \emph{puntero débil}\index{puntero débil} \code{std::weak_ptr<T>}
+hace referencia a un objeto poseído por punteros compartidos sin contarse como propietario; \code{lock()} devuelve un
+\code{shared_ptr} al objeto si este sigue vivo, y uno nulo si no.
+\end{definition}
+
+La cuenta hace que un \omterm{def:b2:cpp-copy-move:shared-ptr}{puntero compartido} cueste más que uno único (un segundo bloque y una actualización de la cuenta en cada
+copia), y tiene un punto ciego. En el programa siguiente una fotografía posee su álbum y el álbum posee su fotografía de portada.
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/shared_cycle.cpp}{7}{30}{Un álbum y una fotografía que se poseen
+mutuamente}\label{lst:b2:cpp-copy-move:shared-cycle}
+
+\omoutput[1-8,18-22,32-36]{code/bachelor-2/02-cpp-copy-move/outputs/shared_cycle.txt}{LeakSanitizer informa de dos
+bloques que nadie puede alcanzar.}\label{out:b2:cpp-copy-move:shared-cycle}
+
+Ningún \omterm{def:b2:cpp-classes-raii:constructor}{destructor} imprimió nada. Cuando \code{main} terminó, \code{a} y \code{p} fueron destruidos y cada cuenta bajó de
+2 a 1, la que retenía el otro objeto. Ya nada fuera de la pareja apunta a ellos, pero cada uno mantiene al otro
+por encima de cero: la cuenta solo ve propietarios, no si son alcanzables. La solución consiste en decidir que una dirección de
+la arista observa en lugar de poseer. Una fotografía necesita conocer su álbum, pero no lo mantiene vivo.
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/weak_fix.cpp}{7}{34}{La fotografía observa a su
+álbum}\label{lst:b2:cpp-copy-move:weak-fix}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/weak_fix.txt}{Ambos objetos liberados; la fotografía vio
+desaparecer su álbum.}\label{out:b2:cpp-copy-move:weak-fix}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, box/.style={draw, rounded corners=2pt, minimum width=2.5cm, minimum height=1.1cm, align=center}]
+\node[font=\footnotesize\bfseries, anchor=west] at (-1.3,2.5) {dos aristas de propiedad};
+\node[box, fill=omDef!10] (A) at (0,1.2) {\texttt{Album} Coast\\[1pt] {\scriptsize fuerte 1, débil 0}};
+\node[box, fill=omThm!10] (P) at (3.8,1.2) {\texttt{Photo} pier\\[1pt] {\scriptsize fuerte 1, débil 0}};
+\draw[ptr, bend left=25] (A.north east) to node[above, font=\scriptsize] {portada} (P.north west);
+\draw[ptr, bend left=25] (P.south west) to node[below, font=\scriptsize] {álbum} (A.south east);
+\node[font=\scriptsize, text=omThm, align=center] at (1.9,-0.4) {tras \texttt{main}: las cuentas se quedan en 1,\\ nada se libera};
+\begin{scope}[xshift=8.0cm]
+\node[font=\footnotesize\bfseries, anchor=west] at (-1.3,2.5) {una arista débil};
+\node[box, fill=omDef!10] (A2) at (0,1.2) {\texttt{Album} Coast\\[1pt] {\scriptsize fuerte 1, débil 1}};
+\node[box, fill=omThm!10] (P2) at (3.8,1.2) {\texttt{Photo} pier\\[1pt] {\scriptsize fuerte 2, débil 0}};
+\draw[ptr, bend left=25] (A2.north east) to node[above, font=\scriptsize] {portada} (P2.north west);
+\draw[ptr, dashed, black!60, bend left=25] (P2.south west) to node[below, font=\scriptsize] {álbum (débil)} (A2.south east);
+\node[draw, dotted, font=\scriptsize] (va) at (-2.0,1.2) {\texttt{a}};
+\draw[ptr, black!60] (va.east) -- (A2.west);
+\node[draw, dotted, font=\scriptsize] (vp) at (5.8,1.2) {\texttt{p}};
+\draw[ptr, black!60] (vp.west) -- (P2.east);
+\node[font=\scriptsize, text=omMeth!80!black, align=center] at (1.9,-0.4) {\texttt{a} sale de ámbito: álbum fuerte 0, liberado;\\ luego la fotografía cuando \texttt{p} sale de ámbito};
+\end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Cada objeto creado con \code{make_shared} lleva un bloque de control que cuenta sus propietarios fuertes y
+sus observadores débiles. A la izquierda: el ciclo que aparece en el \cref{lst:b2:cpp-copy-move:shared-cycle} cuando \code{a} y \code{p} ya no existen.
+A la derecha: dentro del bloque que aparece en el \cref{lst:b2:cpp-copy-move:weak-fix}, mientras \code{a} y \code{p} siguen existiendo; la
+arista discontinua no cuenta, así que el álbum se libera con \code{a}.}
+\end{omfigure}
+
+\begin{inpractice}[Elegir un propietario]
+La mayoría de los objetos deben tener exactamente un propietario, y \code{std::unique_ptr} o un miembro ordinario lo indican. Solo se recurre a
+\code{std::shared_ptr} cuando la vida útil es realmente compartida, y entonces se dibuja el grafo de propiedad: cada ciclo
+del grafo debe contener una arista débil. Los punteros hacia un padre, hacia un observador o hacia una entrada de caché son los
+candidatos habituales. Un hijo que pertenece a su padre puede incluso apuntar de vuelta con un puntero simple, ya que el padre siempre le sobrevive
+(véase el \cref{exo:b2:cpp-copy-move:9}). El libro~5 vuelve sobre el conteo de referencias como técnica para gestionar la memoria, y sobre sus
+alternativas.
+\end{inpractice}
+
+Mover cuesta unas pocas copias de punteros sea cual sea el tamaño del objeto; copiar cuesta un tiempo proporcional a los datos. El
+programa siguiente mide ambas cosas para vectores de \code{double} de longitud creciente.
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/copy_vs_move.cpp}{16}{28}{Copia y movimiento de un vector, cronometrados
+(\code{ns} devuelve el tiempo medio de \code{reps} llamadas a su argumento)}\label{lst:b2:cpp-copy-move:copy-vs-move}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/copy_vs_move.txt}{Una ejecución en el portátil del autor; las
+cifras cambian de una ejecución a otra.}\label{out:b2:cpp-copy-move:copy-vs-move}
+
+La copia crece con $n$: de unas pocas centésimas a alrededor de una décima de nanosegundo por elemento mientras los vectores caben en
+las cachés del procesador, y de alrededor de medio nanosegundo cuando no caben (véase el \cref{ch:b2:caches}). El movimiento se mantiene por debajo de dos
+nanosegundos sea cual sea la longitud, porque copia tres punteros y vacía el origen.
+
+\section{Ejercicios}\label{sec:b2:cpp-copy-move:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:cpp-copy-move:1}
+Usando \code{Tracked} que aparece en el \cref{lst:b2:cpp-copy-move:tracked}, indíquese para cada una de las líneas A a F si copia,
+mueve, o ninguna de las dos, e indíquense los dos números que imprime el programa.
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/exo_count.cpp}{7}{22}{Copias y movimientos, línea por línea}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:cpp-copy-move:2}
+La clase \code{Text} que aparece a continuación tiene un \omterm{def:b2:cpp-copy-move:copy}{operador de asignación por copia} escrito de la forma obvia. El programa asigna un objeto a
+sí mismo. Ejecutado con AddressSanitizer, el programa se detiene de inmediato. Explíquese el informe y corríjase la asignación dos veces: con una prueba
+de autoasignación, y con el \cref{met:b2:cpp-copy-move:copy-and-swap}. ¿Cuál de las dos da también la garantía fuerte?
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/exo_selfassign.cpp}{5}{32}{Una asignación a sí mismo}
+\omoutput[1-8]{code/bachelor-2/02-cpp-copy-move/outputs/run_selfassign.txt}{El comienzo del informe.}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:cpp-copy-move:3}
+Complétese el \code{Buffer} que aparece en el \cref{lst:b2:cpp-copy-move:buffer} aplicando la \omterm{def:b2:cpp-copy-move:rules}{regla del cinco}: añádase un \omterm{def:b2:cpp-copy-move:move}{constructor de movimiento} \code{noexcept}
+que deje vacío el origen, y sustitúyase el \omterm{def:b2:cpp-copy-move:copy}{operador de asignación por copia} por un único
+\code{operator=(Buffer o)} que toma su parámetro por valor. Explíquese por qué esta única función sirve como \omterm{def:b2:cpp-copy-move:copy}{operador de asignación por copia} y
+por movimiento.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:cpp-copy-move:4}
+Un vector duplica su capacidad desde 1 cada vez que se llena. Cuéntense con exactitud los elementos que se reubican mientras el vector
+recibe $n = 2^m$ elementos, y después $n = 2^m + 1$. Compruébense ambos casos con la \cref{prop:b2:cpp-copy-move:growth-moves} y
+con la \cref{out:b2:cpp-copy-move:growth}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-copy-move:5}
+Para cada una de las ocho afirmaciones numeradas, indíquese qué miembro especial de \code{W} se ejecuta, o que ninguno se ejecuta, y
+qué regla del capítulo lo decide. Una de las ocho depende del compilador: ¿cuál es, y qué puede imprimir otro
+compilador?
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/exo_which.cpp}{4}{28}{Ocho afirmaciones}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-copy-move:6}
+El programa siguiente debería conservar, para cada día, la lista de tareas de ese día. Explíquese la salida. ¿Es comportamiento indefinido?
+Corríjase el bucle para que cada día parta de las mismas tres tareas, e indíquese qué línea de la corrección copia.
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/exo_after_move.cpp}{6}{18}{Lista de tareas conservada cada día}
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/exo_after_move.txt}{La salida.}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-copy-move:7}
+Escríbase una plantilla de clase \code{UniquePtr<T>} con el comportamiento de la \cref{def:b2:cpp-copy-move:unique-ptr}: un
+\omterm{def:b2:cpp-classes-raii:constructor}{constructor} a partir de \code{T *}, sin copias, un \omterm{def:b2:cpp-copy-move:move}{constructor de movimiento} \code{noexcept} y un \omterm{def:b2:cpp-copy-move:move}{operador de asignación por movimiento} (un movimiento sobre sí mismo no debe
+destruir el objeto), \code{*}, \code{->}, \code{get}, \code{release}, \code{reset} y una prueba de nulidad. Pruébese que un
+vector de cien \code{UniquePtr} libera cada objeto exactamente una vez.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-copy-move:8}
+Demuéstrese de nuevo la \cref{prop:b2:cpp-copy-move:copy-and-swap} en la forma del \cref{exo:b2:cpp-copy-move:3}, en la que el
+parámetro se toma por valor. ¿Dónde ocurre ahora la copia que puede lanzar una \omterm{def:b2:cpp-classes-raii:exception}{excepción}, y por qué el destino sigue
+sin cambios si lanza una \omterm{def:b2:cpp-classes-raii:exception}{excepción}? ¿Garantiza la asignación por movimiento que también proporciona esta función la garantía fuerte?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-copy-move:9}
+Represéntese un árbol de lugares con nombre (pueblo, barrios, edificios) mediante nodos que poseen sus hijos a través de
+\code{std::vector<std::unique_ptr<Node>>} y apunten a su padre con un puntero crudo \code{Node *}. Escríbanse \code{add},
+\code{path} (\code{town/west/mill}) y \code{move_child(i, to)}, que mueve un subárbol completo bajo otro nodo.
+¿Por qué es seguro aquí un puntero crudo al padre, y por qué un \code{std::shared_ptr} al padre produciría una fuga? ¿Cambia de dirección el
+subárbol movido?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:cpp-copy-move:10}
+Escríbase una clase de cadenas \code{SmallString} que mantenga las cadenas de como máximo 15 caracteres dentro del objeto, en un
+arreglo miembro, y las más largas en un bloque del montículo (una \emph{optimización de búfer pequeño}). Impleméntense sus cinco miembros especiales. ¿Qué
+debe hacer el \omterm{def:b2:cpp-copy-move:move}{constructor de movimiento} cuando el origen es pequeño, y por qué entonces no resulta más barato que una copia? Pruébense las copias y
+los movimientos entre todas las combinaciones de cadenas pequeñas y largas, la autoasignación y el crecimiento de un vector de ellas.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:cpp-copy-move:11}
+(a) Demuéstrese que la cota de la \cref{prop:b2:cpp-copy-move:growth-moves} no puede mejorarse hasta $\frac{r}{r-1}(n-1)
+\cdot \alpha$ para cualquier $\alpha < 1$: exhíbanse, para $r = 2$, valores de $n$ para los que el número de transferencias dividido entre
+$2(n-1)$ tiende a $1$. (b) ¿Qué da la demostración para $r = 1.5$, y cuántas transferencias suman un crecimiento desde 1 por
+el factor 1.5 redondeado hacia abajo, pero en al menos una posición (capacidades $1, 2, 3, 4, 6, 9, \dots$), hasta $n = 100$? (c) Un arreglo que crece en una cantidad
+fija $d$ de posiciones en lugar de por un factor, ¿cuántas transferencias hace para $n$ elementos? Extráigase una conclusión sobre el
+coste amortizado.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:cpp-copy-move:12}
+Una estación posee las pantallas que muestran sus lecturas, y cada pantalla posee su estación. Explíquese la salida, dibújese
+el grafo de propiedad con los contadores al final de \code{main}, y corríjase el programa con un \code{std::weak_ptr}.
+¿Cuál debe ser la arista, y por qué no la otra? Demuéstrese que, en la versión corregida, todo objeto se libera cuando el
+último \code{shared_ptr} externo a la estación desaparece, para cualquier número de pantallas.
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/exo_observers.cpp}{6}{37}{Una estación y sus pantallas}
+\omoutput[1-5,63-64]{code/bachelor-2/02-cpp-copy-move/outputs/exo_observers.txt}{El inicio y el final del
+informe.}
+\end{exercise}
+
+\section{Problema: la biblioteca de fotos que se copió a sí misma}\label{sec:b2:cpp-copy-move:problem}
+
+\begin{problem}[{Problema de fin de semana --- La biblioteca de fotos que se copió a sí misma}]\label{pb:b2:cpp-copy-move:1}
+Una biblioteca de fotos edita imágenes de $4000 \times 3000$ píxeles, un byte por píxel, guardadas por valor en una clase \code{Image}
+que cuenta sus copias y sus movimientos. Ejecuta la misma edición de dos pasos en dos estilos y después archiva tres imágenes en un
+álbum.
+
+\omcodes{code/bachelor-2/02-cpp-copy-move/listings/pipeline.cpp}{9-22,24-29,31-49}{Una
+cadena de edición}\label{lst:b2:cpp-copy-move:pipeline}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- Contar copias.}\par\nopagebreak
+\begin{enumerate}[beginpenalty=10000]
+\item ¿Cuántos bytes reserva y copia una copia de \code{Image}?
+\item En la versión 1, ¿qué sentencias copian un \code{Image} al calcular \code{a}? Predígase el número de copias y
+movimientos del primer informe.
+\item ¿Por qué \code{return out;} en \code{brighten1} no cuenta como un movimiento en esta ejecución? ¿Qué contaría con
+un compilador que no aplica la optimización del valor de retorno nombrado?
+\item En la versión 2, ¿dónde ocurre la única copia del segundo informe, y por qué debe ocurrir si \code{photo} se
+usa de nuevo?
+\item ¿Dónde ocurren los dos movimientos del segundo informe? ¿Por qué \code{return im;} es un movimiento y no una \omterm{def:b2:cpp-copy-move:elision}{elisión de copia}?
+\item ¿Por qué el resultado de \code{brighten2} llega al parámetro de \code{darken2} sin copia ni movimiento?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- Añadir movimientos.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Predígase el tercer informe (con \code{std::move(photo)}). ¿Qué puede hacer el programa con \code{photo} después?
+\item Predígase el cuarto informe: las tres llamadas a \code{push_back}, con el vector creciendo desde capacidad 0 como en
+la \cref{out:b2:cpp-copy-move:growth}.
+\item ¿Cuántos bytes se copian en toda la ejecución? Compárese con una versión en la que el \omterm{def:b2:cpp-copy-move:move}{constructor de movimiento} de \code{Image} carezca de
+\code{noexcept}.
+\item Reescríbase la parte del álbum con \code{album.reserve(3)}; ¿cómo queda el cuarto informe?
+\item \code{Image} declara sus cinco miembros especiales solo para contar. ¿Cuáles de ellos podría omitir
+la \omterm{def:b2:cpp-copy-move:rules}{regla del cero}, y qué haría entonces la clase al copiar y al mover?
+\item Enúnciese una regla para elegir entre \code{const Image &} y \code{Image} como tipo del parámetro de una
+función de edición, a partir de los recuentos anteriores.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- Álbumes y fotos.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item La biblioteca permite ahora que una foto pertenezca a varios álbumes, y un álbum conserva sus fotos con
+\code{std::vector<std::shared_ptr<Photo>>}. ¿Por qué ya no es posible \code{std::unique_ptr}?
+\item Cada foto conserva la lista de álbumes que la contienen, como \code{std::vector<std::shared_ptr<Album>>}. Dibújese el
+grafo de propiedad para dos álbumes que comparten una foto, con todos los recuentos fuertes, una vez eliminados los punteros propios de la biblioteca a los
+álbumes.
+\item ¿Qué objetos pierden memoria? ¿Cuántos bytes, para fotos del tamaño anterior?
+\item Corríjase con \omterm{def:b2:cpp-copy-move:shared-ptr}{punteros débiles}. ¿Qué aristas pasan a ser débiles, y cuáles son después los recuentos?
+\item Cuando se borra un álbum, la lista de una foto conserva un \code{weak_ptr} caducado. Escríbase el bucle que elimine los
+elementos caducados, usando \code{expired()} o \code{lock()}.
+\item Una foto mostrada en pantalla no debe desaparecer mientras se dibuja, incluso si su último álbum se borra en ese
+momento por otra parte del programa. ¿Qué llamada da al código de dibujo esa garantía?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Cuánto cuesta una copia.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item En la \cref{out:b2:cpp-copy-move:copy-vs-move}, estímese el tiempo por elemento de una copia para $n = 10^3$ y para
+$n = 10^7$. ¿Por qué difieren?
+\item Estímese el tiempo de una copia de un \code{Image} a partir de esas cifras (sus elementos son bytes, no
+\code{double}s: indíquese la hipótesis adoptada).
+\item La biblioteca procesa 50\,000 fotos cada noche con la versión 1 y después las archiva. Estímese el tiempo dedicado a
+copias, y el tiempo ahorrado por la versión 2 con \code{std::move}.
+\item ¿Por qué la columna de movimiento no crece con $n$? Nómbrense los miembros que toca un movimiento de \code{std::vector}.
+\item Un vector de $n$ imágenes crece duplicando su capacidad, sin \code{reserve}. Con la \cref{prop:b2:cpp-copy-move:growth-moves},
+acótense los bytes copiados si los movimientos de \code{Image} no fueran \code{noexcept}, para $n = 1000$.
+\item Enúnciese el resultado del problema: el número de transferencias de un arreglo creciente, y lo que cuesta cada una con y
+sin movimientos \code{noexcept}.
+\end{enumerate}
+\end{problem}

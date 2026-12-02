@@ -1,0 +1,316 @@
+\chapter{内核与处理器调度}\label{ch:b3:kernel-and-scheduling}
+
+一台笔记本电脑运行的进程数远多于它拥有的处理器\omterm{def:b3:kernel-and-scheduling:kernel}{内核}数，而每个进程都仿佛独占一个处理器。第~2~册从外部，通过系统调用，使用过这种假象。本章从内部构建它：控制权如何进入\omterm{def:b3:kernel-and-scheduling:kernel}{内核}又如何返回，\omterm{def:b3:kernel-and-scheduling:kernel}{内核}如何暂停一个程序并使另一个程序从原来停下的位置恢复，以及它如何决定下一个运行哪一个。切换过程用 RISC-V 汇编编写，并在 \code{rv} 上计数；调度决策用模拟器研究，比较经典策略，并证明其中一些是最优的或公平的。
+
+\begin{recall}
+在第~2~册中，进程是拥有自己内存的运行中程序；它通过系统调用向操作系统请求服务，处理器在\omterm{def:b3:kernel-and-scheduling:kernel}{内核}模式下运行操作系统的代码（\omterm{def:b3:kernel-and-scheduling:kernel}{内核}模式允许使用特权指令），然后返回用户模式。
+\end{recall}
+
+\section{内核}\label{sec:b3:kernel-and-scheduling:kernel}
+
+\begin{definition}[内核、宏内核、微内核]\label{def:b3:kernel-and-scheduling:kernel}
+\emph{内核}\index{内核}是操作系统中运行于内核模式的部分：只有它能访问设备、内存映射和处理器的特权状态，每个进程都通过它来访问这些资源。\emph{宏内核}\index{宏内核}在同一地址空间中，以内核模式运行其全部服务（文件系统、设备驱动程序、网络协议栈、调度程序）。\emph{微内核}\index{微内核}只在内核模式中保留需要特权的部分，即地址空间、线程以及它们之间的消息传递，其余服务则作为普通进程运行，通过交换消息协作。
+\end{definition}
+
+这是速度与隔离性之间的权衡。在\omterm{def:b3:kernel-and-scheduling:kernel}{宏内核}中，文件系统对磁盘驱动程序的一次调用是一次函数调用；在\omterm{def:b3:kernel-and-scheduling:kernel}{微内核}中，它则是两条消息，每条都要进出一次\omterm{def:b3:kernel-and-scheduling:kernel}{内核}。作为回报，\omterm{def:b3:kernel-and-scheduling:kernel}{微内核}中有缺陷的驱动程序只会使一个进程崩溃，而该进程可以重新启动；在\omterm{def:b3:kernel-and-scheduling:kernel}{宏内核}中，它却可能破坏任何东西。两种\omterm{def:b3:kernel-and-scheduling:kernel}{内核}的系统调用接口相同：一张表，以程序放在寄存器中的编号为索引，列出\omterm{def:b3:kernel-and-scheduling:kernel}{内核}的各个函数。\code{rv} 有这样一张表（\code{Machine.ecalls}），其中包括打印、读取、\code{sbrk} 和退出。
+
+\section{中断与陷阱}\label{sec:b3:kernel-and-scheduling:traps}
+
+\begin{definition}[中断、陷阱、硬件异常、中断向量、时钟中断]\label{def:b3:kernel-and-scheduling:interrupt}
+\emph{陷阱}\index{陷阱}是处理器自身在指令流执行中途完成的控制转移，把控制权从正在运行的程序转到\omterm{def:b3:kernel-and-scheduling:kernel}{内核}。它或者由正在执行的指令引起，即\emph{硬件异常}\index{硬件异常}（非法指令、从出错地址读取数据、系统调用），或者由程序之外的事件引起，即\emph{中断}\index{中断}（设备有数据、计时器到期）。\emph{中断向量}\index{中断向量}是陷阱发生时处理器跳转到的地址，或地址表。\emph{时钟中断}\index{时钟中断}是时钟到达\omterm{def:b3:kernel-and-scheduling:kernel}{内核}设定的数值时产生的中断。
+\end{definition}
+
+在 RISC-V 上，陷入机器模式时，处理器把被\omterm{def:b3:kernel-and-scheduling:interrupt}{中断}指令的地址（或引发异常的那条指令的地址）写入寄存器 \code{mepc}，并把原因代码写入 \code{mcause}，其最高位指明是否为\omterm{def:b3:kernel-and-scheduling:interrupt}{中断}；随后处理器跳转到 \code{mtvec} 中配置的地址。指令 \code{mret} 返回到 \code{mepc} 中的地址。% ledger: b3:rv-mepc, b3:rv-mcause, b3:rv-mtvec
+当自由运行的计数器 \code{mtime} 达到 \code{mtimecmp} 的值时，机器\omterm{def:b3:kernel-and-scheduling:interrupt}{时钟中断}进入待处理状态；这个值由\omterm{def:b3:kernel-and-scheduling:kernel}{内核}写入，用来选定下一次节拍。% ledger: b3:rv-mtimecmp
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, x=10mm, y=10mm,
+  b/.style={draw, rounded corners=2pt, align=center, inner sep=3pt, minimum height=8mm}]
+  \draw[densely dashed, black!50] (-0.5, 0.9) -- (12.5, 0.9);
+  \node[anchor=west, font=\scriptsize, black!60] at (-0.5, 1.15) {用户模式};
+  \node[anchor=west, font=\scriptsize, black!60] at (-0.5, 0.6) {内核模式};
+  \node[b, fill=omDef!10] (p) at (1.2, 2) {程序 \\运行中};
+  \node[b, fill=omThm!12, font=\scriptsize] (hw) at (4.1, 2) {处理器：\\\code{mepc} = pc\\\code{mcause} = 原因 \\pc = \code{mtvec}};
+  \node[b, fill=black!6] (save) at (4.1, -0.4) {保存 \\寄存器};
+  \node[b, fill=black!6] (h) at (7, -0.4) {处理：系统调用、\\故障、设备、时钟};
+  \node[b, fill=black!6] (rest) at (10, -0.4) {恢复 \\寄存器};
+  \node[b, fill=omDef!10, font=\scriptsize] (back) at (10, 2) {\code{mret}：pc = \code{mepc}\\（\code{ecall} 之后 +4）};
+  \draw[->] (p) -- node[above, font=\scriptsize] {陷阱} (hw);
+  \draw[->] (hw) -- (save);
+  \draw[->] (save) -- (h);
+  \draw[->] (h) -- (rest);
+  \draw[->] (rest) -- (back);
+  \draw[->] (back.east) -- ++(1.2, 0) node[right, font=\scriptsize, align=left] {同一程序，\\或另一个};
+\end{tikzpicture}
+\par\smallskip{\small 一次\omterm{def:b3:kernel-and-scheduling:interrupt}{陷阱}。处理器自行在一步之内完成三件事：记录程序停在何处及停止的原因，并跳转到\omterm{def:b3:kernel-and-scheduling:kernel}{内核}的入口点。\omterm{def:b3:kernel-and-scheduling:kernel}{内核}保存处理程序将要使用的寄存器，处理该事件，恢复寄存器（可能是另一个进程的寄存器），然后返回。对于系统调用，\omterm{def:b3:kernel-and-scheduling:kernel}{内核}把保存的地址加 4，使程序从其 \code{ecall} 之后继续执行。}
+\end{omfigure}
+
+\begin{definition}[抢占、上下文切换、进程控制块]\label{def:b3:kernel-and-scheduling:switch}
+\emph{抢占}\index{抢占}是\omterm{def:b3:kernel-and-scheduling:kernel}{内核}从一个并未主动让出处理器的运行进程手中收回处理器。\emph{上下文切换}\index{上下文切换}保存正在运行的进程的状态（其寄存器和程序计数器），并装入另一个进程已保存的状态，该进程随后从其停下的位置继续运行。\emph{进程控制块}\index{进程控制块}是\omterm{def:b3:kernel-and-scheduling:kernel}{内核}对一个进程的记录，包括其保存的状态、内存映射、打开的文件以及调度信息。
+\end{definition}
+
+若没有\omterm{def:b3:kernel-and-scheduling:interrupt}{时钟中断}，一个从不发出系统调用、也从不出错的程序会永远占着处理器。有了它，无论程序做什么，\omterm{def:b3:kernel-and-scheduling:kernel}{内核}都能在每个时钟节拍收回控制权。\code{rv} 没有计时器，但围绕它用 Python 编写的\omterm{def:b3:kernel-and-scheduling:kernel}{内核}可以对指令计数，每隔 50 条指令就收回一次控制权（见\cref{lst:b3:kernel-and-scheduling:timer}）。它轮流运行的两个程序都是从不主动让出处理器的循环（\code{two_loops.S}）。
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/timer.py}{1}{40}{围绕 \code{rv} 用 Python 实现的\omterm{def:b3:kernel-and-scheduling:switch}{抢占}式\omterm{def:b3:kernel-and-scheduling:kernel}{内核}：每个程序一个\omterm{def:b3:kernel-and-scheduling:switch}{进程控制块}，每 50 条指令产生一次\omterm{def:b3:kernel-and-scheduling:interrupt}{时钟中断}，\omterm{def:b3:kernel-and-scheduling:switch}{上下文切换}保存并恢复全部 32 个寄存器和程序计数器。}\label{lst:b3:kernel-and-scheduling:timer}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/timer.txt}{两个循环各自打印其字母 12 次，由时钟交错执行：两个程序中都没有任何一条指令把控制权交给对方。}\label{out:b3:kernel-and-scheduling:timer}
+
+\section{上下文切换}\label{sec:b3:kernel-and-scheduling:switch}
+
+\omterm{def:b3:kernel-and-scheduling:kernel}{内核}的切换如\cref{lst:b3:kernel-and-scheduling:timer}所示，要保存全部寄存器，因为程序可能停在任意两条指令之间。程序通过调用函数主动请求的切换所需保存的较少：按照调用约定，调用者已经把它在调用中可能改写的寄存器内容保存好了。只有被调用者必须保持不变的寄存器 \code{s0}--\code{s11}，以及 \code{ra} 和 \code{sp}，才必须在切换中保留下来。% ledger: b3:rv-preserved
+这是大多数\omterm{def:b3:kernel-and-scheduling:kernel}{内核}核心处的切换，由\omterm{def:b3:kernel-and-scheduling:kernel}{内核}自身的代码调用：\omterm{def:b3:kernel-and-scheduling:interrupt}{陷阱}入口处把被\omterm{def:b3:kernel-and-scheduling:interrupt}{中断}程序的寄存器保存在该进程的\omterm{def:b3:kernel-and-scheduling:kernel}{内核}栈上，之后切换只需从一个\omterm{def:b3:kernel-and-scheduling:kernel}{内核}栈移到另一个\omterm{def:b3:kernel-and-scheduling:kernel}{内核}栈。
+
+\begin{recall}
+在第~2~册的 RISC-V 调用约定中，\code{a0}--\code{a7} 传递参数和结果，\code{ra} 为返回地址，\code{sp} 为栈指针；函数可以改写 \code{t0}--\code{t6} 和 \code{a0}--\code{a7}，并且必须使 \code{s0}--\code{s11} 和 \code{sp} 保持调用前的状态。
+\end{recall}
+
+\Cref{lst:b3:kernel-and-scheduling:coroutines}运行两个协程，各自拥有独立的栈，并各自在 \code{s1} 中计数；\cref{lst:b3:kernel-and-scheduling:switch}是切换程序，包含 28 条存储与加载指令和一条 \code{ret}。\code{ret} 返回到\emph{装入的} \code{ra} 中的地址：即返回到另一个协程中，正好是它让出处理器的那次调用之后。
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/switch.S}{30}{50}{两个相互交出处理器的协程；各自在 \code{s1} 中计数。}\label{lst:b3:kernel-and-scheduling:coroutines}
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/switch.S}{62}{91}{切换程序：保存一个上下文的被调用者保存寄存器、\code{ra} 和 \code{sp}，装入另一个上下文的寄存器，并返回进入该上下文。}\label{lst:b3:kernel-and-scheduling:switch}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=5mm, >=Stealth,
+  w/.style={draw, minimum width=22mm, minimum height=5mm, inner sep=0pt}]
+  \foreach \ctx/\x/\ra/\sp/\sone in {ctx\_a/0/在 \texttt{loop\_a} 中/stack\_a/1, ctx\_b/4.6/\texttt{task\_b}/stack\_b/0} {
+    \node[font=\small] at (\x + 1.1, 1.2) {\texttt{\ctx}};
+    \node[w, anchor=west] at (\x, 0) {\ra};
+    \node[w, anchor=west] at (\x, -1) {\sp};
+    \node[w, anchor=west] at (\x, -2) {s0: 0};
+    \node[w, anchor=west] at (\x, -3) {s1: \sone};
+    \node[w, anchor=west] at (\x, -4) {s2 \dots s11};
+  }
+  \foreach \y/\f in {0/ra, -1/sp, -2/s0, -3/s1, -4/s2\dots} \node[anchor=east] at (-0.1, \y) {\f};
+  \draw[->, thick, omThm] (3.3, -1.5) -- node[above, font=\scriptsize] {保存} (2.3, -1.5);
+  \draw[->, thick, omMeth] (3.5, -1.5) -- node[above, font=\scriptsize] {装入} (4.5, -1.5);
+  \node[draw, rounded corners, fill=omThm!8, align=center] at (3.4, -5.8) {\code{switch(ctx_a, ctx_b)}\\A 运行时};
+\end{tikzpicture}
+\par\smallskip{\small \cref{lst:b3:kernel-and-scheduling:coroutines}中从 A 到 B 的第一次切换。A 的寄存器存入 \code{ctx_a}：其 \code{ra} 为它调用 \code{switch} 之后的那条指令，其 \code{s1} 为 1。B 的上下文由 \code{main} 准备：\code{ra} = \code{task_b}，\code{sp} = B 栈的栈顶，其余为 0。因此，切换末尾的 \code{ret} 启动了 B。}
+\end{omfigure}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/switch_count.txt}{协程轮流运行。8 次切换中每次执行 29 条指令，其中 14 条存储和 14 条加载：运行中的 112 次加载全部发生在切换程序中。}\label{out:b3:kernel-and-scheduling:switchcount}
+
+本次运行的 371 条指令中，有 232 条位于 8 次切换之中。真实\omterm{def:b3:kernel-and-scheduling:kernel}{内核}的切换在两个进程不同时还会改变内存映射，其间接代价远大于指令本身，因为旧进程的高速缓存和地址转换对新进程毫无用处：第~\ref{ch:b3:virtual-memory}~章将回到这一点。C 语言库以 \code{ucontext} 的形式向程序提供同样的机制：\code{getcontext} 捕获当前上下文，\code{makecontext} 准备一个将在给定栈上运行函数的上下文，\code{swapcontext} 保存一个上下文并恢复另一个（见\cref{lst:b3:kernel-and-scheduling:ucontext}）。POSIX 于 2004 年将这些函数标记为过时，随后将其删除，转而建议使用线程；GNU C 库仍然提供它们。% ledger: b3:ucontext-obsolescent, b3:ucontext-removed
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/ucontext_switch.c}{9}{41}{与上例相同的乒乓切换，改用 \code{ucontext} 实现。\code{task_a} 返回时，\code{uc_link} 中的上下文（即 \code{main} 的上下文）恢复执行。}\label{lst:b3:kernel-and-scheduling:ucontext}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/ucontext_switch.txt}{C 语言中的乒乓切换。}\label{out:b3:kernel-and-scheduling:ucontext}
+
+\section{调度策略}\label{sec:b3:kernel-and-scheduling:policies}
+
+\begin{definition}[周转时间、等待时间与响应时间]\label{def:b3:kernel-and-scheduling:metrics}
+对于在时刻 $a$ 到达、需要 $b$ 个单位的处理器时间（其\emph{突发时长}）、在时刻 $f$ 首次运行并在时刻 $c$ 完成的作业，其\emph{周转时间}\index{周转时间}为 $c - a$，其\emph{等待时间}\index{等待时间}为 $c - a - b$，即它处于就绪但未运行的时间，其\emph{响应时间}\index{响应时间}为 $f - a$。
+\end{definition}
+
+\begin{definition}[调度策略]\label{def:b3:kernel-and-scheduling:policies}
+\emph{调度策略}\index{调度策略}决定下一个运行哪个就绪作业，以及它运行多长时间。\emph{先到先服务}\index{先到先服务}按作业到达的先后顺序，把作业运行至完成。\emph{最短作业优先}\index{最短作业优先}把就绪作业中突发时长最小的一个运行至完成。\emph{最短剩余时间优先}\index{最短剩余时间优先}是它的\omterm{def:b3:kernel-and-scheduling:switch}{抢占}式形式：每当有作业到达，剩余工作量最少的作业便运行。\emph{轮转}在就绪作业之间轮流运行，每个作业至多运行一个\emph{时间片}\index{时间片} $q$，即\emph{时间片}的长度，然后把它放到队尾。
+\end{definition}
+
+\code{sched.py} 对它们进行模拟（见\cref{lst:b3:kernel-and-scheduling:sim}）：时间从一个决策推进到下一个决策；一个作业若在某一轮运行期间到达，则排在正在运行的作业之前进入队列；更换作业可能耗费 \code{switch} 个单位的时间。
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/sched.py}{38}{75}{模拟器。策略是函数 \code{pick}，另有\omterm{def:b3:kernel-and-scheduling:policies}{时间片}长度，以及到达的作业是否\omterm{def:b3:kernel-and-scheduling:switch}{抢占}。}\label{lst:b3:kernel-and-scheduling:sim}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/fcfs_sjf.txt}{五个作业 A 至 E，到达时刻分别为 0、1、2、3、6，突发时长分别为 8、4、9、5、2，在四种策略下运行：先给出平均值，再以 \code{job[start,end)} 的形式给出每条时间线。}\label{out:b3:kernel-and-scheduling:policies}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=4.2mm, y=6mm]
+  \tikzset{seg/.style={draw, minimum height=5mm, inner sep=0pt, anchor=south west}}
+  \newcommand{\row}[3]{% y, label, list of start/end/name
+    \node[anchor=east] at (-0.4, #1 + 0.4) {#2};
+    \foreach \s/\e/\n in {#3} {
+      \pgfmathsetmacro{\w}{(\e - \s) * 4.2}
+      \node[seg, minimum width=\w mm, fill=black!6] at (\s, #1) {\n};
+    }}
+  \row{3}{FCFS}{0/8/A, 8/12/B, 12/21/C, 21/26/D, 26/28/E}
+  \row{2}{SJF}{0/8/A, 8/10/E, 10/14/B, 14/19/D, 19/28/C}
+  \row{1}{SRTF}{0/1/A, 1/5/B, 5/6/D, 6/8/E, 8/12/D, 12/19/A, 19/28/C}
+  \row{0}{RR $q = 3$}{0/3/A, 3/6/B, 6/9/C, 9/12/D, 12/15/A, 15/17/E, 17/18/B, 18/21/C, 21/23/D, 23/25/A, 25/28/C}
+  \foreach \t in {0, 4, ..., 28} {
+    \draw (\t, -0.2) -- (\t, -0.35);
+    \node[below] at (\t, -0.3) {\t};
+  }
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b3:kernel-and-scheduling:policies}中的时间线。\omterm{def:b3:kernel-and-scheduling:policies}{最短作业优先}把最短的作业 E 提到 B、D 和 C 之前；\omterm{def:b3:kernel-and-scheduling:policies}{最短剩余时间优先}还在时刻 1 打断 A，在时刻 6 打断 D。轮转使每个作业都在到达后 9 个单位时间内获得处理器，代价是 A、B 和 C 的完成时间比\omterm{def:b3:kernel-and-scheduling:policies}{先到先服务}更晚。}
+\end{omfigure}
+
+\omterm{def:b3:kernel-and-scheduling:policies}{最短剩余时间优先}的平均值最优，轮转的\omterm{def:b3:kernel-and-scheduling:metrics}{周转时间}最差，但\omterm{def:b3:kernel-and-scheduling:metrics}{响应时间}接近最优。策略即对优化目标所作的选择。就\omterm{def:b3:kernel-and-scheduling:metrics}{等待时间}而言，若所有作业同时就绪，\omterm{def:b3:kernel-and-scheduling:policies}{最短作业优先}便是可能的最优次序。
+
+\begin{recall}
+第一学年那一册用交换法证明了贪心算法是最优的：取一个与贪心解不同的最优解，交换两个元素使其更接近贪心解，并说明这一交换不会使它变差。
+\end{recall}
+
+\begin{theorem}[最短作业优先是最优的]\label{thm:b3:kernel-and-scheduling:sjf}
+若所有作业在时刻 0 都已就绪，则按突发时长从小到大的次序将它们运行至完成，能使平均\omterm{def:b3:kernel-and-scheduling:metrics}{等待时间}在所有次序中最小。
+\end{theorem}
+
+\begin{proof}
+按次序 $b_1, b_2, \dots, b_n$，第 $k$ 个作业等待 $b_1 + \dots + b_{k-1}$，因此总\omterm{def:b3:kernel-and-scheduling:metrics}{等待时间}为 $\sum_{k} (n - k)\, b_k$：位于第 $k$ 位的作业会拖延其后的 $n - k$ 个作业。取一个次序，其中有两个相邻作业顺序颠倒，即 $b_k > b_{k+1}$。交换二者，总和的变化量为 $(n - k) b_{k+1} + (n - k - 1) b_k - (n - k) b_k - (n - k - 1) b_{k+1} = b_{k+1} - b_k < 0$。因此最优次序中不含这样的一对，即它是已排序的。在作业之间分配处理器也无济于事，因为这只会拖延本可先完成的那个作业。
+\end{proof}
+
+\code{test_sched.py} 在 200 组随机作业集上，逐一检验该定理对每种次序都成立。作业在不同时刻到达时，\omterm{def:b3:kernel-and-scheduling:policies}{最短剩余时间优先}是它的\omterm{def:b3:kernel-and-scheduling:switch}{抢占}式对应形式，并在\cref{out:b3:kernel-and-scheduling:policies}中显示出更好的结果。两者都需要预先知道突发时长，而\omterm{def:b3:kernel-and-scheduling:kernel}{内核}并不知道；它只能根据进程过去的突发时长估计下一次的突发时长，例如用指数平均值。并且只要短作业不断到达，两者都可能使长作业长期得不到运行（见练习~\ref{exo:b3:kernel-and-scheduling:12}）。轮转不会使任何作业饥饿，并能限制\omterm{def:b3:kernel-and-scheduling:metrics}{响应时间}。
+
+\begin{theorem}[轮转的响应时间]\label{thm:b3:kernel-and-scheduling:rr}
+若在时刻 0 有 $n$ 个作业就绪，\omterm{def:b3:kernel-and-scheduling:policies}{时间片}为 $q$ 且切换无代价，则每个作业都最迟在时刻 $(n - 1)q$ 首次运行。
+\end{theorem}
+
+证明见练习~\ref{exo:b3:kernel-and-scheduling:8}。\omterm{def:b3:kernel-and-scheduling:policies}{时间片}在\omterm{def:b3:kernel-and-scheduling:metrics}{响应时间}与吞吐率之间作出权衡：每次切换都耗费时间，而周末问题度量了耗费多少。
+
+\begin{definition}[多级反馈队列]\label{def:b3:kernel-and-scheduling:mlfq}
+\emph{多级反馈队列}\index{多级反馈队列}维护若干个轮转队列，优先级依次递减，越靠下的队列\omterm{def:b3:kernel-and-scheduling:policies}{时间片}越长。新作业进入最上层队列；用完整个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}的作业下移一级；在\omterm{def:b3:kernel-and-scheduling:policies}{时间片}用完之前主动放弃处理器、等待输入的作业则保持原级别。运行非空的最高层队列，而到达较高层队列的作业会\omterm{def:b3:kernel-and-scheduling:switch}{抢占}较低层队列中的作业。
+\end{definition}
+
+该策略学到了无法直接告知它的东西：持续计算的作业会暴露为长作业并下沉；交互式作业在输入之间只短暂计算，因此停留在最上层，并立即作出响应（见\cref{out:b3:kernel-and-scheduling:mlfq}）。文中只叙述、未作模拟的有两个弱点：大量交互式作业可能使最底层队列饥饿，补救办法是不时把所有作业都移回最上层；而在\omterm{def:b3:kernel-and-scheduling:policies}{时间片}即将用完时放弃处理器的作业会永远停留在最上层，除非调度程序按层级统计作业已占用的处理器时间，而不是按每次运行统计。
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/mlfq.py}{13}{42}{三层队列，\omterm{def:b3:kernel-and-scheduling:policies}{时间片}分别为 2、4 和 8，每次按一个时间单位进行模拟。}\label{lst:b3:kernel-and-scheduling:mlfq}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/mlfq.txt}{一个长计算 \code{render} 和一个编辑器 \code{edit}，编辑器每次按键后需要一个单位时间。\code{render} 经过两次运行后下沉到最底层；\code{edit} 则停留在最上层，并在第一次按键之后立即运行。}\label{out:b3:kernel-and-scheduling:mlfq}
+
+\begin{definition}[公平份额调度：彩票调度与步长调度]\label{def:b3:kernel-and-scheduling:share}
+\emph{公平份额调度}\index{公平份额调度}按每个客户端所持彩票数的比例，为其分配处理器份额。\emph{彩票调度}\index{彩票调度}在每个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}随机抽取一张彩票，持有该彩票的客户端运行。\emph{步长调度}\index{步长调度}为每个客户端分配一个\emph{步长}，即一个大常数除以其彩票数，并分配一个\emph{步数}，初始值等于其步长；在每个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}，步数最小的客户端运行，其步数增加一个步长。
+\end{definition}
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/stride.py}{11}{27}{为同样的三个客户端准备的一个\omterm{def:b3:kernel-and-scheduling:share}{彩票调度}器与一个\omterm{def:b3:kernel-and-scheduling:share}{步长调度}器。}\label{lst:b3:kernel-and-scheduling:stride}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/stride.txt}{A、B 和 C 分别持有 100、50 和 250 张彩票时各自获得的\omterm{def:b3:kernel-and-scheduling:policies}{时间片}数。\omterm{def:b3:kernel-and-scheduling:share}{彩票调度}的平均结果是正确的；\omterm{def:b3:kernel-and-scheduling:share}{步长调度}在每个检查点都与理想值相差不超过一个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}。}\label{out:b3:kernel-and-scheduling:stride}
+
+\begin{theorem}[步长调度几乎是精确的]\label{thm:b3:kernel-and-scheduling:stride}
+设 $k$ 个客户端分别持有 $t_1, \dots, t_k$ 张彩票，$T = \sum_i t_i$，精确步长为 $s_i = L/t_i$，初始步数为 $s_i$。经过 $N$ 个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}后，客户端 $i$ 已获得 $n_i$ 个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}，且满足
+\[ -1 < n_i - N\frac{t_i}{T} \le (k - 1)\frac{t_i}{T}. \]
+特别地，对两个客户端，误差小于一个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}；对任意个数的客户端，误差都小于 $k - 1$ 个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}。
+\end{theorem}
+
+证明见练习~\ref{exo:b3:kernel-and-scheduling:10}。\omterm{def:b3:kernel-and-scheduling:share}{彩票调度}在 $t$ 个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}后的误差按 $\sqrt{t}$ 的量级增长：在 1\,000 个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}内，它的最大误差为 27.6 个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}，而\omterm{def:b3:kernel-and-scheduling:share}{步长调度}器的最大误差为 0.88 个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}。
+
+\begin{definition}[实时调度、截止时间、速率单调调度、最早截止时间优先]\label{def:b3:kernel-and-scheduling:realtime}
+\emph{实时调度}\index{实时调度}必须在每个作业的\emph{截止时间}\index{截止时间}之前完成，截止时间是预先固定的时刻。周期性任务 $i$ 每隔 $T_i$ 个单位时间释放一个作业，每个作业需要 $C_i$ 个单位时间，并须在下一次释放之前完成。\emph{速率单调调度}\index{速率单调调度}为每个任务分配一个固定优先级，周期越短，优先级越高。\emph{最早截止时间优先}\index{最早截止时间优先}在每一时刻运行截止时间最近的就绪作业。
+\end{definition}
+
+这里陈述刘与莱兰德的两个结果。记利用率为 $U = \sum_i C_i / T_i$，即任务所需处理器时间的比例。\omterm{def:b3:kernel-and-scheduling:realtime}{速率单调调度}在 $U \le n(2^{1/n} - 1)$ 时能满足所有\omterm{def:b3:kernel-and-scheduling:realtime}{截止时间}，其中 $n$ 为任务个数；该界递减，趋于 $\ln 2 \approx 0.69$。\omterm{def:b3:kernel-and-scheduling:realtime}{最早截止时间优先}在 $U \le 1$ 时满足所有\omterm{def:b3:kernel-and-scheduling:realtime}{截止时间}，这一界限无法被任何策略超越。 % ledger: b3:liu-layland-1973
+练习~\ref{exo:b3:kernel-and-scheduling:11} 证明了两个任务情形下的第一个界。
+
+\begin{history}[调度程序]
+费尔南多·科尔巴托、玛乔丽·梅尔温-达格特和罗伯特·戴利于 1962 年 5 月描述了一个实验性的分时系统。 % ledger: b3:corbato-1962
+刘与莱兰德于 1973 年 1 月发表了用于硬实时多道程序设计的调度算法。 % ledger: b3:liu-layland-1973
+卡尔·瓦尔德斯珀格与威廉·韦尔于 1994 年提出了\omterm{def:b3:kernel-and-scheduling:share}{彩票调度}。 % ledger: b3:waldspurger-weihl-1994
+\end{history}
+
+\section{练习}\label{sec:b3:kernel-and-scheduling:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:1}
+画出\omterm{def:b3:kernel-and-scheduling:policies}{时间片} $q = 2$ 时的轮转时间线，作业 P（到达时刻 0，突发时长 5）、Q（到达时刻 1，突发时长 3）和 R（到达时刻 2，突发时长 1）。各作业分别在何时完成？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:2}
+四个作业在时刻 0 同时就绪，突发时长分别为 6、2、8 和 3。求按该次序执行的\omterm{def:b3:kernel-and-scheduling:policies}{先到先服务}与\omterm{def:b3:kernel-and-scheduling:policies}{最短作业优先}下的平均\omterm{def:b3:kernel-and-scheduling:metrics}{等待时间}。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:3}
+下列哪些会通过\omterm{def:b3:kernel-and-scheduling:interrupt}{陷阱}把控制权转移给 RISC-V \omterm{def:b3:kernel-and-scheduling:kernel}{内核}，并指出各属于哪一类：\code{ecall}；整数除以零；从地址 0 进行加载；时钟到达 \code{mtimecmp}；按下一个键；非法指令；\code{ret}？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:4}
+在 \code{switch.S} 中，\code{main} 切换到 \code{ctx_b} 而不是 \code{ctx_a}。预测输出结果。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:5}
+\code{switch_bug.S} 与 \code{switch.S} 相同，只是其中的切换操作既不保存也不加载 \code{s1}。它只输出两行。解释这两行，并说明程序随后为何能正常结束。
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/switch_bug.txt}{不含 \code{s1} 的切换。}\label{out:b3:kernel-and-scheduling:switchbug}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:6}
+编写带老化的非\omterm{def:b3:kernel-and-scheduling:switch}{抢占}式优先级调度：数值越小越先运行，作业每等待 \code{age} 个时间单位，其优先级提高 1。用如下负载测试它：在时刻 0 到达一个需 3 个时间单位的低优先级作业，此后每隔 3 个时间单位到达一个高优先级作业，共 10 个，每个需 3 个时间单位。若不使用老化，低优先级作业何时完成？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:7}
+证明：当所有作业都在时刻 0 到达时，\omterm{def:b3:kernel-and-scheduling:policies}{先到先服务}下的平均\omterm{def:b3:kernel-and-scheduling:metrics}{等待时间}与\omterm{def:b3:kernel-and-scheduling:policies}{最短作业优先}下的平均\omterm{def:b3:kernel-and-scheduling:metrics}{等待时间}之比可以任意大。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:8}
+证明\cref{thm:b3:kernel-and-scheduling:rr}。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:9}
+由\cref{lst:b3:kernel-and-scheduling:switch}，数出一次切换所执行的指令条数（包括准备和发出调用的指令），并将总数与\cref{out:b3:kernel-and-scheduling:switchcount}核对。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:kernel-and-scheduling:10}
+证明\cref{thm:b3:kernel-and-scheduling:stride}。（先证明各作业的步数总在最小步数之上一个步长的范围内。）对照\cref{out:b3:kernel-and-scheduling:stride}检验该界。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:kernel-and-scheduling:11}
+两个周期任务的周期分别为 $T_1 < T_2$，采用\omterm{def:b3:kernel-and-scheduling:realtime}{速率单调调度}运行。证明当 $C_1/T_1 + C_2/T_2 \le 2(\sqrt{2} - 1) \approx 0.828$ 时，每个\omterm{def:b3:kernel-and-scheduling:realtime}{截止时间}都能得到满足。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:kernel-and-scheduling:12}
+构造一个负载，使\omterm{def:b3:kernel-and-scheduling:policies}{最短剩余时间优先}让一个需 20 个时间单位的长作业等待任意长的时间，然后用老化加以修正：键变为剩余工作量减去已\omterm{def:b3:kernel-and-scheduling:metrics}{等待时间}除以 \code{age} 的商。对 100 个需 2 个时间单位的短作业，分别在不使用老化和使用老化（$\mathit{age} = 2$）时，长作业各需多长时间才能完成？
+\end{exercise}
+
+\section{周末问题}\label{sec:b3:kernel-and-scheduling:problem}
+
+\begin{problem}[{周末问题——打印店的队列}]\label{pb:b3:kernel-and-scheduling:1}
+镇上的打印店有一台机器和一个队列。60 个作业随机到达，平均每 45 个时间单位到达一个；五分之四是小作业（2 到 12 个时间单位），五分之一是长作业（40 到 120 个时间单位）。从一个作业切换到另一个作业的代价为 $s = 1$ 个时间单位。\Cref{out:b3:kernel-and-scheduling:pb} 分别给出\omterm{def:b3:kernel-and-scheduling:policies}{先到先服务}、\omterm{def:b3:kernel-and-scheduling:policies}{最短作业优先}，以及对从 1 到 20 的每个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}的轮转的结果；其后的图给出了这些平均值。
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/rr_quantum.py}{1}{29}{打印店的负载与\omterm{def:b3:kernel-and-scheduling:policies}{时间片}的遍历。}\label{lst:b3:kernel-and-scheduling:pb}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/rr_quantum.txt}{各策略的平均值；对轮转，还给出切换次数、切换占机器忙碌时间的比例、（公式的）模型 $s/(q + s)$，以及计入切换后的负载。}\label{out:b3:kernel-and-scheduling:pb}
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.8\linewidth, height=5.6cm, ymode=log, xmin=0.5, xmax=20.5,
+      xlabel={时间片 $q$}, ylabel={时间单位}, legend pos=north east, legend cell align=left,
+      ytick={5, 10, 20, 50, 100, 200, 400}, yticklabels={5, 10, 20, 50, 100, 200, 400}]
+    \addplot[omThm, thick, mark=*, mark size=1.2pt] table[x=q, y=turnaround]
+      {code/bachelor-3/10-kernel-and-scheduling/figures/quantum.dat};
+    \addlegendentry{RR 周转时间}
+    \addplot[omDef, thick, mark=square*, mark size=1.2pt] table[x=q, y=response]
+      {code/bachelor-3/10-kernel-and-scheduling/figures/quantum.dat};
+    \addlegendentry{RR 响应时间}
+    \addplot[black!60, dashed, domain=0.5:20.5] {51.6};
+    \addlegendentry{FCFS 周转时间}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small 打印店作业的轮转（纵轴采用对数刻度）。$q = 3$ 以下时，切换占去机器时间的四分之一或更多，\omterm{def:b3:kernel-and-scheduling:metrics}{周转时间}猛增；$q = 9$ 至 20 时\omterm{def:b3:kernel-and-scheduling:metrics}{周转时间}基本持平，且低于\omterm{def:b3:kernel-and-scheduling:policies}{先到先服务}；\omterm{def:b3:kernel-and-scheduling:metrics}{响应时间}在 $q = 5$ 附近最短，此后增长并不均匀。}
+\end{omfigure}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——无\omterm{def:b3:kernel-and-scheduling:switch}{抢占}。}
+\begin{enumerate}
+\item 负载是多少，即在不切换的情况下机器忙碌时间所占的比例？为何它必须小于 1？
+\item \omterm{def:b3:kernel-and-scheduling:policies}{先到先服务}的平均\omterm{def:b3:kernel-and-scheduling:metrics}{周转时间}为 51.6 个时间单位。在多数作业都很小的情况下，平均\omterm{def:b3:kernel-and-scheduling:metrics}{响应时间} 20.7 为何仍如此之大？
+\item \omterm{def:b3:kernel-and-scheduling:policies}{最短作业优先}为何能同时改善两个平均值？改善了多少？
+\item \omterm{def:b3:kernel-and-scheduling:policies}{最短作业优先}为何对长作业不公平？请给出长作业等待最久的情形。
+\item 在\omterm{def:b3:kernel-and-scheduling:policies}{先到先服务}下，至多有多少次切换？它们占忙碌时间的多大比例？
+\item 一位提交需 3 个时间单位作业的顾客关心的是\omterm{def:b3:kernel-and-scheduling:metrics}{周转时间}还是\omterm{def:b3:kernel-and-scheduling:metrics}{响应时间}？打印店又关心什么？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——带切换代价的轮转。}
+\begin{enumerate}[resume]
+\item 若每一轮都用满一个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}，证明切换占忙碌时间的比例为 $s/(q + s)$。
+\item 实测开销为何低于 $s/(q + s)$，并且对每个 $q \ge 2$ 都是如此？
+\item 设负载为 $\rho$，每一轮都用满一个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}，证明计入切换后机器的负载为 $\rho (q + s)/q$。在此情况下，对哪些 $q$ 它小于 1？
+\item 结合最后一列，解释 $q = 1$ 时\omterm{def:b3:kernel-and-scheduling:metrics}{周转时间}为 402.7 的原因。
+\item 轮转的\omterm{def:b3:kernel-and-scheduling:metrics}{响应时间}为何随 $q$ 增长？随着 $q$ 增大，它趋于何值？
+\item 当 $q$ 超过每个突发长度时，轮转会变成什么？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——实测。}
+\begin{enumerate}[resume]
+\item 读出平均\omterm{def:b3:kernel-and-scheduling:metrics}{周转时间}最短的\omterm{def:b3:kernel-and-scheduling:policies}{时间片} $q^*$ 及其数值。它比\omterm{def:b3:kernel-and-scheduling:policies}{先到先服务}、\omterm{def:b3:kernel-and-scheduling:policies}{最短作业优先}分别低多少？
+\item 在 $q$ 的哪一个范围内，\omterm{def:b3:kernel-and-scheduling:metrics}{周转时间}处于其最小值的 3~\% 以内？
+\item 比较 $q = 2$ 时的开销与模型，并解释二者吻合的原因。
+\item 当 $q = 5$ 时，开销为 8.2~\%，约为模型值 16.7~\% 的一半。若每次都用满\omterm{def:b3:kernel-and-scheduling:policies}{时间片}，需要多少次切换（实测为 166 次）？为何切换次数更少？
+\item 为何 $q = 1$ 时的\omterm{def:b3:kernel-and-scheduling:metrics}{响应时间}（11.9）大于 $q = 5$ 时的（3.4），而较短的\omterm{def:b3:kernel-and-scheduling:policies}{时间片}本应更快地得到第一次运行？
+\item 数出 $q = 20$ 时的切换次数：为何它接近\omterm{def:b3:kernel-and-scheduling:policies}{先到先服务}所需的运行次数？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——选择\omterm{def:b3:kernel-and-scheduling:policies}{时间片}。}
+\begin{enumerate}[resume]
+\item 一条经验法则是令多数作业在一个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}内完成，它在这里建议哪个 $q$？效果如何？
+\item 若切换代价加倍为 $s = 2$，哪些\omterm{def:b3:kernel-and-scheduling:policies}{时间片}会使机器过载？
+\item 若小作业是交互式的，需要快速的首次响应，情况会有什么变化？
+\item 为何\omterm{def:b3:kernel-and-scheduling:mlfq}{多级反馈队列}适合这家打印店？
+\item 在 $q = 17$ 的情况下，一个需 120 个时间单位的长作业到达一家空闲的打印店。若此后没有其他作业到达，它会引起多少次切换？
+\item 总结：你会选择哪个\omterm{def:b3:kernel-and-scheduling:policies}{时间片}？它在切换上付出多大代价？相对于\omterm{def:b3:kernel-and-scheduling:policies}{先到先服务}，它获得了什么收益？
+\end{enumerate}
+\end{problem}

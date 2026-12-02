@@ -1,0 +1,327 @@
+ \chapter{存储设备与文件系统}\label{ch:b3:file-systems}
+
+内存断电后便什么都不留，而文件必须保留。本章深入到保存它们的设备：磁头必须移动并等待盘片转到位的硬盘，以及无法原地覆写页的闪存芯片；再向上讲到文件系统所建立其上的结构：\omterm{def:b3:file-systems:layout}{超级块}、位图、inode、可直接访问或经由指针块间接访问的数据块，以及本身就是文件的目录。我们用 C 语言在\omterm{def:b3:file-systems:raid}{镜像}文件上编写一个完整的小型文件系统 \code{minifs}；然后在更新过程中的每一个可能时刻让机器停机，观察崩溃会破坏什么，以及日志如何修复它。最后两个思想使存储在大规模下既快又安全：把一切写成日志，以及把数据分散到多块磁盘上，使其中一块失效时数据仍可保全。
+
+\begin{recall}
+在第~2~册中，进程通过文件描述符访问文件，文件描述符是内核在打开文件时分配给它的一个小整数。文件本身由 inode 描述，inode 记录其大小、所有者、权限以及数据的位置，但不记录文件名：文件名是目录中的一个条目，即指向 inode 的链接，而一个 inode 可以有多个链接。前几册中把硬盘和固态硬盘描述为计算机的持久存储，并说明两个位的异或（XOR）在二者不同时为 1。
+\end{recall}
+
+\section{磁盘与闪存}\label{sec:b3:file-systems:devices}
+
+硬盘以旋转盘片上的磁化斑点存储位，由位于臂端的磁头读写，磁臂在盘片上方移动。
+
+\begin{omfigure}
+\raisebox{-0.5\height}{\includegraphics[width=0.44\linewidth]{images/book5/b3-12-hard-disk.jpg}}\hfill
+\begin{tikzpicture}[font=\scriptsize, >=Stealth, baseline=(current bounding box.center)]
+  \coordinate (c) at (0, 0);
+  \fill[black!8] (0, 0) circle (2.1);
+  \foreach \r in {0.7, 1.05, 1.4, 1.75} \draw[black!40] (0, 0) circle (\r);
+  \fill[omThm!45] (0, 0) ++(20:1.4) arc (20:45:1.4) -- ++(45:0.35) arc (45:20:1.75) -- cycle;
+  \fill[black!60] (0, 0) circle (0.25);
+  \draw[very thick, black!70] (3.3, -1.6) -- (1.5, 0.75);
+  \fill[omDef] (1.5, 0.75) circle (0.08);
+  \fill[black!70] (3.3, -1.6) circle (0.12);
+  \draw[->, omDef] (2.6, -0.9) arc (-60:-20:0.9);
+  \node[align=left, anchor=west] at (2.2, 1.8) {扇区：读写的 \\最小单位};
+  \draw[black!50] (2.2, 1.8) -- (1.2, 0.9);
+  \node[anchor=north] at (0, -2.2) {磁道：一圈};
+  \node[anchor=west] at (3.0, -0.9) {寻道};
+  \draw[->, black!60] (-1.9, 1.5) arc (140:100:1.6);
+  \node[anchor=east] at (-1.9, 1.5) {旋转};
+\end{tikzpicture}
+\par\smallskip{\small 左：打开外壳的 2.5 英寸笔记本硬盘，露出其盘片，右侧为携带磁头的臂。 % ledger: b3:hd-photo
+右：几何结构。磁臂将磁头移到某条磁道，即\emph{寻道}；随后盘片旋转，把所需\omterm{def:b3:file-systems:disk}{扇区}带到磁头下方。}
+\end{omfigure}
+
+\begin{definition}[磁盘块、扇区、寻道时间、旋转延迟]\label{def:b3:file-systems:disk}
+\emph{扇区}\index{扇区}是磁盘读写的最小单位。\emph{磁盘块}\index{磁盘块}是文件系统分配和传输的单位，由一定数目的连续扇区组成。一次访问的\emph{寻道时间}\index{寻道时间}是磁臂把磁头移到正确磁道所用的时间；\emph{旋转延迟}\index{旋转延迟}则是随后盘片把第一个扇区转到磁头下方所用的时间。
+\end{definition}
+
+一次访问的时间为\omterm{def:b3:file-systems:disk}{寻道时间}、\omterm{def:b3:file-systems:disk}{旋转延迟}与传输时间之和：
+\[ T = t_{\text{寻道}} + \frac{1}{2}\,\frac{60}{\mathit{rpm}} + \frac{\text{字节数}}{\text{传输速率}}, \]
+式中平均而言盘片须转过半圈。设某假想磁盘以每分钟 7\,200 转旋转、平均\omterm{def:b3:file-systems:disk}{寻道时间}为 9~ms，则\omterm{def:b3:file-systems:disk}{旋转延迟}单独就有 4.2~ms；以 150~MB/s 读取 4~KiB 的传输时间仅为 0.03~ms。13~ms 中几乎全部用于机械运动，数据本身几乎不占时间。因此，磁盘读取大段连续的块远比读取分散的块快，而它服务等待请求的次序也就很重要。
+
+\begin{definition}[磁盘调度、SCAN]\label{def:b3:file-systems:disk-scheduling}
+\emph{磁盘调度}\index{磁盘调度}决定磁盘以何种次序服务其队列中的请求。\emph{最短\omterm{def:b3:file-systems:disk}{寻道时间}优先}总是先服务离磁头最近的请求。\emph{SCAN 算法}\index{SCAN 算法}，又称电梯算法，将磁头沿一个方向移到最后一个柱面，沿途服务每一个请求，然后折返，沿另一方向做同样的事。
+\end{definition}
+
+\omcode{code/bachelor-3/12-file-systems/listings/disk_sched.py}{8}{41}{三种调度程序，以及磁头移动的距离。柱面是磁臂位于同一位置时各磁头下方磁道的集合。}\label{lst:b3:file-systems:sched}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/disk_sched.txt}{磁盘共 200 个柱面，磁头位于 100，共十个请求。}\label{out:b3:file-systems:sched}
+
+此处最短\omterm{def:b3:file-systems:disk}{寻道时间}优先的移动距离最短，但它先服务靠近磁头的请求，远处的请求可能因新请求不断在磁头附近到达而永远得不到服务；SCAN 的移动距离略多，却能限定每个请求的\omterm{def:b3:kernel-and-scheduling:metrics}{等待时间}（见\cref{exo:b3:file-systems:11}）。磁盘自身的控制器也可以对其持有的请求重新排序，因为它知道盘片的位置。
+
+闪存没有运动部件，也无需寻道，但有其自身的约束。它以几千字节的\emph{页}为单位写入，而每个页只能写入一次：要再次写入，就必须先擦除包含它的整个\emph{\omterm{def:b3:file-systems:flash}{擦除块}}（其中含许多页）。
+
+\begin{definition}[擦除块、闪存转换层、磨损均衡、写放大]\label{def:b3:file-systems:flash}
+\emph{擦除块}\index{擦除块}是闪存中可以被擦除的最小单位。\emph{闪存转换层}\index{闪存转换层}（FTL）是控制器中的软件，它把计算机写入的逻辑页映射到物理页：覆写时数据被写到一个新页，旧副本成为垃圾，而\emph{清理}是在把仍有效的页复制出去之后擦除一个块。\emph{磨损均衡}\index{磨损均衡}将擦除操作分散到所有块上，因为每个块能承受的擦除次数有限。\emph{写放大}\index{写放大}是写入闪存的页数与计算机请求写入的页数之比。
+\end{definition}
+
+\omcode{code/bachelor-3/12-file-systems/listings/ftl.py}{8}{43}{一个作用于 64 个\omterm{def:b3:file-systems:flash}{擦除块}（每块 64 页）的 FTL。它每次写入一个块；当没有可用的已\omterm{def:b3:file-systems:flash}{擦除块}时，它清理有效页最少的那个块。}\label{lst:b3:file-systems:ftl}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/ftl.txt}{闪存中比例为 $u$ 的部分存放着计算机随机覆写的数据时的\omterm{def:b3:file-systems:flash}{写放大}。被清理块中有效页的比例可精确地预测它。}\label{out:b3:file-systems:ftl}
+
+清理有效页比例为 $v$ 的块时，要复制 $vP$ 个页，以腾出 $(1 - v)P$ 个页供新数据使用：计算机每写入一页，就要耗费闪存中 $1/(1 - v)$ 页的空间，这正是精确到两位小数的实测\omterm{def:b3:file-systems:flash}{写放大}。贪心清理选择比平均水平更空的块，因此\omterm{def:b3:file-systems:flash}{写放大}仍远低于 $1/(1 - u)$；但随着闪存写满，它仍会无界增长。在该模型中，有两种办法可以降低 $u$：把部分闪存对计算机隐藏，以及告诉驱动器哪些页已不再被删除的文件使用。
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.72\linewidth, height=5.2cm, xmin=0.48, xmax=0.92, ymin=0, ymax=10.5,
+      xlabel={闪存使用比例 $u$}, ylabel={写放大}, legend pos=north west,
+      legend cell align=left]
+    \addplot[omThm, thick, mark=*] table[x=u, y=wa] {code/bachelor-3/12-file-systems/figures/wa.dat};
+    \addlegendentry{贪心清理，实测}
+    \addplot[black!60, dashed, thick] table[x=u, y=average] {code/bachelor-3/12-file-systems/figures/wa.dat};
+    \addlegendentry{清理平均使用率的块，$1/(1 - u)$}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small 闪存原地覆写的代价，数据取自\cref{out:b3:file-systems:ftl}。当闪存占用率为 90~\% 时，每写入一页要耗费 5.6 页闪存。}
+\end{omfigure}
+
+\section{文件系统的布局}\label{sec:b3:file-systems:layout}
+
+文件系统把设备（即一个块的数组）组织成由具名文件构成的树。所有类 Unix 文件系统都建立在同样几种基本结构之上。
+
+\begin{definition}[超级块、块位图、inode表、直接块与一级间接块、目录项]\label{def:b3:file-systems:layout}
+\emph{超级块}\index{超级块}描述文件系统：它的大小以及其他结构所在的位置。\emph{块位图}\index{块位图}为每个块设一位，块被占用时该位置 1；inode 位图对 inode 做同样的事。\emph{inode表}\index{inode表}存放各个 inode，位置固定，因此由 inode 编号即可求得其位置。一个 inode 的\emph{直接块}\index{直接块}是它自身保存了编号的那些块；\emph{一级间接块}\index{一级间接块}则是保存块编号的块，由 inode 指向。\emph{目录项}\index{目录项}把名字与 inode 编号配对；目录是这样一种文件，其数据即为它的各个目录项。
+\end{definition}
+
+\code{minifs} 在一个\omterm{def:b3:file-systems:raid}{镜像}文件中保存 1\,024 个块，每块 1~KiB（见\cref{lst:b3:file-systems:layout}）：一个\omterm{def:b3:file-systems:layout}{超级块}、两个位图、八个 inode 块、供以后使用的 32 个块的日志，以及数据。其 inode 保存十个\omterm{def:b3:file-systems:layout}{直接块}编号，以及一个含 256 个编号的\omterm{def:b3:file-systems:layout}{一级间接块}。
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.h}{9}{22}{布局，以及一个占 64 字节的 inode。}\label{lst:b3:file-systems:layout}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1mm, y=1mm]
+  \foreach \a/\b/\l/\c in {0/12/{0}/black!25, 12/21/{1}/omDef!25, 21/30/{2}/omDef!25, 30/55/{3--10}/omThm!20,
+                          55/85/{11--42}/omMeth!20, 85/140/{43--1023}/black!5} {
+    \draw[fill=\c] (\a, 0) rectangle (\b, 8);
+    \node at ({(\a + \b) / 2}, 4) {\l};
+  }
+  \node[below, align=center] at (6, 0) {超级 \\块};
+  \node[below, align=center] at (21, 0) {位图};
+  \node[below, align=center] at (42.5, 0) {inode表 \\128 个 inode};
+  \node[below, align=center] at (70, 0) {日志 \\（\cref{sec:b3:file-systems:crash}）};
+  \node[below, align=center] at (112.5, 0) {数据块};
+\end{tikzpicture}
+\par\smallskip{\small \code{minifs} \omterm{def:b3:file-systems:raid}{镜像}中的 1\,024 个块，按块号排列，取自\cref{out:b3:file-systems:demo} 的开头几行（不按比例绘制）。块 1 是 inode 位图，块 2 是\omterm{def:b3:file-systems:layout}{块位图}。}
+\end{omfigure}
+
+要找到文件的第 $k$ 个块，\code{bmap} 在 $k < 10$ 时于 inode 中查找，否则到\omterm{def:b3:file-systems:layout}{一级间接块}中查找；如有要求，它还会在途中分配该块以及间接块本身（见\cref{lst:b3:file-systems:bmap}）。写入字节则是对各块的循环：找到或分配块，若块只被部分覆写则先读出，修改后写回；最后写入 inode，更新其新的大小与指针（见\cref{lst:b3:file-systems:write}）。
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{136}{156}{文件的第 $k$ 个块。分配时会设置 \code{*fresh}。}\label{lst:b3:file-systems:bmap}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, >=Stealth, x=10mm, y=5mm,
+  s/.style={draw, minimum width=16mm, minimum height=5mm, inner sep=1pt},
+  d/.style={draw, fill=black!6, minimum width=8mm, minimum height=5mm}]
+  \node[font=\small] at (0, 1.4) {索引节点};
+  \node[s, fill=omThm!12] at (0, 0.2) {类型、大小};
+  \foreach \i/\l in {1/direct[0], 2/direct[1], 3/{\dots}, 4/direct[9], 5/indirect} \node[s, fill=omThm!12] (p\i) at (0, -\i + 0.2) {\l};
+  \node[d] (b0) at (3, 1) {47};
+  \node[d] (b1) at (3, -0.4) {48};
+  \node[d] (b9) at (3, -2.4) {56};
+  \draw[->] (p1.east) -- (b0.west);
+  \draw[->] (p2.east) -- (b1.west);
+  \draw[->] (p4.east) -- (b9.west);
+  \node[draw, fill=omDef!12, minimum width=14mm, minimum height=18mm, align=center] (ind) at (3.2, -5.6) {256 个 \\块号};
+  \draw[->] (p5.east) -- (ind.west);
+  \node[d] (c0) at (6, -4.6) {58};
+  \node[d] (c1) at (6, -5.8) {59};
+  \node at (6, -6.8) {\dots};
+  \draw[->] (ind.east) -- (c0.west);
+  \draw[->] (ind.east) -- (c1.west);
+  \node[anchor=west, align=left] at (6.6, -5.3) {文件块 10 至 265：\\每块 3 次读取，含索引节点的};
+  \node[anchor=west, align=left] at (3.6, -0.6) {文件块 0 至 9：\\每块 2 次读取};
+\end{tikzpicture}
+\par\smallskip{\small 一个 \code{minifs} 的 inode，其块号取自 \cref{out:b3:file-systems:demo} 中的 \code{big.dat}，其\omterm{def:b3:file-systems:layout}{一级间接块}为 57。小文件只需 inode；较大的文件多占用一个存放指针的块，且第 10 块以后的每个块各多读一次。ext2 的 inode 有 12 个直接指针，以及一个一级、一个二级和一个三级间接指针，每一级都是深一层的树。 % ledger: b3:ext2-pointers
+}
+\end{omfigure}
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{158}{186}{写入字节：先写数据块，后写 inode。\code{fs_write} 将其包在一个事务中，在日志开启之前它不起任何作用。}\label{lst:b3:file-systems:write}
+
+目录是一个由 32 字节条目组成的文件，用同样的函数读写。创建文件时，先在 inode 位图中分配一个 inode，写入该 inode，再向目录追加一个条目（见\cref{lst:b3:file-systems:create}）。
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{214}{228}{创建文件：按此顺序进行四次块写入。}\label{lst:b3:file-systems:create}
+
+\omcode{code/bachelor-3/12-file-systems/listings/fs_demo.c}{8}{35}{\omterm{def:b3:file-systems:raid}{镜像}文件中的一个文件系统：两个文件、一个目录、目录中的一个文件，以及一个 12~KiB 的文件。}\label{lst:b3:file-systems:demo}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/fs_demo.txt}{布局，每个目录及其 inode 编号和块的列表，以及读回的一个文件。}\label{out:b3:file-systems:demo}
+
+块 43 是第一个数据块，归根目录所有；随后每个文件依次取最低的空闲块。12~KiB 的文件占满它的十个\omterm{def:b3:file-systems:layout}{直接块}，其最后两块排在\omterm{def:b3:file-systems:layout}{一级间接块} 57 之后。
+
+\section{崩溃一致性}\label{sec:b3:file-systems:crash}
+
+创建一个文件并向其写入 1\,500 字节，在 \code{minifs} 中共需九次块写入：inode 位图、inode、目录的数据和目录的 inode，然后对两个数据块中的每一个，写入\omterm{def:b3:file-systems:layout}{块位图}和该块，最后是文件的 inode。磁盘一次只写一个块。若在这些写入之间断电，磁盘上就会处于某种状态，而任何正确的操作序列都不可能产生这样的状态。
+
+\begin{definition}[崩溃一致性、日志记录、幂等重放]\label{def:b3:file-systems:consistency}
+若文件系统在机器于任何时刻停止之后，磁盘上仍处于一致的状态，则称其具有\emph{崩溃一致性}\index{崩溃一致性}：每个正在使用的块都在位图中有标记且只属于一个文件，每个已分配的 inode 都位于某个目录中。\emph{日志记录}\index{日志记录}实现这一点的方法是：先把某次操作将要改动的块写入日志，再写入提交记录，最后才原地写入这些块；崩溃之后，已提交的操作从日志中重新复制。这种\emph{重放}是\emph{幂等}\index{幂等重放}的：重放一次或多次，得到的状态相同。
+\end{definition}
+
+仿照 Unix 的 \code{fsck} 编写的检查程序可以找出损坏：它从根目录出发遍历目录树，标记所到达的每个 inode 和块，并与位图相比较（见\cref{lst:b3:file-systems:check}）。\Cref{lst:b3:file-systems:crash} 在每一次可能的写入次数之后让机器停止、重启并进行检查。
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{346}{364}{检查程序的结论：位图与目录树实际使用的情况相比较。}\label{lst:b3:file-systems:check}
+
+\omcode{code/bachelor-3/12-file-systems/listings/crash.c}{31}{56}{依次在每次写入之后发生崩溃。\code{crash_at} 使此后的每次写入都消失。}\label{lst:b3:file-systems:crash}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/crash.txt}{没有日志时：按顺序写入的块，然后是每次崩溃之后的状态。}\label{out:b3:file-systems:crash}
+
+损坏只有一种：某个被标记为正在使用、却无人使用的 inode 或块，即泄漏，检查程序可通过清除相应位来修复。这是因为 \code{minifs} 按一种谨慎的顺序写入：先写位图再写它所分配的块，先写块再写指向它的指针，先写 inode 再写命名它的\omterm{def:b3:file-systems:layout}{目录项}。相反的顺序会留下一个指向位图中仍为空闲的块的指针，下一次分配便会把该块交给另一个文件，于是两个文件共享同一个块，这是最严重的一种损坏。谨慎的顺序限制了损坏，但并不能防止损坏：崩溃之后，检查程序仍须读遍整个磁盘；而一个创建后从未写入内容的 0 字节文件，可能在本应整体写入它的操作中途崩溃后仍然留存。
+
+日志使每次操作要么全部完成，要么完全不发生。\Cref{lst:b3:file-systems:commit} 先把该操作的块写入日志，再在一次块写入中写入描述符，描述符列出每个块应归属的位置，并带有提交标记；然后原地写入这些块；最后清除描述符。
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{51}{81}{提交，以及挂载时的重放：日志块只有在其描述符带有提交标记时，才被复制回原位。}\label{lst:b3:file-systems:commit}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=15mm, y=6mm]
+  \foreach \x/\l/\c in {0/{log 12}/omMeth!20, 1/{log 13}/omMeth!20, 2/{log 14}/omMeth!20, 3/{commit 11}/omThm!35,
+                        4/{home 1}/black!8, 5/{home 3}/black!8, 6/{home 43}/black!8, 7/{clear 11}/omDef!20}
+    \node[draw, fill=\c, minimum width=14.4mm, minimum height=6mm] at (\x, 0) {\l};
+  \draw[omThm, very thick] (3.5, -0.9) -- (3.5, 0.9);
+  \node[align=center, omThm] at (3.5, 1.6) {提交点};
+  \node[align=center] at (1, -1.6) {此处崩溃：该操作 \\从未发生};
+  \node[align=center] at (5.5, -1.6) {此处崩溃：重放 \\使其完成};
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b3:file-systems:journal} 中的第一个事务，创建 \code{log.txt}：三个块记入日志，提交，三个块原地写入，清空日志。提交之前崩溃，该操作整体丢失；提交之后，下次挂载时的重放会把这三个块再写一遍，无论它们是否已到达原位。}
+\end{omfigure}
+
+\omcode{code/bachelor-3/12-file-systems/listings/journal.c}{1}{4}{相同的崩溃情形，开启日志后。}\label{lst:b3:file-systems:journal}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/journal.txt}{有日志时：写入次数加倍，且每次崩溃之后磁盘都保持一致。\code{log.txt} 要么不存在，要么为空，要么内容完整，包含全部 1\,500 字节。}\label{out:b3:file-systems:journal}
+
+每个块都写了两次，这便是代价。因此，文件系统可以只对元数据（位图、inode、目录）做\omterm{def:b3:file-systems:consistency}{日志记录}，而将数据块原地写入；练习~\ref{exo:b3:file-systems:12} 说明了这一顺序为何重要。
+
+\section{日志结构文件系统}\label{sec:b3:file-systems:lfs}
+
+\begin{definition}[日志结构文件系统、段清理]\label{def:b3:file-systems:lfs}
+\emph{日志结构文件系统}\index{日志结构文件系统}将每一次改动（数据与元数据同样）都写在日志末尾，以大的顺序段为单位，从不原地写入；inode 映射表记录每个 inode 最新副本所在的位置。\emph{段清理}\index{段清理}用于回收空间：读取一个段，把其中仍然有效的块写到日志末尾，然后释放该段。
+\end{definition}
+
+在磁盘上，整段写入使每次写入都成为顺序写，这是最快的一种；而且崩溃只能截断日志的末尾。代价在于清理，它与 FTL 的机制相同，计算方式也相同：清理一个有效比例为 $u$ 的段时，每写入一块新数据，需要读取该段、写回其中仍有效的块，并写入新块，共产生 $2/(1 - u)$ 个块的磁盘流量（见练习~\ref{exo:b3:file-systems:10}）。孟德尔·罗森布卢姆和约翰·奥斯特豪特于 1992 年发表了这类文件系统的设计。 % ledger: b3:rosenblum-ousterhout-1992
+与\cref{lst:b3:file-systems:ftl}中的 FTL 一样，它本身就是日志结构的，无论其上运行哪种文件系统。
+
+\section{跨磁盘冗余}\label{sec:b3:file-systems:raid}
+
+\begin{definition}[RAID、条带化、镜像、奇偶校验块]\label{def:b3:file-systems:raid}
+\emph{RAID}\index{RAID}（独立磁盘冗余阵列）将若干磁盘呈现为一个整体。\emph{条带化}\index{条带化}将连续的块分布到各个磁盘上，使一次大块传输能同时用上所有磁盘（RAID 0，无冗余）。\emph{镜像}\index{镜像}在两块磁盘上各保存每个块的一份副本（RAID 1）。\emph{奇偶校验块}\index{奇偶校验块}保存同一条带中位于其他磁盘上的各块的异或，使其中任何一块都可以由其余各块的异或重建（RAID 5，奇偶校验块在磁盘之间轮换）。
+\end{definition}
+
+若 $p = d_0 \oplus d_1 \oplus d_2 \oplus d_3$，则 $d_1 = d_0 \oplus d_2 \oplus d_3 \oplus p$，因为 $x \oplus x = 0$：丢失的块等于幸存各块的异或。
+
+\omcode{code/bachelor-3/12-file-systems/listings/raid5.py}{9}{35}{奇偶校验，轮换奇偶校验的\omterm{def:b3:file-systems:raid}{条带化}，以及读回。}\label{lst:b3:file-systems:raid}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/raid5.txt}{前五个条带、数据的摘要，以及磁盘 2 丢失并重建之后的摘要。}\label{out:b3:file-systems:raid}
+
+奇偶校验的位置会轮换，以免某个磁盘成为瓶颈：每次小写入还必须更新其所在条带的奇偶校验。\omterm{def:b3:file-systems:raid}{RAID} 6 在每个条带中再增加一个独立的冗余块，以承受两次故障。\omterm{def:b3:file-systems:raid}{RAID} 5 有多安全？设 $N$ 块磁盘中的每一块都随机发生故障，平均无故障时间为 $M$，并且故障磁盘被更换并重建所需的时间 $R$ 远小于 $M$。首次故障平均在 $M/N$ 之后出现；只有其余 $N - 1$ 块中有一块在重建的 $R$ 小时内也发生故障时，数据才会丢失，其概率约为 $(N - 1)R/M$。数据丢失的平均时间约为
+\[ \frac{M/N}{(N - 1)R/M} = \frac{M^2}{N(N - 1)R}, \]
+即磁盘寿命的平方：这就是单个\omterm{def:b3:file-systems:raid}{奇偶校验块}带来的增益。该模型假设故障相互独立；若磁盘同时购入、装在同一箱中，它们一同故障的频率会比模型所示更高。大卫·帕特森、加思·吉布森和兰迪·卡茨于 1988 年倡导了廉价磁盘阵列。% ledger: b3:patterson-gibson-katz-1988
+
+\begin{history}[存储]
+帕特森、吉布森和卡茨的 \emph{A case for redundant arrays of inexpensive disks} 于 1988 年发表于 SIGMOD，% ledger: b3:patterson-gibson-katz-1988
+而罗森布卢姆和奥斯特豪特的\omterm{def:b3:file-systems:lfs}{日志结构文件系统}于 1992 年 2 月发表于 ACM Transactions on Computer Systems。% ledger: b3:rosenblum-ousterhout-1992
+\end{history}
+
+\section{练习}\label{sec:b3:file-systems:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:file-systems:1}
+某假想磁盘以 7\,200 rpm 转动，平均\omterm{def:b3:file-systems:disk}{寻道时间}为 9~ms，传输速率为 150~MB/s。随机位置读取 4~KiB 需要多长时间？4~MiB 呢？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:file-systems:2}
+磁盘共有 200 个柱面，磁头位于柱面 50 并向上移动；请求队列中有 82、17、43、140、24、16 和 190。求 SCAN 的服务顺序以及磁头移动的距离。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:file-systems:3}
+在 \code{minifs} 中，一个 50~KiB 的文件占用多少个块？各属于哪些类型？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:file-systems:4}
+在\cref{lst:b3:file-systems:demo}之后，程序解除 \code{notes.txt} 的链接，再创建 \code{todo.txt} 并向其中写入 3 字节。\code{todo.txt} 获得哪个 inode 和哪个块？它在根目录的列表中出现在哪里？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:5}
+下面是 \code{fs_unlink} 的第一版。它删除一个 3\,000 字节的文件后，检查程序报告了三个问题。是哪三个问题，又缺少了什么？
+
+\omcode{code/bachelor-3/12-file-systems/exercises/ex5_unlink_bug.c}{2}{19}{初版的 \code{unlink}。}\label{lst:b3:file-systems:unlinkbug}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:6}
+为 \code{minifs} 增加一个二级间接指针，字段为 \code{dindirect}：编写 \code{bmap_double(in, k, fresh)}。\code{bmap} 对超出\omterm{def:b3:file-systems:layout}{一级间接块}所覆盖范围的块调用它，且仅当定义了 \code{DOUBLE_INDIRECT} 时。此时，位于 290~KiB 处的一个字节需要多少次读取？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:7}
+证明 \cref{lst:b3:file-systems:commit} 的重放是\omterm{def:b3:file-systems:consistency}{幂等}的；并证明：在任意时刻崩溃之后，再进行一次重放（重放本身也可能被崩溃打断），磁盘上保存的要么是操作之前的状态，要么是操作之后的状态。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:8}
+给定 inode 编号，\code{fs_read} 读取 \code{minifs} 文件中偏移量为 $k$ 的一个字节时，需要进行多少次块读取？请对照 \cref{out:b3:file-systems:reads} 检验。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:9}
+\omterm{def:b3:file-systems:raid}{RAID} 5 的一个条带中保存着数据字节 \code{0x3C}、\code{0xA5}、\code{0x0F} 和 \code{0x81}。计算奇偶校验字节，再在 \code{0xA5} 所在磁盘丢失后将其重建。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:file-systems:10}
+\omterm{def:b3:file-systems:lfs}{日志结构文件系统}清理的段中，有效块所占比例为 $u$，每个段整体读出。证明：写入新数据时，每个新数据块的磁盘传输量为 $2/(1 - u)$ 个块，其值为 $1$ 的情形是 $u = 0$。为什么清理那些并非最空的段也可能是值得的？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:file-systems:11}
+证明：最短\omterm{def:b3:file-systems:disk}{寻道时间}优先可能使某个请求永远等待，而 SCAN 在磁盘的两趟扫描之内就能服务每个请求；请给出在具有 $C$ 个柱面的磁盘上，某请求被服务之前磁头移动距离的上界。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:file-systems:12}
+元数据\omterm{def:b3:file-systems:consistency}{日志记录}只记录位图、inode 和目录；数据块则原地写入，不经过日志。指出：若新数据块在提交之后才写入，元数据日志允许发生怎样的崩溃；并解释为什么在提交之前先原地写入数据块，即\emph{有序}模式，能够防止这种崩溃。
+\end{exercise}
+
+\section{周末问题}\label{sec:b3:file-systems:problem}
+
+\begin{problem}[{周末问题——文件能有多大？}]\label{pb:b3:file-systems:1}
+inode 指针的大小决定文件能增长到多大，以及访问其最后一个字节需要多少次读取。本题对经典 inode 计算这两项，在 \code{minifs} 上实测，并与扩展区作比较。
+
+\omcode{code/bachelor-3/12-file-systems/listings/max_file.py}{1}{28}{最大文件，按区域逐段列出：12 个直接指针，以及一个一级间接指针、一个二级间接指针和一个三级间接指针。}\label{lst:b3:file-systems:max}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/max_file.txt}{三种块大小下文件的各区域。}\label{out:b3:file-systems:max}
+
+\omcode{code/bachelor-3/12-file-systems/listings/file_reads.c}{7}{29}{\code{minifs} 实测：将文件写满直至指针耗尽，然后统计读取一个字节的次数。}\label{lst:b3:file-systems:reads}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/file_reads.txt}{\code{minifs} 中最大的文件，以及每个字节的读取次数。}\label{out:b3:file-systems:reads}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——经典 inode。}
+\begin{enumerate}
+\item 块大小为 4~KiB、块号为 4 字节时，一个指针块能容纳多少个块号？
+\item 通过 12 个直接指针可以访问多少字节，通过一级、二级和三级间接指针又可以访问多少字节？
+\item 精确给出最大文件的大小（以字节为单位），并与 \cref{out:b3:file-systems:max} 核对。
+\item 文件的哪一部分占主导地位？为什么这使得直接指针对最大容量几乎无关紧要？
+\item ext2 使用大小为 1、2 或 4~KiB 的块，% ledger: b3:ext2-blocksize
+其文档给出的对应文件大小上限为 16~GB、256~GB 和 2\,048~GB。% ledger: b3:ext2-file-limit
+其中哪个上限可以由指针树解释？
+\item 假设 inode 还以 512 字节为单位记录文件大小，并使用一个 32 位字段。由此得到的上限是多少？它限制的是哪一种块大小？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——每次访问的读取次数。}
+\begin{enumerate}[resume]
+\item 不使用缓存时，访问每个区域中的一个字节需要读取多少个块？每次读取的又是什么？
+\item 偏移量为 1~GiB 的字节位于哪个区域？读取它的代价是多少？
+\item 偏移量为 10~GiB 的字节呢？
+\item 从头到尾读取一个 4~GiB 的文件时，共读取多少个指针块？其占全部读取次数的比例是多少？
+\item 若所有指针块都保存在内存中，在随机偏移处读取一个字节的代价是多少？
+\item 为什么还必须读取 inode？它如何由其编号找到？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——\code{minifs} 实测}
+\begin{enumerate}[resume]
+\item 根据 inode 预测 \code{minifs} 的最大文件，并与 \cref{out:b3:file-systems:reads} 比较。
+\item 解释为何会出现 2 次和 3 次的块读取。
+\item 最大文件共占用磁盘上的多少个块（包括指针块在内）？
+\item 最后返回 0 的那次 \code{fs_write} 做了什么？为什么它能使磁盘保持一致？
+\item 结合练习~\ref{exo:b3:file-systems:6}，文件最大能有多大？在此\omterm{def:b3:file-systems:raid}{镜像}上，首先由什么限制它？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——扩展区}
+\begin{enumerate}[resume]
+\item \emph{扩展区}通过起始块和长度描述一段连续的块。在空磁盘上一次性连续写入一个 4~GiB 的文件，需要多少个扩展区来描述它？经典 inode 为此需要多少字节的指针？
+\item 扩展区的最坏情况是什么？它与指针相比如何？
+\item 若 inode 中的扩展区已按文件偏移量排序，访问任意字节需要多少次读取？又如何找到对应的扩展区？
+\item 除节省空间外，扩展区为什么也有利于磁盘？
+\item 对于 3~KiB 的文件，哪一种表示更好？这种差别重要吗？
+\item 总结：使用经典 inode 和 4~KiB 块时，文件最大能有多大？访问它的最后一个块需要多少代价？扩展区又改变了什么？
+\end{enumerate}
+\end{problem}

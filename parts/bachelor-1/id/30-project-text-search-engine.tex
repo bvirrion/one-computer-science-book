@@ -1,0 +1,483 @@
+% Book 3, Year 1, chapter 30 -- project: a search engine for a folder of texts, in C.
+% Provenance (never printed): sources/book3/BRIEFS.md, chapter 30.
+% ledger: b1:tfidf, b1:zipf
+\chapter{Proyek: Mesin Pencari untuk Sebuah Folder Teks}\label{ch:b1:project-text-search-engine}
+
+Sebuah folder berisi empat ratus teks, totalnya 1.9 megabyte, dan seseorang ingin tahu teks mana saja yang menyebut
+\emph{kuarsit}. Membaca setiap berkas menjawab pertanyaan itu dalam beberapa milidetik. Sekarang orang yang sama mengajukan pertanyaan kedua,
+lalu seratus, lalu seribu, dan setiap kali program membaca seluruh folder lagi, padahal teksnya
+tidak berubah. Mesin pencari membaca teks-teks itu sekali, mencatat di mana setiap kata muncul, lalu menjawab setiap pertanyaan dari
+catatan itu. Bab ini membangun satu mesin pencari dalam C, dalam enam tonggak, dari spesifikasi sampai pengukuran. Tidak ada yang
+baru di dalamnya: bab ini memadukan berkas-berkas dari \cref{ch:b1:c-strings-structs-files}, modul dan pengujian dari
+\cref{ch:b1:c-modules-make-tests}, riwayat dari \cref{ch:b1:version-control}, \omterm{def:b1:dynamic-arrays:dynamic-array}{larik dinamis} dari
+\cref{ch:b1:dynamic-arrays}, \omterm{def:b1:hash-tables:hash-table}{tabel hash} dari \cref{ch:b1:hash-tables} dan heap dari \cref{ch:b1:heaps}. Yang baru
+adalah membuat semuanya bekerja bersama, dan menunjukkan bahwa semuanya memang bekerja.
+
+\begin{recall}
+Sebuah berkas dibaca melalui stream, dalam mode biner ketika setiap byte penting, dan pembaca yang tangguh memeriksa setiap
+pemanggilan (\cref{sec:b1:c-strings-structs-files:robust}). Sebuah modul terdiri atas header (antarmukanya) dan \omterm{def:b1:compilation-pipeline:source-file}{berkas sumber}; \omterm{def:b1:c-modules-make-tests:makefile}{makefile}
+membangun ulang apa yang sudah usang (\cref{def:b1:c-modules-make-tests:makefile}). Sebuah \omterm{def:b1:dynamic-arrays:dynamic-array}{larik dinamis} menggandakan kapasitasnya ketika
+penuh, dengan \omterm{def:b1:greedy-proofs:prefix-code}{biaya} konstan teramortisasi per push (\cref{def:b1:dynamic-arrays:amortised}). \omterm{def:b1:hash-tables:hash-table}{Tabel hash} dengan \omterm{def:b1:hash-tables:collisions}{chaining terpisah}
+menemukan sebuah kunci dalam waktu konstan yang diharapkan selama \omterm{def:b1:hash-tables:load-factor}{faktor muatnya} tetap terbatas
+(\cref{def:b1:hash-tables:load-factor}). $k$ elemen terbesar dari sebuah stream disimpan dalam min-heap berukuran $k$
+(\cref{lst:b1:heaps:topk}).
+\end{recall}
+
+\section{Spesifikasi dan korpus}\label{sec:b1:project-text-search-engine:spec}
+
+Program ini bernama \code{search}. Dijalankan sebagai \code{search DIR WORD...}, ia membaca setiap berkas dalam folder \code{DIR}
+yang namanya berakhiran \code{.txt}, dan mencetak berapa banyak berkas itu yang memuat \emph{setiap} kata dalam kueri, lalu sepuluh yang terbaik
+urutannya dari yang terbaik, masing-masing dengan skornya; sebuah kata dicocokkan tanpa memedulikan huruf besar atau kecil. Jika dijalankan dengan folder tetapi tanpa kata, ia mencetak
+ukuran dari apa yang telah dibangunnya. Status keluarnya menyatakan apa yang terjadi: 0 jika ada dokumen yang cocok, 1 jika tidak ada, 2 jika
+perintahnya disalahgunakan, folder tidak bisa dibaca, atau memori habis, sehingga skrip dapat membedakan ``tidak ada yang ditemukan'' dari ``ada yang rusak''.
+Program ini dibangun dengan \omterm{def:b1:c-modules-make-tests:makefile}{makefile}, diuji dengan \omterm{def:b1:c-modules-make-tests:unit-test}{unit test} dan dengan perbandingan terhadap program yang lebih sederhana, disimpan dalam \omterm{def:b1:version-control:repository}{repository} Git,
+dan diukur terhadap program sederhana itu, yang membaca setiap berkas untuk setiap kueri.
+
+\omimg{book3/ai/b1-project-text-search-engine-desk.jpg}{0.5\linewidth}{Empat ratus teks adalah sebuah meja berisi folder:
+mencarinya sekali dengan membaca semuanya tidak masalah; mencarinya seribu kali itu tidak.}
+
+\paragraph{Korpusnya.} Teksnya dibangkitkan, bukan diunduh, oleh sebuah skrip yang diberi benih sehingga setiap jalannya menulis
+400 berkas yang sama. Setiap dokumen memiliki antara 200 dan 2000 kata yang diambil dari kosakata rekaan berisi 5000 kata yang tersusun dari
+suku kata. Kata dengan peringkat $r$ diambil dengan peluang sebanding dengan $1/r$, sehingga segelintir kata pendek mengisi
+sebagian besar isi setiap teks dan sebagian besar kata jarang muncul, seperti dalam prosa sungguhan. Tiga kata yang tidak dapat dihasilkan kosakata itu (suku katanya
+tidak memiliki \emph{q}, \emph{x}, \emph{y}, atau \emph{z}) ditanamkan dalam dokumen tertentu, sehingga pengujian mengetahui
+jawabannya sejak awal: \emph{quixotic} dalam dua dokumen, \emph{xylograph} dalam satu, dan \emph{quartzite} dalam empat. Satu
+dari lima puluh dokumen dimulai dengan \emph{Café}, yang huruf terakhirnya bukan ASCII, dan satu dari empat puluh tidak diakhiri baris baru.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/make_corpus.py}{22}{39}{Satu dokumen: kata-kata diambil dengan
+bobot $1/r$, kata-kata yang ditanam, jebakan, dan baris berisi sepuluh kata}\label{lst:b1:project-text-search-engine:corpus}
+
+\omoutput{code/bachelor-1/30-project-text-search-engine/outputs/make_corpus.txt}{Korpusnya: kata dengan peringkat $r$
+muncul sekitar $47\,500 / r$ kali, sehingga peringkat dikali jumlah hampir konstan.}\label{out:b1:project-text-search-engine:corpus}
+
+Hasil kali di kolom terakhir adalah hukum yang dipopulerkan George Kingsley Zipf dalam bukunya tahun 1949 untuk kata-kata dalam teks sungguhan:
+dalam teks yang besar, frekuensi sebuah kata kira-kira berbanding terbalik dengan peringkatnya. Skrip ini memaksakannya di sini
+dengan sengaja; hal itu penting bagi mesin pencari, karena artinya segelintir kata muncul di setiap dokumen dan sebagian besar kata muncul di sangat
+sedikit dokumen.
+
+\paragraph{Versi pertama.} Sebelum indeks apa pun, spesifikasi dipenuhi oleh program paling sederhana yang mungkin memenuhinya,
+\code{naive}: untuk setiap kueri, baca setiap berkas, hitung setiap kata kueri di dalamnya, dan beri skor pada berkas-berkas yang memuat semuanya.
+Program ini lambat, tetapi cukup pendek untuk diperiksa dengan membaca, dan akan berfungsi sebagai \emph{oracle} bagi pengujian: program yang cepat harus
+mencetak, untuk setiap kueri, persis apa yang dicetak program yang lambat.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/scan.c}{11}{47}{Pemindaian naif: setiap berkas, setiap kata,
+dibandingkan dengan setiap istilah}\label{lst:b1:project-text-search-engine:scan}
+
+Kedua program berbagi kode yang memotong teks menjadi kata, perhitungan skor, dan pencetakan, sehingga perbedaan di antara
+keduanya hanya bisa berasal dari indeks. Seluruh rancangan muat dalam satu gambar.
+
+\begin{omfigure}
+\begin{tikzpicture}[>={Stealth[length=1.8mm]}, font=\small,
+  m/.style={draw, rounded corners=2pt, fill=omCode!8, minimum height=8mm, align=center, inner sep=3pt},
+  d/.style={draw, dashed, minimum height=8mm, align=center, inner sep=3pt}]
+\node[d] (dir) at (0,0) {map\\\code{*.txt}};
+\node[m] (fold) at (2.4,0) {\code{folder}\\daftar, urutkan};
+\node[m] (tok) at (5.0,0) {\code{tokenize}\\kata};
+\node[m] (ix) at (7.7,0) {\code{index}\\tabel hash};
+\node[d] (q) at (0,-2.0) {kata\\kueri};
+\node[m] (qr) at (5.0,-2.0) {\code{query}\\AND, tf--idf};
+\node[m] (tk) at (7.7,-2.0) {\code{topk}\\heap berisi 10};
+\node[m] (out) at (10.2,-2.0) {\code{main}\\cetak};
+\draw[->] (dir) -- (fold);
+\draw[->] (fold) -- (tok);
+\draw[->] (tok) -- node[above, font=\scriptsize] {kata} (ix);
+\draw[->] (q) -- node[above, font=\scriptsize] {\code{split_words}} (qr);
+\draw[->] (ix) -- node[left, font=\scriptsize] {daftar posting} (qr.north east);
+\draw[->] (qr) -- node[above, font=\scriptsize] {hasil} (tk);
+\draw[->] (tk) -- (out);
+\node[m, fill=omThm!10] (sc) at (2.4,-3.6) {\code{scan}\\(oracle)};
+\draw[->, omThm] (fold) to[bend right=30] (sc.north west);
+\draw[->, omThm] (sc.east) -| (tk.south);
+\end{tikzpicture}
+\par\smallskip{\small Modul-modul mesin pencari dan data yang mengalir di antaranya. Teksnya dibaca sekali,
+untuk membangun indeks; setiap kueri kemudian hanya menyentuh daftar posting dari kata-katanya. Pemindaian naif memakai ulang \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizer}
+dan heap, tetapi membaca setiap berkas untuk setiap kueri.}
+\end{omfigure}
+
+\section{Memecah berkas menjadi kata}\label{sec:b1:project-text-search-engine:tokenize}
+
+\begin{definition}[Segmenter]\label{def:b1:project-text-search-engine:tokenizer}
+Sebuah \emph{tokenizer}\index{tokenizer} adalah fungsi yang memotong sebuah teks menjadi urutan \emph{token}, yaitu satuan yang
+dipakai oleh bagian program selanjutnya, dengan aturan yang menyatakan karakter mana yang termasuk sebuah token dan mana yang memisahkan token.
+\end{definition}
+
+Di sini sebuah token adalah sebuah kata, dan aturannya singkat: sebuah kata adalah deret maksimal huruf ASCII, yang diubah menjadi huruf kecil; setiap byte lain
+memisahkan kata. Aturan ini bekerja pada byte, sehingga tidak pernah perlu men-decode teks. \omterm{def:b1:asymptotic-analysis:cost}{Biayanya} adalah pilihan yang terdokumentasi mengenai
+alfabet lain. Dalam UTF-8 huruf \emph{é} adalah dua byte \code{0xC3 0xA9}, yang keduanya bukan
+huruf ASCII, sehingga \emph{Café} menjadi kata \emph{caf}. Itu keliru bagi pembaca bahasa Prancis, dan mesin pencari sungguhan men-decode
+teks dan menghilangkan aksen. Meski begitu, aturannya konsisten: kueri \emph{Café} dipotong oleh fungsi yang sama menjadi
+\emph{caf} yang sama, sehingga kueri itu tetap menemukan dokumennya. Kata yang lebih panjang dari 63 huruf dipotong menjadi 63 huruf pertamanya, agar muat dalam
+sebuah buffer tetap tanpa meluap.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/tokenize.c}{8}{24}{\omterm{def:b1:project-text-search-engine:tokenizer}{Tokenizer}: lewati pemisah, lalu
+salin huruf, diubah menjadi huruf kecil, sampai pemisah berikutnya}\label{lst:b1:project-text-search-engine:next-word}
+
+Trik bit pada baris 18 mengubah huruf ASCII menjadi huruf kecil: \emph{A} adalah \code{0x41} dan \emph{a} adalah \code{0x61}, sehingga mengatur bit
+5 memetakan setiap huruf kapital ke huruf kecilnya dan membiarkan huruf kecil tetap. Perhatikan apa yang dilakukan fungsi ini pada akhir
+teks: \omterm{def:b1:graph-traversals:graph}{perulangan} kedua berhenti di \code{len} selain di pemisah, sehingga kata terakhir dari berkas tanpa baris baru penutup
+tetap tidak hilang (\cref{exo:b1:project-text-search-engine:5} menunjukkan \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizer} yang justru kehilangannya).
+
+Berkas dibaca utuh ke dalam memori, dalam mode biner, dengan menggandakan buffer sampai \code{fread} tidak mengembalikan apa pun lagi, dan
+setiap kegagalan mengembalikan \code{NULL} tanpa menyisakan alokasi apa pun.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/tokenize.c}{26}{48}{Membaca seluruh berkas ke dalam
+buffer yang terus membesar}\label{lst:b1:project-text-search-engine:read-file}
+
+\omterm{def:b1:project-text-search-engine:tokenizer}{Tokenizer} memiliki \omterm{def:b1:c-modules-make-tests:unit-test}{unit test} sendiri, dengan masukan yang dipilih untuk menguji batasnya: tanda apostrof, dua tanda hubung, huruf kapital,
+huruf non-ASCII, angka di dalam kata, kata yang terlalu panjang untuk buffer, dan teks yang byte terakhirnya berupa huruf.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/units_test.c}{14}{29}{\omterm{def:b1:c-modules-make-tests:unit-test}{Unit test} \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizer} dengan
+masukan yang rumit}\label{lst:b1:project-text-search-engine:tok-test}
+
+\section{Inverted index}\label{sec:b1:project-text-search-engine:index}
+
+\begin{definition}[Indeks terbalik, daftar kemunculan]\label{def:b1:project-text-search-engine:inverted-index}
+Misalkan kumpulan dokumen diberi nomor $0, 1, \dots, N - 1$. Yang disebut \emph{posting list}\index{posting list} dari sebuah kata
+adalah daftar dokumen yang memuat kata itu, terurut menaik, masing-masing dengan jumlah kemunculan kata itu di
+dalamnya; setiap elemennya disebut \emph{posting}. Yang disebut \emph{inverted index}\index{inverted index} dari kumpulan itu
+adalah sebuah dictionary yang memetakan setiap kata yang muncul di dalamnya ke posting list-nya.
+\end{definition}
+
+Dokumen adalah daftar kata; indeks membalik arah itu dan memberikan, untuk setiap kata, dokumen-dokumen yang memuatnya, dari situlah namanya.
+Indeks dibangun dalam satu kali pemindaian. Dokumen dibaca menurut urutan namanya, sehingga nomornya sama setiap kali dijalankan, dan
+setiap kata dalam dokumen $d$ menambahkan posting $(d, 1)$ di ujung daftarnya, atau, jika posting terakhir sudah
+berupa $(d, c)$, menjadikannya $(d, c + 1)$. Karena $d$ hanya bertambah, setiap daftar tetap terurut tanpa perlu diurutkan. Dictionary itu berupa
+sebuah \omterm{def:b1:hash-tables:hash-table}{tabel hash} dengan \omterm{def:b1:hash-tables:collisions}{chaining terpisah}, di-hash dengan FNV-1a, dan jumlah \omterm{def:b1:hash-tables:hash-table}{bucket-nya} digandakan saat kata lebih banyak daripada
+\omterm{def:b1:hash-tables:hash-table}{bucket}; setiap \omterm{def:b1:project-text-search-engine:inverted-index}{posting list} adalah \omterm{def:b1:dynamic-arrays:dynamic-array}{larik dinamis} berisi posting.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/index.h}{6}{28}{Tipe-tipe indeks: sebuah posting, sebuah
+\omterm{def:b1:project-text-search-engine:inverted-index}{posting list}, sebuah entri \omterm{def:b1:hash-tables:hash-table}{bucket}, dan indeks}\label{lst:b1:project-text-search-engine:index-h}
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/index.c}{44}{77}{Mencari entri sebuah kata, dan menambahkan
+kemunculan}\label{lst:b1:project-text-search-engine:index}
+
+Setiap alokasi diperiksa, sesuai aturan pada \cref{ch:b1:dynamic-memory}. \omterm{def:b1:project-text-search-engine:inverted-index}{Posting list} yang penuh tumbuh melalui
+penunjuk sementara, sehingga jika \code{realloc} gagal, daftar tetap seperti semula, dan kegagalan itu diteruskan ke pemanggil,
+yang lalu menyerah: \code{search} kemudian keluar dengan status 2. Hanya pembesaran tabel yang boleh gagal secara diam-diam, karena tabel yang
+tetap berukuran lama lebih lambat tetapi masih benar.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/index.c}{79}{101}{Mengindeks teks, satu kata setiap
+kali}\label{lst:b1:project-text-search-engine:index-text}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >={Stealth[length=1.6mm]},
+  b/.style={draw, minimum width=8mm, minimum height=6mm},
+  e/.style={draw, rounded corners=1.5pt, fill=omCode!8, minimum height=6mm, inner sep=2pt},
+  p/.style={draw, minimum width=10mm, minimum height=6mm, font=\scriptsize, fill=omThm!8}]
+\foreach \i in {0,...,4} {\node[b] (k\i) at (0,-\i*0.8) {}; \node[font=\scriptsize, anchor=east] at (-0.5,-\i*0.8) {\i};}
+\node[font=\scriptsize, anchor=east] at (-0.5,-4.4) {$\vdots$};
+\node[e] (e1) at (2.2,-0.8) {\emph{cat}};
+\node[e] (e2) at (4.0,-0.8) {\emph{hat}};
+\node[e] (e3) at (2.2,-2.4) {\emph{the}};
+\node[e] (e4) at (2.2,-3.2) {\emph{a}};
+\draw[->] (k1.center) -- (e1);
+\draw[->] (e1) -- (e2);
+\draw[->] (k3.center) -- (e3);
+\draw[->] (k4.center) -- (e4);
+\foreach \t/\x in {0\,{,}\,1/0, 1\,{,}\,1/1, 2\,{,}\,1/2} {\node[p] at (6.8+\x*1.05,0.1) {(\t)};}
+\node[font=\scriptsize, anchor=east] (lc) at (6.2,0.1) {daftar untuk \emph{cat}};
+\draw[->, omThm] (e1.north) to[bend left=25] (lc.west);
+\foreach \t/\x in {0\,{,}\,2/0, 1\,{,}\,2/1} {\node[p] at (6.8+\x*1.05,-2.4) {(\t)};}
+\draw[->, omThm] (e3.east) -- (6.25,-2.4);
+\foreach \t/\x in {2\,{,}\,3/0} {\node[p] at (6.8+\x*1.05,-3.2) {(\t)};}
+\draw[->, omThm] (e4.east) -- (6.25,-3.2);
+\node[font=\scriptsize, align=left, anchor=west] at (6.25,-1.2) {posting (dokumen, jumlah),\\terurut menurut dokumen};
+\end{tikzpicture}
+\par\smallskip{\small Bagian dari \omterm{def:b1:project-text-search-engine:inverted-index}{inverted index} tiga dokumen kecil (dokumen-dokumen
+dari \cref{exo:b1:project-text-search-engine:2}). \omterm{def:b1:pointers-and-arrays:array}{Array} \omterm{def:b1:hash-tables:hash-table}{bucket} menyimpan penunjuk ke rantai entri; \emph{cat} dan
+\emph{hat} berbagi satu \omterm{def:b1:hash-tables:hash-table}{bucket} (nomor \omterm{def:b1:hash-tables:hash-table}{bucket-nya} dikarang). Setiap entri memiliki kata dan \omterm{def:b1:project-text-search-engine:inverted-index}{posting list-nya} sendiri, berupa \omterm{def:b1:dynamic-arrays:dynamic-array}{larik dinamis} berisi pasangan (dokumen,
+jumlah) pasangan.}
+\end{omfigure}
+
+Seberapa besar ukurannya? Fungsi \code{index_memory} menjumlahkan apa saja yang dialokasikan indeks: \omterm{def:b1:pointers-and-arrays:array}{array} \omterm{def:b1:hash-tables:hash-table}{bucket}, entri,
+salinan kata-katanya, \omterm{def:b1:pointers-and-arrays:array}{array} posting pada kapasitasnya (bukan ukurannya, karena sisa ruang juga ikut dialokasikan), dan
+nama berkas. Pada korpus, mesin mencetak statistiknya ketika tidak diberi kata apa pun:
+
+\omoutput[24-25]{code/bachelor-1/30-project-text-search-engine/outputs/build.txt}{Indeks korpus: 5004 kata unik,
+193\,455 posting, 2.46 juta byte.}\label{out:b1:project-text-search-engine:stats}
+
+Korpus memiliki 434\,742 kata, dan indeks memiliki 193\,455 posting: setiap posting mewakili seluruh kemunculan sebuah kata
+dalam sebuah dokumen, itulah sebabnya jumlahnya kurang dari setengah. Indeks ini sedikit lebih besar daripada teksnya; sembilan persepuluhnya
+berupa \omterm{def:b1:pointers-and-arrays:array}{array} posting, yang hampir sepertiga kapasitasnya adalah sisa ruang akibat penggandaan (\cref{exo:b1:project-text-search-engine:11}).
+5004 kata itu terdiri atas kosakata 5000 kata, yang masing-masing muncul di suatu tempat, ditambah tiga kata yang sengaja disisipkan, dan
+fragmen \emph{caf}.
+
+\section{Menjawab kueri}\label{sec:b1:project-text-search-engine:queries}
+
+Kueri dengan $k$ kata meminta dokumen yang memuat semuanya, yaitu irisan \omterm{def:b1:project-text-search-engine:inverted-index}{posting list} mereka. Dua
+daftar terurut diiris dengan \omterm{def:b1:sorting:merge-sort}{penggabungan}, seperti pada \omterm{def:b1:sorting:merge-sort}{merge sort}: telusuri keduanya dengan satu indeks masing-masing, majukan yang
+menunjuk dokumen yang lebih kecil, dan simpan sebuah dokumen bila keduanya menunjuk ke dokumen itu. Setiap langkah memajukan setidaknya satu indeks, sehingga
+\omterm{def:b1:sorting:merge-sort}{penggabungan} daftar berpanjang $\ell$ dan $m$ memerlukan paling banyak $\ell + m$ langkah. Untuk $k$ kata, daftar-daftar itu diambil
+mulai dari yang terpendek. Hasil sementara kemudian tidak pernah lebih panjang daripada daftar terpendek, dan hasil itu makin menyusut seiring \omterm{def:b1:sorting:merge-sort}{penggabungan} berjalan.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, c/.style={draw, minimum width=7mm, minimum height=6mm},
+  k/.style={c, fill=omThm!25}, >={Stealth[length=1.5mm]}]
+\node[anchor=east] at (-0.45,0) {kata 1};
+\node[anchor=east] at (-0.45,-1.3) {kata 2};
+\node[anchor=east] at (-0.45,-2.6) {keduanya};
+\foreach \v/\x/\s in {3/0/k, 8/1/c, 12/2/k, 19/3/k, 27/4/c} {\node[\s] (a\x) at (\x*0.85,0) {\v};}
+\foreach \v/\x/\s in {1/0/c, 3/1/k, 4/2/c, 12/3/k, 15/4/c, 19/5/k, 30/6/c} {\node[\s] (b\x) at (\x*0.85,-1.3) {\v};}
+\foreach \v/\x in {3/0, 12/1, 19/2} {\node[k] (r\x) at (\x*0.85,-2.6) {\v};}
+\draw[<->, omCode] (a0.south) -- (b1.north);
+\draw[<->, omCode] (a2.south) -- (b3.north);
+\draw[<->, omCode] (a3.south) -- (b5.north);
+\node[font=\scriptsize, align=left, anchor=west] at (6.6,-0.65) {8 langkah: masing-masing memajukan\\satu daftar, atau keduanya saat cocok};
+\end{tikzpicture}
+\par\smallskip{\small Operasi AND dua kata sebagai \omterm{def:b1:sorting:merge-sort}{penggabungan} daftar terurut nomor dokumen. Dokumen yang diarsir
+ada di keduanya. Dokumen 8 dilewati pada daftar pertama karena daftar kedua melompat dari 4 ke 12; dokumen 1, 4, dan 15
+dilewati pada daftar kedua. Setelah 27 dibandingkan dengan 30, daftar pertama habis dan \omterm{def:b1:sorting:merge-sort}{penggabungan} berhenti.}
+\end{omfigure}
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/query.c}{33}{67}{Kueri AND: cari setiap istilah, urutkan
+daftar menurut panjang, lalu gabungkan ke dalam hasil yang berjalan}\label{lst:b1:project-text-search-engine:merge}
+
+Kata yang tidak muncul di dokumen mana pun tidak punya \omterm{def:b1:project-text-search-engine:inverted-index}{posting list} sama sekali; dengan begitu tidak ada dokumen yang bisa memuat semua kata, dan
+fungsi berhenti seketika (baris 43); alokasi yang gagal juga menghentikannya, dengan jawaban $-1$. Manakah dari yang tersisa yang terbaik? Dokumen yang sering memakai kata kueri
+kemungkinan besar membahasnya, dan kata yang jarang lebih banyak mengatakan tentang sebuah dokumen daripada kata yang dipakai setiap dokumen. Skor yang lazim
+\omterm{def:b1:version-control:merge}{menggabungkan} keduanya.
+
+\begin{definition}[Frekuensi istilah, frekuensi dokumen, skor tf--idf]\label{def:b1:project-text-search-engine:tfidf}
+Dalam kumpulan $N$ dokumen, \emph{frekuensi istilah}\index{frekuensi istilah} $\mathrm{tf}(t, d)$ dari kata $t$ dalam
+dokumen $d$ adalah banyaknya $t$ muncul di $d$, dan \emph{frekuensi dokumen}\index{frekuensi dokumen}
+$\mathrm{df}(t)$ adalah banyaknya dokumen yang memuat kata itu. \emph{Skor tf--idf}\index{skor tf--idf} sebuah dokumen
+$d$ untuk kueri berisi kata $t_1, \dots, t_k$ adalah
+\[
+  \mathrm{score}(d) = \sum_{i=1}^{k} \mathrm{tf}(t_i, d) \cdot \ln \frac{N}{\mathrm{df}(t_i)} .
+\]
+\end{definition}
+
+Faktor $\ln (N / \mathrm{df})$ adalah \emph{\omterm{def:b1:project-text-search-engine:tfidf}{frekuensi dokumen} terbalik}: bernilai nol untuk kata yang ada di setiap dokumen, yang
+karena itu tidak bisa membedakan dokumen, dan terbesar untuk kata yang hanya ada di satu dokumen. Ini adalah pilihan, bukan teorema. Mesin lain
+meredam \omterm{def:b1:project-text-search-engine:tfidf}{frekuensi istilah} (kata yang dipakai sepuluh kali tidak berarti sepuluh kali lebih relevan) atau membagi dengan panjang
+dokumen, dan hasilnya berbeda; yang ini adalah bentuk buku teks yang sederhana. Kedua faktor sudah ada di indeks: \omterm{def:b1:project-text-search-engine:tfidf}{frekuensi
+istilah} adalah hitungan pada sebuah posting, dan \omterm{def:b1:project-text-search-engine:tfidf}{frekuensi dokumen} adalah panjang \omterm{def:b1:project-text-search-engine:inverted-index}{posting list}.
+
+\begin{history}[Frekuensi dokumen terbalik]
+% ledger: b1:tfidf
+Pada 1972, Karen Spärck Jones menerbitkan di \emph{Journal of Documentation} ``A statistical interpretation of term
+specificity and its application in retrieval''. Ia berpendapat bahwa istilah yang cocok dengan banyak dokumen seharusnya
+bernilai lebih kecil daripada yang cocok dengan sedikit dokumen, lalu ia memberi bobot pada setiap istilah dengan fungsi dari banyaknya dokumen tempat istilah itu muncul. Bobot
+logaritmik itu kemudian dikenal sebagai \omterm{def:b1:project-text-search-engine:tfidf}{frekuensi dokumen} terbalik. Dikombinasikan dengan \omterm{def:b1:project-text-search-engine:tfidf}{frekuensi istilah}, ia masih menjadi titik awal
+sebagian besar fungsi pemeringkatan di mesin pencari.
+\end{history}
+
+Kueri menghitung skor setiap dokumen yang tersisa, mencari hitungan tiap istilah dalam \omterm{def:b1:project-text-search-engine:inverted-index}{posting list} yang terurut dengan pencarian biner,
+dan menyimpan sepuluh yang terbaik dalam min-heap berukuran sepuluh, metode dari \cref{lst:b1:heaps:topk}: hit baru hanya
+perlu dibandingkan dengan hit terburuk yang disimpan, di akar.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/topk.c}{34}{46}{Menyimpan $k$ hit terbaik: \omterm{def:b1:heaps:sift}{sift up} selama
+masih ada tempat, lalu ganti akar hanya dengan hit yang lebih baik}\label{lst:b1:project-text-search-engine:topk}
+
+``Lebih baik'' didefinisikan oleh \code{hit_better}: skor yang lebih tinggi atau, jika skornya sama, nomor dokumen yang lebih kecil. Hasil seri
+sering terjadi di sini, sebab dua dokumen yang kata kuerinya muncul sama banyak mendapat skor yang sama, dan tanpa
+aturan ini urutan hit yang sama akan bergantung pada urutan operasi heap. Pemindaian naif kemudian akan mencetak
+dokumen yang sama dalam urutan lain, dan tes yang membandingkannya akan gagal karena alasan yang bukan kesalahan.
+Dengan aturan itu, urutan hit menjadi sifat dari hit itu sendiri.
+
+\omoutput[26-41]{code/bachelor-1/30-project-text-search-engine/outputs/build.txt}{Dua kueri. Quixotic ada di dua
+dokumen, masing-masing sekali: $\ln(400/2) = 5.2983$. Dari 34 dokumen dengan nodo dan beli, yang terbaik memakai nodo dua kali dan
+beli empat kali.}\label{out:b1:project-text-search-engine:queries}
+
+Skor pertama bisa diperiksa dengan tangan: \emph{nodo} ada di 45 dokumen dan \emph{beli} di 265, sehingga dokumen terbaik
+memperoleh skor $2 \ln(400/45) + 4 \ln(400/265) = 4.3697 + 1.6469 = 6.0165$. Kueri \emph{Quixotic}, termasuk huruf kapitalnya, dipotong
+oleh \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizer} yang sama dan ditemukan.
+
+\section{Tes, makefile, dan riwayat Git}\label{sec:b1:project-text-search-engine:tests}
+
+Proyek ini memiliki lima modul, tiga program, dan satu program tes, sehingga \omterm{def:b1:c-modules-make-tests:makefile}{makefile} dari
+\cref{lst:b1:c-modules-make-tests:makefile} sedikit bertambah: satu variabel mendaftar modul inti yang dipakai setiap program,
+dan setiap program menambahkan apa yang dibutuhkannya.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/Makefile}{1}{35}{\omterm{def:b1:c-modules-make-tests:makefile}{Makefile}
+proyek}\label{lst:b1:project-text-search-engine:makefile}
+
+\omoutput[1-18]{code/bachelor-1/30-project-text-search-engine/outputs/build.txt}{Build dari nol, lalu tes
+unit.}\label{out:b1:project-text-search-engine:make}
+
+Tes unit memeriksa setiap modul secara terpisah, dengan masukan kecil yang jawabannya sudah diketahui: \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizer} pada baris
+\cref{lst:b1:project-text-search-engine:tok-test}; indeks pada empat dokumen berisi beberapa kata, lalu setelah 3000 kata
+tambahan, yang membuat tabelnya membesar; heap pada aliran tujuh skor dengan satu seri. Tes ini menangkap kesalahan dekat dengan
+tempat ia terjadi. Tes ini tidak bisa menunjukkan bahwa modul-modul saling cocok, bahwa program membaca folder yang diberikan kepadanya, atau bahwa
+keluarannya sesuai dengan yang diminta spesifikasi. Itu tugas jenis tes lain.
+
+\begin{definition}[Tes end-to-end]\label{def:b1:project-text-search-engine:end-to-end}
+\emph{Tes end-to-end}\index{tes end-to-end} menjalankan sebuah program utuh seperti penggunanya, dari masukan sungguhannya (di sini
+sebuah folder dan sebuah baris perintah) hingga keluaran sungguhannya (teks yang dicetak dan status keluar), dan memeriksa keluaran itu,
+tanpa melihat ke dalam program.
+\end{definition}
+
+Di sini \omterm{def:b1:project-text-search-engine:end-to-end}{tes end-to-end} memiliki orakel: pemindaian naif, yang memakai bersama \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizer}, skor, dan pencetakan dengan
+mesin, tetapi tidak dengan indeks. Tes ini membangun kedua program dengan \omterm{def:b1:c-modules-make-tests:makefile}{makefile} di folder sementara yang baru, membangkitkan
+korpus, dan menjalankan keduanya pada 200 kueri berbenih berisi satu sampai tiga kata, ditambah kata yang ditanam, kueri dengan huruf
+kapital dan tanda baca, serta sebuah kata yang tidak ditemukan di mana pun. Untuk setiap kueri kedua keluaran
+dan kedua status keluar harus sama, byte demi byte.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/tests/test_end_to_end.py}{15}{44}{\omterm{def:b1:project-text-search-engine:end-to-end}{Tes end-to-end}: bangun,
+bangkitkan, dan bandingkan dengan orakel pada setiap kueri}\label{lst:b1:project-text-search-engine:e2e}
+
+Skor dicetak dengan empat desimal, jadi perbandingannya tepat hanya karena kedua program menjumlahkan suku yang sama dalam
+urutan yang sama, melalui fungsi yang sama \code{tfidf}; dua urutan penjumlahan yang berbeda bisa membulat
+berbeda pada bit terakhir. Tes ini juga membangun mesin dengan sanitizer alamat dan perilaku tak terdefinisi, lalu
+mensyaratkan keduanya diam pada dua puluh kueri, kueri kosong, dan kata yang tidak ditemukan. Itu mencakup jalur yang
+membebaskan memori lebih awal, seperti kata tanpa \omterm{def:b1:project-text-search-engine:inverted-index}{posting list}. Berikut contoh jalannya dengan tangan:
+
+\omoutput{code/bachelor-1/30-project-text-search-engine/outputs/asan.txt}{Mesin yang dibangun dengan sanitizer: jawaban
+yang sama, dan tidak ada satu kata pun di aliran galat.}\label{out:b1:project-text-search-engine:asan}
+
+\omoutput[42-49]{code/bachelor-1/30-project-text-search-engine/outputs/build.txt}{Kedua program sepakat pada sebuah kueri, dan
+status keluar 1 (tidak ada yang ditemukan) dan 2 (folder tidak ada).}\label{out:b1:project-text-search-engine:status}
+
+\paragraph{Riwayat.} Proyek ini disimpan di Git sejak awal, dalam empat \omterm{def:b1:version-control:commit}{commit}, masing-masing berupa versi yang melakukan satu
+hal lagi: spesifikasi dengan korpus dan pemindaian naif, indeks, kueri, lalu \omterm{def:b1:c-modules-make-tests:makefile}{makefile}, tes,
+dan pengukuran. Sesi di bawah ini memutar ulang riwayat itu dalam \omterm{def:b1:version-control:repository}{repository} yang baru: ia menyalin
+berkas dari tiap versi dan melakukan \omterm{def:b1:version-control:commit}{commit}, lalu menampilkan log, isi satu \omterm{def:b1:version-control:commit}{commit}, dan \omterm{def:b1:version-control:staging}{working tree} yang tidak memiliki apa pun
+untuk \omterm{def:b1:version-control:commit}{di-commit} setelah build, karena \code{.gitignore} mendaftar program, berkas objek, dan
+korpus yang dibangkitkan.
+
+\omoutput{code/bachelor-1/30-project-text-search-engine/outputs/history.txt}{Riwayat proyek dalam empat \omterm{def:b1:version-control:commit}{commit},
+dan \omterm{def:b1:version-control:staging}{working tree} yang bersih setelah build.}\label{out:b1:project-text-search-engine:history}
+
+Berkas yang dibangkitkan tetap berada di luar \omterm{def:b1:version-control:repository}{repository}: korpus berukuran 1.9 megabyte yang ditulis ulang oleh skrip dalam sedetik, dan
+salinan yang \omterm{def:b1:version-control:commit}{di-commit} bisa menyimpang dari skrip yang seharusnya membuatnya.
+
+\section{Diukur terhadap pemindaian naif}\label{sec:b1:project-text-search-engine:measure}
+
+Apakah indeks itu sepadan dengan \omterm{def:b1:greedy-proofs:prefix-code}{biayanya}? Membangunnya membaca setiap berkas sekali, seperti yang dilakukan satu kueri naif, dan sekaligus mengisi \omterm{def:b1:hash-tables:hash-table}{tabel hash}.
+Setelah itu, sebuah kueri hanya menyentuh daftar posting dari kata-katanya. Sebuah program kecil, \code{measure}, mengukur waktu pembangunan
+indeks, 200 kueri yang dijawab sepuluh kali dari indeks, dan dua puluh kueri pertama yang dijawab dengan pemindaian.
+Ia memeriksa bahwa kedua metode itu sepakat pada dua puluh kueri tersebut, dan mencetak jumlah kueri
+yang diperlukan indeks untuk menutup \omterm{def:b1:greedy-proofs:prefix-code}{biayanya} sendiri.
+
+\omoutput{code/bachelor-1/30-project-text-search-engine/outputs/timing.txt}{Indeks dibandingkan dengan pemindaian naif, diukur pada
+laptop penulis.}\label{out:b1:project-text-search-engine:timing}
+
+Satu kueri dari indeks memerlukan sekitar tiga mikrodetik, sedangkan pemindaian memerlukan hampir enam milidetik, yang membaca
+1.9 megabyte dan membandingkan setiap kata di dalamnya dengan setiap istilah: hampir dua ribu kali lebih cepat. Membangun indeks berbiaya sekitar
+dua setengah kali \omterm{def:b1:greedy-proofs:prefix-code}{biaya} pemindaian (lebih dari satu, karena indeks juga melakukan hashing pada setiap kata dan memperbesar tabelnya), sehingga indeks sudah menutup \omterm{def:b1:greedy-proofs:prefix-code}{biayanya} sejak
+kueri ketiga.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.8\linewidth, height=5.6cm, xlabel={jumlah kueri $q$}, ylabel={waktu total (ms)},
+  xmin=0, xmax=10, ymin=0, ymax=60, legend pos=north west, legend style={font=\small, draw=none},
+  tick label style={font=\small}, label style={font=\small}, grid=major, grid style={black!10}]
+\addplot[omCode, very thick, mark=*, mark size=1.4pt] table[x=q, y=scan]
+  {code/bachelor-1/30-project-text-search-engine/figures/measure.dat};
+\addlegendentry{pindai setiap berkas untuk setiap kueri}
+\addplot[omThm, very thick, mark=square*, mark size=1.4pt] table[x=q, y=index]
+  {code/bachelor-1/30-project-text-search-engine/figures/measure.dat};
+\addlegendentry{bangun indeks sekali, lalu jawab kueri darinya}
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Waktu total dari $q$ kueri pada korpus, dari keluaran terukur di atas. Garis pemindaian naik
+hampir enam milidetik untuk setiap kueri; garis indeks dimulai dari waktu pembangunannya dan tetap datar, karena kuerinya terlalu
+cepat untuk terlihat pada skala ini. Kedua garis berpotongan di antara kueri kedua dan ketiga.}
+\end{omfigure}
+
+Penghematannya membesar seiring korpusnya. \omterm{def:b1:asymptotic-analysis:cost}{Biaya} pemindaian sebanding dengan total ukuran teks, sedangkan sebuah kueri pada
+indeks berbiaya sebanding dengan panjang daftar posting dari kata-katanya. Untuk kata-kata langka yang membuat kueri baik,
+daftar-daftar itu pendek, dan hukum Zipf menyatakan bahwa sebagian besar kata itu langka. \omterm{def:b1:asymptotic-analysis:cost}{Biaya} indeks berupa memori, sedikit lebih banyak daripada
+teksnya di sini, dan waktu untuk membangunnya kembali ketika sebuah teks berubah. Mesin pencari sungguhan memperbaruinya sedikit demi sedikit, yang
+tidak bisa dilakukan oleh program ini.
+
+\paragraph{Pengembangan berikutnya.} Ada tiga perbaikan klasik. \emph{Stemming} akan membuat \emph{index} cocok dengan
+\emph{indexes}, dengan memotong kata ke akar yang sama, aturan yang bergantung pada bahasa. \emph{Kueri frasa}, seperti
+lima kata dari sebuah judul dalam urutan itu, memerlukan posisi kata-kata dalam posting, dan
+\cref{exo:b1:project-text-search-engine:10} menambahkannya. \emph{Pemampatan posting} akan membuat indeks lebih kecil
+daripada teksnya: selisih antara nomor dokumen yang berurutan itu kecil, dan bilangan kecil muat dalam satu byte atau kurang. Algoritma
+atas teks pada volume berikutnya melangkah lebih jauh, dan \cref{exo:b1:project-text-search-engine:12} membuat indeks
+bertahan setelah program berakhir dengan menuliskannya ke sebuah berkas.
+
+\section{Latihan}\label{sec:b1:project-text-search-engine:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b1:project-text-search-engine:1}
+Berikan kata-kata yang ditemukan \code{next_word} (\cref{lst:b1:project-text-search-engine:next-word}) dalam baris UTF-8
+\texttt{It's 9:30-{}-{}Ünal's "e-{}mail" (v2.0)!}, secara berurutan. Mana di antaranya yang tidak akan disebut kata oleh pembaca, dan mengapa
+kueri \emph{Ünal} tetap menemukan baris ini?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b1:project-text-search-engine:2}
+Tiga dokumen diindeks dalam urutan ini: dokumen 0, \emph{the cat sat on the mat}; dokumen 1, \emph{The Cat and
+the Hat}; dokumen 2, \emph{a cat, a hat; a bat}. Tuliskan daftar posting dari \emph{the}, \emph{cat}, \emph{hat} dan
+\emph{a}, lalu berikan jumlah kata yang berbeda dan jumlah posting dari indeks.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b1:project-text-search-engine:3}
+Gabungkan daftar posting dokumen $[2, 5, 9, 14, 20, 31]$ dan $[1, 5, 6, 14, 31, 40, 41]$ seperti yang dilakukan \omterm{def:b1:graph-traversals:graph}{perulangan}
+pada \cref{lst:b1:project-text-search-engine:merge}. Berikan hasilnya dan jumlah kali badan \omterm{def:b1:graph-traversals:graph}{perulangan} dijalankan.
+Mengapa \omterm{def:b1:graph-traversals:graph}{perulangan} berhenti sebelum ujung daftar kedua?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b1:project-text-search-engine:4}
+Sebuah heap berukuran $k = 3$ (\cref{lst:b1:project-text-search-engine:topk}) menerima hit dengan skor 4, 8, 1, 6, 9, 3, 7, untuk
+dokumen 0 sampai 6 dalam urutan ini. Berikan larik heap setelah setiap push, dan tiga hit yang
+dikembalikan \code{topk_sorted}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:5}
+Seorang rekan menghitung kata dengan fungsi di bawah, dengan kata berupa rangkaian huruf ASCII. Pada tiga teks
+keluarannya, ia mencetak 4, 4 dan 3. Jelaskan angka 3, berikan kelas masukan yang membuatnya gagal, dan perbaiki fungsi itu dengan satu
+baris. Mengapa \code{next_word} tidak memiliki kesalahan ini?
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/exo_last_word.c}{5}{18}{Menghitung kata pada
+pemisah}
+\omoutput[2-4]{code/bachelor-1/30-project-text-search-engine/outputs/exo_last_word.txt}{Tiga teks, yang terakhir tanpa
+baris baru di akhir.}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:6}
+Program di bawah membangun daftar posting dari \emph{cat} untuk dokumen 0, \emph{cat cat the}, dan dokumen 1, \emph{dog
+cat}. Jelaskan keluarannya, termasuk \omterm{def:b1:project-text-search-engine:tfidf}{frekuensi dokumen} terbalik yang negatif, dan sebutkan baris mana dari
+\cref{lst:b1:project-text-search-engine:index} mencegah kesalahan itu pada mesin. Apa yang akan dilakukan kesalahan itu terhadap
+jawaban dari end-to-end test?
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/exo_twice.c}{9}{20}{Daftar posting yang tidak pernah memeriksa
+posting terakhirnya}
+\omoutput[2-3]{code/bachelor-1/30-project-text-search-engine/outputs/exo_twice.txt}{Daftar posting dari cat.}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:7}
+Tulis fungsi \code{query_or}, dengan argumen yang sama seperti \code{query_and}, yang menemukan dokumen yang memuat
+\emph{setidaknya satu} dari istilah, dengan skor berupa jumlah suku tf--idf dari kata-kata yang dimuatnya. Uji terhadap
+penghitungan brute-force pada dokumen kecil. Bagaimana \omterm{def:b1:greedy-proofs:prefix-code}{biayanya} dibandingkan dengan \code{query_and}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:8}
+Tambahkan opsi \texttt{-{}-{}count} ke \code{search}: \texttt{search DIR -{}-{}count WORD}\dots{} hanya mencetak jumlah dokumen
+yang memuat setiap kata, dengan status keluar yang sama. Tulis fungsi penghitungan itu sehingga tidak mengalokasikan apa pun dan
+tidak menghitung satu skor pun.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:9}
+Sebuah kueri AND memiliki $k \ge 2$ kata yang daftar postingnya memiliki panjang $\ell_1 \le \ell_2 \le \dots \le \ell_k$.
+\begin{enumerate}
+\item Buktikan bahwa \omterm{def:b1:sorting:merge-sort}{penggabungan} pada \cref{lst:b1:project-text-search-engine:merge}, dengan daftar terpendek lebih dulu, menjalankan badan \omterm{def:b1:graph-traversals:graph}{perulangannya}
+paling banyak $(k - 1)\ell_1 + \ell_2 + \dots + \ell_k$ kali seluruhnya.
+\item Metode lain mengambil setiap dokumen dari daftar terpendek dan mencarinya di setiap daftar lain dengan pencarian biner.
+Tunjukkan bahwa \omterm{def:b1:greedy-proofs:prefix-code}{biayanya} $\Oh{\ell_1 \log \ell_k \cdot k}$ perbandingan.
+\item Bandingkan keduanya untuk kueri \emph{xylograph ba}, dengan \emph{ba} ada di seluruh 400 dokumen.
+\end{enumerate}
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b1:project-text-search-engine:10}
+Tambahkan kueri frasa: dokumen tempat kata-kata $w_1, \dots, w_k$ muncul berurutan, dalam urutan ini. Simpan dengan
+setiap kemunculan posisinya dalam dokumen (peringkatnya di antara kata-kata dokumen), dan temukan posisi $p$ sehingga
+$w_i$ muncul di $p + i - 1$ untuk setiap $i$, dengan \omterm{def:b1:version-control:merge}{menggabungkan} daftar pasangan (dokumen, posisi). Uji pada dokumen
+tempat kata-kata muncul dalam kedua urutan.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b1:project-text-search-engine:11}
+Tulis memori yang dihitung \code{index_memory} sebagai fungsi dari jumlah \omterm{def:b1:hash-tables:hash-table}{bucket} $B$, dan jumlah kata yang
+berbeda $W$, total panjangnya $L$, kapasitas $c_t$ dari daftar posting, serta nama-nama dokumen, pada mesin
+tempat \omterm{def:b1:pointers-and-arrays:pointer}{pointer} memakan 8 byte dan \code{int} 4. Pada korpus, $W = 5004$, $L = 30\,203$, $\sum_t c_t = 274\,086$, dan
+400 nama masing-masing 10 karakter. Temukan $B$ dari aturan pertumbuhan tabel, periksa total dari
+\cref{out:b1:project-text-search-engine:stats}, dan sebutkan berapa bagian dari larik posting yang berupa ruang kosong.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b1:project-text-search-engine:12}
+Buat indeks bertahan: tulis \code{index_save}, yang menuliskan indeks ke dalam \omterm{def:b1:c-strings-structs-files:text-binary}{berkas biner}, dan \code{index_load},
+yang membacanya kembali menjadi indeks yang menghasilkan daftar posting, jumlah, dan nomor dokumen yang sama. Tentukan
+format berkasnya, buat pemuat menolak berkas yang terpotong atau rusak alih-alih crash, dan tulis tes round-trip. Mengapa
+berkas itu tidak portabel antarmesin dalam keadaannya sekarang?
+\end{exercise}

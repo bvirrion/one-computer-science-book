@@ -1,0 +1,336 @@
+\chapter{Gestion de la mémoire et ramasse-miettes}\label{ch:b3:garbage-collection}
+
+Un programme C demande de la mémoire avec \code{malloc} et la rend avec \code{free}~; un programme Python, Java ou Lisp se contente de demander, et quelque chose d'autre décide quand un bloc peut être réutilisé. Ce chapitre ouvre ces deux boîtes. Il écrit l'\omterm{def:b3:garbage-collection:allocator}{allocateur} derrière \code{malloc} et mesure comment sa mémoire libre se fragmente en morceaux~; il écrit ensuite les trois méthodes classiques pour retrouver les blocs que le programme ne peut plus utiliser (le \omterm{def:b3:garbage-collection:refcount}{comptage de références}, le parcours à partir des racines et la copie), démontre ce que chacune garantit et mesure ce que chacune coûte sur un modèle du serveur de la ville. Une dernière section demande ce que paie un langage sans \omterm{def:b3:garbage-collection:marksweep}{ramasse-miettes}, comme Rust, à la place.
+
+\begin{recall}
+Le volume de première année décrit le tas comme la région dans laquelle \code{malloc} distribue des blocs pendant l'exécution d'un programme~; \code{free} en rend un. Un bloc que le programme ne peut plus atteindre mais qu'il n'a jamais libéré est une fuite de mémoire~; un pointeur utilisé après la libération de son bloc est pendant.
+\end{recall}
+
+\omimg{images/book5/b3-09-core-memory.jpg}{0.5\linewidth}{Un plan de mémoire à tores de ferrite~: 32 sur 32 anneaux de ferrite aux croisements des fils, chacun stockant un bit, soit 1024 bits au total, ou 128 octets. Les programmes qui construisent des listes et des arbres au fil de leur exécution doivent réutiliser la mémoire~: un plan entier ne contient que huit des maillons de ce chapitre.} % ledger: b3:core-plane-bits
+
+\section{Allocateurs}\label{sec:b3:garbage-collection:allocators}
+
+\begin{definition}[Allocateur, liste des blocs libres, premier ajustement, meilleur ajustement, étiquette de frontière]\label{def:b3:garbage-collection:allocator}
+Un \emph{allocateur}\index{allocateur} gère une région de mémoire~: il distribue des blocs sur demande et les reprend. Sa \emph{liste des blocs libres}\index{liste des blocs libres} est l'ensemble de ses blocs libres, obtenu en parcourant tous les blocs dans l'ordre des adresses ou en les chaînant à travers les blocs libres eux-mêmes. Pour une demande donnée, le \emph{premier ajustement}\index{premier ajustement} prend le premier bloc libre assez grand, dans l'ordre des adresses~; le \emph{meilleur ajustement}\index{meilleur ajustement} prend le plus petit bloc libre assez grand. Une \emph{étiquette de frontière}\index{etiquette de frontiere@étiquette de frontière} est un mot placé à chaque extrémité d'un bloc, qui enregistre sa taille et indique s'il est utilisé.
+\end{definition}
+
+Le \cref{lst:b3:garbage-collection:tags} dispose l'arène~: les blocs la couvrent d'un bout à l'autre, si bien que la taille inscrite dans l'en-tête d'un bloc mène au bloc suivant, et que le pied situé à sa fin permet au bloc qui suit de retrouver le début de celui-ci. Un mot utilisé à chaque extrémité de l'arène, le prologue et l'épilogue, évite à chaque parcours de tester les bornes.
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/arena.c}{1}{17}{\omterm{def:b3:garbage-collection:allocator}{Étiquettes de frontière}. Les tailles sont des multiples de 16 octets, si bien que le bit de poids faible d'une étiquette reste libre pour indiquer si le bloc est utilisé.}\label{lst:b3:garbage-collection:tags}
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/arena.c}{19}{40}{Une arène vide, et les deux politiques de placement, chacune étant un parcours des blocs.}\label{lst:b3:garbage-collection:fits}
+
+Une demande de $n$ octets exige un bloc de $n$ plus deux étiquettes, arrondi à 16 octets. Si le bloc libre choisi est plus grand, l'\omterm{def:b3:garbage-collection:allocator}{allocateur} le coupe et la queue reste libre~; si cette queue serait trop petite pour contenir ses propres étiquettes et une petite charge utile, la demande prend le bloc entier (\cref{lst:b3:garbage-collection:allocfree}).
+
+\begin{definition}[Fragmentation, fusion des blocs libres]\label{def:b3:garbage-collection:fragmentation}
+La \emph{fragmentation interne}\index{fragmentation interne} est la mémoire située à l'intérieur de blocs utilisés que le programme n'a pas demandée~: étiquettes et arrondis. La \emph{fragmentation externe}\index{fragmentation externe} est une mémoire libre découpée en blocs trop petits pour servir une demande, alors que leur total suffirait~; on la mesure par $1 - \text{plus grand bloc libre}/\text{total libre}$. La \emph{fusion des blocs libres}\index{fusion des blocs libres} fusionne un bloc libéré avec les blocs libres qui lui sont contigus en mémoire, de sorte que deux blocs libres ne se touchent jamais.
+\end{definition}
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/arena.c}{48}{71}{Allocation avec découpage, et libération avec fusion des deux côtés. Le pied en $i - 1$ donne la taille du bloc précédent, donc son début, en temps constant.}\label{lst:b3:garbage-collection:allocfree}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1mm, y=1mm,
+  u/.style={draw, fill=omDef!25, minimum height=6mm, inner sep=0pt},
+  f/.style={draw, fill=white, minimum height=6mm, inner sep=0pt},
+  t/.style={draw, fill=black!20, minimum width=2mm, minimum height=6mm, inner sep=0pt}]
+  \newcommand{\blk}[4]{% x, width, style, label
+    \node[t, anchor=west] at (#1, 0) {};
+    \node[#3, anchor=west, minimum width=#2 mm - 4mm] at (#1 + 2, 0) {#4};
+    \node[t, anchor=west] at (#1 + #2 - 2, 0) {};}
+  \begin{scope}[yshift=12mm]
+    \node[anchor=east] at (-2, 0) {avant};
+    \blk{0}{24}{u}{used 96}
+    \blk{24}{20}{f}{free 64}
+    \blk{44}{24}{u}{freed: 96}
+    \blk{68}{28}{f}{free 128}
+    \blk{96}{20}{u}{used 64}
+  \end{scope}
+  \node[anchor=east] at (-2, 0) {après};
+  \blk{0}{24}{u}{used 96}
+  \blk{24}{72}{f}{free $64 + 96 + 128 = 288$}
+  \blk{96}{20}{u}{used 64}
+  \draw[->, >=Stealth, omThm] (56, 8.5) -- (56, 3.5);
+  \node[font=\scriptsize, text=omThm, anchor=west] at (57, 6) {\code{arena_free}~: une étiquette à chaque extrémité};
+\end{tikzpicture}
+\par\smallskip{\small Libération du bloc central de 96 octets. Ses voisins de part et d'autre sont libres~: le pied situé juste avant lui donne le début du bloc de 64, et sa propre taille donne l'en-tête du bloc de 128. Les trois ne forment plus qu'un bloc de 288 octets~; les \omterm{def:b3:garbage-collection:allocator}{étiquettes de frontière} grises à ses deux extrémités sont réécrites, celles situées entre elles sont simplement oubliées.}
+\end{omfigure}
+
+Quelle politique fragmente le moins dépend du programme. Le \cref{out:b3:garbage-collection:frag} exécute une charge de 20\,000 étapes, avec un même germe pour chacune~: 280 emplacements, chacun vide ou contenant un bloc, sont alloués et libérés au hasard, avec surtout de petites demandes et, une fois sur cinq, un tampon de 400 à 2\,000 octets, dans une arène de 64~Kio.
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/frag.txt}{Une charge de travail sous le \omterm{def:b3:garbage-collection:allocator}{premier ajustement} et sous le \omterm{def:b3:garbage-collection:allocator}{meilleur ajustement}~: les demandes qui n'ont trouvé aucun bloc libre assez grand, et l'arène en fin de parcours.}\label{out:b3:garbage-collection:frag}
+
+Le \omterm{def:b3:garbage-collection:allocator}{meilleur ajustement} a refusé 11 demandes et le \omterm{def:b3:garbage-collection:allocator}{premier ajustement} 17, toutes des tampons d'au plus 2\,016 octets, alors qu'à chaque fois au moins 6\,208 octets étaient libres~: il s'agit de \omterm{def:b3:garbage-collection:fragmentation}{fragmentation externe}, et non d'un manque de mémoire. Le \omterm{def:b3:garbage-collection:allocator}{premier ajustement} termine avec 17 blocs libres de moins de 64 octets, des éclats trop petits pour presque toute demande. La \omterm{def:b3:garbage-collection:fragmentation}{fragmentation interne} reste inférieure à 10~\%, le prix des étiquettes et des arrondis. Un \omterm{def:b3:garbage-collection:allocator}{allocateur} réel tient une liste libre distincte par classe de taille (\emph{listes ségréguées}), de sorte qu'une petite demande ne parcourt jamais les grands blocs et que les blocs d'une même taille restent regroupés~; pour une demande d'une classe donnée, la recherche prend un temps constant.
+
+\section{Comptage de références}\label{sec:b3:garbage-collection:refcount}
+
+Désormais le programme n'appelle plus \code{free}~: le système d'exécution doit découvrir par lui-même le moment où un bloc ne peut plus jamais servir.
+
+\begin{definition}[Comptage de références]\label{def:b3:garbage-collection:refcount}
+Le \emph{comptage de références}\index{comptage de références} conserve dans chaque objet son \emph{compteur de références}\index{compteur de références}, c'est-à-dire le nombre de références à cet objet détenues par des variables et par d'autres objets. Chaque copie d'une référence incrémente le compteur de sa cible, chaque référence écrasée ou abandonnée le décrémente, et un objet dont le compteur atteint 0 est libéré aussitôt, ce qui décrémente les compteurs des objets qu'il référence.
+\end{definition}
+
+CPython compte les références. \code{sys.getrefcount} affiche un compteur supérieur d'une unité à celui attendu, parce que son propre argument est une référence pendant son exécution (\cref{lst:b3:garbage-collection:refcount}). % ledger: b3:py-getrefcount-plus-one
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/refcount.py}{1}{33}{Compteurs qui montent et descendent, un objet libéré dès que son compteur atteint 0, et un cycle que le comptage ne peut pas libérer.}\label{lst:b3:garbage-collection:refcount}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/refcount.txt}{\code{Dune} est libéré par \code{del a}, avant que la ligne suivante ne s'exécute. \code{Emma} et \code{Ulysses} survivent à leurs noms~: chacun maintient le compteur de l'autre à 1, jusqu'à ce que le \omterm{def:b3:garbage-collection:marksweep}{ramasse-miettes} de cycles les découvre inaccessibles.}\label{out:b3:garbage-collection:refcount}
+
+Le bon côté du comptage apparaît dans la première moitié de la sortie~: la mémoire revient à un moment connu, par petites étapes, sans pause. Le mauvais côté se trouve dans la seconde moitié~: deux objets qui se référencent mutuellement gardent leurs compteurs au-dessus de 0 pour toujours, que le programme puisse les atteindre ou non. CPython ajoute donc un \omterm{def:b3:garbage-collection:marksweep}{ramasse-miettes} par parcours pour les cycles, sujet de la section suivante, et \code{gc.collect} indique le nombre d'objets inaccessibles qu'il a trouvés. % ledger: b3:py-gc-collect-returns
+Le comptage a deux autres coûts~: chaque affectation d'une référence écrit deux compteurs, ce qui coûte cher lorsque plusieurs threads partagent des objets, et la libération d'une longue liste libère ses maillons les uns après les autres d'un seul coup. Le comptage \emph{différé} ignore les références détenues dans les variables locales et vérifie de temps en temps si des compteurs sont nuls~; le comptage \emph{pondéré} répartit un poids entre les copies d'une référence, de sorte que copier celle-ci ne touche pas à la cible.
+
+\section{Parcours~: marquage et balayage}\label{sec:b3:garbage-collection:tracing}
+
+\begin{definition}[Ensemble des racines, objet accessible, déchet]\label{def:b3:garbage-collection:reachability}
+L'\emph{ensemble des racines}\index{ensemble des racines} d'un programme en cours d'exécution est l'ensemble des références qu'il détient hors du tas~: dans ses variables, ses registres et sa pile d'appels. Un objet est \emph{accessible}\index{objet accessible} s'il existe un chemin de références qui mène à lui depuis une racine. Un objet du tas qui n'est pas accessible est un \emph{déchet}\index{dechet@déchet}~: aucune étape future du programme ne peut le lire.
+\end{definition}
+
+Un \omterm{def:b3:garbage-collection:reachability}{déchet} est une approximation sûre de «~jamais utilisé à nouveau~»~: un objet inaccessible n'est certainement jamais utilisé, alors qu'un \omterm{def:b3:garbage-collection:reachability}{objet accessible} peut l'être ou non. Un collecteur ne libère que des \omterm{def:b3:garbage-collection:reachability}{déchets}, de sorte qu'il ne libère jamais un objet que le programme utilisera.
+
+Les collecteurs de ce chapitre gèrent un tas de \emph{maillons} (\code{heap.h}), chacun portant un entier et deux références, ce qui suffit pour des listes, des arbres et des graphes quelconques. Leur programme est un modèle du serveur de la ville (\code{server.h})~: chaque requête construit une liste de travail éphémère, puis une session, une liste de quelques maillons conservée dans une table des sessions les plus récentes, les racines. Toute référence que le programme garde à travers une allocation figure dans cette table, car une allocation peut déclencher une collecte.
+
+\begin{definition}[Ramasse-miettes, marquage-balayage, invariant tricolore]\label{def:b3:garbage-collection:marksweep}
+Le \emph{ramasse-miettes}\index{ramasse-miettes} est la libération automatique des \omterm{def:b3:garbage-collection:reachability}{déchets}. Un collecteur \emph{marquage-balayage}\index{marquage-balayage} marque chaque \omterm{def:b3:garbage-collection:reachability}{objet accessible} depuis les racines, puis balaie tout le tas et libère chaque objet resté non marqué. Pendant le marquage, un objet est \emph{blanc} s'il n'a pas encore été atteint, \emph{gris} s'il a été atteint mais que ses références n'ont pas encore été examinées, \emph{noir} s'il a été atteint et que toutes ses références ont été examinées. L'\emph{invariant tricolore}\index{invariant tricolore} affirme qu'aucun objet noir ne référence un objet blanc.
+\end{definition}
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/marksweep.c}{24}{56}{Marquage avec une pile explicite~: une cellule grise est une cellule marquée encore présente sur la pile. Le balayage visite chaque cellule du tas.}\label{lst:b3:garbage-collection:marksweep}
+
+\begin{theorem}[Le marquage est correct]\label{thm:b3:garbage-collection:tricolour}
+La boucle de marquage du \cref{lst:b3:garbage-collection:marksweep} conserve l'\omterm{def:b3:garbage-collection:marksweep}{invariant tricolore}, et elle s'arrête avec toutes les cellules \omterm{def:b3:garbage-collection:reachability}{accessibles} noires et toutes les autres cellules blanches.
+\end{theorem}
+
+\begin{proof}
+Les cellules grises sont exactement les cellules présentes sur la pile~: une cellule est marquée lorsqu'elle est empilée et devient noire lorsqu'elle est dépilée et que ses deux références ont été examinées. Au départ, rien n'est noir. Une itération dépile une cellule grise $c$ et examine ses références~; chaque cellule blanche est marquée et empilée, donc devient grise. Ensuite $c$ est noire et ne référence aucune cellule blanche~; aucune autre cellule noire n'a changé ni perdu la couleur d'un voisin noir, puisque les couleurs ne passent que de blanc à gris puis à noir. L'invariant tient donc après chaque itération. Chaque cellule n'est empilée au plus qu'une fois, au moment où elle cesse d'être blanche, si bien que la boucle s'arrête, avec une pile vide~: aucune cellule grise. Prenons une cellule \omterm{def:b3:garbage-collection:reachability}{accessible} $x$ et un chemin $r = x_0, x_1, \dots, x_k = x$ depuis une racine. $x_0$ a été rendue grise par la première boucle, donc elle est noire à la fin. Si $x_i$ est noire, $x_{i+1}$ n'est pas blanche par l'invariant, et elle n'est pas grise puisqu'il n'en reste aucune~: elle est noire. Par récurrence, $x$ est noire. Réciproquement, une cellule ne devient grise que lorsqu'elle est atteinte depuis une racine ou depuis une cellule grise, si bien que toute cellule marquée est \omterm{def:b3:garbage-collection:reachability}{accessible}.
+\end{proof}
+
+L'invariant permet d'entrelacer le marquage avec le programme, sujet des collecteurs qui fonctionnent en parallèle de celui-ci~: le programme peut modifier des références pendant que le marquage se déroule, et il ne doit alors jamais stocker une référence vers une cellule blanche dans une cellule noire sans en prévenir le collecteur (l'\cref{exo:b3:garbage-collection:11} rencontre la même contrainte sous une autre forme). La pile explicite peut contenir chaque cellule du tas~; un collecteur qui ne peut pas se permettre une telle pile marque avec une pile bornée, et lorsqu'elle déborde, il réexamine le tas à la recherche de cellules marquées dont les références pointent encore vers des cellules blanches.
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/ms_demo.txt}{Le serveur sur un tas de 3\,000 cellules~: 150 sessions de 8 cellules, chacune refermée en cycle, et 24 cellules de travail par requête. En régime permanent, une collecte marque les 1\,208 cellules \omterm{def:b3:program-optimisation:liveness}{vivantes} et balaie les 1\,792 autres.}\label{out:b3:garbage-collection:ms}
+
+Chaque session est un cycle, et le collecteur les libère malgré tout, car un cycle qu'aucune racine n'atteint est un \omterm{def:b3:garbage-collection:reachability}{déchet} comme les autres. Le coût d'une collecte est le nombre de cellules \omterm{def:b3:garbage-collection:reachability}{accessibles} pour le marquage, plus la taille de tout le tas pour le balayage~; entre deux collectes, le programme alloue les cellules qui ont été balayées.
+
+\section{Ramasse-miettes par copie et générationnel}\label{sec:b3:garbage-collection:copying}
+
+\begin{definition}[Ramasse-miettes par copie, pointeur de réacheminement]\label{def:b3:garbage-collection:copying}
+Un \emph{ramasse-miettes par copie}\index{ramasse-miettes par copie} partage le tas en deux moitiés, l'\emph{espace source}, où le programme alloue, et l'\emph{espace destination}, maintenu vide. Une collecte copie chaque cellule \omterm{def:b3:garbage-collection:reachability}{accessible} de l'espace source vers l'espace destination, met à jour chaque référence pour qu'elle pointe vers les copies, et échange le rôle des deux moitiés. Lorsqu'une cellule est copiée, son ancienne place reçoit un \emph{pointeur de réacheminement}\index{pointeur de réacheminement}, l'adresse de la copie, afin que les références ultérieures vers elle soient redirigées au lieu de la copier une seconde fois.
+\end{definition}
+
+L'algorithme de Cheney procède en largeur d'abord, sans pile~: les cellules copiées dans l'espace destination forment la file. Deux indices parcourent l'espace destination~: \code{next}, où va la copie suivante, et \code{scan}, la première cellule copiée dont les références n'ont pas encore été mises à jour. Les cellules avant \code{scan} sont noires, celles entre \code{scan} et \code{next} sont grises, et les cellules de l'espace source sans \omterm{def:b3:garbage-collection:copying}{pointeur de réacheminement} sont blanches (le \cref{lst:b3:garbage-collection:cheney}).
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/cheney.c}{22}{46}{L'algorithme de Cheney~: réacheminer les racines, puis parcourir l'espace destination jusqu'à ce que l'indice scan rattrape l'indice free.}\label{lst:b3:garbage-collection:cheney}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=9mm, y=8mm, >=Stealth,
+  c/.style={draw, minimum width=8mm, minimum height=5mm, inner sep=0pt}]
+  \node[anchor=east] at (-0.6, 2) {source};
+  \foreach \n/\x/\col in {D/0/white, C/1/black!8, B/2/black!8, A/3/black!8, E/4/white} {
+    \node[c, fill=\col] (f\n) at (\x, 2) {};
+    \node[font=\tiny, above] at (f\n.north) {\n};
+  }
+  \node at (fA) {$\to 0$};
+  \node at (fB) {$\to 1$};
+  \node at (fC) {$\to 2$};
+  \node at (fD) {D};
+  \node at (fE) {\textcolor{black!50}{mort}};
+  \node[anchor=east] at (-0.6, 0) {destination};
+  \foreach \n/\x/\col in {A/0/black!45, B/1/black!20, C/2/black!20, e1/3/white, e2/4/white, e3/5/white}
+    \node[c, fill=\col] (t\n) at (\x, 0) {};
+  \node at (tA) {A}; \node at (tB) {B}; \node at (tC) {C};
+  \draw[->] (0.5, -0.9) node[below] {\code{scan}} -- (0.5, -0.3);
+  \draw[->] (2.5, -0.9) node[below] {\code{next}} -- (2.5, -0.3);
+  \draw[->, omThm, densely dashed] (fA.south) -- (tA.north);
+  \draw[->, omThm, densely dashed] (fB.south) -- (tB.north);
+  \draw[->, omThm, densely dashed] (fC.south) -- (tC.north);
+  \node[anchor=west, align=left] at (6, 0.9) {noir~: A (parcourue)\\gris~: B, C (copiées)\\blanc~: D (pas encore atteint)};
+\end{tikzpicture}
+\par\smallskip{\small L'algorithme de Cheney sur le graphe de l'exercice~\ref{exo:b3:garbage-collection:8}, après que la racine A a été copiée et parcourue. Les références de A ont été réacheminées~: B et C ont été copiées, et leurs anciennes places contiennent des \omterm{def:b3:garbage-collection:copying}{pointeurs de réacheminement} (vers les cellules 1 et 2). La cellule E, un \omterm{def:b3:garbage-collection:reachability}{déchet}, n'est jamais touchée. Le parcours de B copiera ensuite D dans la cellule 3.}
+\end{omfigure}
+
+\begin{theorem}[Algorithme de Cheney]\label{thm:b3:garbage-collection:cheney}
+Une collecte copie chaque cellule \omterm{def:b3:garbage-collection:reachability}{accessible} depuis les racines exactement une fois, et aucune autre, laisse chaque référence pointer vers la copie de sa cible, et effectue un travail proportionnel au nombre de cellules \omterm{def:b3:garbage-collection:reachability}{accessibles} plus le nombre de racines.
+\end{theorem}
+
+\begin{proof}
+Une cellule n'est copiée que par \code{forward}, la première fois qu'une référence vers elle est réacheminée~; le \omterm{def:b3:garbage-collection:copying}{pointeur de réacheminement} qu'elle laisse fait renvoyer la même copie à chaque appel ultérieur. Chaque copie est parcourue une fois, lorsque \code{scan} passe sur elle, et chacune de ses deux références est alors réacheminée, si bien que l'ensemble des cellules copiées est clos par les références et contient les cibles des racines~: il contient toutes les cellules \omterm{def:b3:garbage-collection:reachability}{accessibles}. Réciproquement, une cellule n'est copiée que lorsqu'une racine ou une cellule copiée y renvoie, si bien que toute cellule copiée est \omterm{def:b3:garbage-collection:reachability}{accessible}. Chaque référence de l'espace destination et chaque racine ont été réacheminées, donc pointent vers une copie. Le travail se réduit à un réacheminement par racine et deux par cellule copiée, chacun en temps constant. Les \omterm{def:b3:garbage-collection:reachability}{déchets} ne sont jamais examinés.
+\end{proof}
+
+C'est la grande propriété du \omterm{def:b3:garbage-collection:copying}{ramasse-miettes par copie}~: son coût ne dépend pas de la quantité de \omterm{def:b3:garbage-collection:reachability}{déchets}. La \Cref{out:b3:garbage-collection:cheney} exécute, sous ce collecteur, la charge de travail du serveur de la \cref{out:b3:garbage-collection:ms}, sur les mêmes 3\,000 cellules.
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/cheney_demo.txt}{La même charge de travail sur un tas à copie de 3\,000 cellules, soit 1\,500 par moitié. Une collecte copie les cellules \omterm{def:b3:program-optimisation:liveness}{vivantes}, et rien d'autre.}\label{out:b3:garbage-collection:cheney}
+
+Avec la même mémoire, le \omterm{def:b3:garbage-collection:copying}{ramasse-miettes par copie} effectue 211 collectes au lieu de 34, car le programme ne dispose que de la moitié de celle-ci~: après la copie de 1\,204 cellules \omterm{def:b3:program-optimisation:liveness}{vivantes}, seules 296 sont libres dans l'espace source. Le problème du week-end chiffre cette moitié~: l'exercice~\ref{exo:b3:garbage-collection:10} démontre qu'avec $L$ cellules \omterm{def:b3:program-optimisation:liveness}{vivantes} dans un tas de $H$ cellules, le \omterm{def:b3:garbage-collection:copying}{ramasse-miettes par copie} copie $L/(H/2 - L)$ cellules par cellule allouée.
+
+La plupart des objets meurent jeunes~: la liste de travail d'une requête est un \omterm{def:b3:garbage-collection:reachability}{déchet} avant la fin de celle-ci. Les \omterm{def:b3:garbage-collection:marksweep}{ramasse-miettes} \emph{générationnels} misent sur cette \emph{hypothèse générationnelle}~: collecter souvent les objets jeunes et rarement les vieux coûte peu de temps aux objets qui survivent.
+
+\begin{definition}[Collecte générationnelle, barrière d'écriture, ensemble mémorisé]\label{def:b3:garbage-collection:generational}
+Un \emph{ramasse-miettes générationnel}\index{collecte générationnelle} alloue dans une petite \emph{pouponnière} et la collecte seule lors d'une collecte \emph{mineure}, qui fait passer ses survivants dans une ancienne génération (\emph{promotion})~; une collecte \emph{majeure} parcourt l'ensemble du tas. L'\emph{ensemble mémorisé}\index{ensemble mémorisé} contient les anciens objets qui peuvent pointer vers des objets de la pouponnière~; une collecte mineure les traite comme des racines. Une \emph{barrière d'écriture}\index{barrière d'écriture} est du code exécuté à chaque écriture d'une référence dans un objet~; ici, elle ajoute l'objet à l'ensemble mémorisé lorsqu'un objet ancien reçoit une référence vers un objet jeune.
+\end{definition}
+
+Sans l'\omterm{def:b3:garbage-collection:generational}{ensemble mémorisé}, une collecte mineure devrait parcourir toute l'ancienne génération pour trouver les références vers la pouponnière, et ne serait plus mineure. Dans \code{gen.c}, une collecte mineure est la boucle de Cheney appliquée à la seule pouponnière, qui copie dans l'extrémité libre de l'ancienne génération (le \cref{lst:b3:garbage-collection:gen})~; une référence vers une cellule ancienne est laissée telle quelle.
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/gen.c}{30}{58}{Les deux parties de l'algorithme de Cheney dans le \omterm{def:b3:garbage-collection:generational}{ramasse-miettes générationnel}~: \code{copy} déplace une cellule seulement si elle est jeune, ou lors d'une collecte majeure~; une collecte mineure part des cellules mémorisées et des racines.}\label{lst:b3:garbage-collection:gen}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=10mm, >=Stealth,
+  c/.style={draw, circle, minimum size=5mm, inner sep=0pt, fill=white}]
+  \draw[fill=black!6] (0, 0) rectangle (6, 1.6);
+  \node[anchor=north west] at (0, 1.6) {ancienne génération};
+  \draw[fill=omDef!10] (6.4, 0) rectangle (9, 1.6);
+  \node[anchor=north west] at (6.4, 1.6) {pouponnière};
+  \node[c] (o1) at (1, 0.6) {};
+  \node[c] (o2) at (2.5, 0.6) {};
+  \node[c, fill=omThm!25] (o3) at (4.5, 0.6) {$s$};
+  \node[c] (y1) at (7.2, 0.6) {$y$};
+  \node[c, fill=black!30] (y2) at (8.3, 0.6) {};
+  \draw[->] (o1) -- (o2);
+  \draw[->, thick, omThm] (o3) to[bend left=15] (y1);
+  \node[font=\scriptsize, text=omThm] at (6.2, 1.85) {\code{gc_write}};
+  \node[draw, rounded corners, anchor=north, align=left] (rs) at (4.5, -0.5) {ensemble mémorisé~: $\{s\}$};
+  \draw[->, densely dashed] (rs.north) -- (o3.south);
+  \node[anchor=west] at (9.2, 0.6) {gris~: déchet};
+  \draw[->] (-0.8, 1.2) node[left] {racine} -- (o1);
+\end{tikzpicture}
+\par\smallskip{\small Deux générations. L'écriture d'une référence vers la cellule jeune $y$ dans la cellule ancienne $s$ passe par la \omterm{def:b3:garbage-collection:generational}{barrière d'écriture}, qui ajoute $s$ à l'\omterm{def:b3:garbage-collection:generational}{ensemble mémorisé}. La collecte mineure suivante part des racines et de $s$, si bien qu'elle promeut $y$~; la cellule grise, vers laquelle rien ne pointe, n'est jamais examinée.}
+\end{omfigure}
+
+La charge de travail exécutée ici ne comporte aucune session cyclique, si bien que le serveur n'écrit jamais une référence dans une cellule après l'avoir créée~: une cellule nouvelle ne peut pointer que vers des cellules plus anciennes, et son \omterm{def:b3:garbage-collection:generational}{ensemble mémorisé} reste vide~; l'exercice~\ref{exo:b3:garbage-collection:11} écrit la barrière pour un programme qui, lui, écrit. La \Cref{out:b3:garbage-collection:gen} exécute la charge de travail du problème du week-end, avec 2\,000 cellules \omterm{def:b3:program-optimisation:liveness}{vivantes}, sous le \omterm{def:b3:garbage-collection:generational}{ramasse-miettes générationnel} disposant de 12\,000 cellules au total.
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/gen_demo.txt}{Le \omterm{def:b3:garbage-collection:generational}{ramasse-miettes générationnel} avec des pouponnières de 250 à 2\,000 cellules~: collectes mineures et majeures, cellules promues par les mineures et copiées par les majeures, et nombre total de copies par cellule allouée.}\label{out:b3:garbage-collection:gen}
+
+Le \omterm{def:b3:garbage-collection:copying}{ramasse-miettes par copie}, sur les mêmes 12\,000 cellules, copie 0.492 cellules par cellule allouée (la \cref{out:b3:garbage-collection:pbcopy} ci-dessous)~; le générationnel, entre 0.390 et 0.427. Le gain est modeste, car l'hypothèse n'est vraie ici qu'aux trois quarts~: 4 cellules sur 16 appartiennent à une session, qui vit pendant les 500 requêtes suivantes, si bien que chaque collecte mineure les promeut et que l'ancienne génération se remplit de sessions qui meurent là. Lorsque presque tout meurt jeune, les collectes mineures ne copient presque rien et le gain est important~; c'est le programme qui décide.
+
+\section{Sûreté de la mémoire sans ramasse-miettes}\label{sec:b3:garbage-collection:ownership}
+
+Le Rust du livre de deuxième année libère une valeur lorsque son unique propriétaire sort de sa portée, ce que vérifie le compilateur~: ni comptage, ni traçage, ni pause. Pour une valeur à plusieurs propriétaires, Rust propose \code{Rc}, un pointeur à \omterm{def:b3:garbage-collection:refcount}{comptage de références}, avec la faiblesse de tout comptage~: un cycle entre pointeurs \code{Rc} n'est jamais libéré. Son remède est \code{Weak}, une référence qui ne compte pas~: \code{Weak::upgrade} renvoie \code{None} dès que la valeur a disparu (le \cref{lst:b3:garbage-collection:rc}). % ledger: b3:rust-rc-cycle
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/rc_cycle.rs}{21}{44}{Deux membres qui sont amis l'un de l'autre ne sont jamais libérés. Un membre qui tient sa marraine par un pointeur \code{Weak} ne la maintient pas en vie.}\label{lst:b3:garbage-collection:rc}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/rc_cycle.txt}{Ann et Bob forment une fuite de mémoire~: rien n'est affiché lorsque leur portée se termine. Cleo et Dan sont libérés dès que le dernier compteur fort de Cleo tombe à zéro.}\label{out:b3:garbage-collection:rc}
+
+La documentation de Rust donne la règle pour un arbre~: pointeurs forts d'un parent vers ses enfants, pointeurs faibles d'un enfant vers son parent. Une troisième voie évite entièrement la libération objet par objet~: une \emph{arène}, une région dans laquelle un calcul alloue librement et qui est libérée en une seule étape lorsque le calcul se termine, comme le fait un compilateur avec un arbre syntaxique complet. Le \Cref{tab:b3:garbage-collection:costs} résume ce que coûte chaque stratégie. % ledger: b3:rust-rc-cycle
+
+\begin{table}[ht]
+\centering\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{22mm}>{\raggedright\arraybackslash}p{28mm}>{\raggedright\arraybackslash}p{34mm}>{\raggedright\arraybackslash}p{22mm}>{\raggedright\arraybackslash}p{26mm}@{}}
+\hline
+stratégie & coût à chaque écriture de pointeur & coût de la récupération & cycles & quand la mémoire est restituée \\
+\hline
+manuelle \code{free} & aucun & constant par bloc & à la charge du programmeur & quand le programme l'indique \\
+comptage & deux compteurs mis à jour & constant par objet & fuite & immédiatement \\
+\omterm{def:b3:garbage-collection:marksweep}{marquage-balayage} & aucun & objets \omterm{def:b3:program-optimisation:liveness}{vivants} + tas entier & libérés & lors d'une collecte \\
+par copie & aucun & objets \omterm{def:b3:program-optimisation:liveness}{vivants} seulement~; la moitié de la mémoire inoccupée & libérés & lors d'une collecte \\
+générationnel & une \omterm{def:b3:garbage-collection:generational}{barrière d'écriture} & objets jeunes \omterm{def:b3:program-optimisation:liveness}{vivants}, rares collectes majeures & libérés & lors d'une collecte \\
+possession & aucun (vérifié par le compilateur) & constant par objet & impossible sans \code{Rc} & fin de la portée du propriétaire \\
+arène & aucun & une seule étape pour l'arène & libérés avec elle & quand l'arène disparaît \\
+\hline
+\end{tabular}
+\caption{Ce que coûte chaque manière de gérer la mémoire, et quand.}\label{tab:b3:garbage-collection:costs}
+\end{table}
+
+\begin{history}[Collecteurs]
+Deux articles de 1960 sur le traitement des listes ouvrent l'histoire~: celui de John McCarthy, \emph{Recursive functions of symbolic expressions and their computation by machine}, en avril, et celui de George Collins, \emph{A method for overlapping and erasure of lists}, en décembre. % ledger: b3:mccarthy-1960, b3:collins-1960
+C.~J.~Cheney publia en novembre 1970 son algorithme de compactage de listes non récursif. % ledger: b3:cheney-1970
+Edsger Dijkstra, Leslie Lamport, A.~J.~Martin, C.~S.~Scholten et E.~F.~M.~Steffens publièrent en 1978 un \omterm{def:b3:garbage-collection:marksweep}{ramasse-miettes} à la volée. % ledger: b3:dijkstra-onthefly-1978
+Henry Lieberman et Carl Hewitt décrivirent en 1983 un \omterm{def:b3:garbage-collection:marksweep}{ramasse-miettes} en temps réel fondé sur la durée de vie des objets, et David Ungar le ramassage générationnel en 1984. % ledger: b3:lieberman-hewitt-1983, b3:ungar-1984
+\end{history}
+
+\section{Exercices}\label{sec:b3:garbage-collection:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:1}
+Une arène contient, dans l'ordre des adresses, des blocs libres de 96, 48, 160 et 64 octets, séparés par des blocs occupés, puis un grand bloc libre. Des requêtes de 40, 24, 130 et 80 octets arrivent dans cet ordre~; chacune demande un bloc de sa taille plus 16 octets d'étiquettes, arrondi au multiple de 16 supérieur. Indiquer quel bloc chacune prend avec le \omterm{def:b3:garbage-collection:allocator}{premier ajustement}, puis avec le \omterm{def:b3:garbage-collection:allocator}{meilleur ajustement}~?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:2}
+Après \texttt{a = O(); b = a; c = [a, b]; d = \{\textquotesingle{}k\textquotesingle{}:\ a\}; del a; b = None; c.append(c[0]); d[\textquotesingle{}k\textquotesingle{}] = None}, donner le \omterm{def:b3:garbage-collection:refcount}{compteur de références} de l'objet, et dire ce qu'affiche \code{sys.getrefcount(c[0])}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:3}
+Racines~: $r_1 \to A$ et $r_2 \to D$. Références~: $A \to B$, $B \to C$, $C \to A$, $E \to F$, $F \to E$, $G \to D$. Indiquer quels objets sont des \omterm{def:b3:garbage-collection:reachability}{déchets}, et lesquels d'entre eux le \omterm{def:b3:garbage-collection:refcount}{comptage de références} libère.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:4}
+Dans le \cref{lst:b3:garbage-collection:rc}, la ligne qui fait d'Ann l'amie de Bob devient \code{*bob.sponsor.borrow_mut() = Rc::downgrade(&ann);}. Prédire le premier bloc de la sortie.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:5}
+\code{exercises/ex5_sweep_bug.c} est \code{marksweep.c} auquel il manque une ligne. Sous la charge de travail de la \cref{out:b3:garbage-collection:ms}, il marque et balaie de moins en moins de cellules, et tombe à court de mémoire pendant la requête 367. Trouver la ligne manquante, et expliquer l'exécution.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:6}
+Écrire l'ajustement suivant~: une politique de placement pour \code{arena.c} qui commence chaque recherche au bloc où la recherche précédente s'est arrêtée, en repartant du début à la fin de l'arène. Expliquer pourquoi sa position mémorisée peut devenir fausse après un \code{arena_free}, et comment la garder juste.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:7}
+En utilisant l'\omterm{def:b3:garbage-collection:marksweep}{invariant tricolore}, montrer qu'après \code{mark} et \code{sweep} la \omterm{def:b3:garbage-collection:allocator}{liste des blocs libres} contient exactement les cellules qui étaient auparavant des \omterm{def:b3:garbage-collection:reachability}{déchets} ou des cellules libres, et que chaque cellule est de nouveau blanche.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:8}
+Le tas contient les cellules D, C, B, A, E, allouées dans cet ordre, avec $A \to B, C$~; $B \to D, A$~; $C \to D$~; $E \to A$. Seule A est une racine. Donner les cellules que copie l'algorithme de Cheney, dans l'ordre, avec la nouvelle valeur de chaque référence.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:9}
+Trouver une courte suite de requêtes sur une arène comportant deux blocs libres de 2\,000 et 1\,504 octets, dans cet ordre, que le \omterm{def:b3:garbage-collection:allocator}{premier ajustement} satisfait entièrement et que le \omterm{def:b3:garbage-collection:allocator}{meilleur ajustement} ne satisfait pas.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:garbage-collection:10}
+Un programme conserve exactement $L$ cellules \omterm{def:b3:program-optimisation:liveness}{vivantes} et alloue sans fin, dans un tas de copie de $H$ cellules avec $H/2 > L$. Montrer qu'en régime permanent le \omterm{def:b3:garbage-collection:marksweep}{ramasse-miettes} copie $L/(H/2 - L)$ cellules par cellule allouée. Donner le coût analogue du \omterm{def:b3:garbage-collection:marksweep}{marquage-balayage}, en comptant une unité par cellule marquée et une par cellule balayée.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:garbage-collection:11}
+Écrire \code{gc_write(c, k, v)} pour \code{gen.c}, une écriture de la référence $v$ dans le champ $k$ de la cellule $c$, avec une \omterm{def:b3:garbage-collection:generational}{barrière d'écriture}. Vérifier qu'une cellule âgée qui reçoit une référence vers une cellule jeune la garde vivante lors d'une collecte mineure, et que sans la barrière la cellule jeune est perdue.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:garbage-collection:12}
+Montrer que le \omterm{def:b3:garbage-collection:refcount}{comptage de références} libère exactement les \omterm{def:b3:garbage-collection:reachability}{déchets} qui ne sont pas \omterm{def:b3:garbage-collection:reachability}{accessibles} depuis un cycle de \omterm{def:b3:garbage-collection:reachability}{déchets}.
+\end{exercise}
+
+\section{Problème du week-end}\label{sec:b3:garbage-collection:problem}
+
+\begin{problem}[{Problème du week-end --- Choisir la taille du tas du serveur de la ville}]\label{pb:b3:garbage-collection:1}
+Le serveur de la ville garde les sessions de ses 500 dernières requêtes, à 4 cellules chacune~; chaque requête construit aussi 12 cellules de travail qui meurent avec elle (\cref{lst:b3:garbage-collection:server}). Déterminer la mémoire qu'il doit recevoir. La \Cref{out:b3:garbage-collection:pbcopy} exécute 20\,000 requêtes avec le \omterm{def:b3:garbage-collection:copying}{ramasse-miettes par copie}, pour des tas de $H$ cellules allant de 2.5 à 16 fois les données \omterm{def:b3:program-optimisation:liveness}{vivantes} $L$~; la \cref{out:b3:garbage-collection:pbms} fait de même avec le \omterm{def:b3:garbage-collection:marksweep}{marquage-balayage}.
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/server.h}{24}{35}{Une requête du serveur~: le travail, puis une session qui remplace la plus ancienne.}\label{lst:b3:garbage-collection:server}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/pb_copying.txt}{Le \omterm{def:b3:garbage-collection:copying}{ramasse-miettes par copie}~: collectes, cellules copiées, cellules copiées par cellule allouée, et le modèle $L/(H/2 - L)$ avec $L$ le nombre moyen de cellules copiées lors d'une collecte.}\label{out:b3:garbage-collection:pbcopy}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/pb_marksweep.txt}{\omterm{def:b3:garbage-collection:marksweep}{Marquage-balayage} sur les mêmes requêtes~: cellules marquées et balayées, travail par cellule allouée (cellules marquées plus le tas balayé à chaque collecte), et modèle $(L + H)/(H - L)$.}\label{out:b3:garbage-collection:pbms}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie I --- Données vivantes et allocation.}
+\begin{enumerate}
+\item Combien de cellules sont \omterm{def:b3:program-optimisation:liveness}{vivantes} une fois 500 requêtes exécutées, et combien de plus au maximum pendant qu'une requête est en cours~?
+\item Combien de cellules une requête alloue-t-elle, et quelle fraction d'entre elles sont des \omterm{def:b3:garbage-collection:reachability}{déchets} à la fin de la requête suivante~?
+\item Avec des cellules de 16 octets, combien d'octets sont \omterm{def:b3:program-optimisation:liveness}{vivants}~? Combien d'octets le serveur alloue-t-il sur les 20\,000 requêtes~?
+\item Pourquoi le nombre de cellules copiées lors d'une collecte est-il proche de $L$ sans lui être toujours égal~?
+\item L'hypothèse générationnelle~: quelle fraction des cellules meurt avant que 16 cellules de plus ne soient allouées~? Et avant 8\,000~?
+\item Pourquoi la liste de travail en cours de construction doit-elle être une racine~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie II --- Le modèle par copie.}
+\begin{enumerate}[resume]
+\item Après une collecte, combien de cellules le programme peut-il allouer avant la suivante~?
+\item Établir le coût $L/(H/2 - L)$ cellules copiées par cellule allouée.
+\item Que devient le coût lorsque $H$ se rapproche de $2L$~? Quel est le plus petit tas qui fonctionne du tout~?
+\item Montrer que pour $H$ très supérieur à $L$ le coût est proche de $2L/H$, de sorte que doubler le tas le divise par deux.
+\item Avec $L = 2\,000$, quel tas donne une cellule copiée par cellule allouée~?
+\item La mémoire que le programme n'utilise jamais est aussi un coût. Quelle fraction d'un tas de copie contient des données \omterm{def:b3:program-optimisation:liveness}{vivantes} pour $H = 4L$~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie III --- Valeurs mesurées.}
+\begin{enumerate}[resume]
+\item Vérifier le modèle par rapport à la colonne mesurée pour $H = 2.5L$ et $H = 8L$.
+\item Pourquoi la valeur mesurée est-elle légèrement inférieure au modèle pour les grands $H$~? (Regarder le nombre de collectes.)
+\item Combien de collectes faudrait-il pour $H = 32L$ selon le modèle~?
+\item De $H = 4L$ à $H = 8L$, d'un facteur combien le travail diminue-t-il~? Et de $8L$ à $16L$~?
+\item Le nombre total de copies pour $H = 16L$ vaut exactement 22 fois 2\,000. Expliquer.
+\item Si la copie d'une cellule coûte 20~ns, combien de temps le \omterm{def:b3:garbage-collection:marksweep}{ramasse-miettes} passe-t-il pour $H = 2.5L$ et pour $H = 6L$ sur les 20\,000 requêtes~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie IV --- Comparaison avec le marquage-balayage.}
+\begin{enumerate}[resume]
+\item Établir le modèle $(L + H)/(H - L)$ pour le \omterm{def:b3:garbage-collection:marksweep}{marquage-balayage}.
+\item Comparer les deux \omterm{def:b3:garbage-collection:marksweep}{ramasse-miettes} avec la même mémoire, $H = 4L$~: lequel fait le moins de travail par cellule, en comptant un pas de copie et un pas de balayage de la même façon~?
+\item Pourquoi le coût du \omterm{def:b3:garbage-collection:marksweep}{marquage-balayage} ne descend-il jamais sous 1, quelle que soit la taille du tas~?
+\item Un pas de balayage coûte moins qu'une copie~: il lit une cellule et peut la relier à la \omterm{def:b3:garbage-collection:allocator}{liste des blocs libres}. Si un pas de balayage coûte le quart d'une copie, quel \omterm{def:b3:garbage-collection:marksweep}{ramasse-miettes} l'emporte pour $H = 4L$, et pour $H = 16L$~?
+\item Qu'est-ce que le \omterm{def:b3:garbage-collection:copying}{ramasse-miettes par copie} offre en échange de sa moitié inoccupée, outre la rapidité~?
+\item Résumer~: quelle taille de tas donner au serveur, et pourquoi~?
+\end{enumerate}
+\end{problem}

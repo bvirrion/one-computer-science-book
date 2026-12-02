@@ -1,0 +1,329 @@
+\chapter{Kontrol Konkurensi dan Pemulihan}\label{ch:b3:transactions-and-recovery}
+
+Basis data memberikan setiap transaksi dua jaminan yang tidak dapat ia pantau sendiri: bahwa transaksi lain yang berjalan bersamaan tidak mengganggunya, dan bahwa jika terjadi crash kapan saja, tidak ada yang hilang dari apa yang telah di-commit-nya dan tidak ada yang tersimpan dari apa yang tidak pernah di-commit. Bab ini membangun kedua jaminan itu. Jadwal berisi operasi baca dan tulis yang saling bersisipan dinilai dengan sebuah graf; \omterm{def:b3:transactions-and-recovery:2pl}{two-phase locking} membuat setiap jadwal lulus uji itu, dengan harga berupa \omterm{def:b3:kernel-and-scheduling:metrics}{waktu tunggu} dan \omterm{def:b3:concurrency:deadlock}{deadlock}; \omterm{def:b3:transactions-and-recovery:mvcc}{kontrol konkurensi multiversi} menghindari sebagian besar \omterm{def:b3:kernel-and-scheduling:metrics}{waktu tunggu} dan meloloskan satu anomali, yang dijumpai kedua dokter klinik Brenmoor di akhir bab. SQLite kemudian diamati saat menjalankan semua ini dengan dua koneksi, dan sebuah basis data mini dengan \omterm{def:b3:transactions-and-recovery:wal}{write-ahead log} dibuat mengalami crash setelah setiap penulisan yang dilakukannya ke disk, lalu dipulihkan setiap kali.
+
+\begin{recall}
+Transaksi adalah urutan operasi baca dan tulis yang dijalankan basis data sebagai satu kesatuan: ia berakhir dengan commit, yang membuat perubahannya permanen, atau dengan rollback, yang membatalkannya. ACID menamai empat jaminannya: atomisitas, konsistensi, isolasi, dan durabilitas. Sebuah jadwal menyisipkan operasi dari beberapa transaksi. Anomali yang dapat ditampilkan oleh sebuah interleaving adalah dirty read, non-repeatable read, phantom read, lost update, dan write skew; sebuah tingkat isolasi menyebutkan anomali yang dicegah oleh basis data (buku Tahun~2). Sebuah himpunan thread berada dalam \omterm{def:b3:concurrency:deadlock}{deadlock} ketika setiap anggotanya menunggu sesuatu yang hanya dapat disediakan oleh anggota lain dalam himpunan itu (lihat \cref{def:b3:concurrency:deadlock}). Sebuah graf berarah memiliki urutan topologis, yang mendaftar setiap ekor sisi sebelum kepalanya, tepat ketika graf itu tidak memiliki siklus (buku Tahun~1).
+\end{recall}
+
+\section{Jadwal dan serialisabilitas}\label{sec:b3:transactions-and-recovery:schedules}
+
+Sebuah jadwal ditulis sebagai daftar operasi: $R_1(A)$ adalah operasi baca item $A$ oleh transaksi $T_1$, $W_2(A)$ operasi tulis item tersebut oleh $T_2$. Sebuah jadwal disebut serial ketika transaksi-transaksinya berjalan satu per satu, tanpa interleaving. \omterm{def:b3:transactions-and-recovery:schedule}{Jadwal serial} benar menurut definisi, karena setiap transaksi yang berjalan sendiri menjaga basis data tetap konsisten; pertanyaannya adalah jadwal berinterleaving mana yang sebaik \omterm{def:b3:transactions-and-recovery:schedule}{jadwal serial}.
+
+\begin{definition}[operasi yang berkonflik, serialisabilitas konflik, graf presedensi, serialisabilitas tampilan, jadwal serial]\label{def:b3:transactions-and-recovery:schedule}
+Sebuah \emph{jadwal serial}\index{jadwal serial} terjadi ketika operasi setiap transaksi berurutan. Dua operasi disebut \emph{operasi yang berkonflik}\index{operasi yang berkonflik} apabila keduanya berasal dari transaksi berbeda, mengakses item yang sama, dan setidaknya salah satunya adalah penulisan. Dua jadwal yang memuat operasi yang sama disebut ekuivalen konflik apabila setiap pasangan operasi yang berkonflik muncul dalam urutan yang sama di keduanya. Sebuah jadwal memiliki \emph{serialisabilitas konflik}\index{serialisabilitas konflik} apabila jadwal itu ekuivalen konflik dengan sebuah jadwal serial. Sebuah \emph{graf presedensi}\index{graf presedensi} memiliki satu simpul untuk setiap transaksi, dan terdapat sisi $T_i \to T_j$ setiap kali sebuah operasi dari $T_i$ berkonflik dengan operasi $T_j$ yang lebih kemudian. \emph{Serialisabilitas tampilan}\index{serialisabilitas tampilan} adalah sifat yang lebih lemah, yaitu ekuivalen tampilan dengan sebuah jadwal serial: setiap pembacaan membaca nilai yang ditulis oleh penulisan yang sama pada kedua jadwal, dan penulisan terakhir setiap item sama.
+\end{definition}
+
+Menukar dua operasi yang bersebelahan dan tidak berkonflik tidak mengubah apa pun yang dapat diamati transaksi mana pun: dua pembacaan melihat nilai yang sama dalam urutan apa pun, dan operasi pada item yang berbeda saling bebas. Jadwal yang ekuivalen konflik tepat adalah jadwal-jadwal yang dapat diubah satu sama lain dengan penukaran semacam ini, dan karena itulah jadwal-jadwal tersebut membiarkan basis data dalam keadaan yang sama.
+
+\begin{theorem}[Uji graf presedensi]\label{thm:b3:transactions-and-recovery:precedence}
+Sebuah jadwal memiliki \omterm{def:b3:transactions-and-recovery:schedule}{serialisabilitas konflik} jika dan hanya jika \omterm{def:b3:transactions-and-recovery:schedule}{graf presedensinya} tidak memiliki siklus. Apabila tidak ada siklus, setiap urutan topologis graf itu merupakan urutan sebuah \omterm{def:b3:transactions-and-recovery:schedule}{jadwal serial} yang ekuivalen konflik.
+\end{theorem}
+
+\begin{proof}
+Misalkan jadwal $S$ ekuivalen konflik dengan \omterm{def:b3:transactions-and-recovery:schedule}{jadwal serial} $S'$. Sebuah sisi $T_i \to T_j$ berasal dari \omterm{def:b3:transactions-and-recovery:schedule}{operasi yang berkonflik} $p$ milik $T_i$ dan $q$ milik $T_j$ dengan $p$ sebelum $q$ dalam $S$, sehingga juga dalam $S'$, tempat setiap operasi $T_i$ kemudian mendahului setiap operasi $T_j$. Dengan demikian setiap sisi mengarah maju dalam urutan $S'$, dan sebuah siklus $T_{i_1} \to \cdots \to T_{i_1}$ akan membuat $T_{i_1}$ mendahului dirinya sendiri.
+
+Sebaliknya, misalkan graf itu asiklik dan ambil sebuah urutan topologisnya; misalkan $S'$ menjalankan transaksi secara serial menurut urutan itu, masing-masing dengan operasinya dalam urutan yang sama seperti di $S$. Kedua jadwal memuat operasi yang sama. Misalkan $p$ milik $T_i$ dan $q$ milik $T_j$ berkonflik, dengan $p$ sebelum $q$ dalam $S$. Maka $T_i \to T_j$ adalah sebuah sisi, $T_i$ mendahului $T_j$ dalam urutan topologis, dan $p$ mendahului $q$ dalam $S'$. Dengan demikian setiap pasangan yang berkonflik terurut sama, dan $S'$ ekuivalen konflik dengan $S$.
+\end{proof}
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/schedules.py}{16}{42}{Uji konflik, \omterm{def:b3:transactions-and-recovery:schedule}{graf presedensi}, dan sebuah urutan serial yang diperoleh dengan berulang kali menghapus transaksi yang tidak lagi memiliki pendahulu.}\label{lst:b3:transactions-and-recovery:schedules}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/schedules.txt}{Enam jadwal dinilai menurut grafnya, dan 70 interleaving dari dua transaksi yang masing-masing membaca dan menulis $A$, lalu $B$: hanya 12 yang lulus.}\label{out:b3:transactions-and-recovery:schedules}
+
+Jadwal \emph{interleaved} lulus: $T_2$ mengakses $A$ hanya setelah $T_1$ selesai dengannya, dan demikian pula untuk $B$. Jadwal \emph{lost update} gagal: kedua transaksi membaca $A$ sebelum salah satunya menulis, sehingga setiap penulisan menghapus hasil kerja yang lain, dan grafnya menunjukkan kedua sisi. Jadwal \emph{tiga} gagal dengan siklus yang melewati ketiga transaksi, digambarkan di bawah, meskipun tidak ada dua di antaranya yang berada dalam siklus sendirian.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, node distance=2.6cm, tx/.style={draw, circle, minimum size=0.9cm, fill=omDef!12}]
+  \node[tx] (t1) at (90:1.6) {$T_1$};
+  \node[tx] (t2) at (330:1.6) {$T_2$};
+  \node[tx] (t3) at (210:1.6) {$T_3$};
+  \draw[-{Stealth}, thick] (t1) to[bend left=18] node[right, align=left] {$R_1(A)$ lalu $W_2(A)$} (t2);
+  \draw[-{Stealth}, thick] (t2) to[bend left=18] node[below=3pt] {$R_2(B)$ lalu $W_3(B)$} (t3);
+  \draw[-{Stealth}, thick] (t3) to[bend left=18] node[left, align=right] {$R_3(C)$ lalu $W_1(C)$} (t1);
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b3:transactions-and-recovery:schedule}{Graf presedensi} dari jadwal $R_1(A)\,W_2(A)\,R_2(B)\,W_3(B)\,R_3(C)\,W_1(C)$. Setiap sisi diberi label dengan konflik yang menciptakannya. Siklus itu berarti tidak ada urutan serial yang memuat konflik yang sama: $T_1$ harus mendahului $T_2$, $T_2$ mendahului $T_3$, dan $T_3$ mendahului $T_1$.}
+\end{omfigure}
+
+Jadwal terakhir, \emph{penulisan buta}, juga gagal uji tersebut, namun ia serialisabel tampilan: tidak ada transaksi yang membaca, dan $T_3$ menulis kedua item paling akhir, seperti dalam urutan serial $T_1, T_2, T_3$. \omterm{def:b3:transactions-and-recovery:schedule}{Serialisabilitas tampilan} menerima lebih banyak jadwal, dan jadwal ini termasuk di dalamnya; bab ini hanya menyebutkannya, dan latihan~\ref{exo:b3:transactions-and-recovery:7} membahas contohnya.
+
+\section{Dua-fase locking}\label{sec:b3:transactions-and-recovery:2pl}
+
+Penjadwal harus hanya menghasilkan jadwal yang serialisabel, tanpa mengetahui sebelumnya apa yang akan dilakukan setiap transaksi. Kunci memberinya sarana itu: sebuah pembacaan mengambil kunci bersama atas item-nya, yang boleh dipakai bersama oleh pembaca lain; sebuah penulisan mengambil kunci eksklusif, yang tidak boleh dipegang oleh siapa pun lainnya; sebuah transaksi yang meminta kunci yang berkonflik dengan kunci yang sedang dipegang akan menunggu.
+
+\begin{definition}[two-phase locking, strict two-phase locking, abort berantai, jadwal yang dapat dipulihkan]\label{def:b3:transactions-and-recovery:2pl}
+Sebuah transaksi mengikuti \emph{two-phase locking}\index{two-phase locking} apabila ia memperoleh semua kuncinya sebelum melepaskan satu pun: fase pertumbuhan, lalu fase penyusutan. Momen perolehan kunci terakhirnya disebut \emph{titik kunci}. Dalam \emph{strict two-phase locking}\index{strict two-phase locking}, ia juga mempertahankan kunci eksklusifnya hingga commit atau abort; penjadwal dalam bab ini menahan semua kuncinya hingga saat itu. Sebuah \emph{abort berantai}\index{abort berantai} adalah abort suatu transaksi yang dipaksa terjadi karena ia membaca nilai yang ditulis oleh transaksi lain yang kemudian di-abort. Sebuah jadwal disebut \emph{jadwal yang dapat dipulihkan}\index{jadwal yang dapat dipulihkan} apabila setiap transaksi melakukan commit hanya setelah setiap transaksi yang penulisannya ia baca telah di-commit.
+\end{definition}
+
+Aturan ini berasal dari Eswaran, Gray, Lorie, dan Traiger pada 1976: makalah mereka mendefinisikan transaksi dan jadwal serta menunjukkan bahwa konsistensi mensyaratkan bahwa sebuah transaksi tidak meminta kunci baru setelah melepaskan satu kunci. % ledger: b3:eswaran-1976, b3:eswaran-2pl
+
+\begin{theorem}[Two-phase locking menghasilkan serialisabilitas konflik]\label{thm:b3:transactions-and-recovery:2pl}
+Jika setiap transaksi mengikuti \omterm{def:b3:transactions-and-recovery:2pl}{two-phase locking}, jadwal dari transaksi yang telah di-commit memiliki \omterm{def:b3:transactions-and-recovery:schedule}{serialisabilitas konflik}, dan urutan titik kunci mereka merupakan urutan serial yang ekuivalen konflik.
+\end{theorem}
+
+\begin{proof}
+Misalkan $T_i \to T_j$ adalah sebuah sisi \omterm{def:b3:transactions-and-recovery:schedule}{graf presedensi}: operasi $p$ milik $T_i$ pada item $x$ berkonflik dengan operasi $q$ milik $T_j$ yang lebih kemudian pada $x$. Setidaknya salah satunya adalah penulisan, sehingga kedua kunci atas $x$ tidak kompatibel, dan $T_j$ memperoleh kuncinya hanya setelah $T_i$ melepaskan miliknya (kunci bersama yang ditingkatkan menjadi eksklusif dihitung sebagai perolehan). Sebut $\ell_i$ dan $\ell_j$ titik kuncinya. Menurut \omterm{def:b3:transactions-and-recovery:2pl}{two-phase locking}, $T_i$ tidak melepaskan apa pun sebelum $\ell_i$, sehingga $\ell_i \le$ pelepasan kunci $T_i$ atas $x$ $<$ perolehan kunci $T_j$ atas $x \le \ell_j$. Dengan demikian setiap sisi mengarah dari titik kunci yang lebih awal ke titik kunci yang benar-benar lebih kemudian, sehingga graf tidak memiliki siklus, dan mengurutkan transaksi menurut titik kunci merupakan sebuah urutan topologis. Dengan menerapkan \cref{thm:b3:transactions-and-recovery:precedence}, pembuktian selesai.
+\end{proof}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=0.55cm, y=0.45cm]
+  \draw[-{Stealth}] (0,0) -- (11,0) node[below left] {waktu};
+  \draw[-{Stealth}] (0,0) -- (0,5.2) node[above] {kunci yang dipegang};
+  \node[above] at (5.5,6.0) {penguncian dua fase};
+  \begin{scope}[xshift=7.15cm]
+    \draw[-{Stealth}] (0,0) -- (11,0) node[below left] {waktu};
+    \draw[-{Stealth}] (0,0) -- (0,5.2) node[above] {kunci yang dipegang};
+    \node[above] at (5.5,6.0) {penguncian dua fase ketat};
+  \end{scope}
+  \draw[omDef, very thick] (0,0) -- (1,0) -- (1,1) -- (2.5,1) -- (2.5,2) -- (4,2) -- (4,3) -- (5,3) -- (5,4) -- (6,4) -- (6,3) -- (7.2,3) -- (7.2,2) -- (8.3,2) -- (8.3,1) -- (9.2,1) -- (9.2,0) -- (10,0);
+  \draw[dashed] (6,0) -- (6,4.6) node[above, font=\scriptsize] {titik kunci};
+  \node[font=\scriptsize] at (3,4.4) {pertumbuhan};
+  \node[font=\scriptsize] at (8.6,3.4) {penyusutan};
+  \begin{scope}[xshift=7.15cm]
+    \draw[omThm, very thick] (0,0) -- (1,0) -- (1,1) -- (2.5,1) -- (2.5,2) -- (4,2) -- (4,3) -- (5,3) -- (5,4) -- (9.2,4) -- (9.2,0) -- (10,0);
+    \draw[dashed] (9.2,0) -- (9.2,4.6) node[above, font=\scriptsize] {commit};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Kunci yang dipegang oleh satu transaksi dari waktu ke waktu. Dalam \omterm{def:b3:transactions-and-recovery:2pl}{two-phase locking}, jumlahnya hanya bertambah hingga titik kunci, lalu hanya berkurang. \omterm{def:b3:transactions-and-recovery:2pl}{Strict two-phase locking} mempertahankan setiap kunci hingga commit dan melepaskan semuanya sekaligus, sehingga tidak ada transaksi lain yang pernah membaca nilai yang mungkin masih di-rollback.}
+\end{omfigure}
+
+Melepaskan kunci lebih awal, seperti di sisi kiri, memungkinkan transaksi lain membaca penulisan $T_i$ sebelum $T_i$ di-commit; jika $T_i$ kemudian di-abort, pembaca harus ikut di-abort, yaitu \omterm{def:b3:transactions-and-recovery:2pl}{abort berantai}, dan jika pembaca sudah di-commit, jadwal bahkan tidak dapat dipulihkan. \omterm{def:b3:transactions-and-recovery:2pl}{Strict two-phase locking} mencegah keduanya (latihan~\ref{exo:b3:transactions-and-recovery:9}), itulah alasan basis data memakainya. Penjadwal berikut menjalankan transaksi yang ditulis sebagai program, dalam urutan yang diberikan langkah demi langkah, dan mencetak apa yang dilakukan setiap permintaan kunci.
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/twopl.py}{20}{52}{Dua keputusan manajer kunci: siapa yang memblokir sebuah permintaan, dan apa yang dilakukan sebuah langkah. Sebuah commit melepaskan semuanya sekaligus: \omterm{def:b3:transactions-and-recovery:2pl}{strict two-phase locking}.}\label{lst:b3:transactions-and-recovery:twopl}
+
+Menunggu menimbulkan bahaya yang dibahas pada \cref{ch:b3:concurrency}: dua transaksi masing-masing memegang kunci yang diinginkan oleh yang lain.
+
+\begin{definition}[graf tunggu, wound--wait, wait--die]\label{def:b3:transactions-and-recovery:deadlock}
+Sebuah \emph{graf tunggu}\index{graf tunggu} memiliki satu simpul untuk setiap transaksi aktif dan sebuah sisi $T_i \to T_j$ apabila $T_i$ menunggu kunci yang dipegang oleh $T_j$; dengan satu kunci per permintaan, transaksi berada dalam \omterm{def:b3:concurrency:deadlock}{deadlock} tepat ketika graf itu memiliki siklus. Dua skema mencegah siklus sebagai gantinya, dengan memberi setiap transaksi sebuah timestamp saat mulai, semakin kecil nilainya semakin tua, dan timestamp itu dipertahankan ketika transaksi dimulai ulang. Dalam \emph{wait--die}\index{wait--die}, transaksi yang lebih tua dan meminta kunci yang dipegang transaksi yang lebih muda akan menunggu, dan transaksi yang lebih muda dan meminta kunci yang dipegang transaksi yang lebih tua di-abort (mati). Dalam \emph{wound--wait}\index{wound--wait}, transaksi yang lebih tua dan meminta kunci yang dipegang transaksi yang lebih muda meng-abort transaksi muda itu (melukainya), dan transaksi muda yang meminta akan menunggu.
+\end{definition}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/twopl.txt}{Tiga eksekusi. Tanpa item bersama tidak ada yang menunggu; ketika $T_2$ meminta $A$, ia menunggu commit $T_1$; ketika masing-masing memegang apa yang dibutuhkan yang lain, siklus ditemukan dan transaksi yang lebih muda di-abort.}\label{out:b3:transactions-and-recovery:twopl}
+
+Penjadwal mencari siklus setiap kali sebuah transaksi mulai menunggu, dengan menelusuri sisi-sisi dari transaksi tersebut, dan meng-abort transaksi termuda pada siklus itu; sistem sungguhan akan memulai ulang transaksi itu. Timeout adalah jawaban lain: ia tidak memerlukan graf, tetapi juga meng-abort transaksi yang hanya lambat.
+
+\section{Konkurensi multiversi}\label{sec:b3:transactions-and-recovery:mvcc}
+
+Dengan penguncian, pembaca menunggu penulis dan penulis menunggu pembaca. Jika basis data menyimpan nilai lama ketika menulis nilai baru, pembaca dapat membaca nilai lama dan tidak ada yang menunggu.
+
+\begin{definition}[kontrol konkurensi multiversi, snapshot isolation, serializable snapshot isolation]\label{def:b3:transactions-and-recovery:mvcc}
+Dalam \emph{kontrol konkurensi multiversi}\index{kontrol konkurensi multiversi} setiap item menyimpan beberapa versi, masing-masing diberi tanda dengan timestamp commit transaksi yang menuliskannya. Dalam \emph{snapshot isolation}\index{snapshot isolation}, sebuah transaksi membaca, untuk setiap item, versi terbaru yang telah di-commit sebelum ia dimulai, bersama penulisannya sendiri; dua transaksi disebut konkuren apabila masing-masing dimulai sebelum yang lain di-commit, dan dari dua transaksi konkuren yang menulis item yang sama, transaksi yang di-commit kedua di-abort (yang lebih dulu di-commit menang). \emph{Serializable snapshot isolation}\index{serializable snapshot isolation} menambahkan pemeriksaan saat commit yang meng-abort transaksi dalam struktur berbahaya: struktur ketika transaksi itu telah membaca sebuah item yang ditulis oleh transaksi konkuren, dan telah menulis sebuah item yang dibaca oleh transaksi konkuren.
+\end{definition}
+
+Pembacaan oleh $T_i$ terhadap versi yang lebih lama daripada versi yang ditulis oleh $T_j$ yang konkuren adalah \emph{antidependensi baca--tulis} $T_i \to T_j$: dalam setiap urutan serial yang ekuivalen $T_i$ harus datang lebih dulu, karena ia tidak melihat penulisan $T_j$. \omterm{def:b3:transactions-and-recovery:mvcc}{Snapshot isolation} pertama kali dijelaskan oleh Berenson dan rekan-rekan penulisnya pada 1995, dan diimplementasikan oleh Oracle dan Microsoft SQL Server. % ledger: b3:fekete-si-first, b3:berenson-1995
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/mvcc.py}{46}{61}{Commit di bawah \omterm{def:b3:transactions-and-recovery:mvcc}{snapshot isolation}: yang lebih dulu di-commit menang, lalu, dengan \code{ssi}, pemeriksaan struktur berbahaya, kemudian versi-versi baru.}\label{lst:b3:transactions-and-recovery:mvcc}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/mvcc.txt}{Dua transaksi masing-masing mengambil salinan sebuah buku: commit kedua di-abort. Dua dokter masing-masing keluar dari jaga karena melihat yang lain bertugas: keduanya di-commit, dan tidak ada yang bertugas. \omterm{def:b3:transactions-and-recovery:mvcc}{Serializable snapshot isolation} meng-abort salah satunya.}\label{out:b3:transactions-and-recovery:mvcc}
+
+Kasus dokter tersebut adalah write skew. Setiap transaksi membaca kedua baris, menulis baris yang berbeda, dan di-commit; tidak ada item yang ditulis oleh keduanya, sehingga aturan yang lebih dulu di-commit menang tidak terpicu, dan tidak ada transaksi yang melihat nilai yang belum di-commit oleh transaksi lain. Hasilnya tidak dapat diberikan oleh urutan serial mana pun: dalam urutan serial, dokter kedua akan melihat dokter pertama sudah keluar dari jaga.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1cm, y=1cm]
+  \draw[thick] (0,1.6) node[left] {$T_1$ (Alice)} -- (9.4,1.6);
+  \draw[thick] (0,0) node[left] {$T_2$ (Bob)} -- (9.4,0);
+  \foreach \y in {0,1.6} \fill[omDef] (0.3,\y) circle (2.5pt);
+  \node[above, font=\scriptsize] at (0.3,1.7) {cuplikan};
+  \node[below, font=\scriptsize] at (0.3,-0.1) {cuplikan};
+  \node[above, align=center, font=\scriptsize] at (2.2,1.7) {membaca $A$, $B$:\\ keduanya bertugas};
+  \node[below, align=center, font=\scriptsize] at (3.2,-0.1) {membaca $A$, $B$:\\ keduanya bertugas};
+  \node[above, font=\scriptsize] at (4.8,1.7) {menulis $A$ = libur};
+  \node[below, font=\scriptsize] at (5.8,-0.1) {menulis $B$ = libur};
+  \fill[omThm] (6.8,1.6) circle (2.5pt) node[above, font=\scriptsize] {commit};
+  \fill[omThm] (8.3,0) circle (2.5pt) node[below, font=\scriptsize] {commit};
+  \draw[-{Stealth}, dashed, omThm] (2.4,1.45) -- (5.7,0.15);
+  \draw[-{Stealth}, dashed, omThm] (3.2,0.15) -- (4.8,1.45);
+\end{tikzpicture}
+\par\smallskip{\small Write skew di bawah \omterm{def:b3:transactions-and-recovery:mvcc}{snapshot isolation}. Setiap transaksi membaca snapshot yang diambil pada awal, sehingga tidak satu pun melihat penulisan yang lain; item yang ditulis berbeda, sehingga keduanya di-commit. Panah putus-putus adalah dua antidependensi baca--tulis, dari pembacaan $T_1$ atas $B$ ke penulisan $T_2$ atas item itu, dan dari pembacaan $T_2$ atas $A$ ke penulisan $T_1$; satu untuk masing-masing arah, keduanya membentuk siklus yang dicari \omterm{def:b3:transactions-and-recovery:mvcc}{serializable snapshot isolation}.}
+\end{omfigure}
+
+\omterm{def:b3:transactions-and-recovery:mvcc}{Snapshot isolation} mencegah lost update tetapi mengizinkan write skew (latihan~\ref{exo:b3:transactions-and-recovery:12}). Pada 2005, Fekete dan rekan-rekannya memberikan teori tentang kapan sebuah program dapat berjalan secara tidak serializable di bawah \omterm{def:b3:transactions-and-recovery:mvcc}{snapshot isolation}, dan cara mengubah program agar tidak dapat demikian; Cahill, Röhm, dan Fekete menunjukkan pada 2008 bahwa write skew dicegah dengan mendeteksi dan meng-abort triplet berbahaya dari transaksi konkuren, dan metode mereka menjadi tingkat Serializable pada PostgreSQL~9.1. % ledger: b3:fekete-2005, b3:fekete-theory, b3:cahill-2008, b3:cahill-dangerous, b3:ssi-postgres
+Pemeriksaan di \code{mvcc.py} adalah bentuk paling sederhana dari gagasan ini: pada saat commit-nya sendiri, sebuah transaksi yang memiliki antidependensi masuk dan keluar di antara transaksi konkuren akan di-abort. Itu meng-abort lebih sering daripada yang diperlukan, dan memang menghentikan write skew, tetapi tidak lengkap, karena sebuah transaksi hanya diperiksa sekali, yaitu saat ia di-commit. Anomali read-only dari Fekete lolos darinya. $T_2$ membaca dua rekening, $X = 0$ dan $Y = 0$; $T_1$ menyetorkan 20 ke $Y$ dan di-commit; $T_3$ dimulai; $T_2$, yang tidak melihat setoran, menarik 10 dari $X$ dengan denda 1 dan di-commit, karena belum ada yang membaca $X$; $T_3$ membaca $X = 0$ dan $Y = 20$ dan di-commit. Siklus $T_2 \to T_1 \to T_3 \to T_2$ memiliki sisi tulis--baca, dan $T_2$, pivot-nya, telah di-commit sebelum antidependensi masuknya muncul; tidak ada urutan serial yang memberi $T_3$ pandangannya. Metode Cahill menyimpan flag transaksi yang telah di-commit, dan meng-abort $T_3$ di sini. Sebuah tes dalam bab ini menjalankan jadwal ini melalui \code{mvcc.py} dan mendapati ketiganya di-commit.
+
+\section{Tingkat isolasi dalam praktik}\label{sec:b3:transactions-and-recovery:isolation}
+
+Tingkat isolasi menyebutkan anomali yang dicegah oleh basis data (Buku~2). Tingkat-tingkat ini dipetakan ke mekanisme dalam bab ini. Read uncommitted tidak mengambil kunci baca sama sekali. Read committed mengambil kunci baca hanya selama setiap pembacaan, atau membaca snapshot yang diambil pada setiap pernyataan. Repeatable read mempertahankan kunci baca dan tulis hingga akhir transaksi, tetapi tidak mengunci \omterm{def:b3:lexical-analysis:scanner}{rentang}, sehingga kueri yang diulang dapat menemui baris phantom yang disisipkan di antaranya. % ledger: b3:repeatable-read-phantom
+Serializable memerlukan lebih: kunci pada setiap baris yang mungkin dicakup oleh sebuah kondisi, termasuk baris yang belum ada.
+
+\begin{definition}[Kunci predikat]\label{def:b3:transactions-and-recovery:isolation}
+Sebuah \emph{predicate lock}\index{predicate lock} mengunci himpunan baris yang memenuhi sebuah kondisi, seperti \code{member_id = 41}, bukan baris menurut nama: sebuah penyisipan atau pembaruan yang menghasilkan baris yang memenuhinya berkonflik dengan kunci tersebut. Mengunci \omterm{def:b3:lexical-analysis:scanner}{rentang} kunci dari indeks yang \omterm{def:b3:database-storage:index}{mencakup} kondisi tersebut adalah bentuk yang lebih murah dan lebih kasar darinya.
+\end{definition}
+
+Berenson dan rekan-rekannya mengkritik definisi standar SQL 1992 dengan menunjukkan \omterm{def:b3:transactions-and-recovery:mvcc}{snapshot isolation}: ia tidak memperlihatkan satu pun anomali yang dilarang standar, namun ia tidak serializable. % ledger: b3:berenson-si
+Dengan demikian, tingkat yang didefinisikan oleh daftar anomali yang dilarang lebih lemah daripada yang disarankan namanya.
+
+SQLite menjalankan setiap transaksi secara serializable: apa yang diubah oleh satu koneksi tidak terlihat oleh yang lain hingga ia di-commit. % ledger: b3:sqlite-serializable
+Dalam mode rollback-journal bawaannya, ia mengunci seluruh berkas. Pembaca memegang kunci SHARED, berapa pun jumlahnya sekaligus; calon penulis memegang satu kunci RESERVED selama ia menyiapkan perubahannya di memori; untuk menulis berkas saat commit ia memerlukan kunci EXCLUSIVE, menunggu dalam PENDING hingga para pembaca selesai. % ledger: b3:sqlite-locks
+Sebuah \code{BEGIN} biasa tidak memulai apa pun sampai akses pertama, sedangkan \code{BEGIN IMMEDIATE} langsung memulai transaksi tulis dan gagal dengan \code{SQLITE_BUSY} jika transaksi lain sedang aktif. % ledger: b3:sqlite-begin
+Dalam mode WAL, pembaca justru melihat snapshot basis data seperti keadaannya ketika pembacaannya dimulai; pembaca tidak menghalangi penulis, begitu pula penulis tidak menghalangi pembaca, tetapi hanya ada satu penulis pada satu waktu. % ledger: b3:sqlite-wal-snapshot
+Skrip di bawah menjalankan dua koneksi ke satu berkas dari satu program Python, langkah demi langkah, dengan busy timeout nol, sehingga langkah yang akan menunggu gagal seketika dan hasil jalannya sama setiap kali.
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/sqlite_isolation.py}{30}{44}{Langkah yang sama pada kedua mode jurnal: A memperbarui, B mencoba menulis lalu membaca, A melakukan commit selagi B membaca.}\label{lst:b3:transactions-and-recovery:sqlite}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/sqlite_isolation.txt}{Dalam mode rollback-journal, A tidak dapat di-commit selama B memegang kunci SHARED-nya, dan di-commit setelah B selesai. Dalam mode WAL, A di-commit seketika, dan B terus membaca 3 dari snapshot-nya hingga ia selesai.}\label{out:b3:transactions-and-recovery:sqlite}
+
+Beberapa invarian merentang banyak baris: perpustakaan memperbolehkan seorang anggota meminjam paling banyak lima buku sekaligus. Setiap program yang meminjamkan buku dapat memeriksanya, tetapi pemeriksaan itu lebih aman di basis data, tempat tidak ada program yang dapat melupakannya.
+
+\begin{definition}[Pemicu]\label{def:b3:transactions-and-recovery:trigger}
+Sebuah \emph{trigger}\index{trigger} adalah pernyataan yang disimpan dalam basis data dan dijalankan secara otomatis sebelum atau sesudah setiap penyisipan, pembaruan, atau penghapusan pada tabel tertentu, untuk setiap baris yang terdampak; ia dapat membaca baris itu melalui \code{NEW} dan \code{OLD} dan membatalkan pernyataan yang memicunya.
+\end{definition}
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/trigger.sql}{4}{9}{\omterm{def:b3:transactions-and-recovery:trigger}{Trigger} yang menolak pinjaman keenam untuk anggota yang sama.}\label{lst:b3:transactions-and-recovery:trigger}
+
+\omoutput[1,18-40]{code/bachelor-3/23-transactions-and-recovery/outputs/trigger.txt}{Anggota 41 meminjam empat buku, lalu yang kelima; yang keenam ditolak, dan jumlahnya tetap lima.}\label{out:b3:transactions-and-recovery:trigger}
+
+\code{RAISE(ABORT, ...)} mengakhiri pernyataan dengan galat, dan baris keenam tidak disisipkan. % ledger: b3:sqlite-raise
+\omterm{def:b3:transactions-and-recovery:trigger}{Trigger} mempertahankan invariannya terhadap pinjaman konkuren hanya karena SQLite serializable; di bawah \omterm{def:b3:transactions-and-recovery:mvcc}{snapshot isolation}, dua pinjaman yang dihitung dari snapshot yang sama dapat keduanya lolos pemeriksaan, sebuah write skew lagi.
+
+\section{Write-ahead logging dan pemulihan}\label{sec:b3:transactions-and-recovery:recovery}
+
+Buffer pool pada \cref{ch:b3:database-storage} menulis halaman ketika membutuhkan \omterm{def:b3:code-generation:frame}{frame}, bukan ketika transaksi berakhir. Sebuah halaman dengan demikian dapat sampai ke disk dengan perubahan dari transaksi yang belum di-commit (\emph{steal}), dan halaman sebuah transaksi yang telah di-commit mungkin masih hanya ada di memori (\emph{no force}). Setelah crash, disk memuat campuran, dan sebuah log harus menjelaskan cara memperbaikinya.
+
+\begin{definition}[Write-ahead log, rekaman undo, rekaman redo, nomor urut log, checkpoint]\label{def:b3:transactions-and-recovery:wal}
+Sebuah \emph{write-ahead log}\index{write-ahead log} adalah berkas tambah-saja berisi rekaman yang menjelaskan setiap perubahan, dan rekaman-rekamannya mencapai disk sebelum halaman yang dijelaskannya. Setiap rekaman memiliki \emph{nomor urut log}\index{nomor urut log} (LSN), yang bertambah sepanjang log, dan setiap halaman membawa LSN dari rekaman terakhir yang diterapkan padanya, yaitu page LSN-nya. Sebuah rekaman pembaruan membawa bagian \emph{rekaman redo}\index{rekaman redo}, yaitu nilai baru, untuk mengulang perubahan, dan bagian \emph{rekaman undo}\index{rekaman undo}, yaitu nilai lama, untuk membatalkannya; sebuah rekaman log kompensasi, atau CLR, mencatat undo yang sudah dilakukan. Sebuah \emph{checkpoint}\index{checkpoint} adalah rekaman transaksi aktif beserta LSN terakhirnya, dan \omterm{def:b3:database-storage:buffer}{halaman kotor} beserta, untuk masing-masing, LSN dari perubahan pertamanya yang belum ada di disk (recLSN-nya), dari mana pemulihan dapat mulai membaca.
+\end{definition}
+
+Dua aturan membuat log ini memadai. Aturan WAL: sebuah halaman ditulis ke disk hanya setelah setiap rekaman log yang menjelaskannya. Aturan commit: sebuah transaksi di-commit setelah rekaman commit-nya ada di disk, sehingga log di-flush hingga rekaman itu sebelum commit kembali. Pemulihan kemudian mengikuti tiga tahap ARIES, algoritma dari Mohan, Haderle, Lindsay, Pirahesh, dan Schwarz yang diterbitkan pada 1992, dirancang untuk steal dan no force, dan dipakai oleh IBM Db2 dan Microsoft SQL Server. % ledger: b3:mohan-1992, b3:aries-principles
+
+\begin{definition}[Pemulihan ARIES]\label{def:b3:transactions-and-recovery:aries}
+\emph{Analisis} membaca log dari \omterm{def:b3:transactions-and-recovery:wal}{checkpoint} terakhir dan membangun kembali tabel transaksi yang aktif saat crash, yaitu \emph{transaksi yang kalah}, dan \omterm{def:b3:virtual-memory:paging}{tabel halaman} kotor. \emph{Redo} mengulang sejarah: dimulai dari recLSN terkecil, ia menerapkan ulang setiap pembaruan dan CLR yang page LSN-nya menunjukkan bahwa ia belum ada di halamannya, termasuk rekaman milik transaksi yang kalah. \emph{Undo} membatalkan transaksi yang kalah, dari rekaman yang terbaru, sambil menulis CLR untuk setiap pembaruan yang dibatalkannya; \code{undo_next} dari CLR menunjuk ke rekaman berikutnya yang harus di-undo, sehingga CLR yang dijumpai kemudian tidak pernah di-undo dua kali.
+\end{definition}
+
+Basis data mini \code{minidb.py} memiliki delapan item pada empat halaman, sebuah buffer pool yang steal dan tidak force, log yang di-flush oleh aturan WAL dan saat commit, rollback dengan CLR, dan \omterm{def:b3:transactions-and-recovery:wal}{checkpoint}. Setiap penulisan ke disk simulasinya, baik rekaman log maupun halaman, adalah sebuah kejadian yang setelahnya disk disalin: crash setelah kejadian itu hanya meninggalkan salinan tersebut.
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/minidb.py}{132}{166}{Undo: rekaman transaksi yang kalah dari yang terbaru, setiap pembaruan dibatalkan dan dicatat sebagai CLR; crash selama pemulihan disuntikkan sebelum sebuah CLR.}\label{lst:b3:transactions-and-recovery:undo}
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/crash_all.py}{10}{33}{Beban kerja: lima transaksi, dua halaman yang di-steal, sebuah \omterm{def:b3:transactions-and-recovery:wal}{checkpoint}, sebuah rollback, dua commit; $T_4$ dan $T_5$ tidak pernah di-commit.}\label{lst:b3:transactions-and-recovery:workload}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/crash_all.txt}{Crash setelah masing-masing dari 23 penulisan ke disk, dipulihkan setiap kali: selalu penulisan transaksi yang di-commit dan tidak ada yang lain. Sebelum pemulihan hanya dua disk paling awal yang benar. Crash kedua selama undo, pada masing-masing dari 59 titik, juga dapat pulih.}\label{out:b3:transactions-and-recovery:crash}
+
+\begin{theorem}[Pemulihan benar]\label{thm:b3:transactions-and-recovery:recovery}
+Misalkan transaksi memegang kunci eksklusif mereka hingga akhir, seperti pada \omterm{def:b3:transactions-and-recovery:2pl}{strict two-phase locking}, dan misalkan aturan WAL dan commit berlaku. Setelah crash pada saat apa pun, analisis, redo, dan undo membiarkan setiap item dengan nilai penulisan terakhir terhadapnya oleh transaksi yang rekaman commit-nya ada di disk, atau nilai awalnya jika tidak ada.
+\end{theorem}
+
+\begin{proof}
+\emph{Setelah redo, setiap halaman memuat efek setiap pembaruan dan CLR yang tahan lama, sesuai urutan log.} Sebuah halaman di disk memuat efek dari rekaman dengan LSN tidak melebihi page LSN-nya, yang semuanya tahan lama menurut aturan WAL. Rekaman tahan lama $r$ dari halaman $P$ yang tidak ada di disk memiliki $\mathit{lsn}(r)$ di atas page LSN $P$, sehingga $P$ kotor sejak $r$: entah $P$ ada dalam \omterm{def:b3:virtual-memory:paging}{tabel halaman} kotor \omterm{def:b3:transactions-and-recovery:wal}{checkpoint} dengan recLSN yang tidak lebih besar dari $\mathit{lsn}(r)$, atau ia bersih pada saat \omterm{def:b3:transactions-and-recovery:wal}{checkpoint}, $r$ datang kemudian, dan analisis menambahkan $P$ dengan recLSN yang tidak lebih besar dari $\mathit{lsn}(r)$. Redo membaca dari recLSN terkecil, menemui $r$ dan menerapkannya, karena page LSN $P$ berada di bawah $\mathit{lsn}(r)$; rekaman yang sudah ada di halaman dilewati oleh uji yang sama. Rekaman yang tidak ada di disk saat crash juga tidak mencapai halaman mana pun, menurut aturan WAL.
+
+\emph{Transaksi yang kalah tepat adalah transaksi dengan pembaruan tahan lama dan tanpa rekaman commit atau end yang tahan lama.} Ini yang dihitung analisis dari tabel \omterm{def:b3:transactions-and-recovery:wal}{checkpoint} dan rekaman setelahnya.
+
+\emph{Setelah undo, setiap item memiliki nilai yang benar.} Ambil sebuah item $x$. Karena kunci eksklusif dipegang hingga akhir, penulisan terhadap $x$ datang dalam blok, satu transaksi pada satu waktu; masing-masing blok berakhir pada commit transaksi itu atau pada rollback-nya yang lengkap melalui CLR sebelum ada yang lain menulis $x$. Setelah redo, $x$ memuat penulisan tahan lama terakhir terhadapnya. Jika penulisan itu milik transaksi yang di-commit, atau pada rollback yang sudah selesai, $x$ sudah benar: rollback yang selesai mengembalikan nilai sebelum bloknya. Jika tidak, blok terakhir milik sebuah transaksi yang kalah $L$, mungkin sudah sebagian di-rollback. Undo mengikuti rantai $L$ dari rekaman terakhirnya; \code{undo_next} dari CLR melewati pembaruan yang sudah di-undo, dan setiap pembaruan $x$ yang tersisa di-undo dalam urutan LSN yang menurun, berakhir pada nilai sebelum penulisan pertama $L$ terhadap $x$: nilai yang ditinggalkan blok sebelumnya, yang benar berdasarkan argumen yang sama. Membatalkan beberapa transaksi yang kalah dari rekaman terbaru tidak pernah bercampur secara keliru, karena selama aktif penulisan mereka menyentuh item yang tidak beririsan.
+\end{proof}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/recovery_trace.txt}{Log tahan lama pada crash 22, setelah halaman 3 ditulis, keempat halaman di disk, dan ketiga tahapnya. Redo menerapkan ulang satu rekaman yang tidak ada di disk, penulisan yang di-commit oleh $T_2$ terhadap $d$; undo membatalkan $T_4$ dan $T_5$.}\label{out:b3:transactions-and-recovery:trace}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=0.78cm, y=1cm, rec/.style={draw, minimum width=0.7cm, minimum height=0.55cm, inner sep=0pt}]
+  \foreach \i/\k in {1/u1,2/u2,3/u1,4/c1,5/e1,6/u3,7/u2,8/ck,9/u4,10/u3,11/clr,12/clr,13/e3,14/c2,15/e2,16/u5,17/u4} {
+    \node[rec] (r\i) at (\i,0) {\i};
+    \node[below=1pt of r\i] {\k};
+  }
+  \node[rec, fill=omDef!25] at (8,0) {8};
+  \draw[very thick, omThm] (17.55,-0.6) -- (17.55,0.6) node[above] {kegagalan};
+  \draw[-{Stealth}, thick] (8,0.45) -- node[above] {analisis} (17,0.45);
+  \draw[-{Stealth}, thick, omDef] (1,1.3) -- node[above] {redo dari recLSN terkecil, 1: hanya rekaman 7 yang diterapkan ulang} (17,1.3);
+  \draw[omDef] (1,1.3) -- (1,0.3);
+  \draw[-{Stealth}, thick, omThm] (17,-0.75) to[bend left=40] (16,-0.75);
+  \draw[-{Stealth}, thick, omThm] (16,-0.75) to[bend left=12] node[below] {undo: rekaman 17 ($T_4$), 16 ($T_5$), 9 ($T_4$)} (9,-0.75);
+\end{tikzpicture}
+\par\smallskip{\small Log dari jejak pemulihan, rekaman demi rekaman: $u_i$ pembaruan oleh $T_i$, $c_i$ commit, $e_i$ end, \textit{ck} \omterm{def:b3:transactions-and-recovery:wal}{checkpoint} (diarsir), \textit{clr} rekaman kompensasi dari rollback $T_3$. Analisis membaca dari \omterm{def:b3:transactions-and-recovery:wal}{checkpoint}, redo dari LSN 1, dan undo menelusuri kembali pembaruan transaksi yang kalah 17, 16, dan 9.}
+\end{omfigure}
+
+Jejak ini menunjukkan mengapa redo juga mengulang riwayat transaksi yang kalah. Rekaman 9, penulisan oleh $T_4$ atas $g$, sudah ada di disk, begitu pula rekaman 16; jika salah satunya hilang, redo akan menerapkannya kembali, sehingga undo, yang menulis nilai lama yang dicatat $T_4$ dan $T_5$, mulai dari keadaan yang digambarkan log. Redo yang melewati keduanya akan tetap benar di sini, tetapi latihan~\ref{exo:b3:transactions-and-recovery:5} menemukan satu crash saat melewati CLR transaksi yang kalah membuat nilai menjadi salah.
+
+\section{Latihan}\label{sec:b3:transactions-and-recovery:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:1}
+Gambarkan \omterm{def:b3:transactions-and-recovery:schedule}{graf presedensi} tiap jadwal dan katakan apakah jadwal itu serialisabel konflik; jika ya, berikan urutan serial yang ekuivalen.\newline (a)~$R_1(A)\,R_2(B)\,W_1(B)\,W_2(A)$.\newline (b)~$R_1(A)\,W_1(A)\,R_2(A)\,R_1(B)\,W_1(B)\,W_2(B)$.\newline (c)~$R_2(A)\,R_1(B)\,W_2(A)\,R_3(A)\,W_1(B)\,W_3(B)\,R_2(B)$.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:2}
+Manakah dari jadwal berikut yang dapat dijalankan oleh penjadwal \omterm{def:b3:transactions-and-recovery:2pl}{strict two-phase locking} pada \cref{lst:b3:transactions-and-recovery:twopl} persis seperti tertulis, dengan $C_i$ adalah commit $T_i$? (a)~$R_1(A)\,R_2(A)\,W_1(B)\,W_2(C)\,C_1\,C_2$. (b)~$R_1(A)\,W_2(A)\,C_1\,C_2$. (c)~$W_1(A)\,C_1\,R_2(A)\,W_2(A)\,C_2$. (d)~jadwal \emph{interleaved} dari \cref{out:b3:transactions-and-recovery:schedules} yang diikuti $C_1\,C_2$. Apa yang diperlihatkan (d) tentang teorema \omterm{def:b3:transactions-and-recovery:2pl}{two-phase locking}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:3}
+Sebutkan anomali yang ditunjukkan tiap jejak, dengan $x$ dan $y$ bernilai 10 di awal. (a)~$T_1$ menulis $x = 20$; $T_2$ membaca $x = 20$; $T_1$ melakukan rollback. (b)~$T_1$ membaca $x = 10$; $T_2$ menulis $x = 20$ dan melakukan commit; $T_1$ membaca $x = 20$. (c)~$T_1$ menghitung baris dengan \code{copies > 0}: 3; $T_2$ menyisipkan baris seperti itu dan melakukan commit; $T_1$ menghitung lagi: 4. (d)~$T_1$ dan $T_2$ masing-masing membaca $x + y = 20$, yang harus tetap paling sedikit 10, dan masing-masing mengurangi item yang berbeda sebesar 10; keduanya melakukan commit.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:4}
+Tanpa melihat \cref{out:b3:transactions-and-recovery:sqlite}, prediksikan untuk setiap mode jurnal langkah mana dari \cref{lst:b3:transactions-and-recovery:sqlite} yang gagal, dan apa yang dikembalikan oleh ketiga pembacaan B. Jelaskan setiap kegagalan dengan kunci SQLite, dan mengapa commit A diulang hanya dalam satu mode.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:5}
+\code{ex5_redo.py} memulihkan dengan tahap redo yang hanya menerapkan ulang rekaman transaksi yang sudah commit, karena transaksi lain toh akan di-undo. Jalankan pada setiap titik crash dari \cref{lst:b3:transactions-and-recovery:workload}. Pada crash mana ia salah, item mana yang salah, dan mengapa? Mengapa jalan pintas itu benar jika halaman tidak pernah dicuri?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:6}
+Tulis \code{WaitDie}, subkelas dari penjadwal pada \cref{lst:b3:transactions-and-recovery:twopl} yang metode \code{on_wait}-nya menerapkan wait–die, dengan nomor transaksi menjadi timestamp-nya. Uji bahwa setiap penungguan yang diizinkannya adalah penungguan transaksi yang lebih tua terhadap transaksi yang lebih muda, pada program acak, dan hitung berapa banyak interleaving soal dokter yang di dalamnya ia membatalkan sebuah transaksi.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:7}
+Tunjukkan bahwa jadwal \emph{penulisan buta} dari \cref{out:b3:transactions-and-recovery:schedules} serialisabel tampilan tetapi tidak serialisabel konflik. Lalu buktikan bahwa setiap jadwal serialisabel konflik juga serialisabel tampilan.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:8}
+Dua transaksi masing-masing membaca lalu menulis item $x_1, \ldots, x_k$ dalam urutan ini. Hitung dengan tangan interleaving-nya yang serialisabel untuk $k = 1$. Buktikan bahwa sebuah interleaving serialisabel konflik tepat ketika, pada setiap item, kedua operasi satu transaksi keduanya mendahului operasi transaksi lain, dan transaksi yang sama didahulukan pada setiap item. Hitung dengan program untuk $k \le 4$.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:9}
+Buktikan bahwa setiap jadwal yang dihasilkan oleh \omterm{def:b3:transactions-and-recovery:2pl}{strict two-phase locking} dapat dipulihkan dan tidak memiliki \omterm{def:b3:transactions-and-recovery:2pl}{abort berantai}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:transactions-and-recovery:10}
+Buktikan bahwa wait–die tidak pernah membiarkan \omterm{def:b3:concurrency:deadlock}{deadlock} terbentuk, dan bahwa jika transaksi yang dibatalkan dimulai ulang dengan timestamp aslinya, setiap transaksi akhirnya melakukan commit, dengan asumsi bahwa setiap transaksi, begitu memegang semua kuncinya, selesai dalam waktu berhingga. Apakah hal yang sama berlaku untuk wound–wait?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:transactions-and-recovery:11}
+Buktikan bahwa pemulihan bersifat \omterm{def:b3:file-systems:consistency}{idempoten} terhadap crash selama pemulihan: jika pemulihan itu sendiri mengalami crash setelah menulis beberapa CLR, pemulihan baru dari log yang diperpanjang memberikan hasil yang sama dengan satu pemulihan yang tidak terganggu. \code{crash_all.py} memeriksanya pada 59 titik.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:transactions-and-recovery:12}
+Buktikan bahwa \omterm{def:b3:transactions-and-recovery:mvcc}{snapshot isolation} tidak pernah mengizinkan lost update: dua transaksi konkuren yang keduanya membaca suatu item dan menulisnya tidak dapat keduanya melakukan commit. Tunjukkan dengan jadwal dokter bahwa \omterm{def:b3:transactions-and-recovery:mvcc}{snapshot isolation} mengizinkan write skew. Lalu buktikan kondisi di balik \omterm{def:b3:transactions-and-recovery:mvcc}{serializable snapshot isolation}: jika suatu eksekusi di bawah \omterm{def:b3:transactions-and-recovery:mvcc}{snapshot isolation} tidak serialisabel, ada transaksi yang memiliki antidependensi baca–tulis masuk dan satu keluar, keduanya dengan transaksi konkuren.
+\end{exercise}
+
+\section{Soal akhir pekan}\label{sec:b3:transactions-and-recovery:problem}
+
+\begin{problem}[{Soal akhir pekan --- Dua dokter jaga di klinik Brenmoor}]\label{pb:b3:transactions-and-recovery:1}
+Aturan klinik Brenmoor adalah bahwa setidaknya satu dari dua dokternya, Alice dan Bob, sedang jaga malam. Jadwal jaga berupa tabel dengan satu baris per dokter; dokter yang berhenti jaga menjalankan transaksi empat langkah: baca baris Alice, baca baris Bob, ubah baris sendiri menjadi tidak jaga jika keduanya sedang jaga, lalu commit. Suatu malam kedua dokter meminta berhenti jaga pada saat yang sama. Soal ini menjalankan setiap interleaving dari kedua transaksi mereka di bawah beberapa protokol dan menghitung malam ketika aturan dilanggar.
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/doctors.py}{18}{37}{Satu interleaving di bawah \omterm{def:b3:transactions-and-recovery:mvcc}{snapshot isolation}; dengan \code{materialise}, kedua transaksi juga menulis satu baris bersama.}\label{lst:b3:transactions-and-recovery:doctors}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/doctors.txt}{Setiap interleaving dari kedua transaksi di bawah empat protokol: seberapa sering tidak ada dokter yang tersisa jaga, dan seberapa sering sebuah transaksi dibatalkan.}\label{out:b3:transactions-and-recovery:doctors}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian I --- Invarian.}
+\begin{enumerate}
+  \item Tulis kedua transaksi sebagai jadwal baca dan tulis, $T_1$ untuk Alice dan $T_2$ untuk Bob, dengan penulisan yang bersyarat.
+  \item Tunjukkan bahwa setiap transaksi sendiri tetap menjaga aturan tersebut.
+  \item Tunjukkan bahwa kedua urutan serial menjaga aturan itu, dan katakan apa yang didapati setiap dokter pada masing-masing urutan.
+  \item Berapa banyak interleaving dari kedua transaksi, dihitung sebagai urutan dari kedelapan langkah mereka?
+  \item Berapa banyak di antaranya yang serial?
+  \item Gambarkan \omterm{def:b3:transactions-and-recovery:schedule}{graf presedensi} interleaving $R_1(A)\,R_2(A)\,R_1(B)\,R_2(B)\,W_1(A)\,W_2(B)$. Apakah ia serialisabel?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian II --- Setiap interleaving.}
+\begin{enumerate}[resume]
+  \item Di bawah \omterm{def:b3:transactions-and-recovery:mvcc}{snapshot isolation}, pada interleaving mana setiap dokter melihat kedua dokter sedang jaga?
+  \item Mengapa first committer wins tidak pernah terpicu di sini?
+  \item Berapa banyak interleaving yang melanggar aturan di bawah \omterm{def:b3:transactions-and-recovery:mvcc}{snapshot isolation}, menurut \cref{out:b3:transactions-and-recovery:doctors}? Jelaskan angka itu.
+  \item Di bawah \omterm{def:b3:transactions-and-recovery:2pl}{strict two-phase locking}, mengapa tidak ada interleaving yang melanggar aturan?
+  \item Pada interleaving mana \omterm{def:b3:concurrency:deadlock}{deadlock} terjadi, dan ada berapa banyak?
+  \item Mengapa interleaving lainnya berjalan tanpa \omterm{def:b3:concurrency:deadlock}{deadlock}?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian III --- Anomalinya.}
+\begin{enumerate}[resume]
+  \item Sebutkan anomalinya, dan berikan dua antidependensi baca–tulis dari satu malam yang dilanggar.
+  \item Mengapa pemeriksaan dirty read, non-repeatable read, dan phantom dari suatu tingkat isolasi tidak melihatnya?
+  \item Apakah SQLite dalam mode WAL akan mengizinkannya, dengan setiap transaksi dimulai dengan \code{BEGIN} biasa? Dengan \code{BEGIN IMMEDIATE}?
+  \item Bagaimana pemicu seperti \cref{lst:b3:transactions-and-recovery:trigger} menghadapi anomali ini di bawah \omterm{def:b3:transactions-and-recovery:mvcc}{snapshot isolation}?
+  \item Misalkan aturan itu diperiksa dengan kueri \code{count(*) WHERE on_call} dan dokter ketiga dapat disisipkan. Anomali mana yang akan terlewat oleh kunci pada kedua baris yang ada?
+  \item Kunci mana yang akan menghentikannya?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian IV --- Perbaikannya.}
+\begin{enumerate}[resume]
+  \item Materialisasikan konflik: kedua transaksi juga menulis satu baris bersama dari jadwal jaga. Mengapa \omterm{def:b3:transactions-and-recovery:mvcc}{snapshot isolation} sekarang membatalkan 68 interleaving dan tidak melanggar satu pun?
+  \item \omterm{def:b3:transactions-and-recovery:mvcc}{Serializable snapshot isolation} membatalkan 68 yang sama tanpa baris tambahan itu. Transaksi mana yang dibatalkan oleh \code{mvcc.py}, dan mengapa?
+  \item Bandingkan dengan \omterm{def:b3:transactions-and-recovery:2pl}{two-phase locking}: 48 pembatalan. Mengapa lebih sedikit?
+  \item Di bawah wait–die, latihan~\ref{exo:b3:transactions-and-recovery:6} menghitung 52. Mengapa lebih banyak daripada 48?
+  \item Perbaikan mana yang akan kamu pilih untuk klinik itu, yang menjalankan transaksi ini dua kali setiap malam?
+  \item Simpulkan: dari 70 interleaving, berapa banyak yang dilanggar \omterm{def:b3:transactions-and-recovery:mvcc}{snapshot isolation}, berapa banyak yang dilanggar perbaikan, dan berapa biaya pembatalannya?
+\end{enumerate}
+\end{problem}

@@ -1,0 +1,301 @@
+\chapter{软件安全}\label{ch:b3:software-security}
+
+密码学保护程序之间传输途中的数据。大多数攻击并不破解它，而是绕过它，直接通过程序本身实施。登录台在复制用户名时不检查长度，用拼接文本的方式构造 SQL 查询，把输入的评论按原样显示在页面上，服务按请求办事却拥有超出请求者的权限：这些都是编程错误，并由此变成入侵的途径。本章取图书馆自带的两个玩具程序，即用 C 写的登录台和用 Python 写的小型网络应用，找出每个错误，展示它究竟允许什么，并加以修复。每一次攻击都只在本章的代码上运行，在读者自己的机器上进行，不针对其他任何对象：理解攻击，正是为了写出能抵御它的代码。
+
+\begin{recall}
+函数的局部变量位于其\omterm{def:b3:code-generation:frame}{栈帧}之中，在保存的帧指针和返回地址之下。越过数组末尾的写入即为缓冲区溢出：这是未定义行为，编译器可以假定它永远不会发生，而 AddressSanitizer 会在运行时报告它（第~1~学年分册）。HTTP 请求携带 Cookie，服务器借助它识别再次访问的浏览器（十年级和第~2~学年分册）。SQL 查询来自第~1~学年分册，Rust 的受检索引来自第~2~学年分册，\omterm{def:b3:public-key-cryptography:passwords}{口令哈希}则来自\cref{ch:b3:public-key-cryptography}。
+\end{recall}
+
+\section{威胁模型}\label{sec:b3:software-security:threat}
+
+\begin{definition}[威胁模型、资产、攻击者、信任边界、攻击面]\label{def:b3:software-security:threat}
+\emph{威胁模型}\index{威胁模型}是对一个系统必须保护什么、需要防范谁、以及它可能如何受到攻击的书面描述。\emph{资产}\index{资产}是系统必须保护的、有价值的东西：数据、服务、声誉等。\emph{攻击者}\index{攻击者}是想要损害某项资产的人，由其目标及其能做的事描述，即其\omterm{def:b3:symmetric-cryptography:security}{攻击模型}（\cref{def:b3:symmetric-cryptography:security}）。\emph{信任边界}\index{信任边界}是系统中的一条界线，数据或命令经由它从信任度较低的部分传到信任度较高的部分。\emph{攻击面}\index{攻击面}是攻击者能够向系统发送数据或命令的所有位置的集合。
+\end{definition}
+
+图书馆的网络应用允许读者登录、阅读和发表评论，以及续借图书。其\omterm{def:b3:software-security:threat}{资产}包括账户及其口令、借阅记录、评论和应用的文件；其\omterm{def:b3:software-security:threat}{攻击者}包括网络上的外部人员，更常见的则是拥有账户、想要获得超出读者权限的人。来自浏览器的每个请求都跨越一条\omterm{def:b3:software-security:threat}{信任边界}；交给数据库、操作系统的 shell 或文件系统的每个值同样如此，因为它们会解释所收到的内容。STRIDE 清单列出了在每条边界上应当排查的六类威胁：冒充身份、篡改数据、否认操作、信息泄露、拒绝服务和权限提升。 % ledger: b3:stride
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, node distance=0.6cm and 1.1cm, b/.style={draw, rounded corners=2pt, fill=omDef!8, minimum height=0.7cm, align=center}, st/.style={draw, fill=black!5, minimum height=0.7cm, align=center}, ar/.style={-{Stealth}, thick}]
+  \node[b] (ada) {阿达的浏览器};
+  \node[b, below=of ada, fill=omThm!12] (eve) {伊芙的浏览器};
+  \node[b, right=2.1cm of $(ada)!0.5!(eve)$, minimum height=2.2cm, text width=2.4cm] (app) {网络应用 \\ （Python 进程）\\ 会话、路由};
+  \node[st, right=2.6cm of app, yshift=1.1cm] (db) {SQLite\\ 数据库};
+  \node[st, right=2.6cm of app] (fs) {公开文件};
+  \node[st, right=2.6cm of app, yshift=-1.1cm] (sh) {命令解释器};
+  \draw[ar] (ada) -- (app); \draw[ar] (eve) -- (app);
+  \draw[ar] (app) -- node[pos=0.7, above, sloped, font=\footnotesize] {SQL} (db.west);
+  \draw[ar] (app) -- node[pos=0.7, above, font=\footnotesize] {路径} (fs);
+  \draw[ar] (app) -- node[pos=0.7, below, sloped, font=\footnotesize] {命令} (sh.west);
+  \draw[omThm, dashed, very thick] ($(app.west)+(-0.55,1.6)$) -- ($(app.west)+(-0.55,-1.6)$) node[below, font=\footnotesize] {网络};
+  \draw[omThm, dashed, very thick] ($(app.east)+(0.6,1.6)$) -- ($(app.east)+(0.6,-1.6)$) node[below, font=\footnotesize, align=center] {解释器};
+\end{tikzpicture}
+\par\smallskip{\small 玩具应用的数据流及其\omterm{def:b3:software-security:threat}{信任边界}（虚线所示）。来自浏览器的数据跨越第一条边界；应用传给数据库、文件系统或 shell 的文本跨越第二条边界，并在那里由另一个程序加以解释。}
+\end{omfigure}
+
+\section{内存安全错误及其防御}\label{sec:b3:software-security:memory}
+
+登录台是一个 C 程序。其 \code{check} 函数用 \code{strcpy} 把输入的用户名复制到一个 16 字节的数组中，它一直复制到结尾的零字节为止，无论它离得多远。
+
+\omcode{code/bachelor-3/29-software-security/listings/toy_login.c}{7}{13}{登录台的 check 函数。程序的任何地方都从未把标志 \code{is_admin} 设为 1。}\label{lst:b3:software-security:login}
+
+\begin{definition}[栈溢出、整数溢出漏洞]\label{def:b3:software-security:memory}
+\emph{栈溢出}\index{栈溢出}是发生在\omterm{def:b3:code-generation:frame}{栈帧}中的缓冲区溢出，它覆盖该\omterm{def:b3:code-generation:frame}{栈帧}中的其他数据：另一个局部变量、保存的帧指针或返回地址。\emph{整数溢出漏洞}\index{整数溢出漏洞}是在大小或索引计算中发生的算术溢出，它使后续的检查或分配使用错误的、通常偏小的值。
+\end{definition}
+
+字节落在何处，取决于编译器构造的\omterm{def:b3:code-generation:frame}{栈帧}。\code{check} 的反汇编结果即可说明这一点。
+
+\omoutput{code/bachelor-3/29-software-security/outputs/frame.txt}{普通构建中，\code{is_admin} 位于 \texttt{-0x4(\%rbp)}，\code{name} 位于 \texttt{-0x20(\%rbp)}。带栈保护器的构建把 \code{is_admin} 移到数组之下，位于 \code{-0x24}，并把金丝雀存放在 \code{-0x8}。}\label{out:b3:software-security:frame}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, x=1cm, y=0.13cm, cell/.style={draw, minimum width=2.9cm, anchor=south west, inner sep=0pt}]
+  \foreach \x/\t in {0/{plain build}, 6.9/{with the stack protector}} \node[font=\small\bfseries] at (\x+1.45,50) {\t};
+  % plain: offsets from rbp, top is higher addresses
+  \draw[fill=black!8] (0,40) rectangle (2.9,48) node[midway] {返回地址};
+  \draw[fill=black!8] (0,32) rectangle (2.9,40) node[midway] {保存的 rbp};
+  \draw[fill=omThm!20] (0,28) rectangle (2.9,32) node[midway] {\code{is_admin}};
+  \draw[fill=white] (0,16) rectangle (2.9,28) node[midway] {内边距，12 字节};
+  \draw[fill=omDef!15] (0,0) rectangle (2.9,16) node[midway] {\code{name[16]}};
+  \foreach \y/\l in {32/{rbp}, 28/{$-4$}, 16/{$-16$}, 0/{$-32$}} \node[anchor=east] at (0,\y) {\l};
+  \draw[-{Stealth}, thick, omThm] (3.2,0) -- (3.2,30) node[midway, right, align=left] {strcpy 向高地址写入 \\ 第 28 字节 \\ 即 \code{is_admin}};
+  % canary
+  \begin{scope}[xshift=6.9cm]
+  \draw[fill=black!8] (0,40) rectangle (2.9,48) node[midway] {返回地址};
+  \draw[fill=black!8] (0,32) rectangle (2.9,40) node[midway] {保存的 rbp};
+  \draw[fill=omThm!35] (0,24) rectangle (2.9,32) node[midway] {栈金丝雀};
+  \draw[fill=white] (0,16) rectangle (2.9,24) node[midway] {内边距，8 字节};
+  \draw[fill=omDef!15] (0,0) rectangle (2.9,16) node[midway] {\code{name[16]}};
+  \draw[fill=omThm!20] (0,-4) rectangle (2.9,0) node[midway] {\code{is_admin}};
+  \foreach \y/\l in {32/{rbp}, 24/{$-8$}, 0/{$-32$}, -4/{$-36$}} \node[anchor=east] at (0,\y) {\l};
+  \draw[-{Stealth}, thick, omThm] (3.2,0) -- (3.2,26) node[midway, right, align=left] {第 24 字节起 \\ 为栈金丝雀};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small 两种构建中 \code{check} 的\omterm{def:b3:code-generation:frame}{栈帧}，取自\cref{out:b3:software-security:frame}，偏移量以字节计、相对于帧指针。在普通构建中，名字的第 29 个字节会落入 \code{is_admin}；带保护器时，数组紧挨在金丝雀之下，而标志位于数组之下，溢出够不着它。}
+\end{omfigure}
+
+因此，输入的第 29 个字节落在 \code{is_admin} 的低字节中，28 字节名字的结尾零字节也会落在那里，但无害。程序以五个名字运行；与本书中所有已编译的程序一样，所截取的运行都关闭了\omterm{def:b3:software-security:defences}{地址空间布局随机化}，而这一攻击本来也用不着它。
+
+\omoutput{code/bachelor-3/29-software-security/outputs/toy_login.txt}{长度为 16、17 和 28 字节的名字已经越过数组写入，但没有可见效果。29 字节的名字则打开了管理员登录台。}\label{out:b3:software-security:login}
+
+输出中没有任何迹象表明前面的溢出已经发生：未定义行为不一定会显现出来。AddressSanitizer 借助其影子内存标记每个数组周围的字节，它在第一处溢出即 16 字节名字处停下，该名字的结尾零字节是第 17 个字节。
+
+\omoutput[1-9,14-18]{code/bachelor-3/29-software-security/outputs/toy_login_asan.txt}{同一输入在 AddressSanitizer 下的结果：在\omterm{def:b3:code-generation:frame}{栈帧}偏移 48 处写入 17 字节，刚好越过 \code{name}，后者占据偏移 32 至 47。}\label{out:b3:software-security:asan}
+
+伊莱亚斯·莱维的文章“Smashing the Stack for Fun and Profit”于 1996 年以笔名 Aleph One 发表，描述了一次溢出如何覆盖返回地址，使函数返回到\omterm{def:b3:software-security:threat}{攻击者}选择的代码中。 % ledger: b3:aleph-one-1996
+早在 1988 年 11 月，莫里斯蠕虫就曾部分地借助网络服务 finger 守护进程中的一处缓冲区溢出而扩散。 % ledger: b3:morris-worm-1988
+此后，防御措施陆续积累起来，每一种都针对此类攻击的某一步。
+
+\begin{definition}[栈金丝雀、地址空间布局随机化、不可执行内存、控制流完整性]\label{def:b3:software-security:defences}
+\emph{栈金丝雀}\index{栈金丝雀}是编译器在函数入口处存放于其数组与所保存寄存器之间的一个值，并在出口处加以检查，若该值已被改变则终止程序。\emph{地址空间布局随机化}\index{地址空间布局随机化}（ASLR）在每次运行时把栈、堆、库和程序加载到随机地址，使\omterm{def:b3:software-security:threat}{攻击者}无法得知代码或数据的位置。\emph{不可执行内存}\index{不可执行内存}把栈和堆标记为不可执行，使写入其中的字节不能作为指令运行。\emph{控制流完整性}\index{控制流完整性}（CFI）在运行时检查每一条间接跳转、调用和返回是否都转向程序代码所允许的目标。
+\end{definition}
+
+StackGuard 于 1997 年引入了\omterm{def:b3:software-security:defences}{栈金丝雀}，并于 1998 年发表。GCC 的 \code{-fstack-protector} 保护那些含有 8 字节或更大数组的函数，\code{-fstack-protector-all} 则保护所有函数；一旦发现金丝雀被覆盖，程序便以一条消息结束。 % ledger: b3:stackguard-1998, b3:gcc-stack-protector
+PaX 项目于 2001 年 7 月发表了首个面向 Linux 的 ASLR。 % ledger: b3:pax-aslr-2001
+
+\omoutput{code/bachelor-3/29-software-security/outputs/toy_login_canary.txt}{每个函数都带有金丝雀：28 字节的名字覆盖了金丝雀，函数退出时的检查以信号 6（abort）结束程序，早于 \code{check} 返回。}\label{out:b3:software-security:canary}
+
+金丝雀只能在溢出之后、函数退出时才发现溢出；它无法阻止改变了退出之前所用变量的溢出。这里，编译器还把标志移到了数组之下，正是这一点使它得以幸免。修复办法是在复制之前检查长度，或改用接受目标缓冲区大小的函数。
+
+\omcode{code/bachelor-3/29-software-security/listings/toy_login_fixed.c}{7}{17}{复制之前检查长度：名字及其结尾零字节必须能放入数组。}\label{lst:b3:software-security:fixed}
+
+\omoutput{code/bachelor-3/29-software-security/outputs/toy_login_fixed.txt}{同样的五个名字：每个 16 字节或更长的名字都在复制之前被拒绝，登录台仍只给读者权限。}\label{out:b3:software-security:fixed}
+
+在任何复制之前，大小也可能算错。一个文件读取器用 32 位计算 \code{count * sizeof(loan)}，为 $2^{29} + 1$ 条记录只分配了 8 字节，因为 $(2^{29} + 1) \cdot 8 = 2^{32} + 8$ 回绕为 8，随后却按 \code{count} 所指定的数量写入记录。
+
+\omoutput[1-6,11-14]{code/bachelor-3/29-software-security/outputs/short_alloc.txt}{整数溢出，随后是它引起的堆溢出，发生在第二条记录处：AddressSanitizer 报告了一次刚好越过 8 字节区域的写入。}\label{out:b3:software-security:shortalloc}
+
+Rust 从根源上消除了这一错误：索引和切片都会受到检查，放不下的复制会使程序以恐慌停止，这发生在任何字节被写到数组之外之前。
+
+\omcode{code/bachelor-3/29-software-security/listings/bounds.rs}{7}{13}{同一复制操作的 Rust 版本：若名字长于 16 字节，\code{name[..typed.len()]} 会触发恐慌。}\label{lst:b3:software-security:bounds}
+
+\omoutput{code/bachelor-3/29-software-security/outputs/bounds.txt}{16 字节的名字恰好放下，因为 Rust 字符串不需要结尾零字节；17 字节的名字则触发恐慌。恐慌消息由一个钩子打印，该钩子省略了线程编号。}\label{out:b3:software-security:bounds}
+
+检查只需几条指令，\omterm{def:b3:software-security:defences}{栈金丝雀}再多几条；AddressSanitizer 是一种调试工具，它使 \code{main} 的大小增加一倍以上，其文档给出的典型减速为 2 倍。 % ledger: b3:asan
+
+\omoutput[3-10]{code/bachelor-3/29-software-security/outputs/costs.txt}{各版本均以 \code{-O2} 编译：\code{main} 的指令（其中内联了 \code{check}）以及程序文件的大小。}\label{out:b3:software-security:costs}
+
+\section{注入与输入验证}\label{sec:b3:software-security:injection}
+
+\begin{definition}[SQL注入、参数化查询、命令注入、路径遍历]\label{def:b3:software-security:injection}
+当\omterm{def:b3:software-security:threat}{攻击者}提供的文本被粘贴进 SQL 语句的文本中，从而改变语句本身而不是充当其中的一个值时，即发生\emph{SQL注入}\index{SQL注入}。\emph{参数化查询}\index{参数化查询}将带占位符的语句与各个值分开发送，使数据库在看到任何值之前就已解析语句。\emph{命令注入}\index{命令注入}是把命令行交给 shell 时出现的同类错误。\emph{路径遍历}\index{路径遍历}是\omterm{def:b3:software-security:threat}{攻击者}提供的文件名，与目录拼接后指向目录之外的文件，例如使用 \code{..}。
+\end{definition}
+
+\omcode{code/bachelor-3/29-software-security/listings/login_sql.py}{17}{27}{两种登录方式：一种把输入的用户名拼进 SQL 文本，另一种把用户名和哈希值作为参数传入。为使篇幅简短，示例程序使用普通的 SHA-256，而不用真实系统所需的慢速加盐哈希。}\label{lst:b3:software-security:sql}
+
+\omoutput{code/bachelor-3/29-software-security/outputs/login_sql.txt}{用户名 \code{admin' --} 闭合了字符串，而 \code{--} 把语句的其余部分（即密码检查）变为注释。\omterm{def:b3:software-security:injection}{参数化查询}则查找名称完全一致的用户，结果没有找到。}\label{out:b3:software-security:sql}
+
+Python 的 \code{sqlite3} 文档要求绑定值时始终使用占位符，而不要使用字符串格式化；\code{subprocess} 文档对于以 \code{shell=True} 运行的命令也给出了同样的警告。 % ledger: b3:web-defences
+
+\omoutput{code/bachelor-3/29-software-security/outputs/cmd_inject.txt}{使用 \code{shell=True} 时，标题中的分号开始了第二条命令，这里是一条无害的第二条 \code{echo} 命令；以参数列表传入时，标题则作为一个参数传给 \code{echo}。}\label{out:b3:software-security:cmd}
+
+\begin{definition}[输入验证、输出编码]\label{def:b3:software-security:validation}
+\emph{输入验证}\index{输入验证}在数据进入之处检查其是否具有预期的形式，最好依据允许内容的列表进行检查，并拒绝其余数据。\emph{输出编码}\index{输出编码}在数据离开、交给解释器之处，依照该解释器的语法改写数据，使每个字符都被当作数据读取：网页使用 HTML 转义，为 shell 加引号，为 SQL 使用占位符。
+\end{definition}
+
+二者互为补充：验证会拒绝对应用毫无意义的输入，例如借期为 $-3$ 周或名字长达 4\,000 个字符，但合法的名字仍可能包含引号，只有在使用之处、依照该处的语言进行编码，才能使其无害。
+
+\section{Web 漏洞及其修复}\label{sec:b3:software-security:web}
+
+\begin{definition}[跨站脚本攻击、跨站请求伪造、会话令牌]\label{def:b3:software-security:web}
+\emph{跨站脚本攻击}\index{跨站脚本攻击}（XSS）是指页面未经编码便包含了\omterm{def:b3:software-security:threat}{攻击者}提供的文本，使文本中的脚本以该网站的权限在其他用户的浏览器中运行。\emph{跨站请求伪造}\index{跨站请求伪造}（CSRF）是指另一网站上的页面使用户的浏览器向本站发送请求，浏览器会附带用户的 Cookie，于是本站以该用户的身份执行该请求。\emph{会话令牌}\index{会话令牌}是网站在登录后交给浏览器的随机值，通常保存在 Cookie 中，并在之后的每个请求中标识该会话。
+\end{definition}
+
+示例应用在 \code{127.0.0.1} 的端口 45291 上提供页面，使用 Python 的 \code{http.server}。其令牌由 \code{secrets} 生成。当 \code{safe=False} 时，它按输入的原样显示评论；当 \code{safe=True} 时，它用 \code{html.escape} 对评论进行转义，把 \code{<}、\code{>}、\code{&} 和引号转换为实体。 % ledger: b3:web-defences
+
+\omcode{code/bachelor-3/29-software-security/listings/webapp.py}{23}{33}{页面：评论（转义与否）以及携带会话 CSRF 令牌的表单。}\label{lst:b3:software-security:page}
+
+\omoutput{code/bachelor-3/29-software-security/outputs/xss_demo.txt}{伊芙的评论在不安全的应用中以脚本的形式出现在 Ada 的页面上，而在安全的应用中则以文本的形式出现。安全的应用还将会话 Cookie 标记为 \code{HttpOnly} 和 \code{SameSite=Strict}。}\label{out:b3:software-security:xss}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, node distance=0.5cm and 1.4cm, b/.style={draw, rounded corners=2pt, fill=omDef!8, align=center, minimum height=0.8cm}, ar/.style={-{Stealth}, thick}]
+  \node[b, fill=omThm!12] (eve) {伊芙发布 \\ \code{<script>...</script>}};
+  \node[b, right=of eve] (db) {应用存储 \\ 评论};
+  \node[b, right=of db] (page) {应用生成 \\ Ada 的页面};
+  \node[b, right=of page] (ada) {Ada 的浏览器 \\ 将其渲染};
+  \draw[ar] (eve) -- (db); \draw[ar] (db) -- (page); \draw[ar] (page) -- (ada);
+  \node[below=0.5cm of page, draw, omThm, very thick, rounded corners=2pt, align=center, font=\footnotesize] (esc) {此处转义（针对 HTML）：\\ \code{&lt;script&gt;}};
+  \draw[omThm, -{Stealth}] (esc) -- (page);
+\end{tikzpicture}
+\par\smallskip{\small 存储型\omterm{def:b3:software-security:web}{跨站脚本攻击}。评论存入数据库时是无害的；只有在被粘贴进 HTML 时才成为代码，因此必须在那里按该语境进行编码。}
+\end{omfigure}
+
+带有 \code{HttpOnly} 的 Cookie 无法被脚本读取，这限制了被注入的脚本能够窃取的内容；由服务器发送的内容安全策略告诉浏览器页面可以运行哪些脚本，它是防御此类注入的标准手段。两者都能减轻危害，但都不能取代编码。 % ledger: b3:web-defences
+
+针对 CSRF，应用在其每个表单中写入一个与会话绑定的随机令牌，并拒绝任何改变状态的请求，只要其表单未携带该令牌。另一网站上的页面可以使 Ada 的浏览器附带她的 Cookie 发出请求，但无法读取应用的页面，因而无从得知令牌。
+
+\omoutput{code/bachelor-3/29-software-security/outputs/csrf_demo.txt}{伪造的续借请求被不安全的应用执行，却被安全的应用拒绝；Ada 从应用表单中发出的正常请求在两者中均通过。}\label{out:b3:software-security:csrf}
+
+浏览器也会拒绝在来自其他网站的请求中发送 \code{SameSite=Strict} 的 Cookie；令牌检查并不依赖浏览器的帮助。
+
+\section{身份验证与访问控制}\label{sec:b3:software-security:access}
+
+身份验证确定发出请求的是谁：先是密码，按\cref{ch:b3:public-key-cryptography}中所述，与其慢速加盐哈希进行核对；再是\omterm{def:b3:software-security:web}{会话令牌}，它随机且足够长，只通过 HTTPS 发送，并在注销时失效。访问控制随后决定该用户可以做什么。
+
+\begin{definition}[访问控制矩阵、访问控制列表、能力、基于角色的访问控制]\label{def:b3:software-security:access}
+\emph{访问控制矩阵}\index{访问控制矩阵}的每一行对应一个主体（用户或进程），每一列对应一个对象（文件、路由或记录），每个单元格中记录该主体对该对象的权限。\emph{访问控制列表}\index{访问控制列表}（ACL）是矩阵的一列，与其对象存放在一起。\emph{能力}\index{能力（安全）}是一个不可伪造的引用，它标明一个对象及其上的某些权限；某主体所持有的全部能力构成它在矩阵中的一行。\emph{基于角色的访问控制}\index{基于角色的访问控制}将权限授予角色，例如读者或图书管理员，并将角色授予用户。
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=2.35cm, y=0.62cm]
+  \foreach \o [count=\j] in {loans.csv, fines.csv, ada-notes.txt, eve-notes.txt} \node[font=\footnotesize\ttfamily] at (\j,0) {\o};
+  \foreach \s [count=\i] in {ada, eve, export-service} \node[anchor=east, font=\footnotesize\ttfamily] at (0.45,-\i) {\s};
+  \foreach \i/\j/\r in {1/1/r, 1/3/rw, 2/1/r, 2/4/rw, 3/1/r, 3/2/rw, 3/3/w, 3/4/w} \node at (\j,-\i) {\r};
+  \foreach \i/\j in {1/2, 1/4, 2/2, 2/3} \node[black!40] at (\j,-\i) {--};
+  \draw[omThm, very thick, rounded corners=3pt] (1.55,0.45) rectangle (2.45,-3.45);
+  \draw[omDef, very thick, rounded corners=3pt] (0.5,-1.55) rectangle (4.5,-2.45);
+  \node[omThm, font=\footnotesize] at (2,-4.0) {fines.csv 的 ACL};
+  \node[omDef, font=\footnotesize, anchor=west] at (4.55,-2) {eve 的能力};
+\end{tikzpicture}
+\par\smallskip{\small 示例应用的\omterm{def:b3:software-security:access}{访问控制矩阵}。一列是某个对象的\omterm{def:b3:software-security:access}{访问控制列表}；一行则是其主体所持有的\omterm{def:b3:software-security:access}{能力}。}
+\end{omfigure}
+
+\omcode{code/bachelor-3/29-software-security/listings/acl.py}{24}{39}{导出服务把报告写入由调用者指定名称的文件。存在\omterm{def:b3:software-security:privilege}{混淆代理人}问题的版本只检查自身的权限；修复后的版本还检查调用者的权限。}\label{lst:b3:software-security:acl}
+
+\begin{definition}[最小权限、权限分离、混淆代理人]\label{def:b3:software-security:privilege}
+\emph{最小权限}\index{最小权限}使每个主体只拥有其合法用途所需的权限。\emph{权限分离}\index{权限分离}将一个程序划分为具有不同权限的若干部分，使暴露于\omterm{def:b3:software-security:threat}{攻击者}面前的部分所持权限很少。\emph{混淆代理人}\index{混淆代理人}是这样一种程序：它持有自身的权限，在代表权限较低的调用者行事时，对调用者所选择的对象使用这些权限，而调用者自己本不能访问该对象。
+\end{definition}
+
+萨尔泽与施罗德于 1975 年将\omterm{def:b3:software-security:privilege}{最小权限}列为其设计原则之一，哈代于 1988 年给\omterm{def:b3:software-security:privilege}{混淆代理人}命名，其案例来自一个编译器：它把输出写入由用户指定名称的文件，其中包括计费文件。 % ledger: b3:saltzer-schroeder-1975, b3:hardy-1988
+
+\omoutput{code/bachelor-3/29-software-security/outputs/acl.txt}{同一矩阵的两种读法：伊芙不能写入 \code{fines.csv}，但有\omterm{def:b3:software-security:privilege}{混淆代理人}问题的导出服务替她写入了；修复后的服务则拒绝。}\label{out:b3:software-security:acl}
+
+ACL 检查问错了问题：服务能否写入该文件？正确的问题是该请求是否被允许，而\omterm{def:b3:software-security:access}{能力}系统通过其构造本身即可回答这一问题：调用者把输出文件的\omterm{def:b3:software-security:access}{能力}交给代理人，且不能交出自己未持有的\omterm{def:b3:software-security:access}{能力}。
+
+\begin{dated}{2026}
+OWASP 的 Top Ten 是 Web 应用最关键安全风险的清单，首次发布于 2003 年，此后定期修订，最新版为 2025 年版。它是\omterm{def:b3:software-security:threat}{威胁模型}的一份有用检查清单，但不能代替\omterm{def:b3:software-security:threat}{威胁模型}。 % ledger: b3:owasp-top10
+\end{dated}
+
+\section{练习}\label{sec:b3:software-security:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:software-security:1}
+镇政府发布一份表单，居民可以在其中预订房间；预订信息存入数据库，职员在后台页面中审批，每晚运行的脚本通过电子邮件发送确认信息。请列出\omterm{def:b3:software-security:threat}{资产}、两个\omterm{def:b3:software-security:threat}{攻击者}，以及一次预订所跨越的\omterm{def:b3:software-security:threat}{信任边界}。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:software-security:2}
+读者的姓名出现在 HTML 页面中、HTML 属性内、URL 查询字符串中、SQL 查询中以及 shell 命令中。对每一处，说明应对姓名做何处理，并说明为什么仅在登录时进行验证是不够的。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:software-security:3}
+Ada 想让读书会在一周内读取她的一份笔记，并在之后再\omterm{def:b3:public-key-cryptography:certificate}{吊销}这一权限。请比较用\omterm{def:b3:software-security:access}{访问控制列表}和用\omterm{def:b3:software-security:access}{能力}来实现的做法。哪一种更容易知道谁能读取这份笔记？哪一种更容易\omterm{def:b3:public-key-cryptography:certificate}{吊销}？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:software-security:4}
+预测安全应用对评论 \code{Tom & Jerry's <b>"best"</b>} 在使用默认参数的 \code{html.escape} 处理后会打印什么。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:software-security:5}
+\code{serve_buggy} 在 \code{exercises/ex5_path.py} 中通过把请求的文件名拼接到公共文件夹上来提供文件。给出一个文件名，使其读取文件夹之外的文件，然后编写 \code{serve_fixed}，它解析路径、跟随符号链接，并拒绝文件夹之外的任何路径。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:software-security:6}
+为玩具应用编写 CSRF 检查：每个会话生成一个随机令牌；编写一个函数，以恒定时间比较表单中的令牌与会话中的令牌；再编写装饰器 \code{require_csrf}，拒绝没有令牌的会改变状态的请求。为什么比较必须在恒定时间内完成？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:software-security:7}
+由\cref{out:b3:software-security:frame}的后半部分，计算使金丝雀版本中止运行的最短姓名，并进行验证。是否存在任意长度的姓名，能让这一版本打开管理员台？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:software-security:8}
+证明\omterm{def:b3:software-security:injection}{参数化查询}不能改变其语句的结构：把语句建模为 SQL 分词器从带占位符的文本中产生的词元序列，并说明绑定的值在分词之后，在语法分析树中只以文字形式出现。为什么这一论证对字符串格式化不成立？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:software-security:9}
+解释 \code{count * sizeof(loan)} 在 \code{short_alloc.c} 中如何发生回绕，并编写 \code{alloc_loans(count)}，它拒绝任何大小放不进 32 位的计数。哪些计数会被拒绝？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:software-security:10}
+将文本内容中的 HTML 分词器建模为一台机器：它有一个数据状态，该状态把字符作为文本输出；还有若干状态，遇到 \code{<} 进入标签打开状态，遇到 \code{&} 进入字符引用状态。证明经过 \code{html.escape} 处理后，每个输入都逐字符地作为文本输出，且渲染得到的文本等于输入。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:software-security:11}
+为玩具应用设计\omterm{def:b3:software-security:privilege}{最小权限}角色，在访客、读者、图书管理员和管理员之间划分，涵盖以下路由：查看页面、发表评论、续借自己的借阅、续借任何借阅、删除评论、导出借阅记录和管理用户。写出权限矩阵，并编写一个每条路由都会调用的函数；论证管理员为什么不应拥有图书管理员的权限。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:software-security:12}
+运行 \code{aslr.py}。地址的哪些位在每次运行时都会改变，哪些不会？解释为什么 ASLR 无法阻止 \cref{out:b3:software-security:login} 中对标志的覆写，它使什么变得更难，以及为什么仍然需要\omterm{def:b3:software-security:defences}{栈金丝雀}。
+\end{exercise}
+
+\section{周末问题}\label{sec:b3:software-security:problem}
+
+\begin{problem}[{周末问题——图书馆的登录台}]\label{pb:b3:software-security:1}
+\cref{lst:b3:software-security:login} 中的登录台已经运行多年。一位读者报告说，一个很长的姓名曾经打开了管理员台。本题从编译后的程序中重建这次攻击，然后依次应用每一种防御。
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——\omterm{def:b3:code-generation:frame}{栈帧布局}。}
+\begin{enumerate}
+  \item 在\cref{out:b3:software-security:frame}的前半部分中，哪条指令把 0 存入 \code{is_admin}，它位于什么偏移量？
+  \item 哪条指令把 \code{name} 的地址传给 \code{strcpy}，\code{name} 位于什么偏移量？
+  \item \texttt{-0x28(\%rbp)} 中保存的是什么？
+  \item \code{name} 的起始位置与 \code{is_admin} 的起始位置之间相隔多少字节？其中有多少字节属于 \code{name}？
+  \item 编译器为什么可能在它们之间留下 12 字节未被使用？
+  \item C 标准是否保证这种布局？这对攻击意味着什么？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——最短输入。}
+\begin{enumerate}[resume]
+  \item 输入的姓名中哪一个字节落在 \code{is_admin} 的低字节？
+  \item 为什么 28 字节的姓名无法打开管理员台，尽管它写入了 29 字节？
+  \item 给出能打开管理员台的最短姓名的长度，并在 \cref{out:b3:software-security:login} 中验证。
+  \item 由 29 个 \code{X} 重复而成的姓名能成功吗？第 29 个字节为零字节的姓名呢？
+  \item 哪些长度的姓名会越界写入 \code{name} 而不改变结果？
+  \item \code{is_admin} 在写入以 \code{X} 结尾、长 29 字节的姓名之后，保存的是什么值？整数占 4 字节，机器采用小端序。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——依次应用各种防御。}
+\begin{enumerate}[resume]
+  \item 金丝雀版本对同样的五个姓名会怎样处理？为什么它在第四个姓名时就中止？
+  \item 为什么在金丝雀版本中，任何姓名都无法到达 \code{is_admin}？
+  \item AddressSanitizer 在哪一个输入处被拦截，又为什么恰好是这一个？
+  \item 带边界检查的 C 版本对这五个姓名分别会打印什么？
+  \item Rust 版本会怎样处理？为什么在那里失败的是 17 字节而不是 16 字节？
+  \item 这四种方法中，你会发布哪一种，又会只在测试时使用哪一种？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——各自能捕获什么，以及代价是什么。}
+\begin{enumerate}[resume]
+  \item 由\cref{out:b3:software-security:costs}可知，金丝雀为 \code{main} 增加了多少条指令？长度检查呢？
+  \item AddressSanitizer 使指令数和程序文件各增加了多少？运行时它还需要什么？
+  \item 哪些防御能检测到溢出，哪些能阻止溢出？
+  \item 哪一种能捕获这样的溢出：它改写了一个在函数返回前仍被使用的变量？
+  \item 每次登录时，长度检查在运行时的代价是多少？
+  \item 总结：攻击需要多少字节，原因是什么，金丝雀对它起什么作用，边界检查又付出什么代价？
+\end{enumerate}
+\end{problem}

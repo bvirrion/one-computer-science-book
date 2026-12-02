@@ -1,0 +1,344 @@
+ \chapter{Memori Virtual}\label{ch:b3:virtual-memory}
+
+Setiap proses di laptop mengira dirinya memiliki seluruh memori, dari alamat 0 ke atas, dan dua proses dapat sama-sama menyimpan data di alamat \code{0x10000000} tanpa saling mengganggu. Hal itu tidak benar bagi perangkat keras: hanya ada satu memori fisik, yang dipakai bersama oleh semua proses dan oleh kernel. Bab ini membangun translasi yang membuat keyakinan itu benar, yaitu \omterm{def:b3:virtual-memory:paging}{tabel halaman}, menelusurinya dalam C persis seperti prosesor RISC-V menelusurinya, mengukur cache yang membuatnya cepat, lalu memakainya untuk lebih dari sekadar isolasi: menjalankan program yang lebih besar daripada memorinya, berbagi \omterm{def:b3:virtual-memory:paging}{halaman} antarproses sampai salah satunya menulis, dan membaca berkas dengan instruksi muat dan simpan biasa. Sepanjang jalan, bab ini menjumpai salah satu fakta paling aneh dalam sistem, yaitu kebijakan yang mengalami lebih banyak \omterm{def:b3:virtual-memory:fault}{page fault} ketika diberi memori lebih banyak, dan membuktikan kebijakan mana yang tidak dapat mengalaminya.
+
+\begin{recall}
+Dalam volume tahun kedua, cache menyimpan salinan blok memori yang baru saja dipakai dekat dengan prosesor, dan cache cepat karena program memiliki lokalitas: mereka memakai ulang apa yang baru saja mereka pakai, dan memakai apa yang berada di dekatnya. Ketika cache penuh, kebijakan penggantian memilih blok yang akan dikeluarkan; kebijakan paling jarang digunakan baru-baru ini (LRU) mengeluarkan blok yang paling lama tidak dipakai. Sebuah proses dibuat oleh \code{fork}, yang membuat salinan proses pemanggil.
+\end{recall}
+
+\section{Ruang alamat}\label{sec:b3:virtual-memory:spaces}
+
+\begin{definition}[Memori virtual, ruang alamat, alamat virtual dan alamat fisik]\label{def:b3:virtual-memory:space}
+Yang disebut \emph{memori virtual}\index{memori virtual} memberi setiap proses \emph{ruang alamat}\index{ruang alamat} sendiri, yaitu himpunan alamat yang dapat dipakainya, dan menerjemahkan setiap alamat yang dikeluarkannya, yaitu \emph{alamat virtual}\index{alamat virtual}, menjadi \emph{alamat fisik}\index{alamat fisik}, yakni lokasi di chip memori, melalui pemetaan yang dikendalikan kernel dan diterapkan prosesor pada setiap akses.
+\end{definition}
+
+Translasi itu melakukan tiga tugas sekaligus. Pertama, ia mengisolasi: sebuah proses hanya dapat mencapai memori fisik yang termasuk dalam pemetaannya, sehingga ia tidak dapat membaca atau merusak milik proses lain. Kedua, ia merelokasi: setiap program dapat ditautkan agar berjalan pada alamat yang sama, di mana pun memori sebenarnya berada. Ketiga, ia membiarkan kernel ``berbohong'' secara berguna: sebuah alamat dapat belum dipetakan ke apa pun dan baru memperoleh memori ketika pertama kali dipakai, atau dipetakan ke memori fisik yang sama dengan alamat milik proses lain.
+
+\begin{definition}[Halaman, bingkai halaman, tabel halaman, entri tabel halaman, tabel halaman multi-level]\label{def:b3:virtual-memory:paging}
+\emph{Paging} membagi ruang \omterm{def:b3:virtual-memory:space}{alamat virtual} menjadi \emph{halaman}\index{halaman}, yakni blok berukuran tetap, dan memori fisik menjadi \emph{bingkai halaman}\index{bingkai halaman} berukuran sama. Sebuah \emph{tabel halaman}\index{tabel halaman} memetakan setiap nomor halaman virtual ke nomor bingkai; entrinya, yaitu \emph{entri tabel halaman}\index{entri tabel halaman}, juga memuat bit izin (dapat dibaca, dapat ditulis, dapat dieksekusi, dan dapat diakses dari mode pengguna) serta bit valid. Sebuah \emph{tabel halaman multi-level}\index{tabel halaman multi-level} adalah pohon tabel kecil: bit tinggi dari nomor halaman mengindeks akar, entrinya menunjuk ke tabel yang diindeks oleh bit berikutnya, dan seterusnya.
+\end{definition}
+
+Offset di dalam \omterm{def:b3:virtual-memory:paging}{halaman} tidak diterjemahkan: \omterm{def:b3:virtual-memory:space}{alamat virtual} adalah nomor \omterm{def:b3:virtual-memory:paging}{halaman} dan offset, dan \omterm{def:b3:virtual-memory:space}{alamat fisiknya} adalah nomor bingkai dan offset yang sama. Skema yang lebih tua, \emph{segmentasi}, menerjemahkan segmen berukuran berubah-ubah (kode, data, tumpukan) dengan menambahkan basis dan memeriksa batas; skema ini tidak memerlukan tabel, tetapi setiap segmen harus menemukan lubang yang contiguous di memori fisik, yang menimbulkan \omterm{def:b3:garbage-collection:fragmentation}{fragmentasi eksternal} seperti dibahas di bab~\ref{ch:b3:garbage-collection}. \omterm{def:b3:virtual-memory:paging}{Halaman} dengan ukuran seragam tidak pernah memecah memori fisik dengan cara itu: bingkai bebas mana pun cocok untuk \omterm{def:b3:virtual-memory:paging}{halaman} mana pun.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=5mm, >=Stealth,
+  pg/.style={draw, minimum width=14mm, minimum height=5mm, inner sep=0pt}]
+  \node[font=\small] at (0.7, 6.2) {proses A};
+  \node[font=\small] at (4.2, 6.2) {bingkai fisik};
+  \node[font=\small] at (7.7, 6.2) {proses B};
+  \foreach \y/\l/\c in {5/kode/omDef!12, 4/data/omThm!12, 3/{}/white, 2/{}/white, 1/tumpukan/omMeth!12}
+    \node[pg, fill=\c] (a\y) at (0.7, \y) {\l};
+  \foreach \y/\l/\c in {5/kode/omDef!12, 4/{}/white, 3/data/omThm!25, 2/{}/white, 1/tumpukan/omMeth!25}
+    \node[pg, fill=\c] (b\y) at (7.7, \y) {\l};
+  \foreach \y/\l/\c in {6/{}/white, 5/{}/white, 4/data A/omThm!12, 3/kode/omDef!12, 2/tumpukan B/omMeth!25, 1/data B/omThm!25, 0/tumpukan A/omMeth!12}
+    \node[pg, fill=\c] (f\y) at (4.2, \y - 0.5) {\l};
+  \draw[->] (a5.east) -- (f3.west);
+  \draw[->] (a4.east) -- (f4.west);
+  \draw[->] (a1.east) -- (f0.west);
+  \draw[->] (b5.west) -- (f3.east);
+  \draw[->] (b3.west) -- (f1.east);
+  \draw[->] (b1.west) -- (f2.east);
+  \node[align=center, font=\scriptsize, black!60] at (0.7, -0.4) {halaman yang belum dipetakan:\\tanpa bingkai};
+\end{tikzpicture}
+\par\smallskip{\small Dua \omterm{def:b3:virtual-memory:space}{ruang alamat} di atas satu memori fisik. Setiap \omterm{def:b3:virtual-memory:paging}{halaman} proses dipetakan ke bingkai bebas mana pun; kedua salinan program yang sama berbagi bingkai untuk kodenya, yang tidak dapat ditulis oleh keduanya; \omterm{def:b3:virtual-memory:paging}{halaman} yang tidak dipetakan tidak memakai memori sama sekali.}
+\end{omfigure}
+
+\section{Paging dan tabel halaman multi-level}\label{sec:b3:virtual-memory:tables}
+
+Mode Sv32 pada RISC-V, untuk prosesor 32-bit, memakai \omterm{def:b3:virtual-memory:paging}{halaman} berukuran 4~KiB. Sebuah \omterm{def:b3:virtual-memory:space}{alamat virtual} terdiri atas nomor \omterm{def:b3:virtual-memory:paging}{halaman} virtual 20-bit yang dibagi menjadi dua indeks 10-bit, dan offset 12-bit. % ledger: b3:sv32-va
+Nomor \omterm{def:b3:virtual-memory:paging}{halaman} 20-bit diterjemahkan menjadi nomor \omterm{def:b3:virtual-memory:paging}{halaman} fisik 22-bit, sehingga prosesor 32-bit dapat mengalamati lebih dari 4~GiB memori fisik. % ledger: b3:sv32-ppn
+Setiap \omterm{def:b3:virtual-memory:paging}{tabel halaman} memuat $2^{10}$ entri berukuran empat byte, tepat satu \omterm{def:b3:virtual-memory:paging}{halaman}, dan nomor \omterm{def:b3:virtual-memory:paging}{halaman} fisik tabel akar disimpan di register \code{satp}. % ledger: b3:sv32-table
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=3.2mm, y=6mm, >=Stealth]
+  \foreach \a/\b/\n/\l/\c in {0/10/{VPN[1]}/{31--22}/omDef!15, 10/20/{VPN[0]}/{21--12}/omThm!15, 20/32/{offset}/{11--0}/black!6}
+    { \draw[fill=\c] (\a, 0) rectangle (\b, 1);
+      \node at ({(\a + \b) / 2}, 0.5) {\n};
+      \node[above, black!60] at ({(\a + \b) / 2}, 1) {bit \l}; }
+  \node[anchor=east] at (-0.3, 0.5) {alamat virtual};
+  \node[draw, fill=black!6, minimum width=14mm] (satp) at (-4, -2.2) {\code{satp}};
+  \draw[fill=omDef!8] (2, -4.6) rectangle (8, -1.6); \node[below] at (5, -4.6) {tabel akar};
+  \draw[fill=omDef!25] (2, -3.4) rectangle (8, -2.9); \node[font=\tiny] at (5, -3.15) {penunjuk};
+  \draw[fill=omThm!8] (14, -4.6) rectangle (20, -1.6); \node[below] at (17, -4.6) {tabel level-0};
+  \draw[fill=omThm!30] (14, -2.6) rectangle (20, -2.1); \node[font=\tiny] at (17, -2.35) {daun};
+  \draw[fill=black!5] (26, -4.6) rectangle (32, -1.6); \node[below] at (29, -4.6) {bingkai halaman};
+  \draw[fill=black!20] (26, -3.9) rectangle (32, -3.5); \node[font=\tiny] at (29, -3.7) {byte};
+  \draw[->] (satp.east) -- (2, -2.2);
+  \draw[->, omDef] (5, 0) -- (5, -2.9);
+  \draw[->, omThm] (15, 0) -- (15, -1.6);
+  \draw[->, black!60] (26, 0) -- (27, -3.5);
+  \draw[->] (8, -3.15) -- (14, -3.15);
+  \draw[->] (20, -2.35) -- (26, -2.35);
+\end{tikzpicture}
+\par\smallskip{\small Sebuah terjemahan Sv32. \code{satp} menunjuk tabel akar; VPN[1] memilih salah satu dari 1\,024 entrinya, yang menunjuk ke tabel level-0; VPN[0] memilih entri di sana, yaitu daun, yang memuat bingkai dan izinnya; offset memilih byte di dalam bingkai. Dua pembacaan memori terjadi sebelum setiap akses yang dilakukan program.}
+\end{omfigure}
+
+Sebuah entri valid bila bit V-nya bernilai 1. Jika bit R, W, dan X semuanya bernilai 0, entri itu menunjuk ke level berikutnya; jika tidak, entri itu adalah daun, dan bit-bit tersebut menyatakan apakah \omterm{def:b3:virtual-memory:paging}{halaman} boleh dibaca, ditulis, dan dieksekusi. \omterm{def:b3:virtual-memory:paging}{Halaman} tidak dapat ditulis tanpa juga dapat dibaca. % ledger: b3:sv32-rwx
+Nomor \omterm{def:b3:virtual-memory:paging}{halaman} fisik pada entri mengisi 22 bit teratasnya; di bawahnya ada dua bit yang disisakan untuk perangkat lunak, lalu D, A, G, U, X, W, R, dan V. % ledger: b3:sv32-pte
+Bit U mengizinkan akses dari mode pengguna, dan bit G menandai pemetaan yang hadir di setiap \omterm{def:b3:virtual-memory:space}{ruang alamat}. Bit A, bit \emph{diakses}, mencatat bahwa \omterm{def:b3:virtual-memory:paging}{halaman} telah dipakai sejak bit A terakhir dihapus, dan bit D, bit \emph{kotor}, mencatat bahwa \omterm{def:b3:virtual-memory:paging}{halaman} telah ditulis. % ledger: b3:sv32-ad
+Daun juga dapat muncul langsung di akar, memetakan sebuah \emph{megapage} 4~MiB utuh sekaligus. % ledger: b3:sv32-megapage
+
+\Cref{lst:b3:virtual-memory:map,lst:b3:virtual-memory:walk} mengimplementasikan tabel-tabel itu di atas array byte 1~MiB yang berperan sebagai memori fisik: \code{map} memasang satu \omterm{def:b3:virtual-memory:paging}{halaman}, dan membuat tabel level-0-nya ketika \omterm{def:b3:virtual-memory:paging}{halaman} pertama dalam wilayah 4~MiB dipetakan; \code{translate} menelusuri tabel sesuai spesifikasi, sambil mencetak setiap langkah.
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/sv32.c}{16}{29}{Indeks dan \code{map}. Sebuah entri adalah nomor bingkai yang digeser 10 bit ke kiri, lalu di-or-kan dengan bit-bitnya.}\label{lst:b3:virtual-memory:map}
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/sv32.c}{31}{70}{Penelusuran. Entri yang tidak ada atau akses yang dilarang menimbulkan \omterm{def:b3:virtual-memory:fault}{page fault}; akses yang berhasil mengeset bit A, dan bit D untuk operasi simpan.}\label{lst:b3:virtual-memory:walk}
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/sv32_demo.c}{7}{22}{Sebuah proses dengan tiga \omterm{def:b3:virtual-memory:paging}{halaman}, serta empat akses.}\label{lst:b3:virtual-memory:demo}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/sv32_demo.txt}{Tiga terjemahan dan dua \omterm{def:b3:virtual-memory:fault}{page fault}. Instruksi simpan ke \omterm{def:b3:virtual-memory:paging}{halaman} kode gagal karena izinnya, setelah penelusuran yang berhasil; instruksi muat di \code{0x40000000} berhenti di akar. Fetch mengeset bit A: entri \omterm{def:b3:virtual-memory:paging}{halaman} kode kini menjadi \code{0x85b}.}\label{out:b3:virtual-memory:demo}
+
+Mengapa dua level? Tabel satu level memerlukan satu entri untuk masing-masing dari $2^{20}$ \omterm{def:b3:virtual-memory:paging}{halaman}, sebesar 4~MiB per proses, baik terpetakan maupun tidak. Dengan dua level, sebuah wilayah \omterm{def:b3:virtual-memory:space}{ruang alamat} yang tidak dipakai hanya memakan satu entri kosong di akar, dan tabel level-0 hanya ada untuk wilayah 4~MiB yang memuat sesuatu. \Cref{out:b3:virtual-memory:size} menghitung biaya untuk tiga tata letak.
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/table_size.py}{1}{29}{Memori \omterm{def:b3:virtual-memory:paging}{tabel halaman} untuk tiga tata letak: sebuah program kecil, sebuah array besar, dan \omterm{def:b3:virtual-memory:paging}{halaman} yang tersebar, masing-masing satu per 4~MiB.}\label{lst:b3:virtual-memory:size}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/table_size.txt}{Jumlah tabel termasuk akar dan byte-nya, secara total dan per \omterm{def:b3:virtual-memory:paging}{halaman} terpetakan.}\label{out:b3:virtual-memory:size}
+
+Program kecil, dengan kode, heap, pustaka, dan tumpukan yang berjauhan, memerlukan lima tabel, 20~KiB, dibandingkan dengan 4~MiB untuk satu level. Sebuah array besar yang padat memakan 4 byte per \omterm{def:b3:virtual-memory:paging}{halaman}, sebesar ukuran entrinya. Tata letak yang tersebar adalah kasus terburuk: setiap \omterm{def:b3:virtual-memory:paging}{halaman} membawa tabel miliknya sendiri, 4\,160 byte tabel per \omterm{def:b3:virtual-memory:paging}{halaman} data. Dengan alamat 64-bit, selisihnya makin besar: Sv39 pada RISC-V memakai tiga level untuk \omterm{def:b3:virtual-memory:space}{ruang alamat} 39-bit, % ledger: b3:sv39
+dan mode Sv48 dan Sv57 masing-masing memakai empat dan lima level. % ledger: b3:sv48-sv57
+ Sebagian prosesor justru memakai \emph{\omterm{def:b3:virtual-memory:paging}{tabel halaman} terbalik}, satu entri per bingkai fisik, yang dicari dengan hashing nomor \omterm{def:b3:virtual-memory:paging}{halaman} virtual: ukurannya mengikuti memori fisik, bukan \omterm{def:b3:virtual-memory:space}{ruang alamat}, tetapi berbagi bingkai antara dua proses menjadi rumit.
+
+\section{Cache translasi}\label{sec:b3:virtual-memory:tlb}
+
+Dua pembacaan memori tambahan pada setiap akses akan membuat program yang membaca memori di setiap langkah menjadi hingga tiga kali lebih lambat. Program memiliki lokalitas, dan beberapa \omterm{def:b3:virtual-memory:paging}{halaman} yang sama diterjemahkan berulang kali; prosesor menyimpan terjemahan terbaru dalam sebuah cache kecil.
+
+\begin{definition}[Translation lookaside buffer, jangkauan TLB, pengenal ruang alamat]\label{def:b3:virtual-memory:tlb}
+Sebuah \emph{translation lookaside buffer}\index{translation lookaside buffer} (TLB\index{TLB}) adalah cache berisi terjemahan terbaru, dari nomor \omterm{def:b3:virtual-memory:paging}{halaman} virtual ke \omterm{def:b3:virtual-memory:paging}{entri tabel halaman}, yang dicari pada setiap akses. Pada hit, akses memakai terjemahan yang tersimpan di cache; pada miss, prosesor (atau, pada beberapa prosesor, kernel) menelusuri \omterm{def:b3:virtual-memory:paging}{tabel halaman} dan menyimpan hasilnya. \emph{Jangkauan TLB}\index{jangkauan TLB} adalah memori yang dicakup entrinya sekaligus: jumlah entri dikali ukuran \omterm{def:b3:virtual-memory:paging}{halaman}. Sebuah \emph{pengenal ruang alamat}\index{pengenal ruang alamat} (ASID) adalah bilangan yang memberi tag pada setiap entri dengan \omterm{def:b3:virtual-memory:space}{ruang alamat} yang dimilikinya.
+\end{definition}
+
+Dengan tingkat hit \omterm{def:b3:virtual-memory:tlb}{TLB} $h$, waktu akses memori $m$, dan penelusuran yang terdiri atas $L$ pembacaan pada saat miss, waktu rata-rata sebuah akses adalah
+\[ m + (1 - h)\, L\, m, \]
+Dengan dua level dan $h = 0.99$, sebuah akses memakan waktu 2~\% lebih lama daripada tanpa translasi. Tingkat hit bergantung pada urutan akses. \Cref{lst:b3:virtual-memory:tlb} mensimulasikan \omterm{def:b3:virtual-memory:tlb}{TLB} dengan 16 sampai 128 entri, sementara matriks $1\,024 \times 1\,024$ dengan bilangan 4-byte dijumlahkan, dengan setiap baris mengisi tepat satu \omterm{def:b3:virtual-memory:paging}{halaman}.
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/tlb.c}{10}{25}{\omterm{def:b3:virtual-memory:tlb}{TLB} sepenuhnya asosiatif dengan penggantian LRU: \code{access_page} menemukan hit atau mengisi ulang satu entri.}\label{lst:b3:virtual-memory:tlb}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/tlb.txt}{Tingkat hit \omterm{def:b3:virtual-memory:tlb}{TLB} untuk tiga urutan penjumlahan yang sama, menurut jumlah entri.}\label{out:b3:virtual-memory:tlb}
+
+Per baris, setiap \omterm{def:b3:virtual-memory:paging}{halaman} dipakai 1\,024 kali berturut-turut: satu miss per \omterm{def:b3:virtual-memory:paging}{halaman}, berapa pun ukurannya. Per kolom, setiap akses menyentuh baris berikutnya, \omterm{def:b3:virtual-memory:paging}{halaman} baru, dan 1\,024 \omterm{def:b3:virtual-memory:paging}{halaman} itu kembali hanya setelah semua \omterm{def:b3:virtual-memory:paging}{halaman} lain: setiap akses mengalami miss, bahkan dengan 128 entri, karena \omterm{def:b3:virtual-memory:paging}{halaman} yang digunakan jauh melampaui jangkauan, 512~KiB. Dalam potongan 32 baris, program menggunakan ulang 32 \omterm{def:b3:virtual-memory:paging}{halaman} sebelum berpindah: \omterm{def:b3:virtual-memory:tlb}{TLB} dengan 32 entri atau lebih menampung semuanya, sedangkan \omterm{def:b3:virtual-memory:tlb}{TLB} dengan 16 entri mengalami miss setiap kali. \omterm{def:b3:virtual-memory:paging}{Halaman} besar meningkatkan jangkauan: satu entri megapage mencakup sebanyak 1\,024 \omterm{def:b3:virtual-memory:paging}{halaman} kecil.
+
+\omterm{def:b3:kernel-and-scheduling:switch}{Pergantian konteks} mengubah \code{satp}, dan bersamanya setiap translasi. Tanpa tag, kernel harus melakukan flush pada seluruh \omterm{def:b3:virtual-memory:tlb}{TLB}, dan proses berikutnya mulai dengan miss. Dengan ASID, yang disimpan di \code{satp} di samping tabel akar dan lebarnya hingga 9 bit pada Sv32, entri dari beberapa proses \omterm{def:b3:program-optimisation:liveness}{hidup} berdampingan. % ledger: b3:rv-asid
+Ketika kernel mengubah \omterm{def:b3:virtual-memory:paging}{tabel halaman}, ia juga harus memberi tahu prosesor: pada RISC-V, instruksi \code{sfence.vma} membatalkan translasi yang tersimpan di cache, untuk satu alamat atau semuanya, untuk satu ASID atau semuanya. % ledger: b3:rv-sfence
+
+\section{Demand paging dan penggantian halaman}\label{sec:b3:virtual-memory:replacement}
+
+\begin{definition}[Kesalahan halaman, paginasi sesuai permintaan]\label{def:b3:virtual-memory:fault}
+Yang disebut \emph{page fault}\index{page fault} adalah eksepsi yang dimunculkan prosesor ketika sebuah translasi gagal: tidak ada entri yang valid, atau akses yang tidak diizinkan oleh entri. Dengan \emph{demand paging}\index{demand paging}, kernel memetakan sebuah \omterm{def:b3:virtual-memory:paging}{halaman} hanya ketika program pertama kali menyentuhnya: fault itu sendiri adalah permintaannya.
+\end{definition}
+
+Handler fault kernel mengambil alamat yang memicu fault dari register yang diisi oleh trap, \code{stval} pada RISC-V, % ledger: b3:rv-stval
+mencari wilayah proses tempat alamat itu berada, lalu memutuskan. Alamat yang tidak berada di wilayah mana pun adalah galat: proses menerima sinyal, biasanya fatal, yang dikenal sebagai segmentation fault. Jika tidak, handler mencari bingkai kosong, mengisinya (dengan nol untuk \omterm{def:b3:virtual-memory:paging}{halaman} heap atau stack baru, dari berkas untuk \omterm{def:b3:virtual-memory:paging}{halaman} kode atau berkas yang dipetakan, dari area swap untuk \omterm{def:b3:virtual-memory:paging}{halaman} yang dikeluarkan sebelumnya), menulis entri, lalu kembali ke instruksi yang memicu fault, yang dijalankan lagi dan berhasil. Fault yang tidak memerlukan disk disebut \emph{minor} fault; yang harus menunggu disk disebut \emph{major} fault, dan memakan waktu milidetik, bukan mikrodetik.
+
+Ketika tidak ada bingkai kosong, satu bingkai harus diambil dari suatu \omterm{def:b3:virtual-memory:paging}{halaman}, yang ditulis kembali ke disk lebih dulu jika kotor. \omterm{def:b3:virtual-memory:paging}{Halaman} yang mana? Pilihannya adalah kebijakan penggantian, seperti pada cache, tetapi biaya \omterm{def:b3:virtual-memory:fault}{page fault} sangat besar sehingga kernel mampu memikirkannya dengan matang. LRU, yang telah dibahas di atas, berlaku untuk \omterm{def:b3:virtual-memory:paging}{halaman} yang tidak diubah.
+
+\begin{definition}[Penggantian optimal, algoritma clock, bit kesempatan kedua]\label{def:b3:virtual-memory:replacement}
+\emph{Penggantian optimal}\index{penggantian optimal} (OPT) mengeluarkan \omterm{def:b3:virtual-memory:paging}{halaman} yang penggunaan berikutnya paling jauh di masa depan. \emph{Algoritma clock}\index{algoritma clock} menyimpan bingkai dalam lingkaran dengan sebuah penunjuk; setiap bingkai memiliki \emph{bit kesempatan kedua}\index{bit kesempatan kedua}, yang diatur ketika \omterm{def:b3:virtual-memory:paging}{halamannya} digunakan. Untuk mengeluarkan \omterm{def:b3:virtual-memory:paging}{halaman}, penunjuk maju: bingkai yang bitnya bernilai satu dinolkan dan dilewati; bingkai pertama yang bitnya bernilai nol dikeluarkan.
+\end{definition}
+
+OPT memerlukan masa depan, sehingga tidak ada kernel yang dapat menjalankannya; ia menjadi tolok ukur tempat algoritma lain dibandingkan, dan ia optimal (latihan~\ref{exo:b3:virtual-memory:7}). LRU memerlukan cap waktu pada setiap akses, yang hanya dapat disimpan oleh perangkat keras. \omterm{def:b3:virtual-memory:replacement}{Algoritma clock} memerlukan satu bit per \omterm{def:b3:virtual-memory:paging}{halaman}, yang diatur oleh perangkat keras tanpa biaya: itulah bit A pada \omterm{def:b3:virtual-memory:paging}{entri tabel halaman}. Ia mendekati LRU: \omterm{def:b3:virtual-memory:paging}{halaman} yang digunakan sejak penunjuk terakhir lewat akan bertahan satu putaran lagi.
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/replace.py}{5}{27}{FIFO mengeluarkan \omterm{def:b3:virtual-memory:paging}{halaman} yang dimuat pertama; LRU \omterm{def:b3:virtual-memory:paging}{halaman} yang paling jarang digunakan baru-baru ini.}\label{lst:b3:virtual-memory:fifo}
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/replace.py}{29}{54}{Clock dan OPT.}\label{lst:b3:virtual-memory:clock}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/replace.txt}{Fault setiap kebijakan dengan 1 sampai 5 bingkai, pada dua string referensi.}\label{out:b3:virtual-memory:replace}
+
+String pertama adalah yang diterbitkan oleh L.~A. Belady, R.~A. Nelson, dan G.~S. Shedler pada 1969. % ledger: b3:belady-nelson-shedler-1969
+FIFO mengalami 9 fault dengan 3 bingkai dan 10 fault dengan 4 bingkai. Lebih banyak bingkai, lebih banyak fault.
+
+\begin{definition}[Anomali Belady, algoritma tumpukan]\label{def:b3:virtual-memory:belady}
+Yang disebut \emph{anomali Belady}\index{anomali Belady} adalah string referensi yang pada kebijakan tertentu menghasilkan lebih banyak fault dengan $f + 1$ bingkai daripada dengan $f$. Sebuah kebijakan disebut \emph{algoritma tumpukan}\index{algoritma tumpukan} jika, pada setiap string referensi dan pada setiap saat, himpunan \omterm{def:b3:virtual-memory:paging}{halaman} yang ditampungnya dengan $f$ bingkai termuat dalam himpunan yang ditampungnya dengan $f + 1$ bingkai.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.72\linewidth, height=5.2cm, xmin=0.7, xmax=5.3, ymin=4, ymax=13,
+      xtick={1, 2, 3, 4, 5}, xlabel={bingkai}, ylabel={jumlah page fault}, legend pos=south west,
+      legend cell align=left]
+    \addplot[omThm, thick, mark=*] table[x=frames, y=FIFO]
+      {code/bachelor-3/11-virtual-memory/figures/faults.dat};
+    \addlegendentry{FIFO (dan clock)}
+    \addplot[omDef, thick, mark=square*] table[x=frames, y=LRU]
+      {code/bachelor-3/11-virtual-memory/figures/faults.dat};
+    \addlegendentry{LRU}
+    \addplot[omMeth, thick, mark=triangle*] table[x=frames, y=OPT]
+      {code/bachelor-3/11-virtual-memory/figures/faults.dat};
+    \addlegendentry{OPT}
+    \node[omThm, font=\scriptsize, anchor=south] at (axis cs:4, 10.2) {anomali: 9 $\to$ 10};
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Fault pada string Belady 1 2 3 4 1 2 5 1 2 3 4 5, dari \cref{out:b3:virtual-memory:replace}. LRU dan OPT tidak pernah menghasilkan fault lebih banyak dengan lebih banyak bingkai; FIFO, dan clock bersamanya, menghasilkan satu fault lebih banyak dengan 4 bingkai daripada dengan 3.}
+\end{omfigure}
+
+\begin{theorem}[Algoritma tumpukan tidak memiliki anomali]\label{thm:b3:virtual-memory:stack}
+\omterm{def:b3:virtual-memory:belady}{Algoritma tumpukan} tidak pernah menghasilkan fault lebih banyak dengan $f + 1$ bingkai daripada dengan $f$, pada string referensi mana pun.
+\end{theorem}
+
+\begin{proof}
+Referensi yang hit dengan $f$ bingkai menemukan \omterm{def:b3:virtual-memory:paging}{halamannya} di antara \omterm{def:b3:virtual-memory:paging}{halaman} yang ditampung dengan $f$ bingkai, sehingga, karena inklusi, \omterm{def:b3:virtual-memory:paging}{halaman} itu juga berada di antara yang ditampung dengan $f + 1$ bingkai: di sana ia juga hit. Dengan demikian, fault dengan $f + 1$ bingkai termasuk di antara fault dengan $f$.
+\end{proof}
+
+LRU adalah \omterm{def:b3:virtual-memory:belady}{algoritma tumpukan}: dengan $f$ bingkai ia menampung $f$ \omterm{def:b3:virtual-memory:paging}{halaman} yang paling baru digunakan, yang termasuk di antara $f + 1$ \omterm{def:b3:virtual-memory:paging}{halaman} yang paling baru digunakan (latihan~\ref{exo:b3:virtual-memory:10} menuliskan buktinya secara lengkap). OPT juga demikian. FIFO tidak: setelah 1~2~3~4~1~2~5, FIFO menampung $\{1, 2, 5\}$ dengan 3 bingkai dan $\{2, 3, 4, 5\}$ dengan 4. \omterm{def:b3:virtual-memory:belady}{Algoritma tumpukan} didefinisikan oleh R.~L. Mattson, J. Gecsei, D.~R. Slutz, dan I.~L. Traiger pada 1970, dalam sebuah makalah tentang evaluasi hierarki penyimpanan. % ledger: b3:mattson-1970
+
+\begin{definition}[Himpunan kerja, keruntuhan]\label{def:b3:virtual-memory:working-set}
+Yang disebut \emph{working set}\index{working set} dari sebuah proses pada waktu $t$, untuk jendela $\Delta$, adalah himpunan \omterm{def:b3:virtual-memory:paging}{halaman} yang digunakan selama $\Delta$ referensi terakhir. \emph{Thrashing}\index{thrashing} adalah runtuhnya sistem yang prosesnya tidak semuanya memiliki working set di dalam memori: setiap proses menggusur \omterm{def:b3:virtual-memory:paging}{halaman} yang segera dibutuhkan proses lain, dan mesin menghabiskan waktunya untuk \omterm{def:b3:virtual-memory:fault}{page fault} alih-alih bekerja.
+\end{definition}
+
+String kedua pada \cref{out:b3:virtual-memory:replace} memperlihatkan tebingnya dalam skala kecil: sebuah perulangan atas 5 \omterm{def:b3:virtual-memory:paging}{halaman} mengalami fault pada setiap referensi dengan 4 bingkai atau kurang, baik dengan FIFO, LRU, maupun clock, dan hanya 5 kali fault setelah 5 bingkai menampung perulangan itu. Obat untuk \omterm{def:b3:virtual-memory:working-set}{thrashing} bukanlah kebijakan yang lebih baik, melainkan proses yang lebih sedikit: kernel menangguhkan sebagian proses sampai \omterm{def:b3:virtual-memory:working-set}{working set} proses lainnya muat. Peter Denning mengajukan model \omterm{def:b3:virtual-memory:working-set}{working set} pada 1968. % ledger: b3:denning-1968
+
+\section{Copy on write dan berkas yang dipetakan ke memori}\label{sec:b3:virtual-memory:cow}
+
+\begin{definition}[Copy on write, berkas yang dipetakan ke memori]\label{def:b3:virtual-memory:cow}
+Yang disebut \emph{copy on write}\index{copy on write} membagi sebuah \omterm{def:b3:virtual-memory:paging}{halaman} antara dua \omterm{def:b3:virtual-memory:space}{ruang alamat}, dipetakan hanya-baca di keduanya, dan menyalinnya hanya ketika salah satu dari keduanya menulis, di dalam handler \omterm{def:b3:virtual-memory:fault}{page fault}. Yang disebut \emph{berkas yang dipetakan ke memori}\index{berkas yang dipetakan ke memori} adalah berkas yang byte-nya dipetakan ke dalam sebuah \omterm{def:b3:virtual-memory:space}{ruang alamat}: pembacaan memuat isi berkas, dan penulisan, pada pemetaan bersama, mengubahnya.
+\end{definition}
+
+\code{fork} menyalin \omterm{def:b3:virtual-memory:space}{ruang alamat} sebuah proses; menyalin setiap \omterm{def:b3:virtual-memory:paging}{halaman} akan membuatnya lambat dan, bila anak segera mengganti programnya, tidak berguna. Linux mengimplementasikan \code{fork} dengan \omterm{def:b3:virtual-memory:cow}{copy on write}: yang digandakan adalah \omterm{def:b3:virtual-memory:paging}{tabel halaman}. % ledger: b3:linux-fork-cow
+\Cref{lst:b3:virtual-memory:cow} mengukurnya dengan jumlah minor \omterm{def:b3:virtual-memory:fault}{page fault}, yaitu fault yang dilayani tanpa aktivitas disk, yang dicatat oleh \code{getrusage} untuk setiap proses. % ledger: b3:linux-minflt
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/cow.c}{26}{51}{Induk menyentuh 4\,096 \omterm{def:b3:virtual-memory:paging}{halaman}, melakukan fork, dan anak membacanya, menulisnya, lalu menulisnya lagi.}\label{lst:b3:virtual-memory:cow}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/cow.txt}{Minor \omterm{def:b3:virtual-memory:fault}{page fault} di laptop. Sentuhan pertama pada \omterm{def:b3:virtual-memory:paging}{halaman} memicu satu \omterm{def:b3:virtual-memory:fault}{page fault}, \omterm{def:b3:virtual-memory:fault}{demand paging}; membaca \omterm{def:b3:virtual-memory:paging}{halaman} bersama tidak menimbulkan biaya; penulisan pertama ke setiap \omterm{def:b3:virtual-memory:paging}{halaman} menyalinnya; penulisan kedua tidak menimbulkan biaya.}\label{out:b3:virtual-memory:cow}
+
+Fault induk sebanyak 4\,097 berasal dari 4\,096 \omterm{def:b3:virtual-memory:paging}{halamannya}, masing-masing dipetakan pada sentuhan pertama, dan satu lagi di tempat lain dalam program. Pembacaan anak menimbulkan nol fault: \code{fork} menyalin entri-entrinya, yang masih menunjuk ke bingkai induk. Penulisannya memicu satu fault per \omterm{def:b3:virtual-memory:paging}{halaman}, dan setiap fault menyalin satu \omterm{def:b3:virtual-memory:paging}{halaman}. Induk masih membaca 1: penulisan anak mengarah ke salinannya sendiri.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=6mm, >=Stealth,
+  e/.style={draw, minimum width=15mm, minimum height=5mm, inner sep=1pt},
+  f/.style={draw, minimum width=13mm, minimum height=6mm, align=center}]
+  \begin{scope}
+    \node[font=\small] at (1.6, 2.4) {setelah \code{fork}};
+    \node[e, fill=omDef!10] (p) at (0, 1) {induk: R};
+    \node[e, fill=omThm!10] (c) at (0, -0.2) {anak: R};
+    \node[f, fill=black!6] (fr) at (3, 0.4) {bingkai 7\\1 1 1 \dots};
+    \draw[->] (p.east) -- (fr.west); \draw[->] (c.east) -- (fr.west);
+  \end{scope}
+  \draw[->, thick] (4.2, 0.4) -- node[above, align=center] {anak menulis:\\page fault} (6.2, 0.4);
+  \begin{scope}[xshift=75mm]
+    \node[font=\small] at (1.6, 2.4) {setelah penyalinan};
+    \node[e, fill=omDef!10] (p2) at (0, 1) {induk: R};
+    \node[e, fill=omThm!10] (c2) at (0, -0.2) {anak: RW};
+    \node[f, fill=black!6] (f7) at (3, 1.2) {bingkai 7\\1 1 1 \dots};
+    \node[f, fill=omThm!12] (f9) at (3, -0.4) {bingkai 9\\2 1 1 \dots};
+    \draw[->] (p2.east) -- (f7.west); \draw[->] (c2.east) -- (f9.west);
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b3:virtual-memory:cow}{Copy on write}, untuk satu \omterm{def:b3:virtual-memory:paging}{halaman}. Setelah \code{fork} kedua entri menunjuk ke bingkai yang sama, hanya-baca. Penulisan anak memicu fault; handler menyalin bingkai, mengarahkan entri anak ke salinan itu, yang dapat ditulis, lalu penulisan dijalankan ulang. Entri induk tetap hanya-baca: penulisan berikutnya darinya juga memicu fault, dan handler, mendapati bingkai itu tidak lagi dipakai bersama, membuat entri itu dapat ditulis tanpa menyalin.}
+\end{omfigure}
+
+Pemetaan bersama sebuah berkas mengubah berkas itu menjadi memori: \code{mmap} mengembalikan sebuah alamat, \omterm{def:b3:virtual-memory:paging}{halaman-halamannya} diisi dari berkas saat pertama kali diakses, dan penulisan ke sebuah \omterm{def:b3:virtual-memory:paging}{halaman} menandainya sebagai kotor; kernel menulis \omterm{def:b3:virtual-memory:paging}{halaman} kotor kembali ke berkas, paling lambat ketika \code{msync} memintanya. % ledger: b3:linux-map-shared
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/mmap_file.c}{10}{32}{Berkas yang diedit langsung di tempat melalui penulisan ke memori.}\label{lst:b3:virtual-memory:mmap}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/mmap_file.txt}{Berkas, dibaca kembali dengan \code{read}, berisi hasil penulisan tadi.}\label{out:b3:virtual-memory:mmap}
+
+Mekanisme yang sama juga memuat program: kernel memetakan \omterm{def:b3:virtual-memory:paging}{halaman} kode dari berkas program, dan \omterm{def:b3:virtual-memory:paging}{halaman} itu baru diambil dari disk ketika dieksekusi; serta dua proses yang memetakan pustaka yang sama berbagi bingkainya.
+
+\begin{history}[Paginasi]
+L.~A. Belady menerbitkan studi tentang algoritma penggantian untuk komputer penyimpanan virtual pada 1966. % ledger: b3:belady-1966
+Peter Denning menerbitkan model \omterm{def:b3:virtual-memory:working-set}{working set} pada Mei 1968. % ledger: b3:denning-1968
+Belady, Nelson dan Shedler menguraikan anomali itu pada Juni 1969, % ledger: b3:belady-nelson-shedler-1969
+dan Mattson, Gecsei, Slutz dan Traiger menguraikan \omterm{def:b3:virtual-memory:belady}{algoritma tumpukan} pada 1970. % ledger: b3:mattson-1970
+\end{history}
+
+\section{Latihan}\label{sec:b3:virtual-memory:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtual-memory:1}
+Pisahkan \omterm{def:b3:virtual-memory:space}{alamat virtual} Sv32 \code{0x7ffff123}. Dalam proses pada \cref{lst:b3:virtual-memory:demo} (akar di bingkai 1, \omterm{def:b3:virtual-memory:paging}{halaman} tumpukan di bingkai 6, tabel level-0-nya di bingkai 7), dua alamat entri yang mana dibaca oleh penelusuran, dan berapa \omterm{def:b3:virtual-memory:space}{alamat fisiknya}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtual-memory:2}
+Sebuah akses memori memerlukan 80~ns, pencarian \omterm{def:b3:virtual-memory:tlb}{TLB} tidak menambah waktu, dan \omterm{def:b3:virtual-memory:tlb}{TLB} miss berupa penelusuran dua kali pembacaan memori. Berapa waktu akses rata-rata dengan tingkat hit 99~\%, dan dengan 99.9~\%? Tingkat hit berapa yang menjaga perlambatan di bawah 5~\%?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtual-memory:3}
+Hitung jumlah \omterm{def:b3:virtual-memory:fault}{page fault} LRU dengan 3 bingkai pada urutan 7 0 1 2 0 3 0 4 2 3.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtual-memory:4}
+\Cref{lst:b3:virtual-memory:demo} menambahkan baris \code{translate(root, 0x10001000, 'r', &pa);}. Prediksikan apa yang dicetaknya.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:5}
+Versi pertama \code{sv32.c} mendefinisikan indeksnya seperti di bawah. Pemuatan dari kilobyte pertama sebuah \omterm{def:b3:virtual-memory:paging}{halaman} yang dipetakan berhasil; pemuatan dari \code{0x10000abc} memicu \omterm{def:b3:virtual-memory:fault}{page fault} padahal \omterm{def:b3:virtual-memory:paging}{halaman} \code{0x10000000} sudah dipetakan. Jelaskan, lalu perbaiki.
+
+\omcode{code/bachelor-3/11-virtual-memory/exercises/ex5_vpn_bug.h}{2}{2}{Indeks seperti yang pertama kali ditulis.}\label{lst:b3:virtual-memory:vpnbug}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:6}
+Tulis clock dengan bit kotor: referensi berupa (\omterm{def:b3:virtual-memory:paging}{halaman}, \code{'r'} atau \code{'w'}); untuk mengeluarkan \omterm{def:b3:virtual-memory:paging}{halaman}, jarum pertama-tama memeriksa, sepanjang satu putaran penuh tanpa mengubah apa pun, \omterm{def:b3:virtual-memory:paging}{halaman} yang tidak sedang dipakai maupun tidak kotor; jika tidak ada, pada satu putaran lagi, \omterm{def:b3:virtual-memory:paging}{halaman} yang tidak dipakai, sambil menghapus bit yang dilewatinya; lalu ulangi. Hitung jumlah \omterm{def:b3:virtual-memory:fault}{page fault} dan write-back. Pada (1, w), (2, r), (3, r), (4, r) dengan 3 bingkai, \omterm{def:b3:virtual-memory:paging}{halaman} mana yang dikeluarkan, dan \omterm{def:b3:virtual-memory:paging}{halaman} mana yang dikeluarkan clock biasa?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:7}
+Tunjukkan bahwa OPT membuat \omterm{def:b3:virtual-memory:fault}{page fault} paling sedikit pada setiap string acuan, untuk setiap jumlah bingkai.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:8}
+Sebuah proses memiliki 64~KiB kode di \code{0x00400000}, 8~MiB heap di \code{0x20000000}, dan 64~KiB tumpukan tepat di bawah \code{0x80000000}. Berapa \omterm{def:b3:virtual-memory:paging}{halaman} \omterm{def:b3:virtual-memory:paging}{tabel halaman} Sv32 yang dibutuhkannya?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:9}
+Pada \cref{lst:b3:virtual-memory:cow}, proses anak pertama-tama menulis setiap \omterm{def:b3:virtual-memory:paging}{halaman} kedua, lalu membaca setiap \omterm{def:b3:virtual-memory:paging}{halaman}, lalu menulis setiap \omterm{def:b3:virtual-memory:paging}{halaman}. Prediksikan ketiga jumlah minor \omterm{def:b3:virtual-memory:fault}{page fault}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:virtual-memory:10}
+Tunjukkan bahwa LRU adalah \omterm{def:b3:virtual-memory:belady}{algoritma tumpukan}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:virtual-memory:11}
+Untuk sembarang $k$, bangun string acuan yang membuat clock melakukan kira-kira $k$ kali lebih banyak \omterm{def:b3:virtual-memory:fault}{page fault} daripada LRU dengan jumlah bingkai yang sama (kamu yang memilih string itu).
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:virtual-memory:12}
+Sv39 menerjemahkan \omterm{def:b3:virtual-memory:space}{alamat virtual} 39-bit dengan \omterm{def:b3:virtual-memory:paging}{halaman} 4~KiB melalui tiga level tabel berisi $2^9$ entri masing-masing delapan byte, dan juga mengizinkan megapage 2~MiB dan gigapage 1~GiB. % ledger: b3:sv39
+Hitung \omterm{def:b3:virtual-memory:tlb}{jangkauan TLB} dari 64 entri dengan setiap ukuran \omterm{def:b3:virtual-memory:paging}{halaman}, dan jumlah \omterm{def:b3:virtual-memory:paging}{halaman} tabel yang dibutuhkan untuk memetakan array 1~GiB yang sejajar pada 1~GiB dengan \omterm{def:b3:virtual-memory:paging}{halaman} kecil, dengan megapage, dan dengan satu gigapage. Bandingkan dengan Sv32 pada \cref{out:b3:virtual-memory:size}.
+\end{exercise}
+
+\section{Soal akhir pekan}\label{sec:b3:virtual-memory:problem}
+
+\begin{problem}[{Soal akhir pekan --- Anomali Belady}]\label{pb:b3:virtual-memory:1}
+Memori yang lebih banyak tidak boleh merugikan. Soal ini memeriksa klaim itu pada FIFO secara manual, mendefinisikan apa yang membuat sebuah kebijakan aman, mencari contoh penyangkal di setiap string pendek, dan membuktikan bahwa kebijakan yang aman tetap aman.
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/belady_search.py}{5}{37}{Setiap string hingga penamaan ulang, diperluas satu acuan per waktu, dengan keadaan FIFO dan LRU dengan 3 dan 4 bingkai yang ikut dibawa serta.}\label{lst:b3:virtual-memory:search}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/belady_search.txt}{Hasil pencarian, panjang 1 sampai 12, dan string anomali yang ditemukan.}\label{out:b3:virtual-memory:search}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian I --- FIFO secara manual.}
+\begin{enumerate}
+\item Jalankan FIFO dengan 3 bingkai pada 1 2 3 4 1 2 5 1 2 3 4 5, tuliskan isi bingkai setelah setiap acuan. Hitung jumlah \omterm{def:b3:virtual-memory:fault}{page fault}.
+\item Lakukan hal yang sama dengan 4 bingkai.
+\item Mulai dari acuan ke berapa penjalanan dengan 4 bingkai menyimpan \omterm{def:b3:virtual-memory:paging}{halaman} yang telah dikeluarkan penjalanan dengan 3 bingkai, dan acuan mana yang sesudahnya hanya memicu \omterm{def:b3:virtual-memory:fault}{page fault} dengan 4 bingkai?
+\item Clock menghasilkan jumlah yang sama seperti tercantum pada \cref{out:b3:virtual-memory:replace}. Mengapa clock berperilaku persis seperti FIFO pada string ini dengan 3 bingkai?
+\item Jalankan OPT secara manual dengan 3 bingkai: \omterm{def:b3:virtual-memory:paging}{halaman} mana yang dikeluarkan pada setiap \omterm{def:b3:virtual-memory:fault}{page fault}?
+\item Berapa jumlah \omterm{def:b3:virtual-memory:fault}{page fault} paling sedikit yang dapat dibuat kebijakan apa pun pada string ini, berapa pun jumlah bingkainya, dan mengapa?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian II --- Sifat tumpukan.}
+\begin{enumerate}[resume]
+\item Berikan \omterm{def:b3:virtual-memory:paging}{halaman} FIFO dengan 3 dan dengan 4 bingkai setelah 1 2 3 4 1 2 5. Apakah inklusi pada definisi itu benar?
+\item Berikan \omterm{def:b3:virtual-memory:paging}{halaman} LRU pada saat yang sama.
+\item Tunjukkan bahwa inklusi pada setiap saat mengimplikasikan bahwa setiap hit dengan $f$ bingkai juga merupakan hit dengan $f + 1$ bingkai.
+\item Dapatkah clock menjadi \omterm{def:b3:virtual-memory:belady}{algoritma tumpukan}? Jawab berdasarkan \cref{out:b3:virtual-memory:replace}.
+\item LRU menyimpan $f$ \omterm{def:b3:virtual-memory:paging}{halaman} yang paling baru digunakan. Deskripsikan \omterm{def:b3:virtual-memory:paging}{halaman} FIFO dengan cara yang sama, dan jelaskan mengapa deskripsi itu bergantung pada $f$.
+\item Jelaskan bagaimana satu kali pemindaian atas sebuah string kemudian dapat memberikan fault LRU untuk setiap jumlah bingkai sekaligus.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian III --- Pencarian.}
+\begin{enumerate}[resume]
+\item Mengapa pencarian boleh hanya mempertimbangkan string yang \omterm{def:b3:virtual-memory:paging}{halaman} $k + 1$ pertama kali muncul setelah \omterm{def:b3:virtual-memory:paging}{halaman} $k$?
+\item Jumlah string adalah 1, 2, 5, 15, 52, \dots: periksa empat yang pertama dengan mendaftar string-stringnya.
+\item Berapa panjang string anomali terpendek untuk FIFO dengan 3 dan 4 bingkai, dan berapa banyak \omterm{def:b3:virtual-memory:paging}{halaman} yang dipakainya?
+\item Ada berapa string anomali dengan panjang tersebut, dan apa yang mereka miliki bersama?
+\item Sebagian string anomali memakai 6 atau 7 \omterm{def:b3:virtual-memory:paging}{halaman}. Apa yang dilakukan \omterm{def:b3:virtual-memory:paging}{halaman-halaman} tambahan itu?
+\item Apa yang ditunjukkan kolom LRU, dan mengapa itu tidak mengherankan?
+\item Jumlah string tumbuh lebih cepat daripada pangkat dari basis tetap mana pun. Mengapa pencarian tetap dapat menangani panjang 12?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian IV --- Pembuktian.}
+\begin{enumerate}[resume]
+\item Buktikan \cref{thm:b3:virtual-memory:stack} dari pertanyaan~9.
+\item Simpulkan bahwa LRU tidak pernah menunjukkan anomali, dengan menggunakan latihan~\ref{exo:b3:virtual-memory:10}.
+\item Mengapa pencarian tidak membuktikan bahwa FIFO tidak memiliki anomali dengan 2 dan 3 bingkai?
+\item Mengapa FIFO gagal menjadi \omterm{def:b3:virtual-memory:belady}{algoritma tumpukan}, dalam satu kalimat?
+\item Clock menunjukkan anomali, tetapi kernel memakai clock, bukan LRU. Mengapa?
+\item Rangkum: kebijakan mana yang dapat menunjukkan anomali, seberapa pendek string anomali dapat terjadi, dan mengapa LRU tidak pernah dapat menunjukkannya?
+\end{enumerate}
+\end{problem}

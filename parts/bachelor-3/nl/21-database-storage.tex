@@ -1,0 +1,310 @@
+\chapter{Databaseopslag en indexen}\label{ch:b3:database-storage}
+
+Voor de programmeur die erin zoekt, is een tabel met de leningen van het stadje een verzameling rijen. Voor de schijf is het een bestand van pagina's, en de prijs van elke query is het aantal pagina's dat hij leest en schrijft. Dit hoofdstuk bouwt dat bestand van onderen op: de \omterm{def:b3:database-storage:page}{pagina met slots} die de records bevat, de \omterm{def:b3:database-storage:buffer}{bufferpool} die warme pagina's in het geheugen houdt, en daarbovenop drie soorten index: de \omterm{def:b3:database-storage:bptree}{B+-boom}, de hashindex en de \omterm{def:b3:database-storage:lsm}{log-structured merge-boom}. Elke structuur telt haar paginaleesacties, zodat elke bewering over kosten een getal is dat door een programma wordt afgedrukt. Het hoofdstuk eindigt met SQLite, waarvan het bestand byte voor byte wordt gelezen en waarvan de queryplanner wordt bekeken terwijl die een index kiest voor de leningen van het stadje.
+
+\begin{recall}
+Een gebalanceerde zoekboom houdt $n$ sleutels in gesorteerde volgorde bij met hoogte $O(\log n)$; een hashtabel vindt een sleutel in verwachte constante tijd (deel jaar~1). Een bloomfilter antwoordt ``mogelijk aanwezig'' of ``zeker afwezig'' met enkele bits per sleutel en een instelbare fout-positiefkans (deel jaar~2). Een relationele tabel is een verzameling rijen die met SQL wordt bevraagd, en een index op een kolom maakt zoekopdrachten op die kolom snel (de delen jaar~1 en jaar~2). Het \omterm{def:b3:virtual-memory:replacement}{klokalgoritme} benadert vervanging volgens minst recent gebruikt met één referentiebit per frame (zie \cref{def:b3:virtual-memory:replacement}). \omterm{def:b3:file-systems:flash}{Schrijfversterking} is de verhouding tussen de bytes die fysiek worden geschreven en de bytes die het programma had gevraagd te schrijven (zie \cref{def:b3:file-systems:flash}).
+\end{recall}
+
+\section{Pagina's, records en de bufferpool}\label{sec:b3:database-storage:pages}
+
+\begin{definition}[Databasepagina, pagina met slots, recordidentificator]\label{def:b3:database-storage:page}
+Een \emph{databasepagina}\index{databasepagina} is de eenheid waarin een databasebestand wordt gelezen en geschreven: een vast aantal bytes, hier 4\,096, op een bekende positie in het bestand. Een \emph{pagina met slots}\index{pagina met slots} slaat records van variabele lengte op in een pagina: een kop, dan een \emph{slotarray} dat vanaf de voorkant groeit, met één item (offset, lengte) per record, dan vrije ruimte, en dan de records zelf, die vanaf het eind van de pagina groeien. Een \emph{recordidentificator}\index{recordidentificator} is het paar (paginanummer, slotnummer); het benoemt een record zolang het bestaat, waar het ook binnen zijn pagina naartoe verschuift.
+\end{definition}
+
+De slotarray is de tussenlaag die \omterm{def:b3:database-storage:page}{recordidentificatoren} stabiel maakt: een index kan naar (17, 3) wijzen, en de pagina mag haar records verschuiven om vrije ruimte samen te voegen, want alleen de offset van het slot verandert. \code{pagefile.py} is het bestand van dit hoofdstuk: het wordt in het geheugen bijgehouden, maar telt elke paginaleesactie en -schrijfactie. \code{slotted.py} legt één pagina aan met een kop van 4 bytes (het aantal slots, het begin van de records) en slots van 4 bytes.
+
+\omcode{code/bachelor-3/21-database-storage/listings/pagefile.py}{4}{22}{Een bestand met pagina's dat zijn lees- en schrijfacties telt.}\label{lst:b3:database-storage:pagefile}
+
+\omcode{code/bachelor-3/21-database-storage/listings/slotted.py}{29}{47}{Een \omterm{def:b3:database-storage:page}{pagina met slots}: invoegen hergebruikt een leeg slot of laat de slotarray groeien; verwijderen maakt het slot leeg.}\label{lst:b3:database-storage:slotted}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/slotted_demo.txt}{Vijf inwoners van het stadje in één pagina. De invoeging hergebruikt slot 1; compactie verplaatst records maar behoudt elk slotnummer, zodat record 4 weer wordt gevonden.}\label{out:b3:database-storage:slotted}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, cell/.style={draw, minimum height=0.8cm, inner sep=1pt}]
+  \node[cell, fill=omDef!25, minimum width=0.9cm, anchor=west] (h) at (0, 0) {kop};
+  \foreach \i/\x in {0/0.9, 1/1.6, 2/2.3, 3/3.0, 4/3.7} {
+    \node[cell, fill=omDef!10, minimum width=0.7cm, anchor=west] (s\i) at (\x, 0) {\i};
+  }
+  \node[cell, minimum width=3.2cm, anchor=west] at (4.4, 0) {vrije ruimte};
+  \foreach \i/\x/\w in {4/7.6/1.0, 3/8.6/1.0, 2/9.6/0.8, 1/10.4/1.06, 0/11.46/1.14} {
+    \node[cell, fill=omThm!15, minimum width=\w cm, anchor=west] (r\i) at (\x, 0) {r\i};
+  }
+  \foreach \i in {0, ..., 4} { \draw[->, omDef] (s\i.north) to[bend left=28] (r\i.north); }
+  \node[font=\scriptsize, anchor=north] at (0, -0.45) {0};
+  \node[font=\scriptsize, anchor=north] at (0.9, -0.45) {4};
+  \node[font=\scriptsize, anchor=north] at (4.4, -0.45) {24};
+  \node[font=\scriptsize, anchor=north] at (7.6, -0.45) {4021};
+  \node[font=\scriptsize, anchor=north] at (12.6, -0.45) {4096};
+  \draw[->] (4.6, -1.15) -- node[below, font=\scriptsize] {slots groeien} (5.8, -1.15);
+  \draw[->] (7.4, -1.15) -- node[below, font=\scriptsize] {records groeien} (6.2, -1.15);
+\end{tikzpicture}
+\par\smallskip{\small De eerste pagina van \cref{out:b3:database-storage:slotted}, niet op schaal: een kop van 4 bytes, vijf slots van 4 bytes die bij byte 24 eindigen, 3\,997 vrije bytes, en de records van byte 4\,021 tot het einde, met record 0 het laatst.}
+\end{omfigure}
+
+Een database kan haar bestand niet in het geheugen houden, en kan zich ook niet veroorloven bij elke toegang een pagina van de schijf te lezen. Zij houdt een vast aantal \emph{frames} van paginagrootte in het geheugen en slaat pagina's erin op.
+
+\begin{definition}[Bufferpool, pincount, vuile pagina]\label{def:b3:database-storage:buffer}
+Een \emph{bufferpool}\index{bufferpool} is een vaste verzameling frames in het geheugen, die elk één pagina van het databasebestand bevatten, met een tabel die paginanummers aan frames koppelt. De \emph{pincount}\index{pincount} van een frame is het aantal gebruikers dat op dit moment zijn pagina vasthoudt; een vastgepind frame wordt nooit gekozen voor vervanging. Een \emph{vuile pagina}\index{vuile pagina} is een pagina die in haar frame is gewijzigd en nog niet is teruggeschreven; zij wordt naar het bestand geschreven voordat haar frame opnieuw wordt gebruikt.
+\end{definition}
+
+De \omterm{def:b3:database-storage:buffer}{bufferpool} is de paginacache van het besturingssysteem, verplaatst naar de database, die zelf beslist wanneer een pagina naar de schijf gaat: een write-ahead-log, besproken in \cref{ch:b3:transactions-and-recovery}, heeft precies die controle nodig. Te verdringen pagina's kiest het \omterm{def:b3:virtual-memory:replacement}{klokalgoritme}, dat vastgezette frames overslaat.
+
+\omcode{code/bachelor-3/21-database-storage/listings/bufferpool.py}{16}{49}{Ophalen, unpin en de klok: een miss schrijft een vuile te verdringen pagina terug voordat de pagina wordt gelezen.}\label{lst:b3:database-storage:bufferpool}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/buffer_demo.txt}{Hitrate tegen de bufferpoolgrootte bij 50\,000 toegangen tot 1\,000 pagina's, 80\,\% ervan naar een warme vijfde. Eén toegang op de tien wijzigt zijn pagina.}\label{out:b3:database-storage:buffer}
+
+Met 200 frames is de \omterm{def:b3:database-storage:buffer}{bufferpool} even groot als de warme verzameling, maar toch treft zij slechts in 61\,\% van de gevallen: de koude toegangen blijven warme pagina's verdringen. Tweemaal de warme verzameling geeft 86\,\%, en een \omterm{def:b3:database-storage:buffer}{bufferpool} even groot als het bestand heeft alleen een miss bij de eerste aanraking van elke pagina, 1\,000 leesacties in totaal. Ook het aantal paginaschrijfacties daalt mee met de \omterm{def:b3:database-storage:buffer}{bufferpool}, want een pagina die in haar frame tien keer is gewijzigd, wordt één keer geschreven.
+
+SQLite, de database binnen de module \code{sqlite3} van Python, legt zijn bestandsformaat precies vast, en het bestand kan worden gelezen met niets meer dan \code{struct}. De eerste 100 bytes van pagina 1 vormen de bestandskop, waarbij elk geheel getal big-endian is opgeslagen: de string \texttt{SQLite format 3} en een nulbyte, de paginagrootte op offset 16, de grootte van de database in pagina's op offset 28, de codering van de tekst op offset 56. % ledger: b3:sqlite-header
+De pagina's zelf zijn ook met slots opgebouwd: na een paginakop van 8 of 12 bytes volgt een \emph{celaanwijzerarray}, dan niet-toegewezen ruimte, dan de cellen, de records, aan het eind van de pagina. % ledger: b3:sqlite-btree-page
+De standaardpaginagrootte is sinds versie 3.12.0 uit 2016 4\,096 bytes; daarvoor was zij bijna altijd 1\,024. % ledger: b3:sqlite-page-size
+
+\omcode{code/bachelor-3/21-database-storage/listings/sqlite_header.py}{21}{32}{De velden van de kop, gedecodeerd op de offsets uit de documentatie van het formaat.}\label{lst:b3:database-storage:sqlite-header}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/sqlite_header.txt}{Een tabel van 2\,000 korte rijen beslaat negen pagina's van 4\,096 bytes; het paginaaantal in de kop klopt met de grootte van het bestand.}\label{out:b3:database-storage:sqlite-header}
+
+\section{B+-bomen}\label{sec:b3:database-storage:bptree}
+
+Een zoekboom op schijf moet kort en breed zijn: elke bezochte knoop is een paginalezing, dus een knoop moet een pagina vullen en zoveel kinderen hebben als een pagina kan benoemen. Rudolf Bayer en Edward McCreight publiceerden zulke bomen in 1972 voor de indexen van grote bestanden; het overzicht van Douglas Comer uit 1979 noemt ze alomtegenwoordig en beschrijft de variant die elk record in de bladeren bewaart, de \omterm{def:b3:database-storage:bptree}{B+-boom}. % ledger: b3:bayer-mccreight-1972, b3:comer-1979
+
+\begin{definition}[B+-boom, orde, vulfactor, knoopsplitsing, bulkladen]\label{def:b3:database-storage:bptree}
+Een \emph{B+-boom}\index{B+-boom} van \emph{orde}\index{orde (van een B+-boom)} $m \ge 3$ is een zoekboom waarvan de knopen pagina's zijn. Een interne knoop bevat $k$ gesorteerde sleutels en $k + 1$ kinderen, ten hoogste $m$ kinderen; de deelboom links van sleutel $K$ bevat sleutels kleiner dan $K$, de deelboom rechts ervan sleutels groter dan of gelijk aan $K$. De bladeren bevatten de (sleutel, waarde)-paren, ten hoogste $m - 1$ ervan, allemaal op dezelfde diepte en van links naar rechts aan elkaar gekoppeld. Elke knoop behalve de wortel heeft ten minste $\lceil m/2 \rceil$ kinderen (intern) of $\lceil (m - 1)/2 \rceil$ paren (blad). De \emph{vulfactor}\index{vulfactor} is het deel van de capaciteit van een knoop dat in gebruik is. Een \emph{knoopsplitsing}\index{knoopsplitsing} verdeelt een te volle knoop in twee en voegt een scheidingssleutel toe aan de ouder. \emph{Bulkladen}\index{bulkladen} bouwt een boom van onderen op uit gesorteerde paren, door de bladeren in volgorde te vullen en daarna elk niveau erboven, zonder splitsing.
+\end{definition}
+
+Zoeken volgt één pad vanaf de wortel: bij elke interne knoop het kind na de laatste sleutel die kleiner dan of gelijk aan de gezochte sleutel is.
+
+\omcode{code/bachelor-3/21-database-storage/listings/bptree.py}{27}{36}{Zoeken: één paginalezing per niveau.}\label{lst:b3:database-storage:search}
+
+Invoegen plaatst het paar in zijn blad. Een blad dat overloopt, splitst in twee en \emph{kopieert} de eerste sleutel van zijn rechterhelft omhoog naar de ouder, want die sleutel moet in een blad blijven met zijn waarde; een interne knoop die overloopt, splitst rond zijn middelste sleutel en \emph{verplaatst} die sleutel omhoog, en blijft dus in geen van beide helften. Een splitsing kan omhoog tot aan de wortel doorwerken, en een wortel die splitst geeft de boom een nieuwe wortel, één niveau hoger: een \omterm{def:b3:database-storage:bptree}{B+-boom} groeit aan de top, en daarom blijven al zijn bladeren op dezelfde diepte.
+
+\omcode{code/bachelor-3/21-database-storage/listings/bptree.py}{51}{78}{Invoegen: recursief af naar het blad, en een splitsing weer omhoog doorgeven.}\label{lst:b3:database-storage:insert}
+
+\omcode{code/bachelor-3/21-database-storage/listings/bptree.py}{80}{96}{De twee splitsingen: een bladsleutel wordt omhoog gekopieerd, een interne sleutel wordt omhoog verplaatst.}\label{lst:b3:database-storage:split}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, nd/.style={draw, fill=omDef!10, minimum height=0.6cm, inner sep=3pt}, lf/.style={draw, fill=omThm!12, minimum height=0.6cm, inner sep=3pt}]
+  \node[nd] (r) at (5.4, 3.0) {35};
+  \node[nd] (a) at (2.6, 1.6) {15 \quad 25};
+  \node[nd] (b) at (9.0, 1.6) {45};
+  \node[lf] (l0) at (0, 0) {5 \quad 10};
+  \node[lf] (l1) at (2.6, 0) {15 \quad 20};
+  \node[lf] (l2) at (5.2, 0) {25 \quad 30};
+  \node[lf] (l3) at (7.8, 0) {35 \quad 40};
+  \node[lf] (l4) at (10.2, 0) {45 \quad 50};
+  \draw (r) -- (a); \draw (r) -- (b);
+  \draw (a) -- (l0); \draw (a) -- (l1); \draw (a) -- (l2);
+  \draw (b) -- (l3); \draw (b) -- (l4);
+  \draw[->, omDef] (l0) -- (l1); \draw[->, omDef] (l1) -- (l2);
+  \draw[->, omDef] (l2) -- (l3); \draw[->, omDef] (l3) -- (l4);
+\end{tikzpicture}
+\par\smallskip{\small De boom van \omterm{def:b3:database-storage:bptree}{orde} 4 uit \cref{out:b3:database-storage:bptree} na het invoegen van 5, 15, 25, 35, 45, 20, 30, 10, 40, 50. Elke sleutel van een interne knoop staat ook in een blad, als eerste sleutel van het blad rechts ervan; de bladketen maakt bereikscans mogelijk.}
+\end{omfigure}
+
+\begin{theorem}[Hoogte van een B+-boom]\label{thm:b3:database-storage:height}
+Een \omterm{def:b3:database-storage:bptree}{B+-boom} van \omterm{def:b3:database-storage:bptree}{orde} $m$ met $n \ge 1$ sleutels en $h \ge 2$ niveaus voldoet aan $n \ge 2 \lceil m/2 \rceil^{h-2} \lceil (m-1)/2 \rceil$, dus
+\[ h \le 2 + \log_{\lceil m/2 \rceil} \frac{n}{2 \lceil (m-1)/2 \rceil}, \qquad\text{waarbij voor even } m \text{ geldt } h \le 1 + \log_{m/2} \frac{n}{2}. \]
+Een zoekopdracht leest $h$ pagina's, $O(\log_m n)$, en een invoeging leest $h$ en schrijft ten hoogste $2h + 1$.
+\end{theorem}
+
+\begin{proof}
+De wortel, die intern is wanneer $h \ge 2$, heeft ten minste 2 kinderen. Elke interne knoop op de $h - 2$ niveaus eronder heeft ten minste $\lceil m/2 \rceil$ kinderen, dus zijn er ten minste $2 \lceil m/2 \rceil^{h-2}$ bladeren, elk met ten minste $\lceil (m-1)/2 \rceil$ sleutels. Door logaritmen te nemen volgt de grens op $h$. Voor even $m$ geldt $\lceil (m-1)/2 \rceil = m/2$ en $\log_{m/2}(n/m) = \log_{m/2}(n/2) - 1$. Een invoeging leest de $h$ knopen van haar pad; elke splitsing schrijft de knoop, zijn nieuwe broerknoop en, aan de top, een nieuwe wortel.
+\end{proof}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/bptree_demo.txt}{100\,000 sleutels in pagina's van 4\,096 bytes: in beide gevallen drie niveaus. Willekeurig invoegen laat de bladeren ongeveer driekwart vol, zodat een bereikscan meer bladeren leest dan na \omterm{def:b3:database-storage:bptree}{bulkladen}. Hieronder de boom van \omterm{def:b3:database-storage:bptree}{orde} 4 uit de figuur, pagina voor pagina.}\label{out:b3:database-storage:bptree}
+
+De \omterm{def:b3:database-storage:bptree}{orde} volgt uit het paginaformaat: met een 16-byte knoopkop, 8-byte sleutels en 8-byte paginanummers noemt een interne knoop $(4096 - 16)/16 = 255$ kinderen. Een boom van 100\,000 sleutels heeft dus een wortel, een niveau van ten hoogste 255 knopen en de bladeren: elke opzoeking kost 3 paginalezingen, zoals geteld. Een bereikscan daalt eenmaal af en volgt daarna de keten van bladeren, één pagina per blad: 10\,000 sleutels in 52 lezingen na willekeurig invoegen, 42 na \omterm{def:b3:database-storage:bptree}{bulkladen}, waarbij de bladeren vol zijn.
+
+\omcode{code/bachelor-3/21-database-storage/listings/bptree.py}{105}{134}{\omterm{def:b3:database-storage:bptree}{Bulkladen}: bladeren van bijna gelijke grootte, daarna elk niveau erboven, één paginaschrijfactie per knoop.}\label{lst:b3:database-storage:bulk}
+
+Verwijderen is invoegen achterstevoren: een knoop die onder haar minimum achterblijft, doet een borrow bij een broerknoop die er één kan missen, of voegt zich samen met een broerknoop; dat laatste haalt een sleutel uit de ouder weg, en die kan op zijn beurt te klein worden. Een wortel die nog maar één kind heeft, wordt door dat kind vervangen, en de boom krimpt aan de top. \Cref{exo:b3:database-storage:6} werkt het uit.
+
+\section{Hashindexen}\label{sec:b3:database-storage:hashing}
+
+Een \omterm{def:b3:database-storage:bptree}{B+-boom} beantwoordt bereikvragen; wanneer alleen op gelijkheid wordt gezocht, vindt een hashindex een sleutel in ongeveer één paginalezing, hoe groot het bestand ook is.
+
+\begin{definition}[Statische hashing, uitbreidbare hashing, lineaire hashing]\label{def:b3:database-storage:hashing}
+\emph{Statische hashing}\index{statische hashing} stuurt sleutel $k$ naar bucket $h(k) \bmod N$ voor een vast aantal $N$ bucketpagina's; een volle bucket ketent overloopagina's. \emph{Uitbreidbare hashing}\index{uitbreidbare hashing} houdt een \emph{directory} bij van $2^d$ pointers, geïndexeerd op de laatste $d$ bits van $h(k)$, de \emph{globale diepte}; elke bucket heeft een \emph{lokale diepte} $d' \le d$, het aantal bits dat zijn sleutels gemeen hebben, en wordt aangewezen door $2^{d-d'}$ directory-entries. Een volle bucket splitst op bit $d'$; als $d' = d$, verdubbelt de directory eerst. \emph{Lineaire hashing}\index{lineaire hashing} heeft geen directory: buckets splitsen één voor één, in een vaste round-robinvolgorde, telkens wanneer de belasting een drempel overschrijdt, en een bucket die in de huidige ronde al is gesplitst, wordt geadresseerd met één bit extra.
+\end{definition}
+
+\omterm{def:b3:database-storage:hashing}{Uitbreidbare hashing} werd in 1979 gepubliceerd door Ronald Fagin, Jurg Nievergelt, Nicholas Pippenger en Raymond Strong, \omterm{def:b3:database-storage:hashing}{lineaire hashing} in 1980 door Witold Litwin. % ledger: b3:fagin-1979, b3:litwin-1980
+Geen van beide hasht het hele bestand opnieuw wanneer het groeit: een splitsing verplaatst alleen de sleutels van één bucket. \omterm{def:b3:database-storage:hashing}{Uitbreidbare hashing} betaalt met een directory, die verdubbelt; \omterm{def:b3:database-storage:hashing}{lineaire hashing} betaalt met overloopagina's bij de buckets wier beurt om te splitsen nog niet is gekomen.
+
+\omcode{code/bachelor-3/21-database-storage/listings/extendible.py}{18}{36}{\omterm{def:b3:database-storage:hashing}{Uitbreidbare hashing}: verdubbel de directory indien nodig en splits daarna één bucket op zijn volgende bit.}\label{lst:b3:database-storage:extendible}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, dir/.style={draw, minimum width=0.9cm, minimum height=0.5cm, inner sep=1pt}, bk/.style={draw, fill=omThm!12, minimum width=1.9cm, minimum height=0.5cm, inner sep=2pt}]
+  \node at (0.45, 1.6) {$d = 1$};
+  \node[dir] (a0) at (0.45, 0.7) {0}; \node[dir] (a1) at (0.45, 0.2) {1};
+  \node[bk] (ba) at (3.0, 0.9) {4, 16}; \node[font=\scriptsize, anchor=west] at (4.0, 0.9) {$d' = 1$};
+  \node[bk] (bb) at (3.0, 0.0) {1, 9}; \node[font=\scriptsize, anchor=west] at (4.0, 0.0) {$d' = 1$};
+  \draw[->] (a0.east) -- (ba.west); \draw[->] (a1.east) -- (bb.west);
+  \draw[->, thick, omDef] (5.0, 0.45) -- node[above, font=\scriptsize] {invoegen 3} (6.3, 0.45);
+  \node at (7.15, 1.6) {$d = 2$};
+  \node[dir] (c0) at (7.15, 1.0) {00}; \node[dir] (c1) at (7.15, 0.5) {01};
+  \node[dir] (c2) at (7.15, 0.0) {10}; \node[dir] (c3) at (7.15, -0.5) {11};
+  \node[bk] (d0) at (9.9, 1.0) {4, 16}; \node[font=\scriptsize, anchor=west] at (10.9, 1.0) {$d' = 1$};
+  \node[bk] (d1) at (9.9, 0.1) {1, 9}; \node[font=\scriptsize, anchor=west] at (10.9, 0.1) {$d' = 2$};
+  \node[bk] (d3) at (9.9, -0.8) {3}; \node[font=\scriptsize, anchor=west] at (10.9, -0.8) {$d' = 2$};
+  \draw[->] (c0.east) -- (d0.west); \draw[->] (c2.east) -- (d0.west);
+  \draw[->] (c1.east) -- (d1.west); \draw[->] (c3.east) -- (d3.west);
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b3:database-storage:hashing}{Uitbreidbare hashing} met buckets van twee sleutels en $h(k) = k$. Bij het invoegen van 3 (binair 11) in de volle bucket van de sleutels die op 1 eindigen is een tweede bit nodig: de directory verdubbelt, de bucket splitst in 01 en 11, en bucket 0, die nog steeds lokale diepte 1 heeft, wordt nu door twee directory-entries aangewezen.}
+\end{omfigure}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/extendible.txt}{Dezelfde sleutels met acht invoegingen, elke bucket eenmaal afgedrukt onder de bits die de sleutels gemeen hebben. De sleutels 1, 9 en 25 komen in hun laatste drie bits overeen, dus het invoegen van 25 verdubbelt de directory drie keer; hieronder houdt een goede hashfunctie de directory zo klein als de buckets nodig hebben.}\label{out:b3:database-storage:extendible}
+
+Met $h(k) = k$ stapelen sleutels die op veel lage bits overeenkomen zich op in één bucket en laten de directory opzwellen: alleen al het invoegen van 25 splitst drie keer en vermenigvuldigt de directory met acht; de acht invoegingen eindigen met 16 directory-entries voor 8 buckets. Met een multiplicatieve hash vragen 100\,000 sleutels in buckets van 64 er 2\,048 directory-entries en 2\,048 buckets: één paginalezing per opzoeking wanneer de directory in het geheugen staat. \Cref{exo:b3:database-storage:11} bouwt \omterm{def:b3:database-storage:hashing}{lineaire hashing}.
+
+Een hashindex kan \texttt{WHERE out\_date > '2025-06-01'} niet beantwoorden: naburige sleutels belanden in ongerelateerde buckets. Daarom is de \omterm{def:b3:database-storage:bptree}{B+-boom} de standaardindex van bijna elke database, en de hashindex het bijzondere geval.
+
+\section{Log-structured merge-bomen}\label{sec:b3:database-storage:lsm}
+
+Een \omterm{def:b3:database-storage:bptree}{B+-boom} werkt pagina's in place bij: elke invoeging leest een pad en schrijft ten minste een blad, een willekeurige schrijfactie. Wanneer schrijfacties overheersen, is het goedkoper om alleen in grote \omterm{def:b3:database-storage:lsm}{gesorteerde runs} te schrijven, het idee van het loggestructureerde bestandssysteem uit \cref{ch:b3:file-systems}, toegepast op een index.
+
+\begin{definition}[Log-structured merge-boom, memtable, gesorteerde run, leesamplificatie]\label{def:b3:database-storage:lsm}
+Een \emph{log-structured merge-boom}\index{log-structured merge-boom} houdt recente schrijfacties bij in een \emph{memtable}\index{memtable}, een gesorteerde structuur in het geheugen. Een volle memtable wordt als \emph{gesorteerde run}\index{gesorteerde run} naar de schijf geschreven, een onveranderlijk bestand met paren in sleutelvolgorde. Runs zijn georganiseerd in niveaus $0, 1, 2, \ldots$ met groeiende capaciteit, elk een factor $T$ groter dan het niveau erboven; compactie (behandeld in Boek~2) voegt hier de runs van een niveau samen met het volgende, waarbij de nieuwste waarde van een sleutel wint, en schrijft het resultaat opnieuw. Een opzoeking doorzoekt de memtable en daarna de niveaus vanaf het nieuwste; de \emph{leesamplificatie}\index{leesamplificatie} is het aantal runs of pagina's dat een opzoeking leest.
+\end{definition}
+
+Patrick O'Neil, Edward Cheng, Dieter Gawlick en Elizabeth O'Neil publiceerden de structuur in 1996. % ledger: b3:oneil-1996
+De prijs wordt twee keer betaald. Een item wordt herschreven bij elke compactie die zijn niveau raakt: dat is schrijfversterking, hier geteld in items. En een opzoeking moet mogelijk in elk niveau kijken: dat is \omterm{def:b3:database-storage:lsm}{leesamplificatie}. Een bloomfilter per run beperkt het tweede, omdat een run die de sleutel zeker niet bevat, niet wordt gelezen.
+
+\omcode{code/bachelor-3/21-database-storage/listings/lsm.py}{39}{70}{Een gelaagde LSM-boom: niveau $i$ bevat ten hoogste $C T^{i+1}$ items en wordt naar beneden samengevoegd wanneer het overloopt.}\label{lst:b3:database-storage:lsm}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, run/.style={draw, fill=omThm!12, minimum height=0.55cm, inner sep=2pt, anchor=west}]
+  \node[draw, fill=omDef!15, minimum width=2.0cm, minimum height=0.55cm, anchor=west] (m) at (0, 3.0) {memtable};
+  \node[anchor=west, font=\scriptsize] at (2.2, 3.0) {$C$ items};
+  \draw[dashed] (-0.5, 2.45) -- (11.2, 2.45);
+  \node[anchor=south east, font=\scriptsize] at (11.2, 2.45) {geheugen};
+  \node[anchor=north east, font=\scriptsize] at (11.2, 2.45) {schijf};
+  \node[run, minimum width=2.0cm] (l0) at (0, 1.8) {niveau 0};
+  \node[run, minimum width=4.5cm] (l1) at (0, 0.9) {niveau 1};
+  \node[run, minimum width=10.0cm] (l2) at (0, 0.0) {niveau 2};
+  \node[anchor=west, font=\scriptsize] at (2.2, 1.8) {ten hoogste $C T$};
+  \node[anchor=west, font=\scriptsize] at (4.7, 0.9) {ten hoogste $C T^2$};
+  \draw[->, omDef, thick] (-0.2, 3.0) to[bend right=40] node[left, pos=0.25, font=\scriptsize] {leegmaken} (-0.2, 1.8);
+  \draw[->, omDef, thick] (-0.2, 1.8) to[bend right=40] node[left, font=\scriptsize] {samenvoegen} (-0.2, 0.9);
+  \draw[->, omDef, thick] (-0.2, 0.9) to[bend right=40] node[left, font=\scriptsize] {samenvoegen} (-0.2, 0.0);
+\end{tikzpicture}
+\par\smallskip{\small Een gelaagde LSM-boom: elk niveau is één \omterm{def:b3:database-storage:lsm}{gesorteerde run}, $T$ keer groter dan het niveau erboven; een opzoeking leest ten hoogste één run per niveau, minder met bloomfilters.}
+\end{omfigure}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/lsm_demo.txt}{200\,000 willekeurige schrijfacties. Elk item wordt ongeveer tien keer geschreven op zijn weg naar beneden; een opzoeking leest één run wanneer de sleutel aanwezig is, en vrijwel nooit één wanneer hij ontbreekt.}\label{out:b3:database-storage:lsm}
+
+Elk niveau bevat één run, die telkens wordt herschreven wanneer het niveau erboven erin stroomt, zodat een item één keer door de flush wordt geschreven en daarna op elk niveau gemiddeld ongeveer $T/2$ keer extra; in \cref{exo:b3:database-storage:9} wordt dit tot een grens uitgewerkt. De kleinere verhouding herschrijft per niveau minder, maar heeft meer niveaus nodig; bij deze groottes heffen de twee effecten elkaar netto op tot een schrijfversterking van 9.0 voor $T = 4$ en 11.5 voor $T = 10$. Afwezige sleutels kosten 0.014 en 0.024 gelezen runs per opzoeking, de fout-positief-kansen van filters met 10 bits per sleutel, over de niveaus opgeteld. Elke invoeging in de \omterm{def:b3:database-storage:bptree}{B+-boom} van de vorige paragraaf schrijft ten minste één volledige pagina, 4\,096 bytes voor één 16-byte item: een LSM-boom die elk item tien keer in grote sequentiële runs schrijft, schrijft veel minder pagina's, en in \cref{exo:b3:database-storage:12} worden beide geteld.
+
+\section{Een index kiezen}\label{sec:b3:database-storage:choosing}
+
+\begin{definition}[Geclusterde index, secundaire index, dekkende index]\label{def:b3:database-storage:index}
+Een index (behandeld in Boek~2) is \emph{geclusterd}\index{geclusterde index} wanneer de rijen van de tabel zelf zijn opgeslagen in de volgorde van de sleutel, in de bladeren of in pagina's die op dezelfde manier gesorteerd zijn; een tabel heeft er ten hoogste één. Een \emph{secundaire index}\index{secundaire index} bevat voor elke sleutel de identificatoren van de rijen, die elders in een andere volgorde zijn opgeslagen; het volgen ervan kost ongeveer één paginalezing per rij. Een index is \emph{dekkend}\index{dekkende index} voor een query wanneer hij elke kolom bevat die de query nodig heeft, zodat de tabel helemaal niet wordt gelezen.
+\end{definition}
+
+SQLite slaat elke gewone tabel op als een B-boom met een 64-bit geheel getal als sleutel, de rowid, met de rijen in de bladeren: de tabel is \omterm{def:b3:database-storage:index}{geclusterd} op haar rowid, die door een kolom \code{INTEGER PRIMARY KEY} wordt aangeduid. Elke index is een andere B-boom, die alleen sleutels bevat en geen andere gegevens. % ledger: b3:sqlite-btrees
+Het \code{EXPLAIN QUERY PLAN}-commando vertelt hoe een query zal worden uitgevoerd: \texttt{SCAN} leest de hele tabel, \texttt{SEARCH} alleen een deel ervan, en \texttt{USING COVERING INDEX} betekent dat de tabel nooit wordt aangeraakt. Het formaat is bedoeld voor mensen en kan tussen releases veranderen. % ledger: b3:sqlite-eqp
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/plan.txt}{Eén query op de 400 uitleningen van de stad, uitgevoerd op drie toestanden van het schema. De laatste query, op een kolom zonder index, scant.}\label{out:b3:database-storage:plan}
+
+Zonder index leest het opzoeken van de uitleningen van lid 41 de hele tabel. Met een index op \code{member_id} doorzoekt SQLite de index en volgt het elke rijidentificator naar de tabel. Met een index op (\code{member_id}, \code{out_date}) staat de datum in de index zelf en wordt de tabel niet gelezen. Een index op een paar beantwoordt vragen over alleen zijn eerste kolom, maar niet over de tweede: een zoekopdracht op \code{out_date} scant, net zoals een telefoonboek dat op achternaam en voornaam is gesorteerd niet helpt om elke Ada te vinden.
+
+Elke index heeft een prijs: hij wordt bij elke invoeging geschreven, één pagina of meer, en neemt ruimte in beslag. Een index loont wanneer de kolom vaak wordt doorzocht en weinig rijen selecteert; een query die het grootste deel van een tabel teruggeeft, is goedkoper als scan, omdat een scan elke pagina één keer leest, terwijl een \omterm{def:b3:database-storage:index}{secundaire index} dezelfde pagina één keer per rij kan lezen.
+
+\section{Oefeningen}\label{sec:b3:database-storage:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:database-storage:1}
+Bepaal in de \omterm{def:b3:database-storage:page}{pagina met slots} van \cref{lst:b3:database-storage:slotted} hoeveel vrije ruimte er overblijft na 30 records van elk 40 bytes. Bepaal, na het verwijderen van 10 daarvan, hoeveel er vrij is vóór en na \code{compact}. Bepaal hoeveel extra records van 40-byte er nog passen.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:database-storage:2}
+Geef de kleinste en de grootste hoogte van een \omterm{def:b3:database-storage:bptree}{B+-boom} van \omterm{def:b3:database-storage:bptree}{orde} 100 die $10^7$ sleutels bevat; in het eerste geval is elke knoop vol, in het tweede is elke niet-wortelknoop op zijn minimum.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:database-storage:3}
+Een \omterm{def:b3:database-storage:buffer}{bufferpool} van 3 frames, leeg, voert het \omterm{def:b3:virtual-memory:replacement}{klokalgoritme} van \code{bufferpool.py} uit op de paginatoegangen 1, 2, 3, 1, 4, 1, 5, 2, waarbij elke pagina na haar toegang wordt losgemaakt. Geef bij elke toegang aan of het een hit of een miss is, en welke pagina er wordt verwijderd.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:database-storage:4}
+\code{exercises/ex4_plans.sql} maakt de index \code{loans_member} op de leningen van de stad aan en vraagt om de plannen van \texttt{SELECT count(*) FROM loans WHERE member\_id = 41}, \texttt{SELECT member\_id FROM loans WHERE member\_id > 100}, \texttt{SELECT book\_id FROM loans WHERE book\_id = 59} en \texttt{SELECT * FROM loans WHERE loan\_id = 7}. Voorspel elke regel van het plan en voer het daarna uit.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:database-storage:5}
+\code{exercises/ex5_split.py} splitst bladeren op de manier waarop interne knopen worden gesplitst, waarbij de middelste sleutel omhoog wordt geschoven. Voeg 1 tot en met 10 in in de boom van \omterm{def:b3:database-storage:bptree}{orde} 4: welke sleutels kunnen niet meer worden gevonden, en waarom precies die? Repareer dit.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:database-storage:6}
+Schrijf \code{delete(tree, key)} voor \code{bptree.py}: een knoop die onder haar minimum komt, leent een element van een broer die er een kan missen, of voegt zich samen met een broer. Een wortel met één kind wordt door dat kind vervangen. Dit wordt getest tegen een woordenboek, waarbij elke invariant van \cref{def:b3:database-storage:bptree} na elke bewerking wordt gecontroleerd, voor \omterm{def:b3:database-storage:bptree}{orde} 3 tot en met 7.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:database-storage:7}
+Bewijs dat een \omterm{def:b3:database-storage:bptree}{B+-boom} van \omterm{def:b3:database-storage:bptree}{orde} $m$ met $n$ sleutels ten minste $1 + \lceil \log_m (n/(m-1)) \rceil$ niveaus heeft. Hoeveel hoogten zijn er mogelijk voor $n = 10^6$ en $m = 255$, met de ondergrens van \cref{thm:b3:database-storage:height}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:database-storage:8}
+Tel de paginaleesbewerkingen van een bereikscan die $k$ sleutels teruggeeft uit een boom van hoogte $h$ waarvan de bladeren elk $\ell$ sleutels bevatten. Verklaar de 42 leesbewerkingen van \cref{out:b3:database-storage:bptree}, en wat de 52 na willekeurig invoegen zeggen over de bladeren in dat \omterm{def:b3:lexical-analysis:scanner}{bereik}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:database-storage:9}
+Toon voor \code{lsm.py} met memtable-grootte $C$ en verhouding $T$ aan dat niveau 0 $(T+2)/2$ items schrijft per item dat het ontvangt, en elk lager niveau ongeveer $(T+1)/2$. Leid hieruit af dat de schrijfversterking van een boom met $L$ niveaus hoogstens ongeveer $L(T+2)/2$ is, en vergelijk met \cref{out:b3:database-storage:lsm}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:database-storage:10}
+Bewijs dat \code{bulk_load} een geldige \omterm{def:b3:database-storage:bptree}{B+-boom} bouwt, waarbij elke niet-wortelknoop op of boven zijn minimum zit, in hoogstens $2n/\lfloor m/2 \rfloor + 2$ paginaschrijfbewerkingen voor $n$ sleutels, $O(n/m)$.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:database-storage:11}
+Implementeer \omterm{def:b3:database-storage:hashing}{lineaire hashing} als een klasse \code{LinearHash} met \code{put} en \code{get}, $N$ initiële buckets, een capaciteit per primaire pagina, en een splitsing van de volgende bucket in round-robin-volgorde zodra de belasting een drempel overschrijdt. Dit wordt getest tegen een woordenboek. Waarom is de bucket die splitst meestal niet degene die overliep, en wat kost dat?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:database-storage:12}
+Voer 100\,000 bewerkingen uit op de \omterm{def:b3:database-storage:bptree}{B+-boom} van \omterm{def:b3:database-storage:bptree}{orde} 255 en op de LSM-boom met $C = 1000$ en $T = 10$, één keer met 90\,\% lezingen en één keer met 10\,\% lezingen, waarbij paginaleesbewerkingen en paginaschrijfbewerkingen worden geteld (voor de LSM-boom één paginalezing per doorzochte run en één paginaschrijving per 254 items). Welke wint, en met hoeveel, en wat laat de telling weg?
+\end{exercise}
+
+\section{Weekendprobleem}\label{sec:b3:database-storage:problem}
+
+\begin{problem}[{Weekendprobleem --- Hoe hoog is het register van het stadsarchief?}]\label{pb:b3:database-storage:1}
+Het stadsarchief wil één index over elk document dat het ooit zal bewaren, gesleuteld op een getal van 8 byte, in pagina's van 4\,096 byte. Dit probleem berekent hoe hoog een \omterm{def:b3:database-storage:bptree}{B+-boom} daarvoor moet zijn, meet er één, en vraagt wat het cachen van de bovenste niveaus oplevert.
+
+\omcode{code/bachelor-3/21-database-storage/listings/archive.py}{9}{20}{De \omterm{def:b3:database-storage:bptree}{orde} uit het paginaformaat, en de hoogte voor $n$ sleutels bij een gegeven vulling.}\label{lst:b3:database-storage:archive}
+
+\omoutput{code/bachelor-3/21-database-storage/outputs/archive.txt}{Hoogten uit de formule, de gemeten bomen van een miljoen sleutels, en de kosten van een opzoekactie met de bovenste niveaus in de \omterm{def:b3:database-storage:buffer}{bufferpool}.}\label{out:b3:database-storage:archive}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel I --- Vertakking.}
+\begin{enumerate}
+  \item Een interne knoop heeft een kop van 16 byte, sleutels van 8 byte en kindpaginanummers van 8 byte. Hoeveel kinderen passen in een pagina?
+  \item Controleer dat 255 kinderen passen en 256 niet, met exacte telling van sleutels en wijzers.
+  \item Een blad slaat paren (sleutel, waarde) op van 16 byte, zijn kop en een wijzer van 8 byte naar het volgende blad. Hoeveel paren passen erin?
+  \item Hoe groot zou de vertakking zijn met sleutels van 4 byte en paginanummers van 4 byte?
+  \item Waarom maakt een bredere knoop de boom korter, maar maakt een binaire zoekactie erin het aantal paginaleesbewerkingen niet trager?
+  \item De paginakop van SQLite is 8 of 12 byte. Waarom kan een echte database de vertakking van vraag~1 niet helemaal \omterm{def:b3:lexical-analysis:scanner}{bereiken}?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel II --- Hoogten.}
+\begin{enumerate}[resume]
+  \item Bereken het aantal bladeren en het aantal knopen per niveau voor $10^9$ volle bladeren en knopen, en de hoogte.
+  \item Doe hetzelfde voor $10^6$ sleutels.
+  \item Bepaal voor $10^{12}$ sleutels de hoogte zonder elk niveau te berekenen.
+  \item Waarom heeft een miljard sleutels bij 69\,\% vulling één niveau meer?
+  \item Wat is het grootste aantal sleutels dat een boom van hoogte 4 kan bevatten?
+  \item Pas \cref{thm:b3:database-storage:height} toe om de hoogte van $10^9$ sleutels in het slechtste geval te begrenzen. Vergelijk met de halfvolle lijn van \cref{out:b3:database-storage:archive}.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel III --- Gemeten.}
+\begin{enumerate}[resume]
+  \item Verklaar de 3\,955 pagina's van de bulk-geladen boom van een miljoen sleutels.
+  \item De boom die door willekeurig invoegen is gebouwd, heeft 5\,705 pagina's en bladeren die 69\,\% vol zijn. Waar komen de lege kwarten vandaan?
+  \item Waarom kosten beide bomen 3 leesbewerkingen per opzoekactie, ondanks hun verschillende grootte?
+  \item Hoeveel pagina's verspilt de willekeurige boom, en hoeveel ruimte is dat?
+  \item Sleutels in oplopende volgorde invoegen in \code{BPlusTree} levert bladeren op die maar half vol zijn. Waarom, met deze splitsing?
+  \item Hoe zou een database die halfvolle boom kunnen vermijden wanneer sleutels in volgorde binnenkomen?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel IV --- Caching.}
+\begin{enumerate}[resume]
+  \item Verklaar de vier cacheregels van \cref{out:b3:database-storage:archive}.
+  \item Hoeveel geheugen houdt voor een miljard sleutels in volle knopen de bovenste twee niveaus vast, en de bovenste drie?
+  \item Wat kost een opzoekactie in elk geval?
+  \item Stel dat een schijf één willekeurige paginalezing per 5\,ms bedient. Hoeveel opzoekacties per seconde kan die bedienen zonder iets in de cache, met twee niveaus in de cache en met drie?
+  \item Waarom is het cachen van de bovenste niveaus bijna gratis, terwijl het cachen van de bladeren dat niet is?
+  \item Samengevat: hoe hoog is het register van het archief voor een miljard documenten, en wat kost een opzoekactie?
+\end{enumerate}
+\end{problem}

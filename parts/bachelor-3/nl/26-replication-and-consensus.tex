@@ -1,0 +1,311 @@
+\chapter{Replicatie en consensus}\label{ch:b3:replication-and-consensus}
+
+Een dienst die op één machine draait, stopt wanneer die machine stopt. Door kopieën op meerdere machines te bewaren, blijft de dienst bereikbaar, maar dan rijst de vraag die het vorige hoofdstuk voorbereidde: de kopieën ontvangen verzoeken in verschillende volgordes en verliezen berichten, dus wat ziet een client, en hoe blijven de kopieën gelijk? Dit hoofdstuk beschrijft wat een client mag verwachten van een verzameling kopieën, telt hoeveel kopieën een lees- en een schrijfactie moet \omterm{def:b3:lexical-analysis:scanner}{bereiken}, bewijst dat overeenstemming tussen machines in het algemeen onmogelijk is en laat zien hoe een echt protocol, \omterm{def:b3:replication-and-consensus:raft}{Raft}, die overeenstemming toch bereikt. Daarna committeert het één transactie over meerdere machines en vindt het het geval waarin moet worden gewacht.
+
+\begin{recall}
+Een geschiedenis is \omterm{def:b3:concurrency:linearisability}{linearizeerbaar} als haar operaties zo geordend kunnen worden dat de volgorde een correcte sequentiële geschiedenis is en elke operatie die terugkeerde voordat een andere werd aangeroepen, ervoor blijft staan; \omterm{def:b3:concurrency:memory-model}{sequentiële consistentie} vraagt alleen dat de operaties van elke thread hun programmavolgorde behouden (\cref{def:b3:concurrency:linearisability,def:b3:concurrency:memory-model}). De \omterm{def:b3:distributed-systems:clocks}{happened-before-relatie} ordent gebeurtenissen die door procesvolgorde en berichten met elkaar verbonden zijn; processen kunnen crashen en berichten kunnen verloren gaan (\cref{def:b3:distributed-systems:clocks,def:b3:distributed-systems:failures}). Een \omterm{def:b3:transactions-and-recovery:wal}{write-ahead-log} legt elke wijziging op schijf vast vóórdat de wijziging zelf wordt doorgevoerd, zodat na een crash hersteld kan worden (\cref{def:b3:transactions-and-recovery:wal}).
+\end{recall}
+
+\section{Replicatie en consistentiemodellen}\label{sec:b3:replication-and-consensus:consistency}
+
+\begin{definition}[Replicatie, primary--backup-replicatie, state-machine-replicatie]\label{def:b3:replication-and-consensus:replication}
+\emph{Replicatie}\index{replicatie} houdt kopieën van dezelfde gegevens, de replica's, op meerdere machines bij. Bij \emph{primary--backup-replicatie}\index{primary--backup-replicatie} ontvangt één replica, de primary, elk verzoek, voert het uit en stuurt het resultaat door naar de backups; als die faalt, neemt een backup het over. Bij \emph{state-machine-replicatie}\index{state-machine-replicatie} is elke replica een deterministische toestandsmachine die in dezelfde toestand start, en voeren de replica's dezelfde commando's in dezelfde volgorde uit, zodat ze door dezelfde toestanden gaan.
+\end{definition}
+
+\omterm{def:b3:replication-and-consensus:replication}{State-machine-replicatie} maakt van het probleem een kwestie van volgorde: als elke replica het eens is over de reeks commando's, doet het determinisme de rest. Overeenstemming over die reeks is het onderwerp van de derde en vierde paragraaf. Eerst moet een client weten wat hij kan verwachten wanneer hij praat met replica's die achter elkaar kunnen aanlopen.
+
+\begin{definition}[Consistentiemodel, causale consistentie, uiteindelijke consistentie]\label{def:b3:replication-and-consensus:consistency}
+Een \emph{consistentiemodel}\index{consistentiemodel} is een verzameling toegestane geschiedenissen: de lees- en schrijfacties van een verzameling clients op gedeelde registers, met de waarde die elke lezing teruggaf. Onder \emph{causale consistentie}\index{causale consistentie} ziet elke client alle schrijfacties in een volgorde die hun causale orde respecteert, de \omterm{def:b3:distributed-systems:clocks}{happened-before-relatie} waarin een schrijfactie elke lezing voorafgaat die haar waarde teruggeeft, en geeft elke lezing de laatste schrijfactie terug in de volgorde die haar client ziet. Onder \emph{uiteindelijke consistentie}\index{uiteindelijke consistentie} hebben, als de schrijfacties stoppen, alle replica's uiteindelijk dezelfde waarden, zodat de lezingen van elke client uiteindelijk voor elk register dezelfde waarde teruggeven.
+\end{definition}
+
+Linearizeerbaarheid, \omterm{def:b3:concurrency:memory-model}{sequentiële consistentie} en \omterm{def:b3:replication-and-consensus:consistency}{causale consistentie} vormen een keten, elk zwakker dan de vorige: een linearizeerbare geschiedenis is sequentieel consistent, omdat het behouden van de realtimevolgorde ook de volgorde van elke client behoudt, en een sequentieel consistente geschiedenis is causaal consistent, omdat één totale volgorde voor elke client geldt. \omterm{def:b3:replication-and-consensus:consistency}{Uiteindelijke consistentie} is van een andere soort: ze staat willekeurige lezingen toe terwijl schrijfacties doorgaan en vraagt alleen dat de waarden achteraf samenkomen. Het programma hieronder beslist voor elk model met brute kracht, door elke volgorde van de operaties te proberen, op vier kleine geschiedenissen van twee registers $x$ en $y$, die beide aanvankelijk 0 zijn.
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/consistency.py}{36}{65}{Een volgorde is legaal als elke lezing de laatste schrijfactie ervoor teruggeeft; een model vraagt een legale volgorde die de realtimevolgorde respecteert, of de programmavolgorde, of voor elke client afzonderlijk de causale volgorde.}\label{lst:b3:replication-and-consensus:consistency}
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/consistency.txt}{Elke geschiedenis scheidt twee modellen: H2 is sequentieel maar niet \omterm{def:b3:concurrency:linearisability}{linearizeerbaar}, H3 causaal maar niet sequentieel, H4 uiteindelijk consistent maar niet causaal.}\label{out:b3:replication-and-consensus:consistency}
+
+In H2 is de schrijfactie van A van 1 naar $x$ klaar voordat B 0 leest: geen volgorde die de realtimevolgorde respecteert zet de lezing vóór de schrijfactie, maar de twee lezingen van B in programmavolgorde, eerst 0 en dan 1, passen om de schrijfactie heen. In H3 schrijven A naar $x$ en B naar $y$ tegelijk; C leest eerst $x = 1$ en dan $y = 0$, terwijl D eerst $y = 1$ leest en dan $x = 0$. C zag eerst $x$ en D zag eerst $y$, dus geen enkele volgorde past bij beide, maar de twee schrijfacties zijn gelijktijdig en elke client mag ze op zijn eigen manier ordenen. In H4 leest B de schrijfactie van A naar $x$ en schrijft daarna naar $y$; C leest die $y$ en daarna de oude $x$, wat geen causale volgorde toestaat, maar beide registers komen uiteindelijk op 1 te staan.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, box/.style={draw, rounded corners=6pt, thick}]
+  \draw[box, omDef!35] (0,0) rectangle (11,4.2); \node[anchor=north west] at (0.1,4.15) {uiteindelijk};
+  \draw[box, omDef!55] (0.4,0.3) rectangle (8.2,3.6); \node[anchor=north west] at (0.5,3.55) {causaal};
+  \draw[box, omDef!75] (0.8,0.6) rectangle (5.6,3.0); \node[anchor=north west] at (0.9,2.95) {sequentieel};
+  \draw[box, omDef] (1.2,0.9) rectangle (3.2,2.4); \node[anchor=north west] at (1.3,2.35) {linearizeerbaar};
+  \node at (2.2,1.4) {H1}; \node at (4.4,1.4) {H2}; \node at (6.9,1.4) {H3}; \node at (9.6,1.4) {H4};
+\end{tikzpicture}
+\par\smallskip{\small De vier modellen en de geschiedenissen uit \cref{out:b3:replication-and-consensus:consistency}, elk in het kleinste model dat ze bevat. De buitenste doos telt alleen geschiedenissen die convergeren: een causale geschiedenis waarin twee clients het nooit eens worden, valt erbuiten.}
+\end{omfigure}
+
+Sommige gegevens hebben helemaal geen overeenstemming over de volgorde nodig. Een teller van paginaweergaven kan door elke replica worden bijgehouden als een eigen telling van de verhogingen die zij ontving, en twee replica's kunnen hun toestanden samenvoegen door voor elke replica de grootste telling te nemen: de samenvoegingen mogen in elke volgorde en elk aantal keren plaatsvinden, en alle replica's komen uiteindelijk op hetzelfde totaal uit.
+
+\begin{definition}[Conflictvrij replicerend gegevenstype]\label{def:b3:replication-and-consensus:crdt}
+Een \emph{conflictvrij replicerend gegevenstype}\index{conflictvrij replicerend gegevenstype} (CRDT) is een gegevenstype waarvan de replica's updates accepteren zonder coördinatie en hun toestanden uitwisselen, samengevoegd door een bewerking die commutatief, associatief en \omterm{def:b3:file-systems:consistency}{idempotent} is, zodat replica's die dezelfde updates hebben ontvangen dezelfde toestand hebben, welke volgorde van samenvoegingen ook is gebruikt.
+\end{definition}
+
+De naam en een systematische studie gaan terug op Shapiro, Preguiça, Baquero en Zawirski in 2011. % ledger: b3:crdt-2011
+Oefening~\ref{exo:b3:replication-and-consensus:12} laat zien wat misgaat wanneer de teller in plaats daarvan als één waarde wordt bijgehouden, waarbij de laatste schrijver wint.
+
+\section{Quora}\label{sec:b3:replication-and-consensus:quorums}
+
+\begin{definition}[Quorum, leesquorum, schrijfquorum]\label{def:b3:replication-and-consensus:quorum}
+In een systeem van $N$ replica's wordt elke waarde opgeslagen met een versienummer; een schrijfactie wordt naar alle replica's gestuurd en slaagt zodra $W$ ervan haar hebben opgeslagen; een leesactie vraagt alle replica's en geeft, onder de eerste $R$ antwoorden, de waarde met het hoogste versienummer terug. De verzamelingen van $W$ replica's zijn de \emph{schrijfquora}\index{schrijfquora}, de verzamelingen van $R$ replica's de \emph{leesquora}\index{leesquora}; een \emph{quorum}\index{quorum} is een van beide.
+\end{definition}
+
+Gifford beschreef in 1979 zo'n schema, met een aantal stemmen per replica in plaats van één replica, één stem. % ledger: b3:gifford-1979
+
+\begin{theorem}[Doorsnede van quora]\label{thm:b3:replication-and-consensus:quorums}
+Elk leesquorum snijdt elk schrijfquorum dan en slechts dan als $R + W > N$.
+\end{theorem}
+
+\begin{proof}
+Als $R + W > N$, dan hebben een leesquorum en een schrijfquorum samen $R + W > N$ elementen, geteld met herhaling, gekozen uit $N$ replica's, dus zit er een replica in beide. Als $R + W \le N$, neem dan het schrijfquorum van de eerste $W$ replica's en het leesquorum van de laatste $R$: die zijn disjunct.
+\end{proof}
+
+Dus wanneer $R + W > N$, bereikt een lezing die begint nadat een schrijfactie is geslaagd minstens één replica die die schrijfactie bevat, en daarmee de hoogste versie. Sommige lezingen zien nooit een schrijfactie die nog bezig is: overlappende quora alleen maken een geschiedenis nog niet \omterm{def:b3:concurrency:linearisability}{linearizeerbaar}.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small]
+  \foreach \k in {1,...,5} \node[gnode] (r\k) at ({90 - 72*(\k-1)}:1.6) {\k};
+  \begin{scope}[on background layer]
+    \fill[omDef!20, rounded corners=12pt] ($(r1)+(0,0.55)$) -- ($(r2)+(0.55,0.1)$) -- ($(r3)+(0.3,-0.55)$) -- ($(r3)+(-0.45,-0.2)$) -- ($(r1)+(-0.5,0)$) -- cycle;
+  \end{scope}
+  \draw[omThm, very thick, dashed, rounded corners=12pt] ($(r3)+(0.2,-0.6)$) -- ($(r4)+(-0.2,-0.6)$) -- ($(r5)+(-0.6,0.1)$) -- ($(r5)+(0,0.55)$) -- ($(r3)+(0.65,0.3)$) -- cycle;
+  \node[omDef, right=0.6cm of r2] {schrijfquorum $\{1, 2, 3\}$};
+  \node[omThm, left=0.6cm of r5] {leesquorum $\{3, 4, 5\}$};
+\end{tikzpicture}
+\par\smallskip{\small Vijf replica's met $R = W = 3$. De schrijfactie bereikte de replica's 1, 2 en 3; elke drie replica's die een lezing bereikt, bevat er één van hen, hier replica 3.}
+\end{omfigure}
+
+De prijs van een \omterm{def:b3:replication-and-consensus:quorum}{quorum} is beschikbaarheid. Als elke replica onafhankelijk van de andere met kans $p$ uitvalt, mislukt een schrijfactie wanneer minder dan $W$ replica's omhoog staan, dat wil zeggen wanneer er ten minste $N - W + 1$ uitvallen:
+\[ P(\text{schrijven niet beschikbaar}) = \sum_{d = N - W + 1}^{N} \binom{N}{d} p^d (1 - p)^{N - d}, \]
+en hetzelfde geldt voor een lezing, met $R$. Het programma berekent dit zowel met deze formule als door de kansen van de $2^N$ omhoog-en-omlaagtoestanden op te tellen.
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/quorum.py}{9}{28}{Doorsnede gecontroleerd op elk paar quora, en onbeschikbaarheid berekend door opsomming en via de binomiale staart.}\label{lst:b3:replication-and-consensus:quorum}
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/quorum.txt}{Overlap geldt precies wanneer $R + W > N$. Met $p = 0.01$ mislukt schrijven naar alle vijf replica's ongeveer 5\,\% van de keren; schrijven naar drie ongeveer één keer per 100\,000.}\label{out:b3:replication-and-consensus:quorum}
+
+Een hogere $W$ maakt lezingen goedkoper en schrijfacties kwetsbaarder, en omgekeerd: bij $N = 5$, $R = 1$ en $W = 5$ heeft een lezing één willekeurige replica nodig, en mislukt een schrijfactie zodra er één uitvalt.
+
+\section{Consensus}\label{sec:b3:replication-and-consensus:consensus}
+
+\begin{definition}[Consensusprobleem, partiële synchroniteit]\label{def:b3:replication-and-consensus:consensus}
+Bij het \emph{consensusprobleem}\index{consensusprobleem} stelt elk van de $n$ processen een waarde voor, en moet elk een waarde kiezen zodat: geen twee processen verschillend beslissen (overeenstemming); de gekozen waarde door een proces is voorgesteld (geldigheid); en elk proces dat niet crasht uiteindelijk beslist (terminatie). Een systeem heeft \emph{partiële synchroniteit}\index{partiële synchroniteit} als er grenzen bestaan voor vertragingen van berichten en verwerkingssnelheden maar die niet bekend zijn, of pas gelden na een onbekend tijdstip.
+\end{definition}
+
+Consensus is wat \omterm{def:b3:replication-and-consensus:replication}{state-machine-replicatie} nodig heeft, één keer voor elke positie in de reeks commando's. Zonder fouten is het eenvoudig: elk proces stuurt zijn waarde naar alle andere en kiest de kleinste die het ontvangt. Met één crash is het onmogelijk in een \omterm{def:b3:distributed-systems:model}{asynchroon systeem}.
+
+\begin{theorem}[FLP-onmogelijkheid]\label{thm:b3:replication-and-consensus:flp}
+In een \omterm{def:b3:distributed-systems:model}{asynchroon systeem} waarin hooguit één proces mag crashen, lost geen deterministisch protocol het \omterm{def:b3:replication-and-consensus:consensus}{consensusprobleem} in elke run op.\index{FLP-onmogelijkheid}
+\end{theorem}
+
+\admitted
+
+De stelling is van Fischer, Lynch en Paterson uit 1985. % ledger: b3:flp-1985
+Het bewijs laat zien dat elk protocol een begintoestand heeft waaruit beide beslissingen nog mogelijk zijn, en dat het netwerk vanuit zo'n toestand altijd een bericht kan afleveren waarna beide nog steeds mogelijk blijven, zodat een adversariële planning de beslissing voor altijd uitstelt. De stelling verbiedt gegarandeerde terminatie, niet overeenstemming. Echte systemen ontsnappen op twee manieren. Ze houden overeenstemming en geldigheid altijd in stand, en garanderen terminatie alleen wanneer het systeem lang genoeg synchroon gedraagt, wat \omterm{def:b3:replication-and-consensus:consensus}{partiële synchroniteit} belooft; of ze gebruiken toeval, waardoor niet-terminatie met kans 0 optreedt. Lamports Paxos, gepubliceerd in 1998, en \omterm{def:b3:replication-and-consensus:raft}{Raft}, hieronder, kiezen de eerste weg. % ledger: b3:paxos-1998
+
+\section{Raft}\label{sec:b3:replication-and-consensus:raft}
+
+Ongaro en Ousterhout ontwierpen \omterm{def:b3:replication-and-consensus:raft}{Raft} als alternatief voor Paxos, bedoeld om gemakkelijker te begrijpen te zijn; hun artikel verscheen in 2014 op een conferentie. % ledger: b3:raft-2014
+Het lost consensus op over een hele reeks commando's, een logboek, door één leider te kiezen die alleen de volgorde bepaalt.
+
+\begin{definition}[Raft, election term, leiderverkiezing, gerepliceerd logboek, eigenschap van logboekovereenkomst, commit-index]\label{def:b3:replication-and-consensus:raft}
+\emph{Raft}\index{Raft} is een protocol voor \omterm{def:b3:replication-and-consensus:replication}{state-machine-replicatie} onder $N$ servers, die elk een volger, een kandidaat of een leider zijn. De tijd wordt verdeeld in \emph{election terms}\index{election term}, genummerd $1, 2, \ldots$; elk bericht draagt de election term van zijn afzender, en een server die een grotere ziet, neemt die over en wordt volger. Bij een \emph{leiderverkiezing}\index{leiderverkiezing} start een volger die van geen enkele leider meer iets heeft gehoord na een willekeurige timeout een nieuwe election term, stemt op zichzelf en vraagt de anderen om hun stem. Elke server stemt hoogstens één keer per election term, en alleen op een kandidaat wiens logboek minstens zo actueel is als het eigen (een grotere laatste election term, of dezelfde en minstens even lang). Een kandidaat met stemmen van een meerderheid wordt leider. Het \emph{gerepliceerd logboek}\index{gerepliceerd logboek} is de reeks logregels van elke server, elk een commando met de election term waarin een leider het heeft gemaakt. De leider voegt commando's van clients toe aan zijn logboek en stuurt elke volger de logregels die die mist, samen met de index en election term van de logregel die er direct voor staat; een volger accepteert alleen als zijn eigen logboek die logregel heeft, en vervangt tegenstrijdige logregels. De \emph{commit-index}\index{commit-index} is de grootste index waarvan bekend is dat die gecommit is: de leider commit een logregel uit zijn eigen election term zodra een meerderheid hem opslaat, en daarmee elke logregel ervoor. De \emph{eigenschap van logboekovereenkomst}\index{eigenschap van logboekovereenkomst} stelt dat als twee logboeken een logregel met dezelfde index en election term hebben, ze tot die index identiek zijn.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, node distance=3.6cm, every state/.style={minimum size=1.7cm, draw, thick}, >={Stealth}]
+  \node[state, initial, initial text={start}] (f) {volger};
+  \node[state, right=of f] (c) {kandidaat};
+  \node[state, right=of c] (l) {leider};
+  \path[->, thick]
+    (f) edge[bend left=20] node[above, align=center] {timeout:\\ nieuwe election term} (c)
+    (c) edge[loop above] node[above] {timeout: nieuwe election term} (c)
+    (c) edge node[above] {meerderheid van stemmen} (l)
+    (c) edge[bend left=20] node[below, align=center, font=\footnotesize, pos=0.45] {hoort van een leider of\\ een grotere election term} (f)
+    (l) edge[bend left=62] node[below] {ziet een grotere election term} (f);
+\end{tikzpicture}
+\par\smallskip{\small De drie rollen van een Raft-server. Alleen een volger of een kandidaat beweegt zichzelf, bij een timeout; elke andere overgang, en elke overgang van de leider, wordt veroorzaakt door een bericht.}
+\end{omfigure}
+
+De willekeurige timeouts maken het waarschijnlijk dat één server als eerste na een timeout wint, voordat de anderen beginnen, zonder dat het zeker is. Vijf servers starten als volger:
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/raft_election.txt}{S3 en S5 krijgen in dezelfde tik een timeout, en S5 verzamelt als eerste drie stemmen: een meerderheid van vijf. S3 stapt terug zodra de eerste heartbeat van S5 bij hem aankomt.}\label{out:b3:replication-and-consensus:election}
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/raft.py}{79}{87}{Een stem: hoogstens één keer per \omterm{def:b3:replication-and-consensus:raft}{election term} gegeven, en alleen aan een kandidaat wiens logboek minstens zo actueel is.}\label{lst:b3:replication-and-consensus:vote}
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/raft.py}{122}{140}{Een volger die logregels ontvangt: weigert tenzij zijn logboek de logregel ervoor heeft met de juiste \omterm{def:b3:replication-and-consensus:raft}{election term}; snijdt een conflicterend suffix af; kopieert de rest; leert de \omterm{def:b3:replication-and-consensus:raft}{commit-index}.}\label{lst:b3:replication-and-consensus:append}
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/raft.py}{142}{155}{De leider telt de kopieën van elke logregel en commit de hoogste logregel uit zijn eigen \omterm{def:b3:replication-and-consensus:raft}{election term} die door een meerderheid is opgeslagen.}\label{lst:b3:replication-and-consensus:commit}
+
+\begin{theorem}[Eigenschap van logboekovereenkomst]\label{thm:b3:replication-and-consensus:log-matching}
+In elke run van \omterm{def:b3:replication-and-consensus:raft}{Raft} geldt: als twee logboeken een logregel met dezelfde index en dezelfde \omterm{def:b3:replication-and-consensus:raft}{election term} bevatten, dan zijn de twee logboeken in alle logregels tot die index identiek.
+\end{theorem}
+
+\begin{proof}
+Gebruikte feiten: hoogstens één leider per \omterm{def:b3:replication-and-consensus:raft}{election term} (oefening~\ref{exo:b3:replication-and-consensus:10}); een leider verwijdert of wijzigt nooit logregels van zijn eigen logboek. \emph{Zelfde logregel.} Een logregel met \omterm{def:b3:replication-and-consensus:raft}{election term} $t$ wordt alleen gemaakt door de leider van $t$, die op elke index hoogstens één logregel maakt, en volgers kopiëren alleen logregels. Dus twee logregels met dezelfde index en \omterm{def:b3:replication-and-consensus:raft}{election term} dragen hetzelfde commando. \emph{Zelfde voorvoegsel,} door inductie naar het aantal geaccepteerde append-berichten in de run. De eigenschap geldt voor de lege logboeken. Het logboek van een volger verandert alleen doordat het logregels na index $k$ accepteert, verzonden met de \omterm{def:b3:replication-and-consensus:raft}{election term} $t_k$ van de logregel van de leider op $k$; het accepteert alleen als zijn eigen logregel op $k$ \omterm{def:b3:replication-and-consensus:raft}{election term} $t_k$ heeft, dus is zijn logboek volgens de inductiehypothese tot $k$ gelijk aan dat van de leider; daarna snijdt het af wat tegenstrijdig is en kopieert het de logregels van de leider na $k$, zodat zijn logboek tot de laatst gekopieerde logregel een voorvoegsel is van dat van de leider, en elk paar logboeken nog steeds aan de eigenschap voldoet. Het logboek van een leider verandert alleen doordat er een logregel met een nieuwe index wordt toegevoegd, die geen ander logboek met deze \omterm{def:b3:replication-and-consensus:raft}{election term} nog heeft.
+\end{proof}
+
+De voorwaarde van de commitregel, een logregel uit de eigen \omterm{def:b3:replication-and-consensus:raft}{election term} van de leider, is geen detail. Een leider die een oudere logregel committeerde alleen omdat een meerderheid die opslaat, zou kunnen zien dat die logregel later wordt vervangen door een leider die is gekozen met de stemmen van servers die hem nooit hebben opgeslagen; oefening~\ref{exo:b3:replication-and-consensus:5} speelt zo'n run opnieuw af. Met de regel zit een gecommitte logregel in het logboek van elke latere leider, een eigenschap die leiderscompleetheid heet: geen server die hem mist kan een meerderheid van stemmen verzamelen, want elke meerderheid bevat een server die hem heeft opgeslagen en weigert. Oefening~\ref{exo:b3:replication-and-consensus:9} bewijst de eerste stap, voor de volgende \omterm{def:b3:replication-and-consensus:raft}{election term}.
+
+De volgende run laat de logboeken aan het werk zien. De leider S5 repliceert vijf commando's terwijl S2 is uitgevallen, raakt daarna van de anderen afgesneden, voegt een zesde commando toe dat niemand bereikt, en crasht.
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/raft_replicate.txt}{Het transcript van de run. In \omterm{def:b3:replication-and-consensus:raft}{election term} 2 splitsen drie kandidaten de stemmen; S3 wint \omterm{def:b3:replication-and-consensus:raft}{election term} 3 en ontvangt de twee wachtende commando's. De run eindigt met het afdrukken van elk logboek, zoals het was op $t = 113$ en op $t = 300$.}\label{out:b3:replication-and-consensus:replicate}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, x=1.12cm, y=0.62cm, e/.style={draw, minimum width=1.05cm, minimum height=0.52cm, inner sep=0pt, fill=white}, e3/.style={e, fill=omDef!22}]
+  \node[anchor=west, font=\small] at (-0.6,6.1) {voor de wijziging ($t = 113$)};
+  \foreach \s/\y/\n in {S1/5/5, S2/4/2, S3/3/5, S4/2/5, S5/1/6} {
+    \node[left] at (0,\y) {\s};
+    \foreach \c [count=\i] in {x=1, y=2, x=3, z=4, y=5, x=6} { \ifnum\i>\n\else \node[e] at (\i,\y) {1:\,\c}; \fi }
+  }
+  \node[right, align=left] at (6.6,1) {uitgevallen};
+  \node[anchor=west, font=\small] at (-0.6,-0.2) {na ($t = 300$)};
+  \foreach \s/\y in {S1/-1, S2/-2, S3/-3, S4/-4, S5/-5} {
+    \node[left] at (0,\y) {\s};
+    \foreach \c [count=\i] in {x=1, y=2, x=3, z=4, y=5} \node[e] at (\i,\y) {1:\,\c};
+    \node[e3] at (6,\y) {3:\,z=7}; \node[e3] at (7,\y) {3:\,y=8};
+  }
+  \node[right] at (7.6,-3) {leider};
+\end{tikzpicture}
+\par\smallskip{\small De logboeken van \cref{out:b3:replication-and-consensus:replicate}, elke logregel geschreven als \omterm{def:b3:replication-and-consensus:raft}{election term}:commando. Voor de wijziging bestaat de zesde logregel van S5 alleen in zijn eigen logboek, en miste S2 drie logregels terwijl het was uitgevallen. Daarna hebben de logregels van S3 uit \omterm{def:b3:replication-and-consensus:raft}{election term} 3 de niet-gecommitte logregel van S5 vervangen, en heeft S2 zijn achterstand ingehaald.}
+\end{omfigure}
+
+S2 kon niet winnen: zijn logboek eindigt op index 2 met \omterm{def:b3:replication-and-consensus:raft}{election term} 1, achter de logboeken van S1, S3 en S4, die hem allemaal hun stem zouden weigeren. Wanneer de afgesneden server een leider is die blijft draaien, worden zijn nieuwe logregels nooit gecommit, omdat hij geen meerderheid kan \omterm{def:b3:lexical-analysis:scanner}{bereiken}:
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/raft_partition.txt}{S5 en S1 zijn afgesneden van S2, S3 en S4. S5 accepteert twee commando's en kan ze niet committen; de meerderheid verkiest S2, die y=9 commit. Wanneer de verbinding hersteld is, stapt S5 af en worden zijn twee logregels vervangen.}\label{out:b3:replication-and-consensus:partition}
+
+De clients van S5 kregen hun twee commando's geaccepteerd, maar ze werden nooit als gecommit bevestigd; een client wacht op de commit voordat hij succes meldt, en probeert het na een timeout elders opnieuw, met de verzoekidentifiers uit het vorige hoofdstuk. Het laatste programma draait \omterm{def:b3:replication-and-consensus:raft}{Raft} 1\,000 keer, met willekeurige crashes en herstarts en 5\,\% verloren berichten, en controleert in elke run drie veiligheidseigenschappen.
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/raft_check.txt}{Duizend runs met een vast zaad: geen \omterm{def:b3:replication-and-consensus:raft}{election term} had twee leiders, geen twee logboeken schonden de \omterm{def:b3:replication-and-consensus:raft}{eigenschap van logboekovereenkomst}, en geen index werd ooit gecommit met twee verschillende logregels.}\label{out:b3:replication-and-consensus:check}
+
+Duizend willekeurige runs bewijzen niets, maar ze vinden bugs: dezelfde controle vindt de kapotte commitregel uit oefening~\ref{exo:b3:replication-and-consensus:5} wanneer de crashes handmatig worden geplaatst. \omterm{def:b3:replication-and-consensus:raft}{Raft} verandert ook zijn verzameling servers terwijl het draait, door de nieuwe configuratie als logregel te committen, op een manier die moet voorkomen dat de meerderheden van de oude en de nieuwe configuratie tegelijk beslissen; de details staan in het artikel over \omterm{def:b3:replication-and-consensus:raft}{Raft}.
+
+\section{Atomaire commit en de afwegingen}\label{sec:b3:replication-and-consensus:commit}
+
+\omterm{def:b3:replication-and-consensus:raft}{Raft} kopieert één logboek naar meerdere servers. Een transactie die gegevens wijzigt die bij verschillende servers worden bewaard, een overboeking tussen twee banken bijvoorbeeld, heeft een ander soort afspraak nodig: elke server commit zijn deel, of geen enkele doet dat.
+
+\begin{definition}[Tweefasencommit, coördinator, blokkerend protocol]\label{def:b3:replication-and-consensus:2pc}
+In \emph{tweefasencommit}\index{tweefasencommit} (2PC) vraagt een \emph{coördinator}\index{coördinator} elke deelnemer of die zijn deel van een transactie kan committen. Een deelnemer die dat kan, schrijft zijn deel en zijn stem naar zijn logboek en antwoordt ja; vanaf dat moment mag hij zelf niet committen en ook niet abort. Als elke stem ja is, legt de coördinator de beslissing commit vast in zijn logboek, anders abort, en stuurt de beslissing naar allen. Een \emph{blokkerend protocol}\index{blokkerend protocol} is een protocol waarin het uitvallen van één proces ertoe kan leiden dat andere, correcte processen niet kunnen afronden totdat het herstelt.
+\end{definition}
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/twopc.py}{49}{77}{Een deelnemer: stemt, en als de stem ja is, wacht op de beslissing, door elke 20 tijdseenheden de \omterm{def:b3:replication-and-consensus:2pc}{coördinator} en de andere deelnemers te vragen.}\label{lst:b3:replication-and-consensus:twopc}
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/twopc.txt}{Drie runs. Wanneer de \omterm{def:b3:replication-and-consensus:2pc}{coördinator} crasht nadat hij zijn beslissing heeft gelogd en voordat hij die verstuurt, houden de deelnemers hun sloten bijna 300 tijdseenheden vast en vragen ze elk veertien keer, totdat hij herstart.}\label{out:b3:replication-and-consensus:twopc}
+
+\omterm{def:b3:replication-and-consensus:2pc}{Tweefasencommit} is een \omterm{def:b3:replication-and-consensus:2pc}{blokkerend protocol}: een deelnemer die ja heeft gestemd wacht op de beslissing, en als de \omterm{def:b3:replication-and-consensus:2pc}{coördinator} definitief uitvalt, ronden sommige deelnemers hun transacties nooit af. % ledger: b3:2pc-blocking
+De deelnemers zouden elkaar kunnen vragen, zoals hier gebeurt; dat helpt alleen als een van hen de beslissing heeft ontvangen, of nee heeft gestemd. Oefening~\ref{exo:b3:replication-and-consensus:11} bewijst dat geen enkele vraag kan helpen wanneer allen ja hebben gestemd en niemand de beslissing heeft gehoord. Door de beslissing van de \omterm{def:b3:replication-and-consensus:2pc}{coördinator} via een consensusprotocol te laten lopen dat op meerdere machines is gerepliceerd, verdwijnt het enkelvoudige storingspunt.
+
+De laatste afweging betreft het netwerk zelf.
+
+\begin{definition}[Netwerkpartitie]\label{def:b3:replication-and-consensus:cap}
+Een \emph{netwerkpartitie}\index{netwerkpartitie} is een storing van het netwerk die de servers splitst in groepen die binnen elke groep kunnen communiceren maar niet tussen groepen; elk bericht tussen groepen gaat verloren.
+\end{definition}
+
+\begin{theorem}[CAP-stelling]\label{thm:b3:replication-and-consensus:cap}
+Geen gerepliceerd register in een asynchroon netwerk kan tegelijk \omterm{def:b3:concurrency:linearisability}{linearizeerbaar} en beschikbaar zijn, waarbij elk verzoek aan een niet-gecrashte server een antwoord krijgt, in elke run waarin \omterm{def:b3:replication-and-consensus:cap}{netwerkpartities} optreden.\index{CAP-stelling}
+\end{theorem}
+
+\begin{proof}[Schets van het bewijs]
+Neem aan dat een register is gerepliceerd over servers die door een partitie vanaf het begin in twee niet-lege groepen $G_1$ en $G_2$ zijn gesplitst, met waarde $v_0$. Een client schrijft $v_1$ naar een server van $G_1$; door de beschikbaarheid is de schrijfactie voltooid, hoewel geen enkel bericht $G_2$ bereikt. Daarna leest een client op een server van $G_2$; door de beschikbaarheid levert de lezing een antwoord op, en omdat $G_2$ niets heeft ontvangen, is zijn toestand, en dus zijn antwoord, wat het zou zijn geweest als de schrijfactie nooit had plaatsgevonden: $v_0$. De schrijfactie was voltooid voordat de lezing begon, dus linearizeerbaarheid vereiste $v_1$.
+\end{proof}
+
+Brewer formuleerde de afweging in 2000 als vermoeden in een keynote, en Gilbert en Lynch bewezen het in 2002. % ledger: b3:brewer-2000, b3:gilbert-lynch-2002
+Tijdens een \omterm{def:b3:replication-and-consensus:cap}{netwerkpartitie} moet een dienst kiezen. \omterm{def:b3:replication-and-consensus:raft}{Raft} kiest voor consistentie: de minderheidskant stopt met het accepteren van commando's. Een opslagsysteem dat elke kant schrijfacties laat accepteren en die achteraf samenvoegt, kiest voor beschikbaarheid, en geeft linearizeerbaarheid op. Abadi's PACELC voegt eraan toe dat zelfs zonder \omterm{def:b3:replication-and-consensus:cap}{netwerkpartitie} een gerepliceerd systeem consistentie inruilt tegen latentie, omdat wachten op andere replica's tijd kost. % ledger: b3:pacelc
+De bank van de stad heeft consistentie nodig voor haar saldi, wat het wachten ook kost; een teller voor paginaweergaven op de website kan een CRDT zijn en beschikbaar blijven; de catalogus van de bibliotheek, in het weekendprobleem, ligt ertussenin.
+
+\section{Oefeningen}\label{sec:b3:replication-and-consensus:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:replication-and-consensus:1}
+Client A schrijft 1 naar $x$, van tijdstip 0 tot 1, en leest daarna $x$ van tijdstip 2 tot 3, en krijgt 0. Aan welk van de vier modellen uit \cref{out:b3:replication-and-consensus:consistency} voldoet deze geschiedenis? Wat kan een opslag die dit toestaat zijn clients niet garanderen?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:replication-and-consensus:2}
+Bepaal bij elk van $(N, R, W) = (3, 1, 3)$, $(4, 2, 2)$, $(4, 2, 3)$, $(7, 4, 4)$ en $(6, 3, 3)$ of elk leeskworum elk schrijfkworum raakt, en hoeveel replica's er uitgevallen mogen zijn terwijl lezen en schrijven allebei nog werken.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:replication-and-consensus:3}
+Vijf servers hebben deze logboeken, geschreven als de verkiezingstermijnen van hun items: S1: 1 1 2; S2: 1 1 3 3; S3: 1 1; S4: 1 1 2 2; S5: 1 1 3. Alle zijn in verkiezingstermijn 3 en geen enkele heeft in verkiezingstermijn 4 gestemd. Welke servers kunnen een verkiezing voor verkiezingstermijn 4 winnen als alle vijf actief zijn, en van wie kan elk stemmen krijgen?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:replication-and-consensus:4}
+Wat is in \cref{out:b3:replication-and-consensus:partition} de \omterm{def:b3:replication-and-consensus:raft}{commit-index} van elke server op $t = 199$, en waarom is die van S5 niet 3? Wat wordt die op $t = 260$?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:5}
+\code{exercises/ex5_figure8.py} script een reeks uitvoeringen met \code{buggy_commit=True}, waarbij een leider elk item vastlegt dat een meerderheid opslaat, ongeacht zijn verkiezingstermijn. Voer het uit, volg de logboeken stap voor stap, en verklaar waarom een item tweemaal wordt vastgelegd met verschillende commando's op index 2. Toon aan dat de uitvoering met de juiste regel niets vastlegt op index 2 vóór verkiezingstermijn 4.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:6}
+Een logboek dat alleen groeit, vult de schijf. Schrijf een klasse \code{CompactLog} die de items tot een vastgelegde index vervangt door de toestand die ze hebben opgeleverd, een woordenboek, en de verkiezingstermijn van het laatste ervan: \code{last()}, \code{term_at(i)} voor elke index vanaf de snapshot, \code{append}, \code{matches(prev, prev_term)} voor de controle van de volger, \code{compact(upto)}, en \code{install(base, base_term, state)} voor een volger die de snapshot van een leider ontvangt. Test hem tegen een logboek zonder compactie.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:7}
+Bij gewogen stemmen heeft replica $i$ $v_i$ stemmen, $V = \sum v_i$; een lezing moet $r$ stemmen verzamelen en een schrijfactie $w$. Bewijs dat als $r + w > V$, elk leeskworum elk schrijfkworum raakt, en dat als $2w > V$, twee willekeurige schrijfkwora elkaar raken. Toon met een voorbeeld aan dat, anders dan bij \cref{thm:b3:replication-and-consensus:quorums}, de omgekeerde stelling kan falen. Geef gewichten voor drie replica's, waarvan één op een veel snellere machine, zodat die alleen lezingen kan afhandelen.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:8}
+Met $N = 5$ en $p = 0.01$, bereken de kans dat een lezing en dat een schrijfactie niet beschikbaar zijn voor $R = 2, W = 4$, en vergelijk met $R = W = 3$. Welke keuze past bij een catalogus die duizend keer per schrijfactie wordt gelezen?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:9}
+Een leider $L$ van verkiezingstermijn $t$ legt een item $e$ van verkiezingstermijn $t$ op index $i$ vast, dat door een meerderheid wordt opgeslagen. Bewijs dat geen server wiens logboek $e$ mist tot leider van verkiezingstermijn $t + 1$ kan worden gekozen. Waar gebruikt het bewijs dat $e$ de verkiezingstermijn van $L$ heeft?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:replication-and-consensus:10}
+Bewijs de verkiezingsveiligheid: in elke uitvoering van \omterm{def:b3:replication-and-consensus:raft}{Raft} wordt in elke verkiezingstermijn hooguit één server leider, ook als servers crashen en opnieuw starten. Welk stuk toestand moet een crash overleven opdat het bewijs geldt?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:replication-and-consensus:11}
+Bewijs dat bij \omterm{def:b3:replication-and-consensus:2pc}{tweefasencommit}, als de \omterm{def:b3:replication-and-consensus:2pc}{coördinator} crasht nadat elke deelnemer ja heeft gestemd en vóórdat een deelnemer het besluit ontvangt, geen deelnemer kan besluiten zonder het risico te lopen op een besluit dat tegenspreekt wat de \omterm{def:b3:replication-and-consensus:2pc}{coördinator} heeft besloten, welke berichten de deelnemers ook uitwisselen. Driefasencommit voegt een ronde toe waarin de deelnemers het besluit leren voordat iemand ernaar handelt; leg uit waarom die afhankelijk is van een grens op de vertraging van berichten.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:replication-and-consensus:12}
+Drie replica's van een paginaweergateller accepteren alleen verhogingen en voegen hun toestanden nu en dan samen. Voer \code{exercises/ex12_crdt.py} uit: met een last-writer-wins-register schrijft elke replica zijn waarde plus 1 met een tijdstempel, en een samenvoeging behoudt de latere tijdstempel. Verklaar waarom 207 verhogingen als 85 worden getoond. Bewijs dat de samenvoeging van de groeiende teller commutatief, associatief en \omterm{def:b3:file-systems:consistency}{idempotent} is, en dat na samenvoeging van elke replica met elke andere, elke replica het aantal gedane verhogingen toont.
+\end{exercise}
+
+\section{Weekendprobleem}\label{sec:b3:replication-and-consensus:problem}
+
+\begin{problem}[{Weekendprobleem --- Een winkel in drie steden}]\label{pb:b3:replication-and-consensus:1}
+De bibliotheek van Brenmoor deelt haar catalogus met de bibliotheken van Kelsford en Wenmouth, twee buurplaatsen. De catalogus vermeldt elk boek en of het in de kast staat; lezers zoeken erin en reserveren boeken in alle drie de steden. Ze wordt bewaard op vijf replica's: twee in Brenmoor, twee in Kelsford, één in Wenmouth. Elke replica is met kans $p = 0.01$ uitgevallen, onafhankelijk van de andere.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel I --- Wat de catalogus nodig heeft.}
+\begin{enumerate}
+  \item Een lezer zoekt naar een titel. Welk \omterm{def:b3:replication-and-consensus:consistency}{consistentiemodel} is genoeg voor een zoekactie, en waarom?
+  \item Twee lezers in twee steden reserveren tegelijk het laatste exemplaar van een boek. Welk model moet de reservering hebben, opdat slechts één slaagt?
+  \item Een lezer reserveert een boek en laadt de pagina opnieuw. Wat moet de winkel minimaal garanderen, opdat de lezer de reservering ziet?
+  \item Een bibliothecaris voegt een boek toe en daarna een notitie erover. Welk model garandeert dat niemand de notitie ziet zonder het boek?
+  \item Kan het aantal reserveringen van een boek een CRDT-teller zijn? En de reservering zelf?
+  \item Vat de behoeften van de catalogus voor zoeken en voor reserveren elk in één zin samen.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel II --- Quora.}
+\begin{enumerate}[resume]
+  \item Bij $N = 5$: welke paren $(R, W)$ zorgen ervoor dat elk leeskworum elk schrijfkworum raakt?
+  \item Neem $R = W = 3$. Kan een reservering direct na bevestiging verouderd worden gelezen?
+  \item Waarom voorkomen overlappende kwora alleen niet dat twee lezers beiden het laatste exemplaar reserveren?
+  \item Waar moeten de replica's liggen die de lezing van een Brenmoorse lezer raakt, voor een snelle lezing, en is dat genoeg voor overlap?
+  \item Wat geeft $R = 1$, $W = 5$ voor zoekacties en voor reserveringen?
+  \item Welke keuze zou je maken voor de catalogus, en waarom?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel III --- Beschikbaarheid.}
+\begin{enumerate}[resume]
+  \item Schrijf de kans dat een schrijfactie niet beschikbaar is voor $N = 5$, $W = 3$, als een som.
+  \item Bereken die, en vergelijk met $10p^3$.
+  \item Bereken die voor $W = 5$, en vergelijk met $5p$.
+  \item De verbinding tussen Kelsford en de andere steden valt uit, en de twee replica's van Kelsford worden afgesneden. Welke kant kan met $W = 3$ nog schrijven?
+  \item Een storing in het gebouw van Brenmoor legt beide replica's daar tegelijk stil. Waarom geldt de formule van vraag 13 niet meer?
+  \item Hoe moeten vijf replica's over de drie steden worden verdeeld, zodat het verlies van één stad een meerderheid overlaat?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel IV --- Raft of quora.}
+\begin{enumerate}[resume]
+  \item Hoeveel servers moeten er actief zijn, opdat reserveringen bij een catalogus op \omterm{def:b3:replication-and-consensus:raft}{Raft} kunnen doorgaan?
+  \item Wat gebeurt er bij \omterm{def:b3:replication-and-consensus:raft}{Raft} met reserveringen die bij een afgesneden leider zijn gedaan, zoals de commando's van S5 in \cref{out:b3:replication-and-consensus:partition}?
+  \item Wat geven de reserveringen van \omterm{def:b3:replication-and-consensus:raft}{Raft} dat schrijfacties met quora en versienummers niet geven?
+  \item Wat kost \omterm{def:b3:replication-and-consensus:raft}{Raft} aan berichten en aan wachten bij elke reservering?
+  \item Welke van zoeken en reserveren moet tijdens een partitie beschikbaar blijven, en welke moet stoppen? Noem de stelling die de keuze afdwingt.
+  \item Vat samen: geef de kans dat een reservering wordt geweigerd omdat te weinig replica's actief zijn, met $W = 3$ en met $W = 5$.
+\end{enumerate}
+\end{problem}

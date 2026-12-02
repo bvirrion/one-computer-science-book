@@ -1,0 +1,436 @@
+% Book 4, Year 2, chapter 31 -- project: a key-value server in Rust.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 31.
+\chapter{परियोजना: एक की-मान सर्वर}\label{ch:b2:project-key-value-server}
+
+इस अध्याय का सर्वर \code{127.0.0.1:44310} पर सुनता है और स्ट्रिंग कुंजियों से स्ट्रिंग मानों तक एक मैप रखता है। यह
+एक पंक्ति-आधारित पाठ प्रोटोकॉल बोलता है, जिसमें एक क्लाइंट \code{SET k v}, \code{GET k}, \code{DEL k}, \code{COUNT} या
+\code{QUIT} भेजता है, प्रति पंक्ति एक, और हर एक के लिए एक पंक्ति पाता है: \code{OK}, \code{VALUE v}, \code{NOTFOUND}, \code{COUNT n} या
+\code{ERR} और उसके बाद कारण। यह एक साथ कई क्लाइंटों की सेवा करता है, \omterm{def:b2:project-key-value-server:log}{केवल-जोड़ लॉग} को \omterm{def:b2:project-key-value-server:log}{रीप्ले} करके रीस्टार्ट के बाद भी बचा रहता है,
+और इसका \omterm{def:b2:project-key-value-server:load-test}{लोड परीक्षण} के अंतर्गत मापन होता है। यह केवल मानक लाइब्रेरी के साथ Rust में लिखा गया है, छह माइलस्टोनों में, जिनमें से हर एक
+अपने कोड, अपने आउटपुट और अपने परीक्षणों के साथ है; वर्ष 3 का खंड इसी सर्वर को किसी मशीन के खो जाने पर भी बचा रहने योग्य बनाएगा।
+
+\begin{recall}
+\omterm{def:b2:rust-ownership:ownership}{स्वामित्व}, \omterm{def:b2:rust-ownership:borrow}{उधार} लेना और जीवनकाल (\cref{ch:b2:rust-ownership} देखिए); \code{Result} और \code{?} ऑपरेटर
+(\cref{ch:b2:rust-enums-and-errors} देखिए); \omterm{def:b2:rust-traits-and-generics:trait}{ट्रेट} और \omterm{def:b2:rust-traits-and-generics:trait-object}{ट्रेट ऑब्जेक्ट} (\cref{ch:b2:rust-traits-and-generics} देखिए)। \omterm{def:b2:threads-and-synchronisation:thread}{थ्रेड},
+म्यूटेक्स, रीडर--राइटर लॉक, और लॉक-क्रम का वह नियम जो डेडलॉक को रोकता है
+(\cref{prop:b2:threads-and-synchronisation:order} देखिए)। \omterm{def:b2:transport-layer:tcp}{TCP कनेक्शन} बिना संदेश-सीमाओं वाली बाइटों की एक स्ट्रीम ढोता है,
+इसलिए प्रोटोकॉल को अपने संदेशों की फ़्रेमिंग करनी पड़ती है (\cref{sec:b2:sockets:framing}, \cref{sec:b2:transport-layer:tcp} देखिए)। CRC-32
+त्रुटियों के 32 बिट तक लंबे हर \omterm{def:b2:link-layer:burst}{बर्स्ट} को पहचान लेता है (\cref{thm:b2:link-layer:crc-burst} देखिए)। वर्ष 1 का खंड: हैश टेबल,
+जिनकी संक्रियाएँ अपेक्षित स्थिर समय लेती हैं।
+\end{recall}
+
+\begin{definition}[की--मान भंडार]\label{def:b2:project-key-value-server:kv}
+\emph{की--मान भंडार}\index{की--मान भंडार} एक ऐसी सेवा है जो कुंजियों से मानों तक एक परिमित मैप रखती है और
+उस पर तीन संक्रियाएँ उपलब्ध कराती है: किसी कुंजी का मान सेट करना, किसी कुंजी का मान प्राप्त करना, और किसी कुंजी को मिटाना। इसमें मानों पर
+कोई क्वेरी नहीं होती, कोई जॉइन नहीं और कोई स्कीमा नहीं: जिस क्लाइंट को इनकी ज़रूरत हो, वह इन्हें कुंजियों से स्वयं बनाता है।
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[b/.style={draw, rounded corners=2pt, font=\small, align=center, minimum height=8mm},
+  >={Stealth[length=1.8mm]}]
+\foreach \i in {0, 1, 2} \node[b, minimum width=14mm] (c\i) at (0, -\i*1.05) {क्लाइंट \the\numexpr\i+1\relax};
+\node[b, minimum width=22mm] (l) at (3.2, -1.05) {श्रोता\\\scriptsize\code{:44310}};
+\node[b, minimum width=16mm] (q) at (6.4, -1.05) {क्यू};
+\foreach \i in {0, 1, 2, 3} \node[b, minimum width=16mm, fill=omDef!8] (w\i) at (8.6, 0.3-\i*0.9) {वर्कर \i};
+\foreach \i/\y in {0/0.3, 1/-0.6, 2/-1.5} \node[b, minimum width=12mm, fill=omProp!10, font=\scriptsize] (s\i)
+  at (11.2, \y) {शार्ड \i};
+\node[font=\small] at (11.2, -2.15) {$\vdots$};
+\node[b, minimum width=12mm, fill=omProp!10, font=\scriptsize] (s3) at (11.2, -2.9) {शार्ड 15};
+\node[b, minimum width=12mm, fill=omMeth!12] (log) at (11.2, -4.2) {लॉग};
+\foreach \i in {0, 1, 2} \draw[<->] (c\i.east) -- (l.west);
+\draw[->] (l) -- node[above=2pt, font=\scriptsize] {स्वीकार} (q);
+\foreach \i in {0, 1, 2, 3} \draw[->] (q.east) -- (w\i.west);
+\draw[->, omProp] (w0.east) -- (s0.west); \draw[->, omProp] (w1.east) -- (s2.west); \draw[->, omProp] (w3.east) -- (s3.west);
+\draw[->, omMeth] (s3.south) -- (log.north);
+\draw[->, omMeth] (s2.east) to[bend left=50] (log.east);
+\end{tikzpicture}
+\par\smallskip{\small इस सर्वर की संरचना माइलस्टोन 4 के अंत में। श्रोता कनेक्शन स्वीकार करता है और उन्हें
+वर्करों का एक निश्चित समूह इन्हें एक-एक करके लेता है और अनुरोधों का उत्तर देता है। एक अनुरोध उस एक \omterm{def:b2:project-key-value-server:shard}{शार्ड} को लॉक करता है जिसमें
+उसकी कुंजी होती है; एक बदलाव उस \omterm{def:b2:project-key-value-server:shard}{शार्ड} के लॉक के अंतर्गत लॉग में जोड़ा जाता है।}
+\end{omfigure}
+
+\section{माइलस्टोन 1: प्रोटोकॉल}\label{sec:b2:project-key-value-server:protocol}
+
+एक अनुरोध पाठ की एक पंक्ति होता है; पार्सर उसे एक एनम के मान में बदल देता है, या फिर उस कारण में जिससे वह ऐसा नहीं बन पाता। कुंजियाँ और
+मान बिना रिक्त स्थान वाले शब्द हैं, इसलिए आर्गुमेंट उस पंक्ति के शब्द ही हैं।
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/protocol.rs}{22}{43}{पार्सर: एक पंक्ति को
+\code{Command} में, या \code{Err} में निहित कारण}\label{lst:b2:project-key-value-server:parse}
+
+जोड़ी (पहला शब्द, आर्गुमेंटों की सूची) पर मिलान पहले वैध रूपों को गिनाता है, फिर हर कमांड के लिए एक त्रुटि, जिसमें
+आर्गुमेंटों की संख्या गलत हो; अंतिम शाखा हर अज्ञात शब्द को पकड़ लेती है, छोटे अक्षरों वाले शब्द भी।
+एनम \code{Command} और \code{Reply} \code{Display} लागू करते हैं, ताकि उत्तर \code{writeln!} से ज्यों-का-त्यों छपे, और एक कमांड वापस लिखी जाती है
+जिस पंक्ति से वह आई थी उसी रूप में: माइलस्टोन 4 का लॉग कमांडों को इसी तरह संग्रहीत करेगा। यूनिट टेस्ट हर कमांड, हर त्रुटि-कारण को ढकने वाली
+ग्यारह गलत पंक्तियाँ, और एक बहुत लंबी पंक्ति की जाँच करते हैं, और यह भी कि एक हज़ार यादृच्छिक कमांड छापकर
+उन्हें फिर पार्स करने पर वही कमांड वापस मिलते हैं।
+
+\section{माइलस्टोन 2: एक बार में एक क्लाइंट}\label{sec:b2:project-key-value-server:single}
+
+कनेक्शन बाइटों की एक स्ट्रीम है। सर्वर उसे एक बफ़र के माध्यम से पढ़ता है, अगले न्यूलाइन तक, ताकि एक अनुरोध
+दो TCP सेगमेंटों में बँटा हुआ हो, या एक ही सेगमेंट में दो अनुरोध हों, दोनों संभाले जाते हैं: फ़्रेमिंग न्यूलाइन ही है। एक पंक्ति
+सीमा से लंबी हो, या ऐसी स्ट्रीम जो पंक्ति के बीच में समाप्त हो, उसे पुनः सिंक्रनाइज़ नहीं किया जा सकता, और कनेक्शन
+एक \code{ERR} के बाद बंद कर दिया जाता है।
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{15}{46}{एक कनेक्शन: एक पंक्ति पढ़ना, उसे पार्स करना,
+उसे लागू करना, उसका उत्तर देना}\label{lst:b2:project-key-value-server:handle}
+
+उत्तर एक \code{BufWriter} से होकर जाते हैं और तब फ़्लश्ड कर दिए जाते हैं जब रीडर के बफ़र में कोई अनुरोध प्रतीक्षा में न हो: एक
+\code{write} अनुरोधों के एक गुच्छे के लिए, और कोई उत्तर प्रतीक्षा में नहीं छूटता जब क्लाइंट उसकी प्रतीक्षा कर रहा हो। सबसे सरल सर्वर
+हर स्वीकृत कनेक्शन के लिए बारी-बारी से \code{handle} कॉल करता है:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{48}{60}{माइलस्टोन 2: एक समय में एक
+कनेक्शन}\label{lst:b2:project-key-value-server:one}
+
+\code{accepted} सर्वर को चालू रखता है, जब एक \code{accept} विफल होता है, जैसे तब जब क्लाइंट
+सर्वर उसे लेने से पहले अपना कनेक्शन रीसेट कर दे, या जब लोड के अंतर्गत कोई \omterm{def:b2:files-pipes-signals:descriptor}{फ़ाइल डिस्क्रिप्टर} न बचा हो: इसके बजाय \code{stream?} लिखने से पूरे
+सर्वर को पहली ही ऐसी त्रुटि पर समाप्त कर देता, और नीचे के \omterm{def:b2:project-key-value-server:pool}{थ्रेड पूल} में वह क्यू को भी बंद कर देता और हर वर्कर को घर भेज देता।
+
+\code{client.rs} का क्लाइंट कनेक्ट होता है (सर्वर के शुरू होने तक दोबारा प्रयास करते हुए), एक पंक्ति भेजता है और एक पंक्ति वापस पढ़ता है।
+प्रदर्शन प्रोग्राम अगले माइलस्टोनों का सर्वर अपनी ही प्रोसेस के एक \omterm{def:b2:threads-and-synchronisation:thread}{थ्रेड} में शुरू करता है, उस पर एक स्क्रिप्टेड सत्र चलाता है,
+और लॉग को वापस पढ़ता है:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/demo.rs}{21}{29}{प्रदर्शन: लॉग खोलना,
+उससे स्टोर बनाना, पोर्ट 44310 पर सर्वर चलाना}\label{lst:b2:project-key-value-server:demo}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/demo.txt}{एक स्क्रिप्टेड सत्र, फिर वापस पढ़ा गया लॉग:
+चार रिकॉर्ड, एक कुंजी।}\label{out:b2:project-key-value-server:demo}
+
+दो \code{SET}, एक और जो मान बदलता है, और एक \code{DEL} जो कुंजी हटाता है: चार रिकॉर्ड, क्योंकि किसी लापता कुंजी का
+\code{DEL} कुछ नहीं बदलता और लॉग में दर्ज नहीं होता। उनका \omterm{def:b2:project-key-value-server:log}{रीप्ले} एक कुंजी छोड़ता है। एक समय में एक कनेक्शन होने पर एक
+दूसरा क्लाइंट तब तक प्रतीक्षा करता है जब तक पहला \code{QUIT} न भेज दे: जो क्लाइंट कनेक्ट होकर निष्क्रिय पड़ा रहता है, वह
+सभी के लिए सर्वर रोक देता है।
+
+\section{माइलस्टोन 3: कई क्लाइंट}\label{sec:b2:project-key-value-server:concurrency}
+
+पहला उपाय हर कनेक्शन को उसका अपना एक \omterm{def:b2:threads-and-synchronisation:thread}{थ्रेड} देता है:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{62}{70}{हर कनेक्शन के लिए एक
+\omterm{def:b2:threads-and-synchronisation:thread}{थ्रेड}}\label{lst:b2:project-key-value-server:per-connection}
+
+कंपाइलर साझेदारी की जाँच करता है: क्लोज़र एक \code{Arc<Shared>} को \omterm{def:b2:threads-and-synchronisation:thread}{थ्रेड} में स्थानांतरित करता है, और \code{Shared} एक
+\code{Box<dyn Store>} रखता है, जिसका \omterm{def:b2:rust-traits-and-generics:trait}{ट्रेट} \code{Send + Sync} की माँग करता है, इसलिए ऐसा स्टोर जो थ्रेडों के बीच सुरक्षित रूप से
+साझा न किया जा सके, वह कंपाइल नहीं होगा। हर कनेक्शन के लिए एक \omterm{def:b2:threads-and-synchronisation:thread}{थ्रेड} का अर्थ है प्रति क्लाइंट एक स्टैक और एक निर्माण, और कुछ भी
+थ्रेडों की संख्या को सीमित नहीं करता: दस हज़ार क्लाइंट दस हज़ार \omterm{def:b2:threads-and-synchronisation:thread}{थ्रेड} बना देते हैं।
+
+\begin{definition}[थ्रेड पूल]\label{def:b2:project-key-value-server:pool}
+\emph{थ्रेड पूल}\index{थ्रेड पूल} थ्रेडों का एक निश्चित समुच्चय है, जिसे \emph{वर्कर} कहते हैं। ये एक साझा
+क्यू से कार्य उठाते हैं और उन्हें एक के बाद एक चलाते हैं। कार्य सौंपने पर वह क्यू में डाला जाता है; हर कार्य के लिए कोई नया \omterm{def:b2:threads-and-synchronisation:thread}{थ्रेड} नहीं बनाया जाता।
+\end{definition}
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{72}{93}{एक चैनल से कार्य पाने वाले
+वर्करों का पूल}\label{lst:b2:project-key-value-server:pool}
+
+चैनल का प्राप्ति-सिरा एक म्यूटेक्स के पीछे है, क्योंकि एक समय में एक ही वर्कर उससे कार्य ले सकता है; गार्ड
+\code{recv} बुलाने वाले कथन का एक अस्थायी मान है, इसलिए लॉक कनेक्शन संभाले जाने से पहले छूट जाता है, न कि
+उसके बाद। यहाँ एक कार्य एक पूरा कनेक्शन है, इसलिए $w$ वर्करों का पूल एक साथ $w$ क्लाइंटों की सेवा करता है और बाक़ी
+क्यू में प्रतीक्षा करते हैं: पूल संसाधनों को सीमित करता है, पर इसकी कीमत $(w + 1)$-वें क्लाइंट के लिए निष्क्रिय-क्लाइंट समस्या है। एक \omterm{def:b2:sockets:event-loop}{इवेंट लूप}
+(\cref{def:b2:sockets:event-loop} देखिए) एक ही \omterm{def:b2:threads-and-synchronisation:thread}{थ्रेड} से किसी भी संख्या में निष्क्रिय क्लाइंटों की सेवा करता है; तीसरे वर्ष की पुस्तक इसी पर लौटती है।
+
+स्वयं स्टोर को भी साझा किया जाना चाहिए। पहला संस्करण पूरे मैप को एक \code{Mutex} के पीछे रखता है; हर अनुरोध, हर वर्कर से,
+वह एक ही लॉक लेता है।
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/store.rs}{12}{44}{स्टोर का \omterm{def:b2:rust-traits-and-generics:trait}{ट्रेट}, और कॉलर के रखे लॉक के अधीन
+किया गया एक परिवर्तन}\label{lst:b2:project-key-value-server:store}
+
+\begin{definition}[शार्डिंग, लॉक स्ट्राइपिंग]\label{def:b2:project-key-value-server:shard}
+\emph{शार्डिंग}\index{शार्डिंग} एक मैप को $N$ भागों में बाँटती है, जिन्हें \emph{शार्ड} कहते हैं, और हर कुंजी को उस शार्ड में रखती है जिसका क्रमांक
+कुंजी के हैश का $N$ से भाग-शेष है। हर शार्ड के लिए एक लॉक रखना, जिसे \emph{लॉक स्ट्राइपिंग}\index{लॉक स्ट्राइपिंग} कहते हैं,
+भिन्न शार्डों की कुंजियों पर दो अनुरोध समानांतर आगे बढ़ते हैं।
+\end{definition}
+
+\needspace{16\baselineskip}
+\omcode{code/bachelor-2/31-project-key-value-server/listings/store.rs}{109}{122}{शार्डेड स्टोर, जिसमें \code{GET} के लिए रीड लॉक और
+\code{SET} व \code{DEL} के लिए राइट लॉक है}\label{lst:b2:project-key-value-server:sharded}
+
+हर \omterm{def:b2:project-key-value-server:shard}{शार्ड} एक रीडर--राइटर लॉक के पीछे है, ताकि एक ही \omterm{def:b2:project-key-value-server:shard}{शार्ड} पर बहुत-से \code{GET} भी एक साथ आगे बढ़ सकें। \code{COUNT}
+शार्डों के रीड लॉक एक-एक करके लेता है; इसका उत्तर उन गिनतियों का योग है जो थोड़े अलग क्षणों में ली गई हैं, और यदि इस बीच लेखन
+होता रहे, तो यह किसी भी एक क्षण की सटीक गिनती नहीं होती (\cref{exo:b2:project-key-value-server:5} देखिए, जिसमें
+देखा गया है कि बिना लॉक वाला क्लाइंट क्या देखता है)। संपीड़न, अगले माइलस्टोन में, सभी शार्डों और फिर लॉग के लॉक रखता है: एक साथ कई
+लॉक।
+
+\begin{proposition}[लॉक का क्रम]\label{prop:b2:project-key-value-server:lock-order}
+लॉकों को क्रमांक दीजिए: \omterm{def:b2:project-key-value-server:shard}{शार्ड} $i$ लॉक $i$ है, जहाँ $0 \le i < N$, और लॉग लॉक $N$ है। यदि हर ऐसा ऑपरेशन जो उनमें से कई लॉक रखता है,
+उन्हें बढ़ते क्रम में लेता है, जैसे \code{SET}, \code{DEL}, संपीड़न और
+\code{MSET}, जैसा \cref{exo:b2:project-key-value-server:10} में है, भी यही करता है, तो सर्वर डेडलॉक में नहीं फँस सकता।
+\end{proposition}
+
+\begin{proof}
+\code{SET} या \code{DEL} एक \omterm{def:b2:project-key-value-server:shard}{शार्ड} का लॉक लेता है, फिर लॉग का, यानी क्रम बढ़ता है। \code{COUNT} एक समय में एक ही लॉक रखता है।
+संपीड़न शार्डों को $0, 1, \dots, N-1$ क्रम में लेता है, और फिर लॉग लेता है। \cref{prop:b2:threads-and-synchronisation:order} से
+यह निष्कर्ष निकलता है कि एक-दूसरे की प्रतीक्षा करते थ्रेडों का समुच्चय एक चक्र बनाएगा, जिसमें हर \omterm{def:b2:threads-and-synchronisation:thread}{थ्रेड} ऐसा लॉक रखता है जिसका क्रमांक
+उस लॉक के क्रमांक से छोटा है जिसकी वह प्रतीक्षा करता है; चक्र के साथ चलें तो क्रमांक पूरे घेरे में लगातार बढ़ते हुए
+पहले क्रमांक पर लौट आएँगे, जो असंभव है।
+\end{proof}
+
+\Cref{exo:b2:project-key-value-server:6} से पता चलता है कि दो \code{MSET} जब हर एक अपनी कुंजियों के क्रम में लॉक लेते हैं,
+तो उनसे बनने वाला डेडलॉक दिखता है।
+
+\section{माइलस्टोन 4: स्थायित्व}\label{sec:b2:project-key-value-server:persistence}
+
+मेमोरी में रखा मैप प्रोसेस के साथ ही ग़ायब हो जाता है। सर्वर हर बदलाव को लागू करने से पहले एक फ़ाइल में लिखता है, और
+शुरू होने पर उसी फ़ाइल से मैप को फिर से बनाता है।
+
+\begin{definition}[केवल-जोड़ लॉग, रीप्ले, संपीड़न]\label{def:b2:project-key-value-server:log}
+एक \emph{केवल-जोड़ लॉग}\index{केवल-जोड़ लॉग} वह फ़ाइल है जिसमें रिकॉर्ड केवल अंत में ही जोड़े जाते हैं। बदलावों के लॉग का
+\emph{रीप्ले}\index{लॉग रीप्ले} करना उसके रिकॉर्डों को क्रम से एक खाली स्थिति पर लागू करना है। किसी लॉग को
+\emph{संपीड़ित करना}\index{संपीड़न (लॉग)} उसे एक छोटे लॉग से बदलना है, जिसका रीप्ले वही स्थिति देता है।
+\end{definition}
+
+फ़ाइल किसी रिकॉर्ड के बीच में समाप्त होती हो, तब भी रिकॉर्ड फिर से पाया जा सकना चाहिए; इसलिए उसे उसकी लंबाई से फ़्रेम किया जाता है और
+उसके CRC-32 से जाँचा जाता है:
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=2.1em]{15}
+\bitheader{0,3,4,7,8,14} \\
+\bitbox{4}{\scriptsize लंबाई: 7, लिटिल-एंडियन} & \bitbox{4}{\scriptsize 7 बाइटों का CRC-32}
+& \bitbox{1}{\scriptsize\code{S}} & \bitbox{1}{\scriptsize\code{E}} & \bitbox{1}{\scriptsize\code{T}}
+& \bitbox{1}{\scriptsize\ttfamily\textvisiblespace} & \bitbox{1}{\scriptsize\code{a}} & \bitbox{1}{\scriptsize\ttfamily\textvisiblespace}
+& \bitbox{1}{\scriptsize\code{1}}
+\end{bytefield}
+\par\smallskip{\small \code{SET a 1} का रिकॉर्ड, बाइट-दर-बाइट: लंबाई के चार बाइट, CRC के चार बाइट, फिर कमांड, जैसी वह छपी है,
+और एक रिकॉर्ड अपनी कमांड से 8 बाइट लंबा होता है।}
+\end{omfigure}
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{44}{73}{\omterm{def:b2:project-key-value-server:log}{रीप्ले}: हर पूरा रिकॉर्ड लागू करना, और पहले ऐसे रिकॉर्ड पर रुकना
+जो छोटा हो, क्षतिग्रस्त हो, या बदलाव न हो}\label{lst:b2:project-key-value-server:replay}
+
+अकेला CRC पर्याप्त नहीं होगा। क्रैश के बाद एक फ़ाइल सिस्टम किसी फ़ाइल के अंत में शून्य छोड़ सकता है, और लंबाई 0 के चार
+बाइट, उसके बाद CRC 0 के चार बाइट मिलकर एक वैध फ़्रेम बनाते हैं, क्योंकि शून्य बाइटों का CRC-32 0 होता है। पार्सर इसे पकड़ लेता है: एक
+खाली पंक्ति कमांड नहीं होती।
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{81}{101}{खोलना: \omterm{def:b2:project-key-value-server:log}{रीप्ले}, टूटी पूँछ काटना,
+वहाँ से जोड़ना}\label{lst:b2:project-key-value-server:open}
+
+पूँछ काटना मायने रखता है: उसके बिना अगला रिकॉर्ड टूटे बाइटों के बाद जोड़ा जाता, और उसके बाद का
+\omterm{def:b2:project-key-value-server:log}{रीप्ले} टूटे बाइटों पर रुक जाता और नया रिकॉर्ड भी खो देता। नीति तय करती है कि \code{OK} कब भेजा जाए: \code{sync_data} के बाद
+रिकॉर्ड डिस्क पर होता है; उसके बिना वह ऑपरेटिंग सिस्टम की मेमोरी में होता है, और मशीन की बिजली जाने पर खो जाता है,
+पर केवल सर्वर के क्रैश होने पर नहीं।
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/crash_demo.rs}{30}{55}{तीन क्षतिग्रस्त लॉग,
+हाथ से बनाए गए}\label{lst:b2:project-key-value-server:crash}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/crash_demo.txt}{हर रीस्टार्ट पूरे और अक्षत रिकॉर्डों का सबसे लंबा
+प्रीफ़िक्स सुरक्षित रखता है।}\label{out:b2:project-key-value-server:crash}
+
+\begin{omfigure}
+\begin{tikzpicture}[r/.style={draw, minimum height=6mm, font=\scriptsize\ttfamily, inner sep=1pt},
+  >={Stealth[length=1.6mm]}]
+\node[font=\small, anchor=east] at (-0.2, 0) {क्रैश से पहले};
+\node[r, minimum width=17mm, fill=omDef!10] (a) at (0.85, 0) {SET a 1};
+\node[r, minimum width=17mm, fill=omDef!10] (b) at (2.55, 0) {SET b 2};
+\node[r, minimum width=17mm, fill=omDef!10] (c) at (4.25, 0) {SET a 3};
+\node[r, minimum width=12mm, fill=omThm!15, dashed] (t) at (5.7, 0) {SET c};
+\node[font=\scriptsize, text=omThm, anchor=west] at (6.4, 0) {15 में से 11 बाइट लिखे गए};
+\node[font=\small, anchor=east] at (-0.2, -1.3) {रीस्टार्ट के बाद};
+\node[r, minimum width=17mm, fill=omDef!10] at (0.85, -1.3) {SET a 1};
+\node[r, minimum width=17mm, fill=omDef!10] at (2.55, -1.3) {SET b 2};
+\node[r, minimum width=17mm, fill=omDef!10] (c2) at (4.25, -1.3) {SET a 3};
+\node[r, minimum width=17mm, fill=omMeth!15] at (5.95, -1.3) {SET c 5};
+\node[font=\scriptsize, anchor=west] at (6.9, -1.3) {कट के बाद जोड़ा गया};
+\draw[omThm, thick] (5.1, 0.55) -- (5.1, -1.85);
+\node[font=\scriptsize, text=omThm] at (5.1, 0.8) {कट};
+\node[font=\small, anchor=west] at (0, -2.4) {रीप्ले: $a = 3$, $b = 2$; फिर $c = 5$; क्लाइंट को \code{OK} कभी नहीं मिला, जो
+\code{SET c 4} के लिए था};
+\end{tikzpicture}
+\par\smallskip{\small जोड़ते समय बीच में हुआ एक क्रैश। रीस्टार्ट तीन पूरे रिकॉर्डों का \omterm{def:b2:project-key-value-server:log}{रीप्ले} करता है, उनके बाद
+फ़ाइल काटता है, और अगला बदलाव वहीं जोड़ा जाता है।}
+\end{omfigure}
+
+\begin{proposition}[रीप्ले]\label{prop:b2:project-key-value-server:replay}
+मान लीजिए कि एक लॉग में रिकॉर्ड $r_1, \dots, r_n$ हों, और उनके बाद कोई भी ऐसे बाइट हों जो एक पूरे, बिना क्षति वाले रिकॉर्ड से शुरू न होते हों।
+इसका \omterm{def:b2:project-key-value-server:log}{रीप्ले} वह मैप है जो खाली मैप पर $r_1, \dots, r_n$ को क्रम से लागू करने से प्राप्त होता है, वही मैप जो सर्वर
+अपने $n$-वें बदलाव के बाद रखता था।
+\end{proposition}
+
+\begin{proof}
+\Cref{exo:b2:project-key-value-server:8} देखिए, $n$ पर आगमन द्वारा।
+\end{proof}
+
+यह प्रतिज्ञप्ति मानती है कि क्षति अंत में है। लॉग के बीच में पलटा हुआ एक बिट,
+\cref{out:b2:project-key-value-server:crash} की तीसरी स्थिति में है, \omterm{def:b2:project-key-value-server:log}{रीप्ले} को भी रोक देता है, और उसके बाद के सही रिकॉर्ड भी उसी के साथ छूट जाते हैं:
+क्रैश यह नहीं कर सकता, ख़राब होती डिस्क कर सकती है, और ईमानदार व्यवहार यह है कि इसकी सूचना दी जाए। क्रैश केवल अंत को ही क्षति पहुँचाता है, क्योंकि लॉग में केवल जोड़ा जाता है: जो कुछ क्रैश बाधित करता है
+वह वही रिकॉर्ड है जो जोड़ा जा रहा था, यानी अंतिम, क्योंकि उससे पहले के रिकॉर्ड उसके शुरू होने से पहले ही पूरे हो चुके थे। POSIX
+यह वादा नहीं करता कि सिग्नल से बीच में रोका गया \code{write} या तो पूरा हो या बिल्कुल न हो, इसलिए मारी गई प्रोसेस उस अंतिम रिकॉर्ड को
+अधूरा छोड़ सकती है, और वैसे ही वह मशीन भी, जो ऑपरेटिंग सिस्टम की मेमोरी और डिस्क के बीच रुकती है, छोड़ सकती है; \omterm{def:b2:project-key-value-server:log}{रीप्ले} वहीं रुक जाता है और
+\code{open} उसे काट देता है। अगले माइलस्टोन का किल टेस्ट असली रन पर इसकी जाँच करता है।
+
+हर बदलाव पर लॉग बढ़ता है, भले ही मैप न बदले: एक ही कुंजी के हज़ार \code{SET}s
+एक ही मान के लिए हज़ार रिकॉर्ड छोड़ देते हैं। संपीड़न उसे फिर से लिखता है:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{103}{123}{संपीड़न: नई फ़ाइल, टिकाऊ बनाई गई,
+पुरानी फ़ाइल पर नाम बदलकर रख दी गई}\label{lst:b2:project-key-value-server:compact}
+
+\begin{proposition}[संपीड़न]\label{prop:b2:project-key-value-server:compaction}
+यदि फिर से लिखने के दौरान कोई बदलाव नहीं होता, तो संपीड़ित लॉग का \omterm{def:b2:project-key-value-server:log}{रीप्ले} वही मैप देता है जो उस लॉग का देता है जिसकी जगह वह लेता है।
+\end{proposition}
+
+\begin{proof}
+संपीड़ित लॉग में मैप $M$ के हर युग्म के लिए क्रमबद्ध क्रम में एक \code{SET k v} होता है, और कोई \code{DEL} नहीं होता। इसका \omterm{def:b2:project-key-value-server:log}{रीप्ले}
+खाली मैप में हर युग्म एक बार डालता है, और किन्हीं दो रिकॉर्डों की कुंजी एक नहीं होती, इसलिए क्रम से फ़र्क नहीं पड़ता, और परिणाम
+$M$ होता है। \cref{prop:b2:project-key-value-server:replay} से पता चलता है कि पुराना लॉग उस मैप पर पहुँचता है जो उसके अंतिम
+बदलाव के बाद रखा गया था, जो $M$ है, क्योंकि फिर से लिखने के दौरान कोई बदलाव नहीं होता: स्टोर का \code{compact} हर \omterm{def:b2:project-key-value-server:shard}{शार्ड} का लॉक तब तक थामे रखता है
+जब तक नया लॉग अपनी जगह पर नहीं आ जाता।
+\end{proof}
+
+नाम बदलना ही संपीड़न को क्रैश से सुरक्षित बनाता है: \code{rename} एक ही बार में पुराने नाम की जगह नई फ़ाइल रख देता है,
+इसलिए क्रैश के बाद या तो पुराना लॉग बचता है या नया, कभी दोनों का आधा-आधा नहीं; डायरेक्टरी का सिंक करना नाम बदलने को स्वयं
+टिकाऊ बनाता है।
+
+\section{माइलस्टोन 5: लोड परीक्षण}\label{sec:b2:project-key-value-server:load}
+
+\begin{definition}[लोड परीक्षण, लेटेंसी प्रतिशतक]\label{def:b2:project-key-value-server:load-test}
+\emph{लोड परीक्षण}\index{लोड परीक्षण} किसी सिस्टम पर अनुरोधों का एक नियत, दोहराया जा सकने वाला कार्यभार चलाता है और उसकी
+\emph{थ्रूपुट}, यानी प्रति सेकंड पूरे हुए अनुरोध, और हर अनुरोध की \omterm{def:b2:processor-and-pipelining:throughput}{लेटेंसी} मापता है। \emph{$p$-वाँ विलंबता
+प्रतिशतक}\index{विलंबता प्रतिशतक} वह \omterm{def:b2:processor-and-pipelining:throughput}{लेटेंसी} है जिससे नीचे अनुरोधों का अंश $p$ रहता है: $p_{50}$
+माध्यिका है, $p_{99}$ वह \omterm{def:b2:processor-and-pipelining:throughput}{लेटेंसी} है जिसे सौ में से एक अनुरोध पार करता है।
+\end{definition}
+
+कार्यभार सीड किया गया है: हर क्लाइंट अपने अनुरोध उस जनरेटर से लेता है जो उसकी अपनी संख्या पर शुरू हुआ, नौ \code{GET}
+प्रति एक \code{SET}, एक हज़ार कुंजियों पर। इसे दो बार चलाया जाता है, एक बार सीधे उसी प्रोसेस के थ्रेडों से स्टोर पर
+केवल लॉकों को मापने के लिए, और एक बार TCP से होकर:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/load.rs}{66}{88}{TCP पर एक रन: हर क्लाइंट हर
+अनुरोध का समय मापता है; प्रतिशतक क्रमबद्ध समयों से निकलते हैं}\label{lst:b2:project-key-value-server:load}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/load.txt}{लेखक के लैपटॉप पर एक रन: प्रोसेस के भीतर, TCP पर,
+और लॉग सिंक करने की लागत।}\label{out:b2:project-key-value-server:load}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.62\linewidth, height=5cm, xlabel={थ्रेड}, ylabel={दस लाख ऑपरेशन/सेकंड},
+  xtick={1,2,4,8}, xmode=log, log basis x=2, xticklabels={1,2,4,8}, ymin=0, legend pos=north west,
+  legend style={font=\small}]
+\addplot[mark=*, omThm] table[x=threads, y=one] {code/bachelor-2/31-project-key-value-server/figures/load.dat};
+\addplot[mark=square*, omDef] table[x=threads, y=sharded]
+  {code/bachelor-2/31-project-key-value-server/figures/load.dat};
+\legend{एक लॉक, 16 शार्ड}
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b2:project-key-value-server:load} का प्रोसेस के भीतर वाला भाग, लैपटॉप पर मापा गया। एक
+लॉक के साथ, ज़्यादा \omterm{def:b2:threads-and-synchronisation:thread}{थ्रेड} कुल मिलाकर कम काम करते हैं: वे अपना समय एक-दूसरे को लॉक सौंपने में बिताते हैं। 16 \omterm{def:b2:project-key-value-server:shard}{शार्ड} के साथ
+थ्रूपुट थ्रेडों के साथ बढ़ता है, हर कदम पर भले न हो।}
+\end{omfigure}
+
+तीन बातें सामने आती हैं। प्रोसेस के भीतर एक लॉक जैसे-जैसे \omterm{def:b2:threads-and-synchronisation:thread}{थ्रेड} जोड़े जाते हैं \emph{धीमा} होता जाता है, एक \omterm{def:b2:threads-and-synchronisation:thread}{थ्रेड} पर लगभग 4.5 मिलियन ऑपरेशन
+प्रति सेकंड से घटकर आठ \omterm{def:b2:threads-and-synchronisation:thread}{थ्रेड} पर लगभग 1 मिलियन प्रति सेकंड रह जाता है, जबकि \omterm{def:b2:project-key-value-server:shard}{शार्ड} वाला स्टोर लगभग 7 मिलियन तक पहुँचता है; एक ही \omterm{def:b2:threads-and-synchronisation:thread}{थ्रेड} के साथ
+\omterm{def:b2:project-key-value-server:shard}{शार्ड} की कुछ लागत होती है: एक हैश और एक रीडर--राइटर लॉक, सादे म्यूटेक्स की जगह। TCP पर दोनों स्टोर ज़्यादातर माप के शोर के भीतर
+एक-दूसरे के बराबर हैं (4-क्लाइंट की पंक्ति \omterm{def:b2:cpp-classes-raii:exception}{अपवाद} है, और एक अकेला रन यह नहीं बताता कि क्यों): एक अनुरोध पर सिस्टम कॉल और लूपबैक में लगभग 100 माइक्रोसेकंड लगते हैं, और एक लॉक जो
+एक माइक्रोसेकंड के एक अंश भर के लिए रखा जाता है, वह बाधा नहीं है; थ्रूपुट क्लाइंटों के साथ इसलिए बढ़ता है क्योंकि हर एक अपने ही
+राउंड ट्रिप का इंतज़ार करता है। और जब वह सिंक करता है, तो लॉग की नीति सब पर हावी होती है: एक \code{sync_data} हर \code{SET} पर
+मिलीसेकंड लगाता है, और सर्वर उस स्थिति से कुछ दर्जन गुना कम \code{SET} लिखता है जब वह रिकॉर्डों को ऑपरेटिंग
+सिस्टम पर छोड़ता है। किसी और मशीन पर माप अलग संख्याएँ देते हैं; ये तीन आकार ही देखने लायक हैं।
+
+\begin{inpractice}
+जिस सर्वर को सिंक करना पड़ता है, वह सिंक को बैच कर सकता है, इस तकनीक को \emph{समूह \omterm{def:b2:database-design:transaction}{कमिट}} कहते हैं: जो बदलाव एक
+मिलीसेकंड के भीतर आते हैं, वे एक \code{sync} साझा करते हैं, और समूह के हर क्लाइंट को उसके बाद \code{OK} मिलता है। एक \code{SET} की \omterm{def:b2:processor-and-pipelining:throughput}{लेटेंसी} थोड़ी बढ़ती है, और
+थ्रूपुट वापस आ जाता है। क्लाइंट जवाब पढ़ने से पहले कई अनुरोध भी भेजते हैं
+(\cref{exo:b2:project-key-value-server:12} देखिए)।
+\end{inpractice}
+
+\omimg{book4/ai/b2-kv-server-rack.jpg}{0.55\linewidth}{एक छोटा मशीन-कक्ष। इस अध्याय जैसा सर्वर रैक की मशीनों में से एक पर
+चलता है; नेटवर्क केबल क्लाइंटों के अनुरोध लाते हैं, और डिस्कें उसका लॉग रखती हैं।}
+
+\section{माइलस्टोन 6: परीक्षण सूट, और क्या बचा है}\label{sec:b2:project-key-value-server:tests}
+
+परीक्षण एक Cargo क्रेट बनाते हैं, जो इस अध्याय के मॉड्यूल उनके पथों से शामिल करती है, और एक छोटा प्रोग्राम जो
+सर्वर को एक पोर्ट पर, और कमांड लाइन पर दिए गए लॉग के साथ शुरू करता है।
+
+\begin{center}
+\small
+\begin{tabular}{p{0.3\linewidth}p{0.6\linewidth}}
+\hline
+परीक्षण & क्या जाँचता है \\
+\hline
+प्रोटोकॉल & हर कमांड; ग्यारह ग़लत बनावट वाली पंक्तियाँ जो हर कारण को ढकती हैं, और एक बहुत लंबी; प्रिंट करके फिर पार्स करने पर कमांड वापस मिलती है \\
+स्टोर & दोनों स्टोर 3\,000 यादृच्छिक अनुरोधों पर एक सादे मैप से मेल खाते हैं; 8 \omterm{def:b2:threads-and-synchronisation:thread}{थ्रेड}, जिनमें से हर एक 1\,000 \code{SET}s चलाता है, एक भी नहीं खोते \\
+\omterm{def:b2:project-key-value-server:log}{रीप्ले} & हर बाइट पर काटा गया लॉग अपने अंतिम पूरे रिकॉर्ड
+के बाद वाले मैप पर \omterm{def:b2:project-key-value-server:log}{रीप्ले} होता है (\cref{prop:b2:project-key-value-server:replay} से); एक क्षतिग्रस्त बाइट अपने रिकॉर्ड पर \omterm{def:b2:project-key-value-server:log}{रीप्ले} रोक देता है \\
+कटा अंत & \code{open} उसे काटता है और अंतिम सही रिकॉर्ड के बाद जोड़ता है \\
+संपीड़न & संपीड़ित लॉग उसी मैप पर \omterm{def:b2:project-key-value-server:log}{रीप्ले} होता है, छोटा होता है, और नए रिकॉर्ड स्वीकार करता है
+(\cref{prop:b2:project-key-value-server:compaction} से) \\
+\code{MSET} & 4 राइटर और 4 रीडर के रहते \omterm{def:b2:threads-and-synchronisation:atomic}{परमाणु} (\cref{exo:b2:project-key-value-server:10} देखिए) \\
+एंड-टू-एंड & पोर्ट 44311 पर एक सत्र, दो लेखनों में एक अनुरोध, एक रीस्टार्ट जो डेटा सुरक्षित रखता है \\
+किल & क्लाइंट के लिखते समय सर्वर मारा गया: हर स्वीकृत \code{SET} का \omterm{def:b2:project-key-value-server:log}{रीप्ले} होता है \\
+\hline
+\end{tabular}
+\end{center}
+
+किल परीक्षण जानबूझकर सर्वर को क्रैश कराता है: वह सर्वर प्रोग्राम शुरू करता है, और एक क्लाइंट को
+जितनी तेज़ी से सिंक अनुमति दें उतनी तेज़ी से \code{SET}s भेजने देता है, और 300 मिलीसेकंड बाद एक ऐसे सिग्नल से सर्वर मार देता है जिसे कोई प्रोग्राम
+पकड़ नहीं सकता। फिर वह \omterm{def:b2:project-key-value-server:log}{लॉग रीप्ले} करता है और जाँचता है कि उसमें ठीक वही स्वीकृत \code{SET}s हैं, और अधिक से अधिक वह एक और जो
+रास्ते में था, यानी लिखा गया पर जिसका \code{OK} कभी बाहर नहीं निकला।
+
+सर्वर यह नहीं करता: वह एक ही मशीन पर चलता है, इसलिए खराब डिस्क या खराब मशीन डेटा या सेवा खो देती है; वह
+प्रमाणीकरण नहीं करता, जो केवल इसलिए \omterm{def:b2:search-and-games:heuristic}{स्वीकार्य} है कि वह लूपबैक पते पर सुनता है; वह कुंजियों की अवधि समाप्त नहीं करता
+(\cref{exo:b2:project-key-value-server:7} देखिए) या स्नैपशॉट नहीं लेता (\cref{exo:b2:project-key-value-server:9} देखिए); और एक
+\code{COUNT} मैप का स्नैपशॉट नहीं है। लॉग को दूसरी मशीनों पर प्रतिकृत करना, और उनमें से कोई एक विफल होने पर
+उसके क्रम पर सहमति बनाना, यह वर्ष 3 वाले खंड का प्रोजेक्ट है।
+
+\section{अभ्यास}\label{sec:b2:project-key-value-server:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:1}
+\code{exo_session.rs} के सत्र की हर पंक्ति पर सर्वर के उत्तर का पूर्वानुमान लगाइए: \code{SET a 1}, \code{SET b 2},
+\code{SET a 3}, \code{GET a}, \code{DEL b}, \code{DEL b}, \code{GET b}, \code{COUNT}, \code{SET c 4 5}, \code{SET c 4}
+कुंजी से पहले और बाद में दो-दो स्पेस के साथ लिखा गया, \code{GET c}, \code{DEL}, \code{COUNT}। फिर इसे चलाइए।
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:2}
+\code{exo_one_read.rs} का सर्वर \code{read} से लौटे बाइटों को एक अनुरोध मानता है। इसे चलाइए, और
+वह हर पंक्ति समझाइए जो वह छापता है, तथा बताइए कि \cref{lst:b2:project-key-value-server:handle} इसके बजाय क्या करता है।
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:3}
+एक विज़िट-काउंटर \code{GET} से पढ़ा जाता है, फिर मान में एक जोड़कर \code{SET} से बढ़ाया जाता है। \code{exo_incr.rs} के पहले भाग का
+परिणाम समझाइए, फिर एक \omterm{def:b2:threads-and-synchronisation:atomic}{परमाणु} \code{INCR k} लिखिए, और उसे आठ क्लाइंटों से जाँचिए।
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:4}
+कुंजियों में 4 अक्षर और मानों में 6 अक्षर हैं। $n$ \code{SET} के बाद, जो $k$ कुंजियों पर समान रूप से बँटे हों, लॉग का आकार,
+संपीड़न से पहले और बाद में, $n$ और $k$ के सूत्रों के रूप में निकालिए; उन्हें \code{exo_log_size.rs} से जाँचिए।
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:5}
+दो क्लाइंट बिना किसी लॉक के चलते हैं: हर एक $x$ पढ़ता है, और फिर जो मान पढ़ा उसमें एक जोड़कर लिखता है, $x = 0$ से शुरू करते हुए।
+चारों चरणों की सभी \omterm{def:b2:threads-and-synchronisation:interleaving}{इंटरलीविंग} सूचीबद्ध कीजिए, हर एक के लिए अंतिम $x$ दीजिए, और \code{exo_interleave.rs} से जाँचिए। कौन-सा परिणाम
+पिछले अध्याय का \omterm{def:b2:database-design:anomalies}{लॉस्ट अपडेट} है?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:6}
+\code{MSET a x b y} को अलग \omterm{def:b2:project-key-value-server:shard}{शार्ड} की दो कुंजियों को एक साथ बदलना होता है। एक पहला संस्करण अपनी पहली
+कुंजी के \omterm{def:b2:project-key-value-server:shard}{शार्ड} का लॉक लेता है, फिर दूसरी के \omterm{def:b2:project-key-value-server:shard}{शार्ड} का। \code{exo_mset_deadlock.rs} चलाइए, पहली दो पंक्तियाँ
+प्रतीक्षा-ग्राफ़ से समझाइए, और क्रम ठीक कीजिए।
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:7}
+\code{SETEX k s v} जोड़िए, जो ऐसी कुंजी सेट करता है जो $s$ सेकंड बाद लुप्त हो जाती है। \code{exo_setex.rs} चलाइए, जो
+पढ़े जाने पर एक कुंजी की अवधि समाप्त करता है और बाकियों को भी साफ़ करता है। लॉग में क्या दर्ज होना चाहिए ताकि रीस्टार्ट से कोई समाप्त कुंजी वापस न आए?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:8}
+\cref{prop:b2:project-key-value-server:replay} को सिद्ध कीजिए।
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:9}
+संपीड़ित करने के बजाय सर्वर एक \emph{स्नैपशॉट} लिख सकता है, यानी पूरा मैप एक फ़ाइल के रूप में, और एक नया, खाली लॉग शुरू कर सकता है।
+\code{exo_snapshot.rs} चलाइए। स्नैपशॉट और नए लॉग को किस क्रम में स्थायी बनाना चाहिए, और
+स्नैपशॉट लिखते समय सर्वर क्रैश हो जाए तो रिकवरी क्या करती है?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:10}
+\omterm{def:b2:project-key-value-server:shard}{शार्ड} में बँटे स्टोर के लिए एक \omterm{def:b2:threads-and-synchronisation:atomic}{परमाणु} \code{MSET} और \code{MGET} लिखिए, \omterm{def:b2:project-key-value-server:shard}{शार्ड} लॉक बढ़ते क्रम में लेते हुए, और
+उन्हें लोड के अंतर्गत परखिए: चार राइटर दो कुंजियों को एक ही मान पर सेट करें, आधे उलटे क्रम में कुंजियों के नाम लेते हुए, और चार
+रीडर जाँचें कि वे कभी दो अलग मान नहीं देखते। \code{exo_mset.rs} और उसके मॉड्यूल \code{mset.rs} का प्रयोग कीजिए।
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:11}
+सर्वर का मॉडल इस प्रकार बनाइए: एक अनुरोध की कुल लागत $s$ माइक्रोसेकंड है, जिसमें से $h$ समय
+उसके \omterm{def:b2:project-key-value-server:shard}{शार्ड} का लॉक थामे रहने में जाता है; स्टोर में $N$ \omterm{def:b2:project-key-value-server:shard}{शार्ड} हैं और उसे $c$ क्लाइंट अनुरोध भेजते हैं, जो हर बार
+अगला भेजने से पहले उत्तर की प्रतीक्षा करते हैं। जब लॉक बाधा न हो तब का थ्रूपुट, और एक लॉक से सीमित होने वाला थ्रूपुट,
+दोनों निकालिए, और उनकी तुलना \cref{out:b2:project-key-value-server:load} से कीजिए।
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:12}
+पाइपलाइनिंग: एक क्लाइंट एक ही लेखन में $b$ अनुरोधों का एक बैच भेजता है, फिर $b$ उत्तर पढ़ता है।
+$b = 1, 10, 100, 1000$ के लिए \code{exo_pipeline.rs} से थ्रूपुट मापिए और परिणाम समझाइए। \cref{lst:b2:project-key-value-server:handle} को
+इसे सहारा देने के लिए कुछ नया क्यों नहीं चाहिए था?
+\end{exercise}

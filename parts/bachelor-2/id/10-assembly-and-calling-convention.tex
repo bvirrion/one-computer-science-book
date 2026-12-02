@@ -1,0 +1,547 @@
+% Book 4, Year 2, chapter 10 -- Assembly language and the calling convention.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 10.
+\chapter{Bahasa Assembly dan Konvensi Pemanggilan}\label{ch:b2:assembly-and-calling-convention}
+
+Menjadi apa pernyataan C \code{x = a[i] + 1;} di dalam prosesor? Empat instruksi, masing-masing mengerjakan satu
+hal kecil, ditelusuri di sini satu baris untuk setiap instruksi, sebagaimana mesin RISC-V seri ini menjalankannya.
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/hook.S}{6}{11}{\code{x = a[i] + 1} dalam
+RISC-V}\label{lst:b2:assembly-and-calling-convention:hook}
+
+\omoutput[1-2,6-9]{code/bachelor-2/10-assembly-and-calling-convention/outputs/hook.txt}{Pergeseran, penjumlahan, muat, penjumlahan: alamat
+\code{a[i]} dihitung, lalu nilainya diambil.}\label{out:b2:assembly-and-calling-convention:hook}
+
+Baris C tadi menyembunyikan perhitungan alamat, akses memori, dan fakta bahwa aritmetika hanya terjadi di antara
+register. Bab ini membaca dan menulis kode semacam itu: instruksi pada himpunan instruksi nyata, cara ia
+dikodekan dalam kata 32-bit, bagaimana \code{if}, perulangan, array, dan struktur C menjadi instruksi itu, serta konvensi yang memungkinkan
+fungsi yang dikompilasi secara terpisah saling memanggil.
+
+\begin{recall}
+Buku~2: mesin mainan memiliki register, flag, instruksi lompat, dan \code{CALL}/\code{RET} lewat tumpukan. Buku~3: program
+menjadi object file, lalu proses yang memorinya memuat text, data, heap, dan tumpukan; setiap pemanggilan melakukan push pada stack frame;
+nilai dijajarkan sesuai ukurannya; Buku~3 juga membahas urutan byte, sign extension, dan return address. Komplemen
+dua merepresentasikan integer negatif.
+\end{recall}
+
+\section{Mesin dan instruksinya}\label{sec:b2:assembly-and-calling-convention:isa}
+
+\begin{definition}[Arsitektur himpunan instruksi]\label{def:b2:assembly-and-calling-convention:isa}
+\emph{arsitektur himpunan instruksi}\index{arsitektur himpunan instruksi} (ISA) adalah kontrak antara prosesor
+dan programnya: register, instruksi beserta pengkodean dan efeknya, model memori, dan apa yang terjadi ketika terjadi galat.
+Setiap prosesor yang mengimplementasikan ISA menjalankan program yang sama, apa pun cara pembangunannya
+(lihat \cref{ch:b2:processor-and-pipelining}).
+\end{definition}
+
+Buku ini memakai RISC-V, ISA terbuka yang spesifikasinya bersifat publik, ringkas, dan teratur. Mesin seri ini
+\code{rv} mengimplementasikan himpunan integer dasar RV32I dengan ekstensi M untuk perkalian dan pembagian, dengan kata 32-bit.
+
+% ledger: b2:rv-origin
+\begin{history}[Himpunan instruksi terbuka]
+RISC-V dimulai pada Mei 2010 sebagai proyek riset tentang himpunan instruksi di laboratorium universitas, yang pada mulanya dimaksudkan untuk
+pengajaran dan eksperimen. Para penulisnya menerbitkan spesifikasinya secara terbuka; sebuah yayasan mengambil alih pada 2015, dan sebuah
+asosiasi internasional memeliharanya sejak 2020. Siapa pun boleh membangun prosesor RISC-V tanpa lisensi, dan hal inilah
+yang menjelaskan mengapa ia kini ditemukan pada mikrokontroler, pengendali penyimpanan, dan chip riset.
+\end{history}
+
+\begin{definition}[Register tujuan umum, berkas register]\label{def:b2:assembly-and-calling-convention:register}
+\emph{register tujuan umum}\index{register tujuan umum} adalah sel penyimpanan di dalam prosesor yang menyimpan satu
+kata yang \omterm{def:b2:assembly-and-calling-convention:immediate}{langsung} dirujuk instruksi sebagai operand. Kumpulannya disebut \emph{berkas register}\index{berkas register}:
+pada RV32, ada 32 register \code{x0} sampai \code{x31} berukuran 32 bit, dengan \code{x0} yang selalu bernilai 0 dan mengabaikan penulisan.
+\end{definition}
+
+\begin{definition}[Langsung]\label{def:b2:assembly-and-calling-convention:immediate}
+\emph{langsung}\index{langsung} adalah operand konstanta yang disimpan di dalam kata instruksi itu sendiri, seperti
+\code{1} pada \code{addi a2, t1, 1}. Pada RV32I, kebanyakan nilai langsung memiliki 12 bit, dibaca bertanda: $-2048$ sampai $2047$.
+\end{definition}
+
+% ledger: b2:rv-abi-names
+% ledger: b2:rv-cc-saved
+\begin{omfigure}
+\centering\footnotesize
+\begin{tabular}{@{}llll@{}}
+\hline
+register & nama ABI & peran & dipertahankan lintas pemanggilan \\
+\hline
+\code{x0} & \code{zero} & selalu 0 & --- \\
+\code{x1} & \code{ra} & return address & tidak \\
+\code{x2} & \code{sp} & stack pointer & ya \\
+\code{x3}, \code{x4} & \code{gp}, \code{tp} & pointer global dan pointer thread & tidak dialokasikan \\
+\code{x5}--\code{x7}, \code{x28}--\code{x31} & \code{t0}--\code{t6} & temporer & tidak (\omterm{def:b2:assembly-and-calling-convention:saved}{register yang disimpan pemanggil}) \\
+\code{x8}, \code{x9}, \code{x18}--\code{x27} & \code{s0}--\code{s11} & register tersimpan & ya (\omterm{def:b2:assembly-and-calling-convention:saved}{register yang disimpan callee}) \\
+\code{x10}--\code{x17} & \code{a0}--\code{a7} & \omterm{def:b2:assembly-and-calling-convention:convention}{register argumen}; \code{a0}, \code{a1} nilai kembalian & tidak (\omterm{def:b2:assembly-and-calling-convention:saved}{register yang disimpan pemanggil}) \\
+\hline
+\end{tabular}
+\par\smallskip{\small \omterm{def:b2:assembly-and-calling-convention:register}{Berkas register} di bawah nama ABI-nya, yaitu nama yang dipakai program. Kolom terakhir adalah
+\omterm{def:b2:assembly-and-calling-convention:convention}{konvensi pemanggilan} pada \cref{sec:b2:assembly-and-calling-convention:convention}.}
+\end{omfigure}
+
+Instruksi aritmetika dan logika mengambil dua register, atau satu register dan satu nilai \omterm{def:b2:assembly-and-calling-convention:immediate}{langsung}, lalu menulis ke register ketiga:
+\code{add}, \code{sub}, \code{and}, \code{or}, \code{xor}, pergeseran \code{sll}, \code{srl} (logika, nol masuk) dan
+\code{sra} (aritmetika, salinan bit tanda masuk), perbandingan \code{slt} dan \code{sltu} (diset ke 1 jika lebih kecil,
+bertanda atau tanpa tanda), dan \code{mul}, \code{div}, \code{rem} dari ekstensi M; masing-masing punya bentuk \omterm{def:b2:assembly-and-calling-convention:immediate}{langsung} dengan
+sufiks \code{i}. Program pertama menjumlahkan $1$ sampai $100$:
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/first.S}{3}{15}{Jumlah seratus
+integer pertama}\label{lst:b2:assembly-and-calling-convention:first}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/first.txt}{$100 \cdot 101 / 2$.}
+
+\begin{definition}[Direktif assembler, label, pseudo-instruksi]\label{def:b2:assembly-and-calling-convention:directive}
+Baris sumber assembly memuat paling banyak satu pernyataan. Sebuah \emph{direktif assembler}\index{direktif assembler}, kata yang
+diawali titik (\code{.text}, \code{.data}, \code{.word}, \code{.asciz}), memberi tahu assembler ke mana harus meletakkan
+apa yang mengikutinya atau byte mana yang harus dikeluarkan. Sebuah \emph{label}\index{label (assembly)}, \code{loop:}, menamai alamat
+pernyataan berikutnya. Sebuah \emph{pseudo-instruksi}\index{pseudo-instruksi} (\code{li}, \code{la}, \code{mv}, \code{j},
+\code{ret}, \code{call}) adalah nama praktis yang oleh assembler diperluas menjadi satu atau dua instruksi riil.
+\end{definition}
+
+\code{ecall} meminta layanan kepada lingkungan: nomor di \code{a7} memilihnya (1 mencetak integer, 11 sebuah
+karakter, 93 keluar), \code{a0} membawa argumennya. \code{li} memuat konstanta 32-bit apa pun; cara itu dibahas di
+bagian pengkodean.
+
+\section{Memori}\label{sec:b2:assembly-and-calling-convention:memory}
+
+\begin{definition}[Arsitektur load--store, pengalamatan basis plus offset]\label{def:b2:assembly-and-calling-convention:load-store}
+Dalam \emph{arsitektur load--store}\index{arsitektur load--store} hanya muat dan simpan yang mengakses memori; setiap
+instruksi lain bekerja pada register. RISC-V mengalamati memori dengan
+\emph{basis plus offset}\index{basis plus offset }: \code{lw t1, 8(t0)} memuat kata pada alamat $\code{t0} + 8$, offset berupa nilai \omterm{def:b2:assembly-and-calling-convention:immediate}{langsung} 12-bit bertanda.
+\end{definition}
+
+Instruksi muat hadir dalam tiga ukuran: \code{lw} untuk kata, \code{lh} untuk setengah kata (16 bit), dan \code{lb} untuk byte, dua yang terakhir
+diperluas dengan sign extension ke 32 bit; \code{lhu} dan \code{lbu} memakai perluasan nol; instruksi simpan adalah \code{sw}, \code{sh},
+\code{sb}. RISC-V bersifat little-endian, dan \code{rv} mensyaratkan akses kata berada pada kelipatan 4, dan setengah kata
+berada pada kelipatan 2.
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/memory.S}{2}{20}{Byte dari sebuah kata, bertanda dan
+tak bertanda}\label{lst:b2:assembly-and-calling-convention:memory}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/memory.txt}{Byte terendah muncul lebih dulu;
+byte yang sama \code{0xff} bernilai $-1$ atau 255.}\label{out:b2:assembly-and-calling-convention:memory}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/misaligned.txt}{\code{misaligned.S} memuat sebuah kata
+pada alamat $\equiv 2 \pmod 4$.}\label{out:b2:assembly-and-calling-convention:misaligned}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, r/.style={draw, minimum width=50mm, align=center}]
+\node[r, minimum height=11mm, fill=omThm!10] (s) at (0,0) {tumpukan, 8 MiB di bawah \texttt{0x80000000}\\ tumbuh ke bawah dari \texttt{sp = 0x7ffffff0}};
+\node[r, minimum height=8mm] (g) at (0,-0.95) {(tidak dipetakan)};
+\node[r, minimum height=8mm, fill=omDef!10] (h) at (0,-1.75) {heap, tumbuh ke atas (\texttt{sbrk})};
+\node[r, minimum height=6mm, fill=omDef!20] (d) at (0,-2.45) {\texttt{.data}};
+\node[r, minimum height=8mm] (g2) at (0,-3.15) {(tidak dipetakan)};
+\node[r, minimum height=7mm, fill=omProp!15] (t) at (0,-3.9) {\texttt{.text}: instruksi, hanya-baca};
+\node[r, minimum height=6mm, fill=black!8] (z) at (0,-4.55) {tidak dipetakan (null pointer menimbulkan galat)};
+\foreach \n/\a in {s.north west/0x80000000, d.south west/0x10000000, t.south west/0x00010000, z.south west/0x00000000}
+  \node[anchor=east, font=\scriptsize\ttfamily] at ([xshift=-2mm]\n) {\a};
+\draw[ptr] ([xshift=-12mm]g.north) -- ++(0,-0.3);
+\draw[ptr] ([xshift=12mm]g.south) -- ++(0,0.3);
+\end{tikzpicture}
+\par\smallskip{\small Memori sebuah program \code{rv}, dengan alamat yang bertambah ke atas. Setiap alamat di luar
+area yang diarsir menimbulkan galat.}
+\end{omfigure}
+
+Array dan string ditelusuri dengan pointer yang dimajukan oleh perulangan sebesar ukuran elemen; sebuah struktur berupa alamat
+basis dan offset tetap, termasuk padding.
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/array_sum.S}{6}{20}{Penelusuran pointer: perulangan
+berakhir ketika pointer mencapai ujung}\label{lst:b2:assembly-and-calling-convention:array}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/array_sum.txt}{Jumlah dari keenam
+jumlah halaman.}
+
+String C tidak menyimpan panjangnya di mana pun: kode menelusuri byte hingga bertemu NUL, dan panjang
+string adalah selisih dua pointer.
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/strlen.S}{5}{15}{\code{strlen}: satu byte per
+putaran, \code{lbu} karena byte di atas 127 tidak negatif}\label{lst:b2:assembly-and-calling-convention:strlen}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/strlen.txt}{Panjang nama
+jalan.}
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/struct_access.S}{1}{24}{Field pada offset 0, 4
+dan 6 dari sebuah struct 8-byte}\label{lst:b2:assembly-and-calling-convention:struct}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/struct_access.txt}{Halaman dua buku di
+rak B, $65 + 412$.}
+
+\section{Aliran kontrol}\label{sec:b2:assembly-and-calling-convention:control}
+
+Tidak ada pernyataan terstruktur dalam bahasa assembly: hanya cabang bersyarat (\code{beq}, \code{bne}, \code{blt},
+\code{bge}, dan \code{bltu}, \code{bgeu} untuk perbandingan tak bertanda), yang melompat ke \omterm{def:b2:assembly-and-calling-convention:directive}{label} jika kedua register
+membandingkan sesuai yang diminta, dan lompatan tak bersyarat, \code{jal} dan \code{jalr}. Mengompilasi sebuah pernyataan adalah sebuah metode.
+
+\begin{method}[Mengompilasi pernyataan if]\label{met:b2:assembly-and-calling-convention:compile-if}
+Untuk \code{if (c) A else B}: evaluasi operand dari \code{c}; cabang dengan kondisi \emph{kebalikan} ke \omterm{def:b2:assembly-and-calling-convention:directive}{label}
+\code{else}; tulis \code{A}, lalu \code{j end}; tulis \code{else:} dan \code{B}; tulis \code{end:}. Tanpa
+\code{else}, cabang \omterm{def:b2:assembly-and-calling-convention:immediate}{langsung} menuju \code{end}.
+\end{method}
+
+\begin{method}[Mengompilasi perulangan]\label{met:b2:assembly-and-calling-convention:compile-loop}
+Untuk \code{while (c) B}: tulis \omterm{def:b2:assembly-and-calling-convention:directive}{label} \code{test:}, cabang pada kebalikan dari \code{c} ke \code{out}, tulis \code{B},
+\code{j test}, dan \code{out:}. Jika badan perulangan diketahui berjalan minimal sekali (\code{do B while (c)}), letakkan tes di
+bagian bawah: \code{loop:}, \code{B}, cabang pada \code{c} ke \code{loop}, satu cabang per putaran, bukan dua. Perulangan
+\code{for} adalah inisialisasi yang diikuti sebuah \code{while}.
+\end{method}
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/if_while.S}{3}{27}{Nilai mutlak, dan
+penelusuran $3n + 1$ dari 27}\label{lst:b2:assembly-and-calling-convention:if-while}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/if_while.txt}{$|-42|$, dan 111 langkah penelusuran dari 27 turun ke 1.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, b/.style={draw, rounded corners=2pt, fill=omDef!10, align=left, minimum width=30mm}]
+\node[b] (t) at (0,0) {\texttt{test:} \texttt{beq t0, t2, out}};
+\node[b] (p) at (0,-1.2) {\texttt{andi t1, t0, 1}\\ \texttt{bnez t1, odd}};
+\node[b] (e) at (-2.6,-2.6) {\texttt{srli t0, t0, 1}\\ \texttt{j step}};
+\node[b] (o) at (2.6,-2.6) {\texttt{odd:} \texttt{slli}, \texttt{add},\\ \texttt{addi}: $3n + 1$};
+\node[b] (s) at (0,-3.9) {\texttt{step:} \texttt{addi a0, a0, 1}\\ \texttt{j test}};
+\node[b, fill=omThm!10] (x) at (4.6,0) {\texttt{out:} cetak \texttt{a0}};
+\draw[ptr] (t) -- node[left] {$n \ne 1$} (p);
+\draw[ptr] (t) -- node[above] {$n = 1$} (x);
+\draw[ptr] (p) -- node[left, xshift=-1mm] {genap} (e);
+\draw[ptr] (p) -- node[right, xshift=1mm] {ganjil} (o);
+\draw[ptr] (e) -- (s); \draw[ptr] (o) -- (s);
+\draw[ptr] (s.west) -- ++(-3.6,0) |- (t.west);
+\end{tikzpicture}
+\par\smallskip{\small Control-flow graph dari perulangan \code{while} pada \cref{lst:b2:assembly-and-calling-convention:if-while}:
+setiap kotak adalah deretan instruksi lurus yang hanya dimasuki dari atasnya, setiap panah berupa cabang atau fall-through.}
+\end{omfigure}
+
+Sebuah \code{switch} pada rentang nilai yang rapat dikompilasi menjadi tabel alamat.
+
+\begin{definition}[Tabel lompatan]\label{def:b2:assembly-and-calling-convention:jump-table}
+Yang disebut \emph{tabel lompatan}\index{tabel lompatan} adalah array alamat kode, satu per nilai kasus; sebuah \code{switch} pada $v$
+memeriksa bahwa $v$ berada dalam rentang, memuat elemen pada indeks $v$, dan melompat ke sana dengan \code{jr}: satu lompatan tak \omterm{def:b2:assembly-and-calling-convention:immediate}{langsung},
+berapa pun jumlah kasusnya.
+\end{definition}
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/switch_table.S}{2}{37}{Tabel dari empat alamat kasus,
+pemeriksaan batas, kasus-kasus, dan perulangan pencetakan}\label{lst:b2:assembly-and-calling-convention:switch}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/switch_table.txt}{Jenis 1, 0, 3, 7, dan 2;
+jenis 7 gagal pemeriksaan batas.}\label{out:b2:assembly-and-calling-convention:switch}
+
+\section{Pengkodean}\label{sec:b2:assembly-and-calling-convention:encoding}
+
+\begin{definition}[Format instruksi, opcode]\label{def:b2:assembly-and-calling-convention:format}
+Setiap instruksi RV32I berupa satu kata 32-bit. Bagian \emph{opcode}\index{opcode}, yaitu 7 bit terendah, beserta field
+\code{funct3} dan \code{funct7} memilih operasi. Yang disebut \emph{format instruksi}\index{format instruksi} adalah
+tata letak field lainnya; RV32I memiliki enam format, masing-masing dinamai dengan huruf.
+\end{definition}
+
+% ledger: b2:rv-formats
+% ledger: b2:rv-encodings
+\begin{omfigure}
+\begin{tikzpicture}[font=\tiny, x=3.5mm, y=6mm]
+\def\fld#1#2#3#4{\draw[fill=#4] (#1,0) rectangle (#2,1); \node at ({(#1+#2)/2},0.5) {#3};}
+\foreach \y/\name in {0/R, -1/I, -2/S, -3/B, -4/U, -5/J} \node[anchor=east, font=\scriptsize\bfseries] at (-0.4,\y+0.5) {\name};
+\begin{scope}[yshift=0cm]
+\fld{0}{7}{funct7}{black!8}\fld{7}{12}{rs2}{omDef!10}\fld{12}{17}{rs1}{omDef!10}\fld{17}{20}{f3}{black!8}\fld{20}{25}{rd}{omThm!10}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-6mm]
+\fld{0}{12}{imm[11:0]}{omProp!15}\fld{12}{17}{rs1}{omDef!10}\fld{17}{20}{f3}{black!8}\fld{20}{25}{rd}{omThm!10}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-12mm]
+\fld{0}{7}{imm[11:5]}{omProp!15}\fld{7}{12}{rs2}{omDef!10}\fld{12}{17}{rs1}{omDef!10}\fld{17}{20}{f3}{black!8}\fld{20}{25}{imm[4:0]}{omProp!15}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-18mm]
+\fld{0}{7}{imm[12|10:5]}{omProp!15}\fld{7}{12}{rs2}{omDef!10}\fld{12}{17}{rs1}{omDef!10}\fld{17}{20}{f3}{black!8}\fld{20}{25}{imm[4:1|11]}{omProp!15}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-24mm]
+\fld{0}{20}{imm[31:12]}{omProp!15}\fld{20}{25}{rd}{omThm!10}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-30mm]
+\fld{0}{20}{imm[20|10:1|11|19:12]}{omProp!15}\fld{20}{25}{rd}{omThm!10}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\foreach \b/\x in {31/0.5, 25/6.5, 20/11.5, 15/16.5, 12/19.5, 7/24.5, 0/31.5}
+  \node[font=\tiny, text=black!60] at (\x, 1.3) {\b};
+\end{tikzpicture}
+\par\smallskip{\small Keenam format, bit 31 di sebelah kiri. Field register tetap berada di tempat yang sama pada setiap format,
+sehingga prosesor dapat membaca register sebelum mengetahui instruksinya; nilai \omterm{def:b2:assembly-and-calling-convention:immediate}{langsung} disebar
+agar hal itu mungkin. Format B dan J menyimpan offset genap tanpa bit 0.}
+\end{omfigure}
+
+Listing assembler memperlihatkan setiap kata di samping sumbernya. Berikut \code{li} dalam aksi:
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/constants.txt}{\code{constants.S} dirakit:
+alamat, kata, disassembly, sumber.}\label{out:b2:assembly-and-calling-convention:constants}
+
+% ledger: b2:rv-lui
+\begin{proposition}[Membangun konstanta 32-bit]\label{prop:b2:assembly-and-calling-convention:li}
+Misalkan $c$ adalah kata 32-bit. Misalkan $\mathit{hi} = \lfloor (c + 2^{11}) / 2^{12} \rfloor \bmod 2^{20}$ dan misalkan
+$\mathit{lo}$ adalah 12 bit rendah dari $c$ yang dibaca sebagai bilangan bertanda, dalam $[-2048, 2047]$. Maka \code{lui rd, hi}
+diikuti \code{addi rd, rd, lo} menghasilkan $c$ di \code{rd} (modulo $2^{32}$).
+\end{proposition}
+
+\begin{proof}
+\code{lui} menempatkan $\mathit{hi} \cdot 2^{12}$ di \code{rd}; \code{addi} menambahkan $\mathit{lo}$ dengan sign extension. Tulis $c = 2^{12} q
++ r$ dengan $0 \le r < 2^{12}$. Jika $r < 2^{11}$, maka $c + 2^{11} = 2^{12} q + (r + 2^{11})$ dengan $r + 2^{11} < 2^{12}$,
+sehingga $\mathit{hi} = q$; bit 11 dari $c$ bernilai 0, jadi $\mathit{lo} = r$, dan $2^{12} q + r = c$. Jika $r \ge 2^{11}$, maka $c +
+2^{11} = 2^{12} (q + 1) + (r - 2^{11})$, sehingga $\mathit{hi} = q + 1$; bit 11 bernilai 1, jadi $\mathit{lo} = r - 2^{12}$, negatif,
+dan $2^{12}(q + 1) + r - 2^{12} = c$. Semua penjumlahan dihitung modulo $2^{32}$, seperti yang juga dilakukan \code{lui} dan \code{addi}.
+\end{proof}
+
+Suku $2^{11}$ adalah pembulatan: jika bagian rendah akan dibaca negatif, bagian tinggi harus satu lebih besar.
+\code{0x12345fff} menjadi \code{lui 0x12346} dan \code{addi -1} pada \cref{out:b2:assembly-and-calling-convention:constants}.
+Nilai \omterm{def:b2:assembly-and-calling-convention:immediate}{langsung} B dan J yang tersebar juga menentukan jangkauan alur kendali.
+
+\begin{proposition}[Jangkauan cabang dan lompatan]\label{prop:b2:assembly-and-calling-convention:ranges}
+Cabang bersyarat menjangkau alamat $\mathit{pc} - 4096$ sampai $\mathit{pc} + 4094$, dan \code{jal} menjangkau
+alamat $\mathit{pc} - 2^{20}$ sampai $\mathit{pc} + 2^{20} - 2$: sekitar $\pm 4$\,KiB dan $\pm 1$\,MiB.
+\end{proposition}
+
+\begin{proof}
+Nilai \omterm{def:b2:assembly-and-calling-convention:immediate}{langsung} B memiliki 12 bit tersimpan, yaitu bit 12 sampai 1 dari offset genap, yang bit 0-nya bernilai 0: bilangan 13-bit
+dalam komplemen dua, dari $-2^{12}$ sampai $2^{12} - 2$. Nilai \omterm{def:b2:assembly-and-calling-convention:immediate}{langsung} J menyimpan bit 20 sampai 1: bilangan genap 21-bit, dari $-2^{20}$ sampai
+$2^{20} - 2$. Alamat tujuan adalah $\mathit{pc}$ ditambah offset.
+\end{proof}
+
+Decoding membalik prosesnya: baca \omterm{def:b2:assembly-and-calling-convention:format}{opcode}, pilih format, ambil field-fieldnya. \code{rv dis} melakukannya untuk sebuah berkas
+berisi kata, seperti debugger pada dump memori:
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/decode.txt}{Lima kata dari
+\code{words.hex}, di-disassemble.}\label{out:b2:assembly-and-calling-convention:decode}
+
+\section{Konvensi pemanggilan}\label{sec:b2:assembly-and-calling-convention:convention}
+
+Fungsi yang dikompilasi hari ini harus dapat dipanggil dari kode yang dikompilasi bertahun-tahun lalu, oleh kompilator lain. Keduanya sepakat pada
+sebuah kontrak.
+
+% ledger: b2:rv-cc-args
+\begin{definition}[Konvensi pemanggilan, register argumen, register nilai kembalian]\label{def:b2:assembly-and-calling-convention:convention}
+Yang disebut \emph{konvensi pemanggilan}\index{konvensi pemanggilan} menetapkan bagaimana fungsi meneruskan argumen dan hasil, register mana
+yang boleh diubah oleh sebuah pemanggilan, dan bagaimana tumpukan dipakai. Pada RISC-V, argumen bilangan bulat ditempatkan di \emph{register
+argumen}\index{register argumen} \code{a0} sampai \code{a7}, berurutan (selebihnya di tumpukan), dan hasil dikembalikan di
+\emph{register nilai kembalian}\index{register nilai kembalian} \code{a0} dan \code{a1}. \code{jal ra, f}
+(\code{call f}) melompat dan menyimpan return address di \code{ra}; \code{jalr zero, 0(ra)} (\code{ret}) kembali.
+\end{definition}
+
+\begin{definition}[Register yang disimpan pemanggil, register yang disimpan callee]\label{def:b2:assembly-and-calling-convention:saved}
+Sebuah \emph{register yang disimpan pemanggil}\index{register yang disimpan pemanggil} (\code{t0}--\code{t6}, \code{a0}--\code{a7},
+\code{ra}) dapat diubah oleh setiap pemanggilan: pemanggil yang memerlukan nilainya setelah pemanggilan harus menyimpannya dahulu. Sebuah
+\emph{register yang disimpan callee}\index{register yang disimpan callee} (\code{s0}--\code{s11}, \code{sp}) harus memiliki nilai yang sama
+setelah pemanggilan seperti sebelumnya: fungsi yang memakai register itu menyimpannya saat masuk dan memulihkannya sebelum kembali.
+\end{definition}
+
+\begin{definition}[Fungsi daun, prolog, epilog]\label{def:b2:assembly-and-calling-convention:prologue}
+Sebuah \emph{fungsi daun}\index{fungsi daun} tidak memanggil fungsi lain. Fungsi bukan daun, atau yang memakai
+\omterm{def:b2:assembly-and-calling-convention:saved}{register yang disimpan callee}, dibuka dengan \emph{prolog}\index{prolog}, yang mengalokasikan stack frame-nya dan menyimpan
+\code{ra} dan \omterm{def:b2:assembly-and-calling-convention:saved}{register yang disimpan callee} yang akan dipakainya, dan ditutup dengan \emph{epilog}\index{epilog}, yang
+memulihkan kembali register tersebut, membebaskan frame, dan kembali.
+\end{definition}
+
+% ledger: b2:rv-sp-align
+\begin{method}[Menulis prolog dan epilog]\label{met:b2:assembly-and-calling-convention:frame}
+\begin{enumerate}
+\item Daftarkan apa yang harus bertahan setelah pemanggilan: \code{ra} jika fungsi memanggil; setiap nilai yang dipakai setelah pemanggilan, yang harus disimpan di
+register \code{s}.
+\item Ukuran frame: 4 byte per register yang disimpan ditambah variabel lokal, dibulatkan ke atas ke kelipatan 16 (stack pointer tetap
+dijajarkan 16-byte pada setiap pemanggilan).
+\item \omterm{def:b2:assembly-and-calling-convention:prologue}{Prolog}: \code{addi sp, sp, -size}; \code{sw ra, size-4(sp)}; \code{sw s0, size-8(sp)}, dan seterusnya.
+\item \omterm{def:b2:assembly-and-calling-convention:prologue}{Epilog}, dalam urutan terbalik: instruksi load, lalu \code{addi sp, sp, size}, lalu \code{ret}. Setiap jalur keluar dari
+fungsi melewatinya.
+\end{enumerate}
+\end{method}
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/factorial.S}{14}{28}{Fungsi rekursif di bawah
+\omterm{def:b2:assembly-and-calling-convention:convention}{konvensi pemanggilan}}\label{lst:b2:assembly-and-calling-convention:fact}
+
+\omoutput[1-2,5-13,26-30,33-39]{code/bachelor-2/10-assembly-and-calling-convention/outputs/factorial.txt}{Jejak
+\code{fact(3)}: pemanggilan pertama, yang terdalam, dan pengembalian pertama.}\label{out:b2:assembly-and-calling-convention:fact}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, w/.style={draw, minimum width=34mm, anchor=north west, inner sep=1pt}]
+\foreach \i/\who/\ra/\so/\a in {0/main/{ra = 0xffff0000}/{(tidak digunakan)}/0x7fffffe0,
+    1/{fact(3)}/{ra = 0x00010010}/{s0 = 0 (milik main)}/0x7fffffd0, 2/{fact(2)}/{ra = 0x0001004c}/{s0 = 3}/0x7fffffc0,
+    3/{fact(1)}/{ra = 0x0001004c}/{s0 = 2}/0x7fffffb0, 4/{fact(0)}/{ra = 0x0001004c}/{s0 = 1}/0x7fffffa0} {
+  \node[w, minimum height=4.5mm, fill=omDef!10] at (0,-1.3*\i) {\texttt{\ra}};
+  \node[w, minimum height=4.5mm, fill=omThm!10] at (0,-1.3*\i-0.45) {\texttt{\so}};
+  \node[w, minimum height=4mm, text=black!50] at (0,-1.3*\i-0.9) {8 byte tidak terpakai};
+  \node[anchor=west] at (4.3,-1.3*\i-0.65) {\who};
+  \node[anchor=east, font=\scriptsize\ttfamily] at (-0.15,-1.3*\i-1.3) {\a};
+  \node[anchor=west, font=\tiny, text=black!60] at (3.5,-1.3*\i-0.22) {+12};
+  \node[anchor=west, font=\tiny, text=black!60] at (3.5,-1.3*\i-0.67) {+8};
+}
+\draw[ptr] (6.0,-6.5) node[anchor=west, text=black!70] {\texttt{sp} pada langkah 28} -- (3.5,-6.5);
+\end{tikzpicture}
+\par\smallskip{\small Tumpukan ketika \code{fact(0)} telah menyimpan register-registernya (langkah 28), digambar dari jejak: lima
+frame 16-byte, masing-masing dengan \code{ra} tersimpan pada offset 12 dan \code{s0} tersimpan pada offset 8 (8 byte
+tidak terpakai). Setiap \code{fact(n)} menyimpan \code{n} milik pemanggilnya, yang dipulihkannya saat kembali.}
+\end{omfigure}
+
+\omterm{def:b2:assembly-and-calling-convention:convention}{Konvensi pemanggilan} adalah janji yang dibuat setiap fungsi kepada para pemanggilnya; melanggarnya merusak kode di tempat lain. Berikut sebuah fungsi pembantu
+memakai \code{s0} tanpa menyimpannya:
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/clobber_bug.S}{5}{31}{Callee yang menimpa
+\code{s0}}\label{lst:b2:assembly-and-calling-convention:clobber}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/clobber_bug.txt}{61, bukan
+130.}\label{out:b2:assembly-and-calling-convention:clobber}
+
+\code{fine} mengatur \code{s0} menjadi 21 pada setiap pemanggilan, sehingga total berjalan pemanggil mulai ulang dari 21: $21 + 0$, lalu $21 +
+40 = 61$. Tidak ada satu pun fungsi yang salah untuk tujuannya sendiri; bug-nya adalah kontrak yang rusak, dan inilah sebabnya
+sangat sulit ditemukan dalam program besar. \code{fine} sebaiknya memakai \code{t0}, yang boleh diubah bebas olehnya.
+
+\code{main} ini, seperti fungsi-fungsi pendek sebelumnya, memakai \code{s0}, \code{s1}, dan \code{s2} tanpa menyimpannya,
+yang dilarang konvensi bagi callee. Di sini hal itu tidak berbahaya hanya karena \code{rv} memulai \code{main} dengan
+\code{ra} pada alamat keluarnya: tidak ada yang berjalan setelah \code{main} kembali, sehingga tidak ada yang perlu register itu dijaga. Sebuah
+\code{main} yang dipanggil kode start-up sungguhan adalah callee seperti lainnya dan harus menyimpan register \code{s} yang dipakainya, seperti
+yang dilakukan \code{count.S} dalam soal.
+
+\section{Membaca keluaran kompilator}\label{sec:b2:assembly-and-calling-convention:compiler}
+
+Kompilator melakukan pekerjaan yang sama. \code{gcc -O1 -S} menulis kode assembly dari berkas C untuk mesin yang dipakai, di sini
+x86-64, ISA yang lebih tua dan lebih besar dengan 16 register, instruksi dua operand, dan operand memori di dalam aritmetika.
+
+\omoutput[3-21]{code/bachelor-2/10-assembly-and-calling-convention/outputs/compiled.txt}{\code{sum(a, n)} dikompilasi
+oleh gcc untuk x86-64, direktif dihapus (\code{compiled.sh}).}\label{out:b2:assembly-and-calling-convention:gcc-sum}
+
+% ledger: b2:x86-64-args
+Gagasannya sama. Konvensi x86-64 meneruskan argumen integer pertama dalam \code{rdi}, \code{rsi},
+\code{rdx}, \code{rcx}, \code{r8}, \code{r9} dan mengembalikan nilai kembalian di \code{rax} (\code{eax} adalah separuh bawahnya): di sini \code{a} di
+\code{rdi}, \code{n} di \code{esi}. Perulangannya adalah penelusuran pointer seperti \cref{lst:b2:assembly-and-calling-convention:array},
+dengan pointer akhir yang dihitung sekali (\code{leaq}) dan pengujian di bagian bawah; kasus $n \le 0$ ditangani oleh
+cabang di luar perulangan. Instruksi pertama, \code{endbr64}, hanya menandai target yang sah untuk lompatan tidak \omterm{def:b2:assembly-and-calling-convention:immediate}{langsung}, sebuah
+perlindungan pada prosesor x86-64 terbaru. Dan \code{switch} dengan lima kasus menjadi \omterm{def:b2:assembly-and-calling-convention:jump-table}{tabel lompatan}:
+
+\omoutput[22-36]{code/bachelor-2/10-assembly-and-calling-convention/outputs/compiled.txt}{\code{fine_per_day}: satu
+perbandingan tak bertanda (\code{ja}), lalu lompatan tidak \omterm{def:b2:assembly-and-calling-convention:immediate}{langsung} melalui \code{.L9}.}\label{out:b2:assembly-and-calling-convention:gcc-switch}
+
+\begin{inpractice}[Membaca kode assembly]
+Baca keluaran kompilator untuk memeriksa apa yang dilakukan optimizer, bukan untuk menulisnya: kompilasi dengan \code{-O1} atau \code{-O2} dan
+\code{-S}, atau gunakan \code{objdump -d} pada object file. Cari argumen dalam register-registernya terlebih dahulu, lalu perulangan
+(sebuah cabang mundur), lalu penyimpanan. Saat sebuah program gagal di bawah debugger, disassembly dan register-register
+adalah sumber kebenarannya; konvensi memberitahumu nilai mana yang masih dapat dipercaya pemanggil.
+\end{inpractice}
+
+\section{Latihan}\label{sec:b2:assembly-and-calling-convention:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:assembly-and-calling-convention:1}
+Prediksi, dalam desimal, nilai \code{a1} sampai \code{a5} setelah instruksi-instruksi ini, lalu periksa dengan
+dump register di solusi.
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/exo_regs.S}{3}{10}{Pergeseran, perbandingan, dan
+\code{xori}}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:assembly-and-calling-convention:2}
+Program ini mencetak 1. Jelaskan mengapa dengan \cref{met:b2:assembly-and-calling-convention:compile-loop}, lalu perbaiki
+cabangnya.
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/exo_bge.S}{2}{11}{Perulangan yang hanya berjalan sekali}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:assembly-and-calling-convention:3}
+Tulis \code{max(a0 = address, a1 = n)}, sebuah \omterm{def:b2:assembly-and-calling-convention:prologue}{fungsi daun} yang mengembalikan nilai terbesar dari $n \ge 1$ kata bertanda, dan uji pada
+suhu $-12, 4, -3, 19, 7, -40$. Cabang mana yang akan salah untuk kata tak bertanda?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:assembly-and-calling-convention:4}
+Encode dengan tangan, dalam heksadesimal, menggunakan format pada bab ini: \code{addi a0, a0, -1}; \code{sw ra, 12(sp)};
+dan \code{beq a0, zero, main} ditempatkan 8 byte setelah \code{main}. (\code{a0} adalah \code{x10}, \code{ra} \code{x1},
+\code{sp} \code{x2}; \omterm{def:b2:assembly-and-calling-convention:format}{opcode-nya} adalah \code{0010011}, \code{0100011}, dan \code{1100011}; \code{funct3} adalah 0, 2, dan 0.)
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:5}
+Decode dengan tangan lima kata \code{00b50633}, \code{00452283}, \code{fe0518e3}, \code{00c000ef}, dan
+\code{0005a503}, seolah-olah mulai dari alamat \code{0x00010000}. Untuk cabang dan lompatan, berikan targetnya.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:6}
+Program ini tidak pernah berakhir; \code{rv} menghentikannya pada batas langkah. Jelaskan, dengan mengikuti \code{ra}, ke mana setiap \code{ret}
+menuju, lalu perbaiki \code{double_plus_two}.
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/exo_ra.S}{3}{19}{Fungsi bukan daun}
+\omoutput[2]{code/bachelor-2/10-assembly-and-calling-convention/outputs/exo_ra.txt}{Batas langkah.}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:7}
+Tulis \code{strcmp(a0, a1)} sesuai konvensi: negatif, nol, atau positif bergantung apakah string pertama lebih kecil, sama, atau
+lebih besar, dengan membandingkan byte sebagai tak bertanda. Uji dengan \code{Mill Lane} terhadap \code{Mill Row}, sebuah string terhadap dirinya sendiri,
+dan \code{Mill} terhadap \code{Mill Lane}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:8}
+(a) Tunjukkan bahwa pasangan $(\mathit{hi}, \mathit{lo})$ dari \cref{prop:b2:assembly-and-calling-convention:li} adalah satu-satunya
+yang memenuhi $\mathit{lo} \in [-2048, 2047]$ dan $\mathit{hi} \in [0, 2^{20})$. (b) Untuk konstanta mana \code{li}
+hanya membutuhkan satu instruksi, \code{addi} atau \code{lui}? (c) Hitung $\mathit{hi}$ untuk \code{0x7ffff800} dan periksa,
+modulo $2^{32}$, bahwa pasangan itu masih berlaku.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:9}
+Kompilasi dengan tangan \code{int fine(const struct loan *l)}, dengan \code{struct loan { int days; short rate; char lost; }},
+yang mengembalikan 2000 jika \code{lost}, selain itu $(\mathit{days} - 21) \cdot \mathit{rate}$ bila hasilnya positif, dan 0 jika tidak. Berikan
+offset dan ukuran struktur itu terlebih dahulu.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:assembly-and-calling-convention:10}
+Tulis pencarian biner rekursif \code{find(a0 = array, a1 = lo, a2 = hi, a3 = key)} yang mengembalikan indeks dari
+\code{key} dalam rentang terurut \code{a[lo..hi)}, atau $-1$, sesuai konvensi, dan uji pada daftar tujuh jumlah halaman yang terurut
+untuk kunci yang ada, tidak ada, lebih kecil dari seluruh elemen, dan lebih besar dari seluruh elemen. Register mana yang harus disimpannya, dan mengapa
+pemanggilan rekursifnya sebenarnya \omterm{def:b2:functional-programming:tail}{pemanggilan ekor} yang menyamar?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:assembly-and-calling-convention:11}
+Sebuah \code{fib(n)} rekursif naif menyimpan \code{ra}, \code{s0}, dan \code{s1} dalam frame 16 byte, dan \omterm{def:b2:assembly-and-calling-convention:immediate}{langsung} kembali,
+tanpa frame, untuk $n < 2$. (a) Buktikan bahwa fungsi ini melakukan $C(n) = 2F_{n+1} - 1$ pemanggilan, dengan $F$ menyatakan barisan Fibonacci.
+(b) Berapa kedalaman tumpukan terdalam, dalam frame dan dalam byte? (c) Uji pada solusi menghitung \code{jal} dan
+\code{jalr} yang dieksekusi: berapa jumlah yang seharusnya diharapkan?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:assembly-and-calling-convention:12}
+Kompilasi dengan \omterm{def:b2:assembly-and-calling-convention:jump-table}{tabel lompatan} \code{switch (shelf) { case 3: 'A'; case 4: case 5: 'B'; case 7: 'D'; default: '?' }}.
+Gunakan satu perbandingan tak bertanda untuk pemeriksaan batas, dan jelaskan mengapa itu juga menolak nilai di bawah 3 dan nilai negatif.
+\end{exercise}
+
+\section{Soal: Kompilasi manual digit pemeriksa perpustakaan}\label{sec:b2:assembly-and-calling-convention:problem}
+
+\begin{problem}[{Soal akhir pekan --- Kompilasi manual digit pemeriksa perpustakaan}]\label{pb:b2:assembly-and-calling-convention:1}
+Kode buku perpustakaan diakhiri dengan digit pemeriksa yang dihitung dari digit-digit lain, sehingga digit yang salah ketik tertangkap di
+meja layanan. Soal ini mengompilasi fungsi itu dengan tangan, memanggil fungsi pembantu sesuai konvensi, dan membuktikan persis berapa banyak
+instruksi yang dieksekusinya.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian I --- Fungsi C.}\par\nopagebreak
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/check_digit.c}{4}{18}{Digit pemeriksa dalam C}
+\begin{enumerate}[beginpenalty=10000]
+\item Hitung dengan tangan digit pemeriksa dari 4006, dan bandingkan dengan keluaran dalam solusi.
+\item Mengapa \code{do}--\code{while}, bukan \code{while}? Apa nilai kembalian dari \code{check_digit(0)}?
+\item Tunjukkan bahwa mengubah satu digit kode selalu mengubah digit pemeriksa. (Perhatikan bobot 1 dan 3
+modulo 10.)
+\item Menukar dua digit bersebelahan $x$ dan $y$ mengubah jumlah berbobot sebesar $\pm 2(x - y)$. Kapan pertukaran itu tidak
+tertangkap?
+\item Nilai mana yang bertahan melewati pemanggilan \code{weigh}? Nilai mana yang mungkin hilang?
+\item Seberapa panjang kode yang muat dalam satu kata tak bertanda 32-bit, dalam digit?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian II --- Dikompilasi dengan tangan.}\par\nopagebreak
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/count.S}{5}{22}{\omterm{def:b2:assembly-and-calling-convention:prologue}{Prolog} dan perulangan}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Register mana yang menyimpan \code{code}, \code{i}, dan \code{sum}, dan mengapa memakai register \code{s}?
+\item Frame itu berukuran 16 byte untuk empat register yang disimpan. Tulis \omterm{def:b2:assembly-and-calling-convention:prologue}{epilognya}, dan periksa terhadap \code{count.S}.
+\item Instruksi mana yang menghitung \code{code} modulo 10 dan \code{code / 10}? Mengapa harus bentuk tak bertanda?
+\item Di mana letak uji perulangan, dan metode mana dari bab ini yang diterapkan?
+\item Tulis ulang perulangan agar \code{sum} disimpan di \code{a2}, bukan \code{s2}. Apa yang rusak?
+\item Ekspresi terakhir memakai \code{remu} dua kali. Apakah yang pertama bisa dihindari?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian III --- Fungsi pembantu sesuai konvensi.}\par\nopagebreak
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/count.S}{40}{46}{\code{weigh}, \omterm{def:b2:assembly-and-calling-convention:prologue}{fungsi daun}}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Mengapa \code{weigh} sama sekali tidak memerlukan \omterm{def:b2:assembly-and-calling-convention:prologue}{prolog}?
+\item \code{weigh} menghitung bobot tanpa cabang. Buktikan bahwa \code{3 - 2 * (i & 1)} bernilai 3 untuk $i$ genap dan 1
+untuk $i$ ganjil.
+\item \code{weigh} mengubah \code{t0} dan \code{t1}. Apakah itu diperbolehkan? Pemanggil mana yang akan rusak karenanya, dan bagaimana
+bug pemanggil itu dihindari?
+\item Sisipkan \code{weigh} \omterm{def:b2:assembly-and-calling-convention:immediate}{langsung} ke dalam perulangan. Berapa instruksi per digit yang berhasil dihemat?
+\item Assembler sungguhan menghasilkan \code{call} sebagai dua instruksi, \code{auipc} dan \code{jalr}, untuk tujuan yang mungkin jauh.
+Bagaimana hal itu mengubah hitungannya?
+\item Uji pada bab ini juga menjalankan kode 12, 123456789, dan 100000000. Perkirakan jumlah instruksinya masing-masing.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian IV --- Setiap instruksi dihitung.}\par\nopagebreak
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/run_count.txt}{\code{rv --stats} pada kode berisi
+1, 4, dan 9 digit.}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Hitung instruksi yang dieksekusi per digit, dari \code{digit:} hingga \code{bnez}, termasuk \code{weigh}.
+\item Hitung instruksi yang dieksekusi sekali, sebelum dan sesudah perulangan.
+\item Buktikan bahwa kode dengan $n$ digit dieksekusi tepat $an + b$ instruksi, dan berikan $a$ dan $b$.
+\item Periksa rumus itu terhadap ketiga hitungan pada keluaran.
+\item Mengapa hitungan hanya bergantung pada $n$, bukan pada digit itu sendiri?
+\item Nyatakan hasil soal ini.
+\end{enumerate}
+\end{problem}

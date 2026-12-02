@@ -58,7 +58,14 @@ QUANT_NAMES = {
     "dated": ("Box", "Boxes"),
     "strategyfile": ("Strategy file", "Strategy files"),
     "predictorcard": ("Predictor card", "Predictor cards"),
+    # AI books (styles/oneai.sty \crefname)
+    "paperfile": ("Paper file", "Paper files"),
+    "failure": ("Failure", "Failures"),
 }
+# The words of the AI books' failure markers, printed in the title bar
+# (styles/oneai.sty \om@failword@<marker>; English only).
+FAILURE_WORDS = {"crashes": "Crashes", "hangs": "Hangs",
+                 "nolearn": "Doesn’t learn", "wrong": "Looks right, is wrong"}
 # \omname<Macro> / \omname<Macros> of the kinds a quant lang file names
 # ("table" follows babel and "question" styles/ivbook.sty: the same word in
 # English and French).
@@ -71,6 +78,80 @@ QUANT_NAME_MACROS = {
 }
 MONTHS = ("January", "February", "March", "April", "May", "June", "July",
           "August", "September", "October", "November", "December")
+# Alt text of pictures that carry no caption (emit_html.picture_alt): the
+# hazard meaning of each GHS pictogram (the books print the GHS codes in
+# every language), the weather symbols of styles/oneearth.sty (\omwx), the
+# names of structural formulas and orbital boxes, and the generic words
+# for any other drawing or photo. The colon is the one before a listing
+# ("Structural formula: CH₃–OH"). Not in the lang files: print needs none
+# of these words. Extend here when a new language is added.
+PICTURE_WORDS = {
+    "en": {"colon": ": ", "diagram": "Diagram", "picture": "Picture",
+           "structure": "Structural formula", "orbitals": "Orbital boxes",
+           "ghs": ("explosive", "flammable", "oxidising",
+                   "gas under pressure", "corrosive", "toxic",
+                   "harmful or irritant", "serious health hazard",
+                   "hazardous to the environment"),
+           "weather": {"rain": "Rain", "cloud": "Cloud", "sun": "Sun",
+                       "suncloud": "Sun and cloud", "snow": "Snow"}},
+    "fr": {"colon": " : ", "diagram": "Schéma", "picture": "Image",
+           "structure": "Formule développée", "orbitals": "Cases quantiques",
+           "ghs": ("explosif", "inflammable", "comburant",
+                   "gaz sous pression", "corrosif", "toxique",
+                   "nocif ou irritant", "danger grave pour la santé",
+                   "dangereux pour l’environnement"),
+           "weather": {"rain": "Pluie", "cloud": "Nuages", "sun": "Soleil",
+                       "suncloud": "Soleil et nuages", "snow": "Neige"}},
+    "nl": {"colon": ": ", "diagram": "Schema", "picture": "Afbeelding",
+           "structure": "Structuurformule", "orbitals": "Orbitaalhokjes",
+           "ghs": ("ontplofbaar", "ontvlambaar", "oxiderend",
+                   "gas onder druk", "bijtend", "giftig",
+                   "schadelijk of irriterend",
+                   "ernstig gevaar voor de gezondheid", "milieugevaarlijk"),
+           "weather": {"rain": "Regen", "cloud": "Bewolkt", "sun": "Zon",
+                       "suncloud": "Zon en wolken", "snow": "Sneeuw"}},
+    "es": {"colon": ": ", "diagram": "Diagrama", "picture": "Imagen",
+           "structure": "Fórmula estructural",
+           "orbitals": "Casillas de orbitales",
+           "ghs": ("explosivo", "inflamable", "comburente",
+                   "gas a presión", "corrosivo", "tóxico",
+                   "nocivo o irritante", "peligro grave para la salud",
+                   "peligroso para el medio ambiente"),
+           "weather": {"rain": "Lluvia", "cloud": "Nubes", "sun": "Sol",
+                       "suncloud": "Sol y nubes", "snow": "Nieve"}},
+    "pt": {"colon": ": ", "diagram": "Diagrama", "picture": "Imagem",
+           "structure": "Fórmula estrutural",
+           "orbitals": "Caixas de orbitais",
+           "ghs": ("explosivo", "inflamável", "comburente",
+                   "gás sob pressão", "corrosivo", "tóxico",
+                   "nocivo ou irritante", "perigo grave para a saúde",
+                   "perigoso para o ambiente"),
+           "weather": {"rain": "Chuva", "cloud": "Nuvens", "sun": "Sol",
+                       "suncloud": "Sol e nuvens", "snow": "Neve"}},
+    "hi": {"colon": ": ", "diagram": "आरेख", "picture": "चित्र",
+           "structure": "संरचना सूत्र", "orbitals": "कक्षक बॉक्स",
+           "ghs": ("विस्फोटक", "ज्वलनशील", "ऑक्सीकारक", "दाब में गैस",
+                   "संक्षारक", "विषैला", "हानिकारक या उत्तेजक",
+                   "स्वास्थ्य के लिए गंभीर ख़तरा",
+                   "पर्यावरण के लिए ख़तरनाक"),
+           "weather": {"rain": "बारिश", "cloud": "बादल", "sun": "धूप",
+                       "suncloud": "धूप और बादल", "snow": "बर्फ़"}},
+    "ar": {"colon": ": ", "diagram": "رسم تخطيطي", "picture": "صورة",
+           "structure": "صيغة بنائية", "orbitals": "مربعات المدارات",
+           "ghs": ("متفجّر", "قابل للاشتعال", "مؤكسِد", "غاز تحت الضغط",
+                   "أكّال", "سامّ", "ضارّ أو مهيِّج", "خطر جسيم على الصحة",
+                   "خطر على البيئة"),
+           "weather": {"rain": "مطر", "cloud": "غيوم", "sun": "شمس",
+                       "suncloud": "شمس وغيوم", "snow": "ثلج"}},
+    "id": {"colon": ": ", "diagram": "Diagram", "picture": "Gambar",
+           "structure": "Rumus struktur", "orbitals": "Kotak orbital",
+           "ghs": ("mudah meledak", "mudah menyala", "pengoksidasi",
+                   "gas bertekanan", "korosif", "beracun",
+                   "berbahaya atau iritan", "bahaya serius bagi kesehatan",
+                   "berbahaya bagi lingkungan"),
+           "weather": {"rain": "Hujan", "cloud": "Berawan", "sun": "Cerah",
+                       "suncloud": "Cerah berawan", "snow": "Salju"}},
+}
 
 
 def _newcommands(text):
@@ -168,6 +249,7 @@ class LangStrings:
                 self.si_phrases[key] = word
         # list conjunction — not in the lang files (cleveref supplies it
         # in LaTeX); extend here when a new language is added
+        self.pic_words = PICTURE_WORDS.get(lang, PICTURE_WORDS["en"])
         self.and_word = {"en": "and", "fr": "et", "nl": "en",
                          "es": "y", "pt": "e", "hi": "और",
                          "ar": "و", "id": "dan"}[lang]

@@ -1,0 +1,436 @@
+% Book 4, Year 2, chapter 31 -- project: a key-value server in Rust.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 31.
+\chapter{Project: een key-value-server}\label{ch:b2:project-key-value-server}
+
+De server van dit hoofdstuk luistert op \code{127.0.0.1:44310} en houdt een afbeelding bij van string-sleutels naar string-waarden. Hij
+spreekt een op regels gebaseerd tekstprotocol: een client stuurt \code{SET k v}, \code{GET k}, \code{DEL k}, \code{COUNT} of
+\code{QUIT}, één per regel, en ontvangt voor elk één regel terug: \code{OK}, \code{VALUE v}, \code{NOTFOUND}, \code{COUNT n} of
+\code{ERR} gevolgd door een reden. Hij bedient tegelijk veel clients, overleeft een herstart door een \omterm{def:b2:project-key-value-server:log}{append-only-log} te replayen,
+en wordt gemeten onder een \omterm{def:b2:project-key-value-server:load-test}{belastingstest}. Hij is geschreven in Rust, uitsluitend met de standaardbibliotheek, in zes mijlpalen, elk met
+zijn code, zijn uitvoer en zijn tests; het deel voor jaar 3 zal dezelfde server het verlies van een machine laten overleven.
+
+\begin{recall}
+\omterm{def:b2:rust-ownership:ownership}{Eigendom}, lenen en levensduur (\cref{ch:b2:rust-ownership}); \code{Result} en de \code{?}-operator
+(\cref{ch:b2:rust-enums-and-errors}); \omterm{def:b2:rust-traits-and-generics:trait}{traits} en \omterm{def:b2:rust-traits-and-generics:trait-object}{traitobjecten} (\cref{ch:b2:rust-traits-and-generics}). \omterm{def:b2:threads-and-synchronisation:thread}{Threads},
+mutexen, lezer-schrijversloten, en de vergrendelingsvolgorderegel die deadlock voorkomt
+(\cref{prop:b2:threads-and-synchronisation:order}). Een TCP-verbinding draagt een stroom bytes zonder berichtgrenzen,
+dus een protocol moet zijn berichten inkaderen (\cref{sec:b2:sockets:framing}, \cref{sec:b2:transport-layer:tcp}). De CRC-32
+detecteert elke \omterm{def:b2:link-layer:burst}{burst} van fouten tot en met 32 bits lang (\cref{thm:b2:link-layer:crc-burst}). Het deel voor jaar 1: hashtabellen,
+waarvan de bewerkingen verwachte constante tijd kosten.
+\end{recall}
+
+\begin{definition}[Sleutel-waardeopslag]\label{def:b2:project-key-value-server:kv}
+Een \emph{sleutel-waardeopslag}\index{sleutel-waardeopslag} is een dienst die een eindige afbeelding van sleutels naar waarden bijhoudt en er drie bewerkingen op aanbiedt:
+de waarde van een sleutel instellen, de waarde van een sleutel opvragen en een sleutel verwijderen. Er is geen query over de
+waarden, geen join en geen schema: een client die ze nodig heeft, bouwt ze zelf uit de sleutels op.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[b/.style={draw, rounded corners=2pt, font=\small, align=center, minimum height=8mm},
+  >={Stealth[length=1.8mm]}]
+\foreach \i in {0, 1, 2} \node[b, minimum width=14mm] (c\i) at (0, -\i*1.05) {client \the\numexpr\i+1\relax};
+\node[b, minimum width=22mm] (l) at (3.2, -1.05) {listener\\\scriptsize\code{:44310}};
+\node[b, minimum width=16mm] (q) at (6.4, -1.05) {wachtrij};
+\foreach \i in {0, 1, 2, 3} \node[b, minimum width=16mm, fill=omDef!8] (w\i) at (8.6, 0.3-\i*0.9) {worker \i};
+\foreach \i/\y in {0/0.3, 1/-0.6, 2/-1.5} \node[b, minimum width=12mm, fill=omProp!10, font=\scriptsize] (s\i)
+  at (11.2, \y) {shard \i};
+\node[font=\small] at (11.2, -2.15) {$\vdots$};
+\node[b, minimum width=12mm, fill=omProp!10, font=\scriptsize] (s3) at (11.2, -2.9) {shard 15};
+\node[b, minimum width=12mm, fill=omMeth!12] (log) at (11.2, -4.2) {log};
+\foreach \i in {0, 1, 2} \draw[<->] (c\i.east) -- (l.west);
+\draw[->] (l) -- node[above=2pt, font=\scriptsize] {accepteer} (q);
+\foreach \i in {0, 1, 2, 3} \draw[->] (q.east) -- (w\i.west);
+\draw[->, omProp] (w0.east) -- (s0.west); \draw[->, omProp] (w1.east) -- (s2.west); \draw[->, omProp] (w3.east) -- (s3.west);
+\draw[->, omMeth] (s3.south) -- (log.north);
+\draw[->, omMeth] (s2.east) to[bend left=50] (log.east);
+\end{tikzpicture}
+\par\smallskip{\small De architectuur van de server aan het eind van mijlpaal 4. De listener accepteert verbindingen en zet ze in een
+wachtrij; een vaste verzameling workers neemt er elk één en beantwoordt de verzoeken. Een verzoek vergrendelt de ene shard die
+de sleutel bevat; een wijziging wordt onder het slot van die shard aan de log toegevoegd.}
+\end{omfigure}
+
+\section{Mijlpaal 1: het protocol}\label{sec:b2:project-key-value-server:protocol}
+
+Een verzoek is één regel tekst; de parser zet die om in een waarde van een enum, of in de reden waarom dat niet lukt. Sleutels en
+waarden zijn woorden zonder spaties, dus de argumenten zijn de woorden van de regel.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/protocol.rs}{22}{43}{De parser: één regel naar een
+\code{Command}, of de reden in een \code{Err}}\label{lst:b2:project-key-value-server:parse}
+
+De match op het paar (eerste woord, lijst van argumenten) somt eerst de geldige vormen op, daarna één fout per commando met het
+verkeerde aantal argumenten; de laatste tak vangt elk onbekend woord op, ook die in kleine letters. De enums \code{Command}
+en \code{Reply} implementeren \code{Display}, zodat een antwoord door \code{writeln!} wordt afgedrukt zoals het is, en een commando wordt weer geschreven als
+de regel waarvan het kwam: het log van mijlpaal 4 slaat commando's zo op. De unittests controleren elk commando en
+elf misvormde regels die elke foutreden dekken, en één regel die te lang is, en dat het afdrukken van duizend willekeurige commando's en het weer parseren ervan
+dezelfde commando's oplevert.
+
+\section{Mijlpaal 2: één client tegelijk}\label{sec:b2:project-key-value-server:single}
+
+Een verbinding is een stroom bytes. De server leest die via een buffer, tot de volgende newline, zodat een verzoek
+dat over twee TCP-segmenten is verdeeld, of twee verzoeken in één segment, beide worden afgehandeld: de inkadering is de newline. Een regel
+die langer is dan de limiet, of een stroom die midden in een regel eindigt, kan niet opnieuw worden gesynchroniseerd, en de verbinding wordt
+na één \code{ERR} gesloten.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{15}{46}{Eén verbinding: lees een regel, parseer die,
+pas hem toe, beantwoord hem}\label{lst:b2:project-key-value-server:handle}
+
+De antwoorden gaan via een \code{BufWriter} en worden geleegd wanneer er geen verzoek in de buffer van de lezer wacht: één
+\code{write} voor een \omterm{def:b2:link-layer:burst}{burst} van verzoeken, en geen antwoord dat blijft liggen terwijl de client erop wacht. De eenvoudigste server roept
+\code{handle} voor elke geaccepteerde verbinding om de beurt aan:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{48}{60}{Mijlpaal 2: één verbinding
+tegelijk}\label{lst:b2:project-key-value-server:one}
+
+\code{accepted} houdt de server draaiende wanneer één \code{accept} mislukt, zoals gebeurt wanneer een client zijn verbinding reset
+voordat de server haar oppakt, of wanneer er onder belasting geen \omterm{def:b2:files-pipes-signals:descriptor}{bestandsdescriptor} meer over is: \code{stream?} in plaats daarvan schrijven zou de
+hele server beëindigen bij de eerste zo'n fout, en in de pool hieronder zou het ook de wachtrij sluiten en elke worker naar huis sturen.
+
+De client in \code{client.rs} maakt verbinding (en probeert het opnieuw terwijl de server opstart), stuurt een regel en leest één regel terug. Het
+demonstratieprogramma start de server van de volgende mijlpalen in een \omterm{def:b2:threads-and-synchronisation:thread}{thread} van zijn eigen proces, draait een scripted sessie
+ertegen en leest het log terug:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/demo.rs}{21}{29}{De demonstratie: open het log, bouw
+de store eruit op, bedien op poort 44310}\label{lst:b2:project-key-value-server:demo}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/demo.txt}{Een scripted sessie, daarna het teruggelezen log:
+vier records, één sleutel.}\label{out:b2:project-key-value-server:demo}
+
+Twee \code{SET}s, nog een die een waarde vervangt, en één \code{DEL} die een sleutel verwijdert: vier records, want een \code{DEL}
+van een ontbrekende sleutel verandert niets en wordt niet gelogd. Het replayen ervan laat één sleutel over. Met één verbinding tegelijk wacht een
+tweede client tot de eerste \code{QUIT} stuurt: een client die verbinding maakt en stil blijft zitten, houdt de server voor
+iedereen stil.
+
+\section{Mijlpaal 3: veel clients}\label{sec:b2:project-key-value-server:concurrency}
+
+De eerste remedie geeft elke verbinding een eigen \omterm{def:b2:threads-and-synchronisation:thread}{thread}:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{62}{70}{Een \omterm{def:b2:threads-and-synchronisation:thread}{thread} per
+verbinding}\label{lst:b2:project-key-value-server:per-connection}
+
+De compiler controleert het delen: de closure verplaatst een \code{Arc<Shared>} naar de \omterm{def:b2:threads-and-synchronisation:thread}{thread}, en \code{Shared} houdt een
+\code{Box<dyn Store>} vast waarvan de \omterm{def:b2:rust-traits-and-generics:trait}{trait} \code{Send + Sync} vereist, dus een store die niet veilig tussen
+\omterm{def:b2:threads-and-synchronisation:thread}{threads} gedeeld kan worden, compileert niet. Een \omterm{def:b2:threads-and-synchronisation:thread}{thread} per verbinding kost een stack en een aanmaak per client, en niets begrenst het
+aantal \omterm{def:b2:threads-and-synchronisation:thread}{threads}: tienduizend clients maken tienduizend \omterm{def:b2:threads-and-synchronisation:thread}{threads}.
+
+\begin{definition}[Threadpool]\label{def:b2:project-key-value-server:pool}
+Een \emph{threadpool}\index{threadpool} is een vaste verzameling \omterm{def:b2:threads-and-synchronisation:thread}{threads}, de \emph{workers}, die taken uit een gedeelde
+wachtrij halen en die na elkaar uitvoeren. Een taak indienen zet haar in de wachtrij; er wordt geen \omterm{def:b2:threads-and-synchronisation:thread}{thread} per taak aangemaakt.
+\end{definition}
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/server.rs}{72}{93}{Een \omterm{def:b2:project-key-value-server:pool}{threadpool} van workers, gevoed door één
+kanaal}\label{lst:b2:project-key-value-server:pool}
+
+Het ontvangende uiteinde van het kanaal zit achter een mutex, want op een gegeven moment mag één worker eruit lezen; de guard is een
+tijdelijke waarde van de instructie die \code{recv} aanroept, dus het slot wordt vrijgegeven voordat de verbinding wordt afgehandeld, niet
+daarna. Hier is een taak een volledige verbinding, dus een \omterm{def:b2:project-key-value-server:pool}{threadpool} van $w$ workers bedient tegelijk $w$ clients en wachten de anderen in de
+wachtrij: de \omterm{def:b2:project-key-value-server:pool}{threadpool} begrenst de resources, tegen de prijs van het idle-clientprobleem voor de $(w + 1)$-de client. Een \omterm{def:b2:sockets:event-loop}{event loop}
+(\cref{def:b2:sockets:event-loop}) bedient een willekeurig aantal inactieve clients met één \omterm{def:b2:threads-and-synchronisation:thread}{thread}; het volume van jaar 3 keert hiernaar terug.
+
+De store zelf moet gedeeld worden. De eerste versie zet de hele map achter één \code{Mutex}; elk verzoek, van
+elke worker, neemt dat ene slot.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/store.rs}{12}{44}{De \omterm{def:b2:rust-traits-and-generics:trait}{trait} van de store, en een wijziging
+onder een slot dat de aanroeper vasthoudt}\label{lst:b2:project-key-value-server:store}
+
+\begin{definition}[Sharding en lock striping]\label{def:b2:project-key-value-server:shard}
+\emph{Sharding}\index{sharding} splitst een map in $N$ delen, de \emph{shards}, en zet elke sleutel in de shard met het nummer
+van een hash van de sleutel modulo $N$. Met één slot per shard, \emph{lock striping}\index{lock striping}, gaan twee verzoeken op sleutels
+uit verschillende shards parallel door.
+\end{definition}
+
+\needspace{16\baselineskip}
+\omcode{code/bachelor-2/31-project-key-value-server/listings/store.rs}{109}{122}{De gesharde store: een leesslot voor
+\code{GET}, een schrijfslot voor \code{SET} en \code{DEL}}\label{lst:b2:project-key-value-server:sharded}
+
+Elke shard zit achter een reader--writer-slot, zodat veel \code{GET}s op één shard ook samen doorgaan. \code{COUNT}
+neemt de leesloten van de \omterm{def:b2:project-key-value-server:shard}{shards} één voor één; het antwoord is een som van tellingen die op iets verschillende momenten zijn genomen, wat
+de exacte telling op geen enkel moment is als er ondertussen geschreven wordt (\cref{exo:b2:project-key-value-server:5} kijkt naar
+wat een client zonder slot ziet). Compactie, in de volgende mijlpaal, houdt elke shard vast en daarna het log: meerdere
+sloten tegelijk.
+
+\begin{proposition}[Slotvolgorde]\label{prop:b2:project-key-value-server:lock-order}
+Nummer de sloten: shard $i$ is slot $i$ voor $0 \le i < N$, en het log is slot $N$. Als elke bewerking die er meerdere
+vasthoudt ze in oplopende volgorde verkrijgt, zoals \code{SET}, \code{DEL}, compactie en de \code{MSET} van
+\cref{exo:b2:project-key-value-server:10} doen, kan de server niet in een deadlock raken.
+\end{proposition}
+
+\begin{proof}
+Een \code{SET} of \code{DEL} neemt één shardslot, daarna het log: oplopend. \code{COUNT} houdt op elk moment één slot vast.
+Compactie neemt de \omterm{def:b2:project-key-value-server:shard}{shards} in de volgorde $0, 1, \dots, N-1$, daarna het log. Volgens \cref{prop:b2:threads-and-synchronisation:order},
+zou een verzameling \omterm{def:b2:threads-and-synchronisation:thread}{threads} die op elkaar wachten een cirkel vormen, waarin elke \omterm{def:b2:threads-and-synchronisation:thread}{thread} een slot met een kleiner nummer vasthoudt
+dan het slot waarop hij wacht; als je de cirkel volgt, zouden de nummers strikt oplopen, helemaal rond en weer bij het
+eerste nummer uitkomen, wat onmogelijk is.
+\end{proof}
+
+\Cref{exo:b2:project-key-value-server:6} laat de deadlock zien die twee \code{MSET}s veroorzaken wanneer elk de sloten
+in de volgorde van zijn eigen sleutels neemt.
+
+\section{Mijlpaal 4: persistentie}\label{sec:b2:project-key-value-server:persistence}
+
+Een map in het geheugen verdwijnt samen met het proces. De server schrijft elke wijziging naar een bestand voordat hij die toepast, en
+bouwt de map bij het opstarten opnieuw op uit dat bestand.
+
+\begin{definition}[Append-only-log, afspelen, comprimeren]\label{def:b2:project-key-value-server:log}
+Een \emph{append-only-log}\index{append-only-log} is een bestand waaraan records uitsluitend aan het eind worden toegevoegd. Een
+logboek van wijzigingen \emph{afspelen}\index{afspelen} betekent de records ervan in volgorde toepassen op een lege toestand. Een
+log \emph{comprimeren}\index{comprimeren} betekent het vervangen door een korter log waarvan het afspelen dezelfde toestand geeft.
+\end{definition}
+
+Een record moet weer gevonden kunnen worden, ook als het bestand midden in een record eindigt, dus het wordt ingekaderd door zijn lengte, en gecontroleerd met
+zijn CRC-32:
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=2.1em]{15}
+\bitheader{0,3,4,7,8,14} \\
+\bitbox{4}{\scriptsize lengte: 7, little-endian} & \bitbox{4}{\scriptsize CRC-32 van de 7 bytes}
+& \bitbox{1}{\scriptsize\code{S}} & \bitbox{1}{\scriptsize\code{E}} & \bitbox{1}{\scriptsize\code{T}}
+& \bitbox{1}{\scriptsize\textvisiblespace} & \bitbox{1}{\scriptsize\code{a}} & \bitbox{1}{\scriptsize\textvisiblespace}
+& \bitbox{1}{\scriptsize\code{1}}
+\end{bytefield}
+\par\smallskip{\small Het record van \code{SET a 1}, byte voor byte: vier bytes lengte, vier van de CRC, dan het commando zoals
+het wordt afgedrukt. Een record is 8 bytes langer dan zijn commando.}
+\end{omfigure}
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{44}{73}{\omterm{def:b2:project-key-value-server:log}{Afspelen}: pas elk compleet record toe, stop
+bij het eerste record dat te kort, beschadigd of geen wijziging is}\label{lst:b2:project-key-value-server:replay}
+
+De CRC alleen is niet genoeg. Een bestandssysteem kan na een crash nullen aan het eind van een bestand laten staan, en vier bytes
+lengte 0 gevolgd door vier bytes CRC 0 vormen een geldig kader, want de CRC-32 van geen bytes is 0. De parser vangt dat op: een
+lege regel is geen commando.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{81}{101}{Openen: \omterm{def:b2:project-key-value-server:log}{afspelen}, het afgebroken staartje
+afkappen, vanaf daar aanvullen}\label{lst:b2:project-key-value-server:open}
+
+Het afkappen van de staart doet ertoe: zonder dat zou het volgende record achter de afgebroken bytes worden toegevoegd, en zou het
+volgende \omterm{def:b2:project-key-value-server:log}{afspelen} stoppen bij de afgebroken bytes en ook het nieuwe record kwijtraken. Het beleid bepaalt wanneer \code{OK} wordt
+verstuurd: na \code{sync_data} staat het record op de schijf; zonder dat staat het in het geheugen van het besturingssysteem en gaat het
+verloren als de machine de stroom verliest, maar niet als alleen de server crasht.
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/crash_demo.rs}{30}{55}{Drie beschadigde logs, met de
+hand gemaakt}\label{lst:b2:project-key-value-server:crash}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/crash_demo.txt}{Elke herstart behoudt het langste voorvoegsel van
+complete, onbeschadigde records.}\label{out:b2:project-key-value-server:crash}
+
+\begin{omfigure}
+\begin{tikzpicture}[r/.style={draw, minimum height=6mm, font=\scriptsize\ttfamily, inner sep=1pt},
+  >={Stealth[length=1.6mm]}]
+\node[font=\small, anchor=east] at (-0.2, 0) {voor de crash};
+\node[r, minimum width=17mm, fill=omDef!10] (a) at (0.85, 0) {SET a 1};
+\node[r, minimum width=17mm, fill=omDef!10] (b) at (2.55, 0) {SET b 2};
+\node[r, minimum width=17mm, fill=omDef!10] (c) at (4.25, 0) {SET a 3};
+\node[r, minimum width=12mm, fill=omThm!15, dashed] (t) at (5.7, 0) {SET c};
+\node[font=\scriptsize, text=omThm, anchor=west] at (6.4, 0) {11 van 15 bytes geschreven};
+\node[font=\small, anchor=east] at (-0.2, -1.3) {na de herstart};
+\node[r, minimum width=17mm, fill=omDef!10] at (0.85, -1.3) {SET a 1};
+\node[r, minimum width=17mm, fill=omDef!10] at (2.55, -1.3) {SET b 2};
+\node[r, minimum width=17mm, fill=omDef!10] (c2) at (4.25, -1.3) {SET a 3};
+\node[r, minimum width=17mm, fill=omMeth!15] at (5.95, -1.3) {SET c 5};
+\node[font=\scriptsize, anchor=west] at (6.9, -1.3) {achteraan toegevoegd na de afkap};
+\draw[omThm, thick] (5.1, 0.55) -- (5.1, -1.85);
+\node[font=\scriptsize, text=omThm] at (5.1, 0.8) {afkap};
+\node[font=\small, anchor=west] at (0, -2.4) {afspelen: $a = 3$, $b = 2$; daarna $c = 5$; de client heeft nooit \code{OK} ontvangen voor
+\code{SET c 4}};
+\end{tikzpicture}
+\par\smallskip{\small Een crash midden in een aanvulling. De herstart speelt de drie complete records af, kapt het bestand
+na die records af, en de volgende wijziging wordt daar toegevoegd.}
+\end{omfigure}
+
+\begin{proposition}[Replay]\label{prop:b2:project-key-value-server:replay}
+Laat een log de records $r_1, \dots, r_n$ bevatten, gevolgd door willekeurige bytes die niet beginnen met een volledig, onbeschadigd record.
+De replay ervan is de afbeelding die ontstaat door $r_1, \dots, r_n$ in volgorde toe te passen op de lege afbeelding, dat wil zeggen de afbeelding die de server had
+na zijn $n$-de wijziging.
+\end{proposition}
+
+\begin{proof}
+Zie \cref{exo:b2:project-key-value-server:8}, met inductie op $n$.
+\end{proof}
+
+De propositie gaat ervan uit dat de beschadiging aan het eind zit. Een omgeslagen bit in het midden van het log, zoals in het derde geval van
+\cref{out:b2:project-key-value-server:crash}, stopt de replay ook, en de intacte records daarna gaan met hem mee verloren:
+een crash kan dat niet veroorzaken, een falende schijf wel, en het eerlijke gedrag is dat te melden. Een crash beschadigt alleen het eind omdat het log uitsluitend wordt aangevuld: wat een crash onderbreekt is
+het record dat wordt toegevoegd, het laatste, want de records daarvoor waren al compleet voordat het begon. POSIX belooft niet
+dat een \code{write} die door een signaal wordt afgebroken alles-of-niets is, dus een gedood proces kan dat laatste record
+kort achterlaten, en dat kan ook de machine die stopt tussen het geheugen van het besturingssysteem en de schijf; de replay stopt daar en
+\code{open} kapt het af. De killtest van de volgende mijlpaal controleert dit op echte runs.
+
+Het log groeit bij elke wijziging, ook wanneer de afbeelding dat niet doet: duizend \code{SET}s van één toets laten duizend
+records voor één waarde achter. Compactie schrijft het opnieuw:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/log.rs}{103}{123}{Compactie: een nieuw bestand, duurzaam gemaakt,
+hernoemd over het oude heen}\label{lst:b2:project-key-value-server:compact}
+
+\begin{proposition}[Compactie]\label{prop:b2:project-key-value-server:compaction}
+Als er tijdens het herschrijven geen wijziging plaatsvindt, levert het gecompacte log bij replay dezelfde afbeelding op als het log dat het vervangt.
+\end{proposition}
+
+\begin{proof}
+Het gecompacte log bevat één \code{SET k v} voor elk paar van de afbeelding $M$, in gesorteerde volgorde, en geen \code{DEL}. Bij replay wordt elk paar
+precies één keer in een lege afbeelding ingevoegd, en geen twee records hebben dezelfde sleutel, dus de volgorde doet er niet toe en het
+resultaat is $M$. Volgens \cref{prop:b2:project-key-value-server:replay} levert het oude log bij replay de afbeelding op die na zijn laatste
+wijziging bestond, en dat is $M$, want tijdens het herschrijven vindt geen wijziging plaats: de \code{compact} van de store houdt het slot van elke shard vast
+totdat het nieuwe log op zijn plaats staat.
+\end{proof}
+
+De hernoeming maakt compactie veilig tegen een crash: \code{rename} vervangt de oude naam in één keer door het nieuwe bestand, dus een crash laat
+ofwel het oude log ofwel het nieuwe achter, nooit een half van elk; het synchroniseren van de map maakt de hernoeming zelf
+duurzaam.
+
+\section{Mijlpaal 5: de belastingstest}\label{sec:b2:project-key-value-server:load}
+
+\begin{definition}[Belastingstest, latentiepercentiel]\label{def:b2:project-key-value-server:load-test}
+Een \emph{belastingstest}\index{belastingstest} voert een vaste, reproduceerbare reeks verzoeken uit op een systeem en meet daarbij zijn
+\emph{doorvoer}, de voltooide verzoeken per seconde, en de latentie van elk verzoek. Het \emph{$p$-de
+latentiepercentiel}\index{latentiepercentiel} is de latentie waaronder een fractie $p$ van de verzoeken ligt: $p_{50}$ is de
+mediaan, $p_{99}$ is de latentie die één verzoek op de honderd overschrijdt.
+\end{definition}
+
+De werklast is gezaaid: elke client trekt zijn verzoeken uit een generator die start bij zijn eigen nummer, negen \code{GET}s voor
+één \code{SET} op duizend toetsen. Hij wordt twee keer uitgevoerd, één keer rechtstreeks tegen de store vanuit \omterm{def:b2:threads-and-synchronisation:thread}{threads} van hetzelfde proces,
+om alleen de sloten te meten, en één keer via TCP:
+
+\omcode{code/bachelor-2/31-project-key-value-server/listings/load.rs}{66}{88}{Eén run over TCP: elke client meet de tijd van elk
+verzoek; de percentielen komen uit de gesorteerde tijden}\label{lst:b2:project-key-value-server:load}
+
+\omoutput{code/bachelor-2/31-project-key-value-server/outputs/load.txt}{Eén run op de laptop van de auteur: in proces, via
+TCP, en de kosten van het synchroniseren van het log.}\label{out:b2:project-key-value-server:load}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.62\linewidth, height=5cm, xlabel={threads}, ylabel={miljoen bewerkingen per seconde},
+  xtick={1,2,4,8}, xmode=log, log basis x=2, xticklabels={1,2,4,8}, ymin=0, legend pos=north west,
+  legend style={font=\small}]
+\addplot[mark=*, omThm] table[x=threads, y=one] {code/bachelor-2/31-project-key-value-server/figures/load.dat};
+\addplot[mark=square*, omDef] table[x=threads, y=sharded]
+  {code/bachelor-2/31-project-key-value-server/figures/load.dat};
+\legend{één slot, 16 shards}
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Het deel in proces van \cref{out:b2:project-key-value-server:load}, gemeten op een laptop. Met één slot
+doen meer \omterm{def:b2:threads-and-synchronisation:thread}{threads} in totaal minder werk: ze besteden hun tijd aan het aan elkaar doorgeven van het slot. Met 16 \omterm{def:b2:project-key-value-server:shard}{shards}
+groeit de doorvoer mee met het aantal \omterm{def:b2:threads-and-synchronisation:thread}{threads}, al niet bij elke stap.}
+\end{omfigure}
+
+Drie dingen vallen op. In proces wordt één slot \emph{trager} naarmate er \omterm{def:b2:threads-and-synchronisation:thread}{threads} bijkomen, van ongeveer 4.5 miljoen bewerkingen
+per seconde met één \omterm{def:b2:threads-and-synchronisation:thread}{thread} tot ongeveer 1 miljoen met acht, terwijl de gesharde store ongeveer 7 miljoen haalt; met een enkele
+\omterm{def:b2:threads-and-synchronisation:thread}{thread} kosten de \omterm{def:b2:project-key-value-server:shard}{shards} iets, een hash en een reader--writer-slot in plaats van een gewone mutex. Over TCP liggen de twee stores vooral binnen de ruis
+van elkaar (de rij met 4 clients is de uitzondering, en één run verklaart niet waarom): een verzoek kost in de orde van 100 microseconden aan systeemaanroepen en loopback, en een slot dat
+een fractie van een microseconde wordt vastgehouden is niet het knelpunt; de doorvoer groeit mee met de clients omdat elk op zijn eigen
+heen-en-terugreis wacht. En het beleid van het log overheerst alles zodra het synchroniseert: een \code{sync_data} per \code{SET} kost
+milliseconden, en de server schrijft enkele tientallen keren minder \code{SET}s dan wanneer hij de records aan het besturingssysteem overlaat.
+Metingen op een andere machine geven andere getallen; deze drie patronen zijn waar men op moet letten.
+
+\begin{inpractice}
+Een server die moet synchroniseren kan de synchronisaties bundelen, een techniek die \emph{group \omterm{def:b2:database-design:transaction}{commit}} heet: de wijzigingen die binnen
+een milliseconde binnenkomen delen één \code{sync}, en elke client in de groep ontvangt \code{OK} erna. De latentie van een \code{SET} groeit een beetje, en de
+doorvoer herstelt zich. Clients sturen ook meerdere verzoeken voordat ze de antwoorden lezen
+(\cref{exo:b2:project-key-value-server:12}).
+\end{inpractice}
+
+\omimg{book4/ai/b2-kv-server-rack.jpg}{0.55\linewidth}{Een kleine serverruimte. Een server zoals die van dit hoofdstuk draait op
+een van de machines in het rek; de netwerkkabels brengen de verzoeken van de clients, en de schijven bewaren zijn log.}
+
+\section{Mijlpaal 6: de testsuite, en wat er nog rest}\label{sec:b2:project-key-value-server:tests}
+
+De tests vormen een Cargo-crate die de modules van dit hoofdstuk via hun paden insluit, en een klein programma dat de server
+op een poort start en een log dat op de commandoregel wordt meegegeven.
+
+\begin{center}
+\small
+\begin{tabular}{p{0.3\linewidth}p{0.6\linewidth}}
+\hline
+test & wat het controleert \\
+\hline
+protocol & elk commando; elf misvormde regels die elke reden dekken, en één te lange; afdrukken en daarna parsen geeft het commando terug \\
+stores & beide stores komen overeen met een gewone afbeelding op 3\,000 willekeurige verzoeken; 8 \omterm{def:b2:threads-and-synchronisation:thread}{threads} van 1\,000 \code{SET}s verliezen er geen \\
+replay & een log dat op elke byte wordt afgekapt levert bij replay de afbeelding op na zijn laatste volledige record
+(\cref{prop:b2:project-key-value-server:replay}); een beschadigde byte stopt de replay bij zijn record \\
+afgebroken staart & \code{open} kapt het af en voegt toe na het laatste goede record \\
+compactie & het gecompacte log levert bij replay dezelfde afbeelding op, is korter, en neemt toevoegingen aan
+(\cref{prop:b2:project-key-value-server:compaction}) \\
+\code{MSET} & \omterm{def:b2:threads-and-synchronisation:atomic}{atomair} onder 4 schrijvers en 4 lezers (\cref{exo:b2:project-key-value-server:10}) \\
+end-to-end & een sessie op poort 44311, een verzoek in twee schrijfacties, een herstart die de data behoudt \\
+kill & de server gedood terwijl een client schrijft: elke bevestigde \code{SET} wordt bij replay teruggehaald \\
+\hline
+\end{tabular}
+\end{center}
+
+De kill-test laat de server opzettelijk crashen: hij start het serverprogramma en laat een client
+\code{SET}s sturen zo snel als de syncs toelaten, en doodt de server na 300 milliseconden met een signaal dat geen programma kan
+opvangen. Daarna wordt het log opnieuw afgespeeld en gecontroleerd dat het precies de bevestigde \code{SET}s bevat, plus hooguit die ene die
+onderweg was: die is geschreven, maar zijn \code{OK} heeft de server nooit verlaten.
+
+Wat de server niet doet: hij draait op één machine, dus een dode schijf of een dode machine kost de data of de dienst; hij
+kent geen authenticatie, wat alleen aanvaardbaar is omdat hij luistert op het loopback-adres; hij laat sleutels niet verlopen
+(\cref{exo:b2:project-key-value-server:7}) en maakt geen snapshots (\cref{exo:b2:project-key-value-server:9}); en een
+\code{COUNT} is geen snapshot van de afbeelding. Het log naar andere machines repliceren, en er de volgorde van afspreken wanneer
+een van hen uitvalt, is het project van het derde-jaarsdeel.
+
+\section{Oefeningen}\label{sec:b2:project-key-value-server:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:1}
+Voorspel het antwoord van de server op elke regel van de sessie in \code{exo_session.rs}: \code{SET a 1}, \code{SET b 2},
+\code{SET a 3}, \code{GET a}, \code{DEL b}, \code{DEL b}, \code{GET b}, \code{COUNT}, \code{SET c 4 5}, \code{SET c 4}
+geschreven met twee spaties voor en na de sleutel, \code{GET c}, \code{DEL}, \code{COUNT}. Voer daarna het programma uit.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:2}
+De server van \code{exo_one_read.rs} behandelt de bytes die één \code{read} teruggeeft als één verzoek. Voer hem uit; verklaar elke
+regel die hij afdrukt, en wat \cref{lst:b2:project-key-value-server:handle} in plaats daarvan doet.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:3}
+Een bezoekteller wordt verhoogd met een \code{GET} en daarna een \code{SET} van de waarde plus één. Verklaar het resultaat van het eerste
+deel van \code{exo_incr.rs}, schrijf daarna een \code{INCR k} die \omterm{def:b2:threads-and-synchronisation:atomic}{atomair} is, en controleer die met acht clients.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:project-key-value-server:4}
+Sleutels hebben 4 tekens en waarden 6. Geef de grootte van het log na $n$ \code{SET}s die gelijkmatig over $k$ sleutels zijn verdeeld, vóór
+en na compactie, als formules in $n$ en $k$; controleer ze met \code{exo_log_size.rs}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:5}
+Twee clients draaien zonder enig slot: elk leest $x$ en schrijft daarna de gelezen waarde plus één, beginnend met $x = 0$. Geef alle
+mogelijke \omterm{def:b2:threads-and-synchronisation:interleaving}{interleavings} van de vier stappen, bepaal voor elk de eindwaarde van $x$, en controleer met \code{exo_interleave.rs}. Welke uitkomst
+is de \omterm{def:b2:database-design:anomalies}{lost update} van het vorige hoofdstuk?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:6}
+Een \code{MSET a x b y} moet twee sleutels in verschillende \omterm{def:b2:project-key-value-server:shard}{shards} samen wijzigen. Een eerste versie neemt het slot van de shard van zijn eerste
+sleutel, daarna dat van de shard van zijn tweede. Voer \code{exo_mset_deadlock.rs} uit, verklaar de eerste twee regels met een wait-for-graaf,
+en herstel de volgorde.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:7}
+Voeg \code{SETEX k s v} toe, die een sleutel zet die $s$ seconden later verdwijnt. Voer \code{exo_setex.rs} uit, die een sleutel laat verlopen
+wanneer hij wordt gelezen en de overige opruimt. Wat moet het logrecord vastleggen, zodat een herstart geen verlopen sleutel terugbrengt?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:8}
+Bewijs \cref{prop:b2:project-key-value-server:replay}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:project-key-value-server:9}
+In plaats van te \omterm{def:b2:project-key-value-server:log}{comprimeren} kan de server een \emph{snapshot} schrijven, de volledige afbeelding als bestand, en een nieuw, leeg log starten.
+Voer \code{exo_snapshot.rs} uit. In welke volgorde moeten de snapshot en het nieuwe log duurzaam worden gemaakt, en wat doet het herstel
+als de server crasht terwijl hij de snapshot schrijft?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:10}
+Schrijf een atomaire \code{MSET} en \code{MGET} voor de gesharde opslag, waarbij de shardsloten in oplopende volgorde worden genomen, en test
+ze onder belasting: vier schrijvers zetten twee sleutels op dezelfde waarde, de helft van hen noemt de sleutels in de andere volgorde, en vier
+lezers controleren dat ze nooit twee verschillende waarden zien. Gebruik \code{exo_mset.rs} en zijn module \code{mset.rs}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:11}
+Modelleer de server als volgt: een verzoek kost $s$ microseconden in totaal, waarvan een tijd $h$ wordt besteed aan het vasthouden van
+het slot van zijn shard; de opslag heeft $N$ \omterm{def:b2:project-key-value-server:shard}{shards} en ontvangt verzoeken van $c$ clients die elk op het antwoord wachten
+voordat ze het volgende sturen. Geef de doorvoer wanneer het slot niet de bottleneck is, en de doorvoer die één slot begrenst, en vergelijk
+die met \cref{out:b2:project-key-value-server:load}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:project-key-value-server:12}
+Pipelining: een client stuurt een batch van $b$ verzoeken in één schrijfactie en leest daarna de $b$ antwoorden. Meet de doorvoer voor
+$b = 1, 10, 100, 1000$ met \code{exo_pipeline.rs}, en verklaar het resultaat. Waarom had \cref{lst:b2:project-key-value-server:handle}
+niets nieuws nodig om het te ondersteunen?
+\end{exercise}

@@ -1,0 +1,344 @@
+\chapter{虚拟内存}\label{ch:b3:virtual-memory}
+
+笔记本电脑上的每个进程都认为自己独占整个内存，从地址 0 开始向上，两个进程都可以在地址 \code{0x10000000} 处存放数据而互不干扰。硬件的实际情况并非如此：只有一块物理内存，由所有进程和内核共享。本章建立使这一假象成立的转换机制——\omterm{def:b3:virtual-memory:paging}{页表}，用 C 语言按 RISC-V 处理器的方式遍历它，度量使其变快的高速缓存，然后将其用于比隔离更多的用途：运行比内存更大的程序，在一方写入之前让进程之间共享页，以及用普通的加载和存储指令读取文件。途中还会遇到系统中最奇特的事实之一：一种策略给的内存越多，\omterm{def:b3:virtual-memory:fault}{缺页}反而越多；并证明哪些策略不会出现这种现象。
+
+\begin{recall}
+在第~2~册中，高速缓存保存靠近处理器的、最近使用过的内存块副本。由于程序具有局部性（即重复使用最近用过的数据，并使用紧邻的数据），高速缓存因此很快。高速缓存满时，由替换策略选择要换出的块；最近最少使用（LRU）策略换出最久未被使用的块。进程由 \code{fork} 创建，它会复制调用进程。
+\end{recall}
+
+\section{地址空间}\label{sec:b3:virtual-memory:spaces}
+
+\begin{definition}[虚拟内存、地址空间、虚拟地址与物理地址]\label{def:b3:virtual-memory:space}
+\emph{虚拟内存}\index{虚拟内存}为每个进程提供其自己的\emph{地址空间}\index{地址空间}，即该进程可使用的地址集合，并通过内核控制、处理器在每次访问时施加的映射，把它发出的每个地址（称为\emph{虚拟地址}\index{虚拟地址}）转换为\emph{物理地址}\index{物理地址}，即内存芯片中的某个位置。
+\end{definition}
+
+地址转换同时完成三项工作。其一是隔离：进程只能访问其映射所包含的物理内存，因此无法读取或破坏其他进程的内存。其二是重定位：每个程序都可以链接到相同的地址上运行，而无论其内存实际位于何处。此外，它还让内核有益地“撒谎”：某个地址可以暂时不映射任何内容，只在首次使用时才获得内存；或者映射到与另一进程的某个地址相同的物理内存。
+
+\begin{definition}[页、页框、页表、页表项、多级页表]\label{def:b3:virtual-memory:paging}
+\emph{分页}将虚拟\omterm{def:b3:virtual-memory:space}{地址空间}划分为若干\emph{页}\index{页}，即大小固定的块，并将物理内存划分为大小相同的\emph{页框}\index{页框}。\emph{页表}\index{页表}将每个虚拟页号映射到一个页框号；其表项，即\emph{页表项}\index{页表项}，还带有权限位（可读、可写、可执行、用户模式可访问）和有效位。\emph{多级页表}\index{多级页表}是由若干小表构成的树：页号的高位索引根表，根表中的表项指向一个表，该表由接下来的若干位索引，依此类推。
+\end{definition}
+
+页内偏移量不做转换：\omterm{def:b3:virtual-memory:space}{虚拟地址}由页号和偏移量组成，其\omterm{def:b3:virtual-memory:space}{物理地址}则是\omterm{def:b3:virtual-memory:paging}{页框}号加上同样的偏移量。较早的方案是\emph{分段}，它通过加上基址并检查界限，对大小可变的段（代码、数据、栈）进行转换；这种方案无需\omterm{def:b3:virtual-memory:paging}{页表}，但每个段都必须在物理内存中找到一块连续的空闲区域，这会产生第~\ref{ch:b3:garbage-collection}~章所讨论的\omterm{def:b3:garbage-collection:fragmentation}{外部碎片}。大小相同的页则从不会以这种方式造成物理内存碎片：任何空闲\omterm{def:b3:virtual-memory:paging}{页框}都能容纳任一页。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=5mm, >=Stealth,
+  pg/.style={draw, minimum width=14mm, minimum height=5mm, inner sep=0pt}]
+  \node[font=\small] at (0.7, 6.2) {进程 A};
+  \node[font=\small] at (4.2, 6.2) {物理页框};
+  \node[font=\small] at (7.7, 6.2) {进程 B};
+  \foreach \y/\l/\c in {5/code/omDef!12, 4/data/omThm!12, 3/{}/white, 2/{}/white, 1/stack/omMeth!12}
+    \node[pg, fill=\c] (a\y) at (0.7, \y) {\l};
+  \foreach \y/\l/\c in {5/code/omDef!12, 4/{}/white, 3/data/omThm!25, 2/{}/white, 1/stack/omMeth!25}
+    \node[pg, fill=\c] (b\y) at (7.7, \y) {\l};
+  \foreach \y/\l/\c in {6/{}/white, 5/{}/white, 4/A data/omThm!12, 3/code/omDef!12, 2/B stack/omMeth!25, 1/B data/omThm!25, 0/A stack/omMeth!12}
+    \node[pg, fill=\c] (f\y) at (4.2, \y - 0.5) {\l};
+  \draw[->] (a5.east) -- (f3.west);
+  \draw[->] (a4.east) -- (f4.west);
+  \draw[->] (a1.east) -- (f0.west);
+  \draw[->] (b5.west) -- (f3.east);
+  \draw[->] (b3.west) -- (f1.east);
+  \draw[->] (b1.west) -- (f2.east);
+  \node[align=center, font=\scriptsize, black!60] at (0.7, -0.4) {未映射页：\\无页框};
+\end{tikzpicture}
+\par\smallskip{\small 两个\omterm{def:b3:virtual-memory:space}{地址空间}共用同一块物理内存。进程的每一页可映射到任一空闲\omterm{def:b3:virtual-memory:paging}{页框}；同一程序的两份副本共享其代码所在的\omterm{def:b3:virtual-memory:paging}{页框}，二者都无法写入该\omterm{def:b3:virtual-memory:paging}{页框}；未映射的页根本不占用内存。}
+\end{omfigure}
+
+\section{分页与多级页表}\label{sec:b3:virtual-memory:tables}
+
+RISC-V 的 Sv32 模式面向 32 位处理器，使用 4~KiB 的页。\omterm{def:b3:virtual-memory:space}{虚拟地址}由一个 20 位的虚拟页号和 12 位的偏移量组成，其中虚拟页号再分为两个 10 位的索引。 % ledger: b3:sv32-va
+20 位的页号被转换为 22 位的物理页号，因此 32 位处理器可以寻址超过 4~GiB 的物理内存。 % ledger: b3:sv32-ppn
+每个\omterm{def:b3:virtual-memory:paging}{页表}包含 $2^{10}$ 个表项，每项四字节，恰好为一页，而根表的物理页号保存在寄存器 \code{satp} 中。 % ledger: b3:sv32-table
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=3.2mm, y=6mm, >=Stealth]
+  \foreach \a/\b/\n/\l/\c in {0/10/{VPN[1]}/{31--22}/omDef!15, 10/20/{VPN[0]}/{21--12}/omThm!15, 20/32/{offset}/{11--0}/black!6}
+    { \draw[fill=\c] (\a, 0) rectangle (\b, 1);
+      \node at ({(\a + \b) / 2}, 0.5) {\n};
+      \node[above, black!60] at ({(\a + \b) / 2}, 1) {第 \l 位}; }
+  \node[anchor=east] at (-0.3, 0.5) {虚拟地址};
+  \node[draw, fill=black!6, minimum width=14mm] (satp) at (-4, -2.2) {\code{satp}};
+  \draw[fill=omDef!8] (2, -4.6) rectangle (8, -1.6); \node[below] at (5, -4.6) {根表};
+  \draw[fill=omDef!25] (2, -3.4) rectangle (8, -2.9); \node[font=\tiny] at (5, -3.15) {指针};
+  \draw[fill=omThm!8] (14, -4.6) rectangle (20, -1.6); \node[below] at (17, -4.6) {0 级页表};
+  \draw[fill=omThm!30] (14, -2.6) rectangle (20, -2.1); \node[font=\tiny] at (17, -2.35) {叶项};
+  \draw[fill=black!5] (26, -4.6) rectangle (32, -1.6); \node[below] at (29, -4.6) {页框};
+  \draw[fill=black!20] (26, -3.9) rectangle (32, -3.5); \node[font=\tiny] at (29, -3.7) {该字节};
+  \draw[->] (satp.east) -- (2, -2.2);
+  \draw[->, omDef] (5, 0) -- (5, -2.9);
+  \draw[->, omThm] (15, 0) -- (15, -1.6);
+  \draw[->, black!60] (26, 0) -- (27, -3.5);
+  \draw[->] (8, -3.15) -- (14, -3.15);
+  \draw[->] (20, -2.35) -- (26, -2.35);
+\end{tikzpicture}
+\par\smallskip{\small 一次 Sv32 转换。\code{satp} 定位根表；VPN[1] 从中选出 1\,024 个表项之一，该项指向一张 0 级\omterm{def:b3:virtual-memory:paging}{页表}；VPN[0] 再从该表中选出对应表项，即叶项，它保存\omterm{def:b3:virtual-memory:paging}{页框}和权限；偏移量则在\omterm{def:b3:virtual-memory:paging}{页框}中选出字节。程序的每次访问之前都要经过两次内存读取。}
+\end{omfigure}
+
+表项的位 V 置 1 时，该表项有效。若其位 R、W 和 X 均为 0，则它指向下一级；否则它是叶项，这些位说明该页是否可读、可写和可执行。可写的页必须可读。 % ledger: b3:sv32-rwx
+表项的物理页号占据其高 22 位；其下为留给软件的两位，之后依次是 D、A、G、U、X、W、R 和 V。 % ledger: b3:sv32-pte
+U 允许用户模式访问，G 标记在每个\omterm{def:b3:virtual-memory:space}{地址空间}中都存在的映射。A 为\emph{已访问}位，记录自 A 位上次被清除以来该页是否被使用过；D 为\emph{脏}位，记录该页是否被写入。 % ledger: b3:sv32-ad
+叶项也可以出现在根表中，一次映射整个 4~MiB 的\emph{大页}。 % ledger: b3:sv32-megapage
+
+\Cref{lst:b3:virtual-memory:map,lst:b3:virtual-memory:walk} 在一个模拟物理内存的 1~MiB 字节数组上实现了这些\omterm{def:b3:virtual-memory:paging}{页表}：\code{map} 安装一页，并在映射某个 4~MiB 区域的第一页时创建其 0 级\omterm{def:b3:virtual-memory:paging}{页表}；\code{translate} 按规约所描述的方式遍历\omterm{def:b3:virtual-memory:paging}{页表}，并打印每一步。
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/sv32.c}{16}{29}{索引与 \code{map}。表项为\omterm{def:b3:virtual-memory:paging}{页框}号左移 10 位后，再与其各标志位按位或。}\label{lst:b3:virtual-memory:map}
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/sv32.c}{31}{70}{遍历。表项缺失或访问被禁止时即为\omterm{def:b3:virtual-memory:fault}{缺页}；访问成功则置 A 位，存储操作还置 D 位。}\label{lst:b3:virtual-memory:walk}
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/sv32_demo.c}{7}{22}{一个由三页组成的进程，以及四次访问。}\label{lst:b3:virtual-memory:demo}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/sv32_demo.txt}{三次转换与两次\omterm{def:b3:virtual-memory:fault}{缺页}。写入代码页的存储因权限不符而失败，但其遍历已成功；对 \code{0x40000000} 的加载在根表处即停止。取指操作置 A 位：代码页的表项已变为 \code{0x85b}。}\label{out:b3:virtual-memory:demo}
+
+为什么要两级？单级\omterm{def:b3:virtual-memory:paging}{页表}需要为 $2^{20}$ 个页各设一个表项，每个进程要占用 4~MiB，无论这些页是否映射。采用两级时，\omterm{def:b3:virtual-memory:space}{地址空间}中未使用的区域在根表中只占一个空表项，而 0 级\omterm{def:b3:virtual-memory:paging}{页表}只为存有内容的 4~MiB 区域而存在。\Cref{out:b3:virtual-memory:size} 统计了三种布局的开销。
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/table_size.py}{1}{29}{三种布局的\omterm{def:b3:virtual-memory:paging}{页表}内存：一个小程序、一个大数组，以及每 4~MiB 散布一页。}\label{lst:b3:virtual-memory:size}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/table_size.txt}{\omterm{def:b3:virtual-memory:paging}{页表}（含根表）的个数及其字节数，给出总量以及每个已映射页的值。}\label{out:b3:virtual-memory:size}
+
+小程序的代码、堆、库和栈彼此相距很远，需要五张\omterm{def:b3:virtual-memory:paging}{页表}，共 20~KiB；而单级\omterm{def:b3:virtual-memory:paging}{页表}需要 4~MiB。大型稠密数组每页的开销为 4 字节，即一个表项的大小。最坏情况是分散布局：每一页都要带来一张属于自己的\omterm{def:b3:virtual-memory:paging}{页表}，每页数据对应 4\,160 字节的\omterm{def:b3:virtual-memory:paging}{页表}。采用 64 位地址时差距更大：RISC-V 的 Sv39 对 39 位\omterm{def:b3:virtual-memory:space}{地址空间}使用三级\omterm{def:b3:virtual-memory:paging}{页表}，% ledger: b3:sv39
+而其 Sv48 和 Sv57 模式分别使用四级和五级。 % ledger: b3:sv48-sv57
+ 一些处理器则使用\emph{反向}\omterm{def:b3:virtual-memory:paging}{页表}，每个物理\omterm{def:b3:virtual-memory:paging}{页框}对应一项，通过对虚拟页号做哈希来查找：其大小取决于物理内存而非\omterm{def:b3:virtual-memory:space}{地址空间}，但两个进程共享同一\omterm{def:b3:virtual-memory:paging}{页框}则变得麻烦。
+
+\section{地址转换缓存}\label{sec:b3:virtual-memory:tlb}
+
+每次访问多出两次内存读取，将使每一步都要读内存的程序最多慢三倍。程序具有局部性，同样的几页会被反复转换，因此处理器将最近的转换结果保存在一个小型高速缓存中。
+
+\begin{definition}[转换检测缓冲区、TLB覆盖范围、地址空间标识符]\label{def:b3:virtual-memory:tlb}
+\emph{转换检测缓冲区}\index{转换检测缓冲区}（TLB\index{TLB}）是对最近转换结果的缓存，即从虚拟页号到\omterm{def:b3:virtual-memory:paging}{页表项}的映射，每次访问都要查找。命中时，访问直接使用缓存的转换；缺失时，处理器（在某些处理器上则由内核）遍历\omterm{def:b3:virtual-memory:paging}{页表}并保存结果。\emph{TLB覆盖范围}\index{TLB覆盖范围}是其表项一次所能覆盖的内存，即表项数乘以页大小。\emph{地址空间标识符}\index{地址空间标识符}（ASID）是一个为每个表项标记其所属\omterm{def:b3:virtual-memory:space}{地址空间}的数。
+\end{definition}
+
+设 \omterm{def:b3:virtual-memory:tlb}{TLB} 命中率为 $h$，内存访问时间为 $m$，缺失时遍历需要 $L$ 次读取，则一次访问的平均时间为
+\[ m + (1 - h)\, L\, m, \]
+因此，采用两级\omterm{def:b3:virtual-memory:paging}{页表}且 $h = 0.99$ 时，一次访问的代价比不做转换多 2~\%。命中率取决于访问的顺序。\Cref{lst:b3:virtual-memory:tlb} 模拟了容量为 16 至 128 个表项的 \omterm{def:b3:virtual-memory:tlb}{TLB}，同时对一个 $1\,024 \times 1\,024$ 的矩阵求和，其元素为 4 字节的数，每行恰好占满一页。
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/tlb.c}{10}{25}{全相联 \omterm{def:b3:virtual-memory:tlb}{TLB}，采用 LRU 替换：\code{access_page} 命中或装入一个表项。}\label{lst:b3:virtual-memory:tlb}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/tlb.txt}{同一求和的三种顺序下，按表项数统计的 \omterm{def:b3:virtual-memory:tlb}{TLB} 命中率。}\label{out:b3:virtual-memory:tlb}
+
+按行访问时，每一页连续被使用 1\,024 次，无论 \omterm{def:b3:virtual-memory:tlb}{TLB} 多大，每页只缺失一次。按列访问时，每次访问都指向下一行，即一个新的页，而 1\,024 个页要等其余所有页都用过之后才会再次出现：每次访问都缺失，即使有 128 个表项也不例外，因为正在使用的页远远超过 \omterm{def:b3:virtual-memory:tlb}{TLB覆盖范围} 512~KiB。按每 32 行一组的条带访问时，程序在转向下一页之前会先复用这 32 个页：32 个或更多表项的 \omterm{def:b3:virtual-memory:tlb}{TLB} 可以容纳它们全部，而 16 个表项的 \omterm{def:b3:virtual-memory:tlb}{TLB} 则每次都会缺失。大页能够提高覆盖范围：一个大\omterm{def:b3:virtual-memory:paging}{页表项}覆盖的内存，相当于 1\,024 个小\omterm{def:b3:virtual-memory:paging}{页表项}。
+
+\omterm{def:b3:kernel-and-scheduling:switch}{上下文切换}会改变 \code{satp}，并随之改变所有转换。若没有标记，内核就必须刷新整个 \omterm{def:b3:virtual-memory:tlb}{TLB}，下一个进程一开始便会缺失。使用\omterm{def:b3:virtual-memory:tlb}{地址空间标识符}（ASID）时，它保存在 \code{satp} 中、根\omterm{def:b3:virtual-memory:paging}{页表}旁边，在 Sv32 中最多占 9 位，多个进程的表项可以并存。 % ledger: b3:rv-asid
+内核修改\omterm{def:b3:virtual-memory:paging}{页表}时，还必须通知处理器：在 RISC-V 上，指令 \code{sfence.vma} 可使缓存的转换失效，可以针对某个地址或全部地址，也可以针对某个 ASID 或全部。 % ledger: b3:rv-sfence
+
+\section{按需分页与页替换}\label{sec:b3:virtual-memory:replacement}
+
+\begin{definition}[缺页、按需分页]\label{def:b3:virtual-memory:fault}
+\emph{缺页}\index{缺页}是转换失败时处理器引发的异常：没有有效表项，或访问不被表项允许。采用\emph{按需分页}\index{按需分页}时，内核只在程序第一次访问某页时才映射该页：缺页即是这一请求。
+\end{definition}
+
+内核的\omterm{def:b3:virtual-memory:fault}{缺页}处理程序从陷阱填入的寄存器中取得出错地址，在 RISC-V 上为 \code{stval}， % ledger: b3:rv-stval
+内核查找该地址属于进程的哪个区域，并作出判断。若地址不属于任何区域，则这是一个错误：进程会收到一个信号，通常是致命的，即熟悉的段错误。否则，处理程序找到一个空闲\omterm{def:b3:virtual-memory:paging}{页框}并将其填充（新的堆页或栈页填零，代码页或映射文件的页从文件读入，先前被换出的页从交换区读入），写入表项，然后返回出错的指令，该指令重新执行并成功。不需要读磁盘的\omterm{def:b3:virtual-memory:fault}{缺页}是\emph{次要\omterm{def:b3:virtual-memory:fault}{缺页}}；必须等待磁盘的，则是\emph{主要\omterm{def:b3:virtual-memory:fault}{缺页}}，其代价是毫秒而非微秒。
+
+当没有空闲\omterm{def:b3:virtual-memory:paging}{页框}时，必须从某个页上收回一个\omterm{def:b3:virtual-memory:paging}{页框}；若该页为脏页，则须先写回磁盘。收回哪一页？这一选择即是替换策略，与高速缓存的情形相同，但\omterm{def:b3:virtual-memory:fault}{缺页}的代价很大，内核因而有条件细加考虑。前文提到的 LRU 适用于未被修改的页。
+
+\begin{definition}[最优替换、时钟算法、二次机会位]\label{def:b3:virtual-memory:replacement}
+\emph{最优替换}\index{最优替换}（OPT）换出下一次使用时间最远的页。\emph{时钟算法}\index{时钟算法}将\omterm{def:b3:virtual-memory:paging}{页框}组织成一个带指针的环；每个\omterm{def:b3:virtual-memory:paging}{页框}都有一个\emph{二次机会位}\index{二次机会位}，其页被使用时置位。换出时，指针前移：遇到位为 1 的\omterm{def:b3:virtual-memory:paging}{页框}，便将其清零并跳过；第一个位为 0 的\omterm{def:b3:virtual-memory:paging}{页框}即被换出。
+\end{definition}
+
+OPT 需要预知未来，因此任何内核都无法运行它；它是衡量其他算法的标尺，且确实是最优的（见练习~\ref{exo:b3:virtual-memory:7}）。LRU 需要为每次访问记录时间戳，只有硬件才能保存。\omterm{def:b3:virtual-memory:replacement}{时钟算法}每页只需一位，而该位可由硬件免费设置：它就是\omterm{def:b3:virtual-memory:paging}{页表项}中的 A 位。它是对 LRU 的近似：自指针上次经过以来被使用过的页，可以再多留一轮。
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/replace.py}{5}{27}{先进先出换出最先装入的页；LRU 换出最近最少使用的页。}\label{lst:b3:virtual-memory:fifo}
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/replace.py}{29}{54}{\omterm{def:b3:virtual-memory:replacement}{时钟算法}与\omterm{def:b3:virtual-memory:replacement}{最优替换}。}\label{lst:b3:virtual-memory:clock}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/replace.txt}{两个引用串上，各策略在 1 至 5 个\omterm{def:b3:virtual-memory:paging}{页框}时的\omterm{def:b3:virtual-memory:fault}{缺页}次数。}\label{out:b3:virtual-memory:replace}
+
+第一个引用串是 L.~A. Belady、R.~A. Nelson 和 G.~S. Shedler 于 1969 年发表的那一个。 % ledger: b3:belady-nelson-shedler-1969
+先进先出在 3 个\omterm{def:b3:virtual-memory:paging}{页框}时\omterm{def:b3:virtual-memory:fault}{缺页} 9 次，在 4 个\omterm{def:b3:virtual-memory:paging}{页框}时\omterm{def:b3:virtual-memory:fault}{缺页} 10 次。内存增多，\omterm{def:b3:virtual-memory:fault}{缺页}反而增多。
+
+\begin{definition}[Belady异常、栈算法]\label{def:b3:virtual-memory:belady}
+\emph{Belady异常}\index{Belady异常}是这样一种引用串：某一策略在 $f + 1$ 个\omterm{def:b3:virtual-memory:paging}{页框}时的\omterm{def:b3:virtual-memory:fault}{缺页}次数多于 $f$ 个\omterm{def:b3:virtual-memory:paging}{页框}时的次数。若某一策略在每个引用串上、每一时刻，用 $f$ 个\omterm{def:b3:virtual-memory:paging}{页框}时所持有的页集合，总包含于用 $f + 1$ 个\omterm{def:b3:virtual-memory:paging}{页框}时所持有的页集合之中，则称该策略为\emph{栈算法}\index{栈算法}。
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.72\linewidth, height=5.2cm, xmin=0.7, xmax=5.3, ymin=4, ymax=13,
+      xtick={1, 2, 3, 4, 5}, xlabel={页框数}, ylabel={缺页次数}, legend pos=south west,
+      legend cell align=left]
+    \addplot[omThm, thick, mark=*] table[x=frames, y=FIFO]
+      {code/bachelor-3/11-virtual-memory/figures/faults.dat};
+    \addlegendentry{先进先出（及时钟算法）}
+    \addplot[omDef, thick, mark=square*] table[x=frames, y=LRU]
+      {code/bachelor-3/11-virtual-memory/figures/faults.dat};
+    \addlegendentry{LRU}
+    \addplot[omMeth, thick, mark=triangle*] table[x=frames, y=OPT]
+      {code/bachelor-3/11-virtual-memory/figures/faults.dat};
+    \addlegendentry{OPT}
+    \node[omThm, font=\scriptsize, anchor=south] at (axis cs:4, 10.2) {异常：9 $\to$ 10};
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Belady 引用串 1 2 3 4 1 2 5 1 2 3 4 5 上的\omterm{def:b3:virtual-memory:fault}{缺页}情况，取自\cref{out:b3:virtual-memory:replace}。LRU 与 OPT 随\omterm{def:b3:virtual-memory:paging}{页框}增多，\omterm{def:b3:virtual-memory:fault}{缺页}次数从不增加；先进先出（连同\omterm{def:b3:virtual-memory:replacement}{时钟算法}）在 4 个\omterm{def:b3:virtual-memory:paging}{页框}时比 3 个\omterm{def:b3:virtual-memory:paging}{页框}时多\omterm{def:b3:virtual-memory:fault}{缺页}一次。}
+\end{omfigure}
+
+\begin{theorem}[栈算法无异常]\label{thm:b3:virtual-memory:stack}
+对任意引用串，\omterm{def:b3:virtual-memory:belady}{栈算法}在 $f + 1$ 个\omterm{def:b3:virtual-memory:paging}{页框}时的\omterm{def:b3:virtual-memory:fault}{缺页}次数都不会多于 $f$ 个\omterm{def:b3:virtual-memory:paging}{页框}时的次数。
+\end{theorem}
+
+\begin{proof}
+在 $f$ 个\omterm{def:b3:virtual-memory:paging}{页框}时命中的引用，其页必在用 $f$ 个\omterm{def:b3:virtual-memory:paging}{页框}时所持有的页之中，因而由包含关系，也在用 $f + 1$ 个\omterm{def:b3:virtual-memory:paging}{页框}时所持有的页之中：它在那里同样命中。于是，$f + 1$ 个\omterm{def:b3:virtual-memory:paging}{页框}时的\omterm{def:b3:virtual-memory:fault}{缺页}都包含于 $f$ 个\omterm{def:b3:virtual-memory:paging}{页框}时的\omterm{def:b3:virtual-memory:fault}{缺页}之中。
+\end{proof}
+
+LRU 是\omterm{def:b3:virtual-memory:belady}{栈算法}：用 $f$ 个\omterm{def:b3:virtual-memory:paging}{页框}时，它保存最近使用的 $f$ 个页，这些页都在最近使用的 $f + 1$ 个页之中（完整证明见练习~\ref{exo:b3:virtual-memory:10}）。OPT 也是\omterm{def:b3:virtual-memory:belady}{栈算法}。先进先出则不是：在访问 1~2~3~4~1~2~5 之后，先进先出在 3 个\omterm{def:b3:virtual-memory:paging}{页框}时保存 $\{1, 2, 5\}$，在 4 个\omterm{def:b3:virtual-memory:paging}{页框}时保存 $\{2, 3, 4, 5\}$。\omterm{def:b3:virtual-memory:belady}{栈算法}由 R.~L. Mattson、J. Gecsei、D.~R. Slutz 和 I.~L. Traiger 于 1970 年在一篇讨论存储层次评价的论文中给出定义。 % ledger: b3:mattson-1970
+
+\begin{definition}[工作集、抖动]\label{def:b3:virtual-memory:working-set}
+进程在时刻 $t$ 的\emph{工作集}\index{工作集}，以 $\Delta$ 为窗口，是其在最近 $\Delta$ 次引用中所用页的集合。\emph{抖动}\index{抖动}是这样一种系统的崩溃：其中各进程的工作集并非都在内存中，每个进程都换出另一进程即将立即需要的页，机器的时间全部耗在\omterm{def:b3:virtual-memory:fault}{缺页}上，而不是用于实际工作。
+\end{definition}
+
+\cref{out:b3:virtual-memory:replace} 中的第二个引用串以小见大地展示了这一悬崖：对 5 个页循环访问时，在 4 个或更少\omterm{def:b3:virtual-memory:paging}{页框}下，无论是先进先出、LRU 还是\omterm{def:b3:virtual-memory:replacement}{时钟算法}，每次引用都\omterm{def:b3:virtual-memory:fault}{缺页}；而当 5 个\omterm{def:b3:virtual-memory:paging}{页框}容纳该循环后，\omterm{def:b3:virtual-memory:fault}{缺页}仅 5 次。\omterm{def:b3:virtual-memory:working-set}{抖动}的补救办法不是更好的策略，而是减少进程数：内核挂起其中一些进程，直到其余进程的\omterm{def:b3:virtual-memory:working-set}{工作集}能够装入内存。彼得·丹宁于 1968 年提出了\omterm{def:b3:virtual-memory:working-set}{工作集}模型。 % ledger: b3:denning-1968
+
+\section{写时复制与内存映射文件}\label{sec:b3:virtual-memory:cow}
+
+\begin{definition}[写时复制、内存映射文件]\label{def:b3:virtual-memory:cow}
+\emph{写时复制}\index{写时复制}让两个\omterm{def:b3:virtual-memory:space}{地址空间}共享同一页，两者中都以只读方式映射，只有当其中一方写入时，才在\omterm{def:b3:virtual-memory:fault}{缺页}处理程序中复制该页。\emph{内存映射文件}\index{内存映射文件}是字节被映射到\omterm{def:b3:virtual-memory:space}{地址空间}中的文件：读取操作读取该文件，而在共享映射中，写入操作会改动该文件。
+\end{definition}
+
+\code{fork} 复制进程的\omterm{def:b3:virtual-memory:space}{地址空间}；若逐页复制，会使它变慢，而且当子进程立即替换其程序时，这种复制毫无用处。Linux 以\omterm{def:b3:virtual-memory:cow}{写时复制}实现 \code{fork}：它复制的是\omterm{def:b3:virtual-memory:paging}{页表}。 % ledger: b3:linux-fork-cow
+\Cref{lst:b3:virtual-memory:cow} 以各进程由 \code{getrusage} 记录的次要\omterm{def:b3:virtual-memory:fault}{缺页}次数来度量它，这种\omterm{def:b3:virtual-memory:fault}{缺页}即无需任何磁盘活动便可处理的\omterm{def:b3:virtual-memory:fault}{缺页}。 % ledger: b3:linux-minflt
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/cow.c}{26}{51}{父进程访问 4\,096 个页，随后 fork；子进程读取它们，写入它们，然后再次写入。}\label{lst:b3:virtual-memory:cow}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/cow.txt}{笔记本电脑上的次要\omterm{def:b3:virtual-memory:fault}{缺页}。页的第一次访问\omterm{def:b3:virtual-memory:fault}{缺页}一次，即\omterm{def:b3:virtual-memory:fault}{按需分页}；读取共享页不产生开销；每页的第一次写入复制该页；第二次写入没有开销。}\label{out:b3:virtual-memory:cow}
+
+父进程的 4\,097 次\omterm{def:b3:virtual-memory:fault}{缺页}：4\,096 次对应其 4\,096 个页，每页在首次访问时映射，另外一次发生在程序的其他地方。子进程的读取\omterm{def:b3:virtual-memory:fault}{缺页}次数为零：\code{fork} 复制了表项，这些表项仍指向父进程的\omterm{def:b3:virtual-memory:paging}{页框}。子进程的写入每页\omterm{def:b3:virtual-memory:fault}{缺页}一次，每次\omterm{def:b3:virtual-memory:fault}{缺页}复制一个页。父进程的\omterm{def:b3:virtual-memory:fault}{缺页}数仍为 1：子进程的写入都落到了它自己的副本上。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=6mm, >=Stealth,
+  e/.style={draw, minimum width=15mm, minimum height=5mm, inner sep=1pt},
+  f/.style={draw, minimum width=13mm, minimum height=6mm, align=center}]
+  \begin{scope}
+    \node[font=\small] at (1.6, 2.4) {\code{fork} 之后};
+    \node[e, fill=omDef!10] (p) at (0, 1) {父进程：R};
+    \node[e, fill=omThm!10] (c) at (0, -0.2) {子进程：R};
+    \node[f, fill=black!6] (fr) at (3, 0.4) {页框 7\\1 1 1 \dots};
+    \draw[->] (p.east) -- (fr.west); \draw[->] (c.east) -- (fr.west);
+  \end{scope}
+  \draw[->, thick] (4.2, 0.4) -- node[above, align=center] {子进程写入：\\缺页} (6.2, 0.4);
+  \begin{scope}[xshift=75mm]
+    \node[font=\small] at (1.6, 2.4) {复制之后};
+    \node[e, fill=omDef!10] (p2) at (0, 1) {父进程：R};
+    \node[e, fill=omThm!10] (c2) at (0, -0.2) {子进程：RW};
+    \node[f, fill=black!6] (f7) at (3, 1.2) {页框 7\\1 1 1 \dots};
+    \node[f, fill=omThm!12] (f9) at (3, -0.4) {页框 9\\2 1 1 \dots};
+    \draw[->] (p2.east) -- (f7.west); \draw[->] (c2.east) -- (f9.west);
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b3:virtual-memory:cow}{写时复制}，以一页为例。\code{fork} 之后，两个表项都指向同一\omterm{def:b3:virtual-memory:paging}{页框}且为只读。子进程的存储操作引发\omterm{def:b3:virtual-memory:fault}{缺页}：处理程序复制该\omterm{def:b3:virtual-memory:paging}{页框}，将子进程的表项指向副本并设为可写，然后存储操作重新执行。父进程的表项保持只读：它的下一次存储同样会\omterm{def:b3:virtual-memory:fault}{缺页}，而处理程序发现该\omterm{def:b3:virtual-memory:paging}{页框}已不再共享，便将表项设为可写，而无需复制。}
+\end{omfigure}
+
+文件的共享映射把文件变成了内存：\code{mmap} 返回一个地址，页在首次被访问时从文件读入，对某页的存储操作会将其标记为脏页；内核把脏页写回文件，最迟在 \code{msync} 请求时写回。% ledger: b3:linux-map-shared
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/mmap_file.c}{10}{32}{经由对内存的存储操作就地修改的文件。}\label{lst:b3:virtual-memory:mmap}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/mmap_file.txt}{用 \code{read} 读回的文件，其中保存了这些存储的内容。}\label{out:b3:virtual-memory:mmap}
+
+同一机制也用于装入程序：内核映射程序文件的代码页，这些页只有在执行时才从磁盘调入；映射同一个库的两个进程共享其\omterm{def:b3:virtual-memory:paging}{页框}。
+
+\begin{history}[分页]
+L.~A. Belady 于 1966 年发表了一篇关于虚拟存储计算机替换算法的研究。% ledger: b3:belady-1966
+Peter Denning 于 1968 年 5 月发表了\omterm{def:b3:virtual-memory:working-set}{工作集}模型。% ledger: b3:denning-1968
+Belady、Nelson 和 Shedler 于 1969 年 6 月描述了 \omterm{def:b3:virtual-memory:belady}{Belady异常}，% ledger: b3:belady-nelson-shedler-1969
+而 Mattson、Gecsei、Slutz 和 Traiger 则于 1970 年描述了\omterm{def:b3:virtual-memory:belady}{栈算法}。% ledger: b3:mattson-1970
+\end{history}
+
+\section{练习}\label{sec:b3:virtual-memory:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtual-memory:1}
+拆分 Sv32 \omterm{def:b3:virtual-memory:space}{虚拟地址} \code{0x7ffff123}。在\cref{lst:b3:virtual-memory:demo}的进程中（根\omterm{def:b3:virtual-memory:paging}{页表}在\omterm{def:b3:virtual-memory:paging}{页框} 1，栈页在\omterm{def:b3:virtual-memory:paging}{页框} 6，其一级\omterm{def:b3:virtual-memory:paging}{页表}在\omterm{def:b3:virtual-memory:paging}{页框} 7），遍历过程会读取哪两个表项地址？\omterm{def:b3:virtual-memory:space}{物理地址}是多少？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtual-memory:2}
+一次内存访问需 80~ns，\omterm{def:b3:virtual-memory:tlb}{TLB} 查找不额外耗时，\omterm{def:b3:virtual-memory:tlb}{TLB} 缺失则需两次内存读取的\omterm{def:b3:virtual-memory:paging}{页表}遍历。命中率分别为 99~\% 与 99.9~\% 时，平均访问时间各是多少？哪一个命中率能使减速保持在 5~\% 以下？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtual-memory:3}
+对访问串 7 0 1 2 0 3 0 4 2 3，统计使用 3 个\omterm{def:b3:virtual-memory:paging}{页框}的最近最少使用的\omterm{def:b3:virtual-memory:fault}{缺页}次数。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:virtual-memory:4}
+在\cref{lst:b3:virtual-memory:demo}中的程序增加一行 \code{translate(root, 0x10001000, 'r', &pa);}。预测它会输出什么。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:5}
+\code{sv32.c} 的第一版按下面的方式定义了索引。从已映射页的前一千字节读取可以成功；但从 \code{0x10000abc} 读取会\omterm{def:b3:virtual-memory:fault}{缺页}，尽管页 \code{0x10000000} 已映射。请解释原因，并加以修正。
+
+\omcode{code/bachelor-3/11-virtual-memory/exercises/ex5_vpn_bug.h}{2}{2}{最初编写时的索引。}\label{lst:b3:virtual-memory:vpnbug}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:6}
+编写带脏位的\omterm{def:b3:virtual-memory:replacement}{时钟算法}：访问为 （页，\code{'r'} 或 \code{'w'}）；需要淘汰页时，指针先在一整圈内只查看、不做任何修改，寻找既未被访问又非脏页的页；若找不到，则再走一整圈，寻找未被访问的页，并清除所经过页的位；如此重复。统计\omterm{def:b3:virtual-memory:fault}{缺页}次数与写回次数。对 3 个\omterm{def:b3:virtual-memory:paging}{页框}依次访问 (1, w)、(2, r)、(3, r)、(4, r)，它淘汰哪一页？普通\omterm{def:b3:virtual-memory:replacement}{时钟算法}又淘汰哪一页？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:7}
+证明：对任意访问串与任意\omterm{def:b3:virtual-memory:paging}{页框}数，\omterm{def:b3:virtual-memory:replacement}{最优替换}的\omterm{def:b3:virtual-memory:fault}{缺页}次数都是最少的。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:8}
+一个进程在 \code{0x00400000} 处有 64~KiB 的代码，在 \code{0x20000000} 处有 8~MiB 的堆，并在紧接 \code{0x80000000} 之下处有 64~KiB 的栈。它需要多少页 Sv32 \omterm{def:b3:virtual-memory:paging}{页表}？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:virtual-memory:9}
+在\cref{lst:b3:virtual-memory:cow}中，子进程先写每隔一页，再读取每一页，然后再写每一页。预测这三次的次要\omterm{def:b3:virtual-memory:fault}{缺页}数。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:virtual-memory:10}
+证明最近最少使用是一种\omterm{def:b3:virtual-memory:belady}{栈算法}。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:virtual-memory:11}
+对任意 $k$，构造一个访问串，使得在\omterm{def:b3:virtual-memory:paging}{页框}数相同时，\omterm{def:b3:virtual-memory:replacement}{时钟算法}的\omterm{def:b3:virtual-memory:fault}{缺页}次数约为最近最少使用的 $k$ 倍（访问串由你自行选择）。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:virtual-memory:12}
+Sv39 以 4~KiB 的页将 39 位\omterm{def:b3:virtual-memory:space}{虚拟地址}经三级\omterm{def:b3:virtual-memory:paging}{页表}转换，每级\omterm{def:b3:virtual-memory:paging}{页表}含 $2^9$ 个表项，每个表项占 8 字节，并且还允许 2~MiB 的大页与 1~GiB 的巨页。% ledger: b3:sv39
+计算 64 个表项在各种页大小下的\omterm{def:b3:virtual-memory:tlb}{TLB覆盖范围}，以及映射一个按 1~GiB 对齐的 1~GiB 数组所需的\omterm{def:b3:virtual-memory:paging}{页表}页数：分别用小页、大页和一个巨页。与\cref{out:b3:virtual-memory:size}中的 Sv32 相比。
+\end{exercise}
+
+\section{周末问题}\label{sec:b3:virtual-memory:problem}
+
+\begin{problem}[{周末问题——Belady异常}]\label{pb:b3:virtual-memory:1}
+增加内存不应使情况变糟。本题用手工方式检验先进先出算法上的这一断言，定义何种策略是安全的，对所有较短的访问串搜索反例，并证明安全策略确实安全。
+
+\omcode{code/bachelor-3/11-virtual-memory/listings/belady_search.py}{5}{37}{在重命名等价意义下的每个访问串，每次扩展一个访问，并携带 3 个与 4 个\omterm{def:b3:virtual-memory:paging}{页框}时先进先出与最近最少使用的状态。}\label{lst:b3:virtual-memory:search}
+
+\omoutput{code/bachelor-3/11-virtual-memory/outputs/belady_search.txt}{搜索结果，长度从 1 到 12，以及找到的 \omterm{def:b3:virtual-memory:belady}{Belady异常}串。}\label{out:b3:virtual-memory:search}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——用手工计算先进先出。}
+\begin{enumerate}
+\item 用 3 个\omterm{def:b3:virtual-memory:paging}{页框}运行先进先出算法处理访问串 1 2 3 4 1 2 5 1 2 3 4 5，每次访问后写出各\omterm{def:b3:virtual-memory:paging}{页框}的内容。统计\omterm{def:b3:virtual-memory:fault}{缺页}次数。
+\item 用 4 个\omterm{def:b3:virtual-memory:paging}{页框}重做同样的计算。
+\item 从第几次访问起，4 个\omterm{def:b3:virtual-memory:paging}{页框}的运行保留了 3 个\omterm{def:b3:virtual-memory:paging}{页框}的运行已淘汰的页？此后哪些访问只会在 4 个\omterm{def:b3:virtual-memory:paging}{页框}的情形下\omterm{def:b3:virtual-memory:fault}{缺页}？
+\item 在\cref{out:b3:virtual-memory:replace}中，\omterm{def:b3:virtual-memory:replacement}{时钟算法}给出的\omterm{def:b3:virtual-memory:fault}{缺页}次数相同。为什么在这个访问串上、使用 3 个\omterm{def:b3:virtual-memory:paging}{页框}时，\omterm{def:b3:virtual-memory:replacement}{时钟算法}的行为与先进先出算法完全一致？
+\item 用 3 个\omterm{def:b3:virtual-memory:paging}{页框}手工运行\omterm{def:b3:virtual-memory:replacement}{最优替换}：每次\omterm{def:b3:virtual-memory:fault}{缺页}时，它淘汰哪一页？
+\item 无论\omterm{def:b3:virtual-memory:paging}{页框}数为多少，任何策略在这个访问串上最少能产生多少次\omterm{def:b3:virtual-memory:fault}{缺页}？为什么？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——栈性质。}
+\begin{enumerate}[resume]
+\item 在访问 1 2 3 4 1 2 5 之后，给出 3 个\omterm{def:b3:virtual-memory:paging}{页框}和 4 个\omterm{def:b3:virtual-memory:paging}{页框}时先进先出所保存的页。定义中的包含关系是否成立？
+\item 给出同一时刻最近最少使用所保存的页。
+\item 证明：每个时刻的包含关系都蕴含，用 $f$ 个\omterm{def:b3:virtual-memory:paging}{页框}时的每次命中，在用 $f + 1$ 个\omterm{def:b3:virtual-memory:paging}{页框}时也是命中。
+\item \omterm{def:b3:virtual-memory:replacement}{时钟算法}能否是\omterm{def:b3:virtual-memory:belady}{栈算法}？请根据\cref{out:b3:virtual-memory:replace}作答。
+\item 最近最少使用保存的是最近被使用的 $f$ 个页。请用同样的方式描述先进先出所保存的页，并说明这一描述为何依赖于 $f$。
+\item 解释如何只需对访问串扫描一遍，便能同时给出所有\omterm{def:b3:virtual-memory:paging}{页框}数下最近最少使用的\omterm{def:b3:virtual-memory:fault}{缺页}次数。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——搜索。}
+\begin{enumerate}[resume]
+\item 为什么搜索只需考虑这样的访问串：页 $k + 1$ 首次出现在页 $k$ 之后？
+\item 访问串的个数依次为 1、2、5、15、52、\dots，请通过列出访问串来验证前四个。
+\item 对 3 个与 4 个\omterm{def:b3:virtual-memory:paging}{页框}下的先进先出，最短的 \omterm{def:b3:virtual-memory:belady}{Belady异常}串长度是多少？它使用了几个页？
+\item 这一长度的 \omterm{def:b3:virtual-memory:belady}{Belady异常}串有多少个？它们有何共同之处？
+\item 有些 \omterm{def:b3:virtual-memory:belady}{Belady异常}串使用了 6 或 7 个页。多出来的页起什么作用？
+\item 最近最少使用一列显示了什么？为什么这并不令人意外？
+\item 访问串的个数增长快于任何固定底数的幂。为什么搜索仍能负担得起长度 12？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——证明。}
+\begin{enumerate}[resume]
+\item 利用第 9 题证明\cref{thm:b3:virtual-memory:stack}。
+\item 利用练习~\ref{exo:b3:virtual-memory:10}，推出最近最少使用从不出现 \omterm{def:b3:virtual-memory:belady}{Belady异常}。
+\item 为什么搜索不能证明先进先出在 2 个和 3 个\omterm{def:b3:virtual-memory:paging}{页框}时没有 \omterm{def:b3:virtual-memory:belady}{Belady异常}？
+\item 用一句话说明为什么先进先出不是\omterm{def:b3:virtual-memory:belady}{栈算法}。
+\item \omterm{def:b3:virtual-memory:replacement}{时钟算法}会出现 \omterm{def:b3:virtual-memory:belady}{Belady异常}，但内核却使用\omterm{def:b3:virtual-memory:replacement}{时钟算法}而非最近最少使用。为什么？
+\item 总结：哪些策略可能出现 \omterm{def:b3:virtual-memory:belady}{Belady异常}，\omterm{def:b3:virtual-memory:belady}{Belady异常}串最短能有多短，以及为什么最近最少使用永远不可能出现这种异常？
+\end{enumerate}
+\end{problem}

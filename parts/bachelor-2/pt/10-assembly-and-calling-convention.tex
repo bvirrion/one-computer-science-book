@@ -1,0 +1,547 @@
+% Book 4, Year 2, chapter 10 -- Assembly language and the calling convention.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 10.
+\chapter{Linguagem de montagem e a convenção de chamada}\label{ch:b2:assembly-and-calling-convention}
+
+O que se torna, dentro do processador, o comando em C \code{x = a[i] + 1;}? Quatro instruções, cada uma realizando uma pequena
+tarefa, rastreadas aqui uma linha por instrução, conforme a máquina RISC-V da série as executa.
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/hook.S}{6}{11}{\code{x = a[i] + 1} em
+RISC-V}\label{lst:b2:assembly-and-calling-convention:hook}
+
+\omoutput[1-2,6-9]{code/bachelor-2/10-assembly-and-calling-convention/outputs/hook.txt}{Deslocamento, soma, carregamento, soma: o
+endereço de \code{a[i]} é calculado, depois o valor é buscado.}\label{out:b2:assembly-and-calling-convention:hook}
+
+A linha em C escondia um cálculo de endereço, um acesso à memória e o fato de que a aritmética ocorre apenas entre
+registradores. Este capítulo lê e escreve código desse tipo: as instruções de um conjunto de instruções real, como elas são
+codificadas em palavras de 32 bits, como os \code{if}, os laços, os vetores e as estruturas do C se tornam elas, e a convenção que permite
+que funções compiladas separadamente se chamem umas às outras.
+
+\begin{recall}
+No livro~2, a máquina didática tem registradores, flags, saltos e \code{CALL}/\code{RET} sobre uma pilha. No livro~3, um programa
+torna-se arquivos objeto, depois um processo cuja memória guarda texto, dados, heap e pilha; cada chamada empilha um quadro de pilha;
+os valores são alinhados ao seu tamanho; o livro~3 também trata da ordem dos bytes, da extensão de sinal e do endereço de retorno. O complemento de dois
+representa inteiros negativos.
+\end{recall}
+
+\section{A máquina e suas instruções}\label{sec:b2:assembly-and-calling-convention:isa}
+
+\begin{definition}[Arquitetura do conjunto de instruções]\label{def:b2:assembly-and-calling-convention:isa}
+Uma \emph{arquitetura do conjunto de instruções}\index{arquitetura do conjunto de instruções} (ISA) é o contrato entre um processador
+e seus programas: os registradores, as instruções com suas codificações e efeitos, o modelo de memória e o que
+acontece em caso de erro. Todo processador que implementa a ISA executa os mesmos programas, qualquer que seja sua construção
+(veja o \cref{ch:b2:processor-and-pipelining}).
+\end{definition}
+
+Este livro usa o RISC-V, uma ISA aberta cuja especificação é pública, pequena e regular. A máquina da série
+\code{rv} implementa o conjunto básico de inteiros RV32I com a extensão M de multiplicação e divisão, sobre palavras de 32 bits.
+
+% ledger: b2:rv-origin
+\begin{history}[Um conjunto de instruções aberto]
+O RISC-V começou em maio de 2010 como um projeto de pesquisa sobre conjuntos de instruções em um laboratório universitário, voltado inicialmente para
+o ensino e experimentos. Seus autores publicaram a especificação abertamente; uma fundação assumiu o projeto em 2015, e uma
+associação internacional o mantém desde 2020. Qualquer pessoa pode construir um processador RISC-V sem licença, o que
+explica por que ele é encontrado hoje em microcontroladores, controladores de armazenamento e chips de pesquisa.
+\end{history}
+
+\begin{definition}[Registrador de propósito geral, banco de registradores]\label{def:b2:assembly-and-calling-convention:register}
+Um \emph{registrador de propósito geral}\index{registrador de propósito geral} é uma célula de armazenamento dentro do processador, que guarda uma
+palavra, a qual as instruções referenciam diretamente como operandos. O \emph{banco de registradores}\index{banco de registradores} é o conjunto deles:
+no RV32, 32 registradores \code{x0} a \code{x31} de 32 bits, em que \code{x0} sempre lê 0 e ignora as escritas.
+\end{definition}
+
+\begin{definition}[Imediato]\label{def:b2:assembly-and-calling-convention:immediate}
+Um \emph{imediato}\index{imediato} é um operando constante armazenado dentro da própria palavra de instrução, como o
+\code{1} de \code{addi a2, t1, 1}. No RV32I, a maioria dos imediatos tem 12 bits, lidos com sinal: $-2048$ a $2047$.
+\end{definition}
+
+% ledger: b2:rv-abi-names
+% ledger: b2:rv-cc-saved
+\begin{omfigure}
+\centering\footnotesize
+\begin{tabular}{@{}llll@{}}
+\hline
+registrador & nome ABI & papel & preservado entre chamadas \\
+\hline
+\code{x0} & \code{zero} & sempre 0 & --- \\
+\code{x1} & \code{ra} & endereço de retorno & não \\
+\code{x2} & \code{sp} & ponteiro de pilha & sim \\
+\code{x3}, \code{x4} & \code{gp}, \code{tp} & ponteiros global e de thread & não alocados \\
+\code{x5}--\code{x7}, \code{x28}--\code{x31} & \code{t0}--\code{t6} & temporários & não (salvo pelo chamador) \\
+\code{x8}, \code{x9}, \code{x18}--\code{x27} & \code{s0}--\code{s11} & registradores salvos & sim (salvo pelo chamado) \\
+\code{x10}--\code{x17} & \code{a0}--\code{a7} & argumentos; \code{a0}, \code{a1} resultados & não (salvo pelo chamador) \\
+\hline
+\end{tabular}
+\par\smallskip{\small O \omterm{def:b2:assembly-and-calling-convention:register}{banco de registradores} sob seus nomes ABI, os nomes que os programas usam. A última coluna é a
+\omterm{def:b2:assembly-and-calling-convention:convention}{convenção de chamada} descrita na \cref{sec:b2:assembly-and-calling-convention:convention}.}
+\end{omfigure}
+
+As instruções aritméticas e lógicas recebem dois registradores, ou um registrador e um \omterm{def:b2:assembly-and-calling-convention:immediate}{imediato}, e escrevem um terceiro:
+\code{add}, \code{sub}, \code{and}, \code{or}, \code{xor}, os deslocamentos \code{sll}, \code{srl} (lógico, entram zeros) e
+\code{sra} (aritmético, entram cópias do bit de sinal), as comparações \code{slt} e \code{sltu} (definem 1 se menor,
+com ou sem sinal), e \code{mul}, \code{div}, \code{rem} da extensão M; cada uma tem uma forma com \omterm{def:b2:assembly-and-calling-convention:immediate}{imediato}, com um
+sufixo \code{i}. Um primeiro programa soma $1$ a $100$:
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/first.S}{3}{15}{A soma dos cem primeiros
+inteiros}\label{lst:b2:assembly-and-calling-convention:first}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/first.txt}{$100 \cdot 101 / 2$.}
+
+\begin{definition}[Diretiva do montador, rótulo, pseudoinstrução]\label{def:b2:assembly-and-calling-convention:directive}
+Uma linha de código de montagem contém no máximo um comando. Uma \emph{diretiva do montador}\index{diretiva do montador}, uma
+palavra que começa com um ponto (\code{.text}, \code{.data}, \code{.word}, \code{.asciz}), indica ao montador onde colocar
+o que vem em seguida ou quais bytes emitir. Um \emph{rótulo}\index{rótulo (montagem)}, \code{loop:}, nomeia o endereço do
+próximo comando. Uma \emph{pseudoinstrução}\index{pseudoinstrução} (\code{li}, \code{la}, \code{mv}, \code{j},
+\code{ret}, \code{call}) é um nome conveniente que o montador expande em uma ou duas instruções reais.
+\end{definition}
+
+\code{ecall} pede ao ambiente um serviço: o número em \code{a7} o seleciona (1 imprime um inteiro, 11 um
+caractere, 93 encerra), \code{a0} carrega o argumento. \code{li} carrega qualquer constante de 32 bits; como fazê-lo é o assunto da
+seção de codificação.
+
+\section{Memória}\label{sec:b2:assembly-and-calling-convention:memory}
+
+\begin{definition}[Arquitetura load--store, endereçamento base mais deslocamento]\label{def:b2:assembly-and-calling-convention:load-store}
+Em uma \emph{arquitetura load--store}\index{arquitetura load--store} apenas cargas e armazenamentos acessam a memória; toda outra
+instrução opera sobre registradores. O RISC-V endereça a memória por
+\emph{base mais deslocamento}\index{base mais deslocamento }: \code{lw t1, 8(t0)} carrega a palavra no endereço $\code{t0} + 8$, sendo o deslocamento um \omterm{def:b2:assembly-and-calling-convention:immediate}{imediato} de 12 bits com sinal.
+\end{definition}
+
+As cargas têm três tamanhos: \code{lw} uma palavra, \code{lh} uma meia palavra (16 bits) e \code{lb} um byte, os dois últimos
+estendidos por extensão de sinal para 32 bits, com \code{lhu} e \code{lbu} estendendo com zeros; os armazenamentos são \code{sw}, \code{sh},
+\code{sb}. O RISC-V é little-endian, e \code{rv} exige que um acesso de palavra esteja em um múltiplo de 4 e um acesso de meia palavra em um
+múltiplo de 2.
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/memory.S}{2}{20}{Bytes de uma palavra, com
+e sem sinal}\label{lst:b2:assembly-and-calling-convention:memory}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/memory.txt}{O byte de menor endereço vem primeiro; o
+mesmo byte \code{0xff} é $-1$ ou 255.}\label{out:b2:assembly-and-calling-convention:memory}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/misaligned.txt}{\code{misaligned.S} carrega uma palavra
+em um endereço $\equiv 2 \pmod 4$.}\label{out:b2:assembly-and-calling-convention:misaligned}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, r/.style={draw, minimum width=50mm, align=center}]
+\node[r, minimum height=11mm, fill=omThm!10] (s) at (0,0) {pilha, 8 MiB abaixo de \texttt{0x80000000}\\ cresce para baixo a partir de \texttt{sp = 0x7ffffff0}};
+\node[r, minimum height=8mm] (g) at (0,-0.95) {(não mapeado)};
+\node[r, minimum height=8mm, fill=omDef!10] (h) at (0,-1.75) {heap, cresce para cima (\texttt{sbrk})};
+\node[r, minimum height=6mm, fill=omDef!20] (d) at (0,-2.45) {\texttt{.data}};
+\node[r, minimum height=8mm] (g2) at (0,-3.15) {(não mapeado)};
+\node[r, minimum height=7mm, fill=omProp!15] (t) at (0,-3.9) {\texttt{.text}: instruções, somente leitura};
+\node[r, minimum height=6mm, fill=black!8] (z) at (0,-4.55) {não mapeado (um ponteiro nulo gera falha)};
+\foreach \n/\a in {s.north west/0x80000000, d.south west/0x10000000, t.south west/0x00010000, z.south west/0x00000000}
+  \node[anchor=east, font=\scriptsize\ttfamily] at ([xshift=-2mm]\n) {\a};
+\draw[ptr] ([xshift=-12mm]g.north) -- ++(0,-0.3);
+\draw[ptr] ([xshift=12mm]g.south) -- ++(0,0.3);
+\end{tikzpicture}
+\par\smallskip{\small A memória de um programa \code{rv}, com endereços crescendo para cima. Todo endereço fora das
+regiões sombreadas gera falha.}
+\end{omfigure}
+
+Vetores e strings são percorridos com um ponteiro que um laço avança pelo tamanho do elemento; uma estrutura é uma
+base de endereço e deslocamentos fixos, incluindo o preenchimento.
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/array_sum.S}{6}{20}{Percurso com ponteiro: o laço
+termina quando o ponteiro chega ao fim}\label{lst:b2:assembly-and-calling-convention:array}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/array_sum.txt}{A soma das seis contagens de
+páginas.}
+
+Uma string em C não tem comprimento armazenado em lugar nenhum: o código percorre bytes até encontrar o NUL, e o comprimento é a
+diferença entre dois ponteiros.
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/strlen.S}{5}{15}{\code{strlen}: um byte por
+iteração, \code{lbu} porque um byte acima de 127 não é negativo}\label{lst:b2:assembly-and-calling-convention:strlen}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/strlen.txt}{O comprimento do nome
+da rua.}
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/struct_access.S}{1}{24}{Campos nos deslocamentos 0, 4
+e 6 de uma estrutura de 8 bytes}\label{lst:b2:assembly-and-calling-convention:struct}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/struct_access.txt}{As páginas dos dois livros na
+prateleira B, $65 + 412$.}
+
+\section{Fluxo de controle}\label{sec:b2:assembly-and-calling-convention:control}
+
+Não há comandos estruturados em linguagem de montagem: há apenas ramos condicionais (\code{beq}, \code{bne}, \code{blt},
+\code{bge}, e \code{bltu}, \code{bgeu} para comparações sem sinal), que saltam para um \omterm{def:b2:assembly-and-calling-convention:directive}{rótulo} se seus dois registradores
+satisfazem a comparação pedida, e saltos incondicionais, \code{jal} e \code{jalr}. Compilar um comando é um método.
+
+\begin{method}[Compilando um if]\label{met:b2:assembly-and-calling-convention:compile-if}
+Para \code{if (c) A else B}: avalia-se os operandos de \code{c}; desvia-se, pela \emph{condição oposta}, para um \omterm{def:b2:assembly-and-calling-convention:directive}{rótulo}
+\code{else}; escreve-se \code{A}, depois \code{j end}; escreve-se \code{else:} e \code{B}; escreve-se \code{end:}. Sem um
+\code{else}, o ramo vai diretamente para \code{end}.
+\end{method}
+
+\begin{method}[Compilando um laço]\label{met:b2:assembly-and-calling-convention:compile-loop}
+Para \code{while (c) B}: escreve-se um \omterm{def:b2:assembly-and-calling-convention:directive}{rótulo} \code{test:}, desvia-se, pela condição oposta a \code{c}, para \code{out}, escreve-se \code{B},
+\code{j test}, e \code{out:}. Quando se sabe que o corpo executa pelo menos uma vez (\code{do B while (c)}), coloca-se o teste no
+fim: \code{loop:}, \code{B}, desvia-se, pela condição \code{c}, para \code{loop}, um ramo por iteração em vez de dois. Um laço
+\code{for} é a sua inicialização seguida de um \code{while}.
+\end{method}
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/if_while.S}{3}{27}{Um valor absoluto e o
+percurso $3n + 1$ a partir de 27}\label{lst:b2:assembly-and-calling-convention:if-while}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/if_while.txt}{$|-42|$, e os 111 passos do percurso de 27 até 1.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, b/.style={draw, rounded corners=2pt, fill=omDef!10, align=left, minimum width=30mm}]
+\node[b] (t) at (0,0) {\texttt{test:} \texttt{beq t0, t2, out}};
+\node[b] (p) at (0,-1.2) {\texttt{andi t1, t0, 1}\\ \texttt{bnez t1, odd}};
+\node[b] (e) at (-2.6,-2.6) {\texttt{srli t0, t0, 1}\\ \texttt{j step}};
+\node[b] (o) at (2.6,-2.6) {\texttt{odd:} \texttt{slli}, \texttt{add},\\ \texttt{addi}: $3n + 1$};
+\node[b] (s) at (0,-3.9) {\texttt{step:} \texttt{addi a0, a0, 1}\\ \texttt{j test}};
+\node[b, fill=omThm!10] (x) at (4.6,0) {\texttt{out:} imprime \texttt{a0}};
+\draw[ptr] (t) -- node[left] {$n \ne 1$} (p);
+\draw[ptr] (t) -- node[above] {$n = 1$} (x);
+\draw[ptr] (p) -- node[left, xshift=-1mm] {par} (e);
+\draw[ptr] (p) -- node[right, xshift=1mm] {ímpar} (o);
+\draw[ptr] (e) -- (s); \draw[ptr] (o) -- (s);
+\draw[ptr] (s.west) -- ++(-3.6,0) |- (t.west);
+\end{tikzpicture}
+\par\smallskip{\small O grafo de fluxo de controle do laço \code{while} da \cref{lst:b2:assembly-and-calling-convention:if-while}:
+cada caixa é uma sequência linear de instruções acessada apenas pelo topo, cada seta é um ramo ou um fall-through.}
+\end{omfigure}
+
+Um \code{switch} sobre uma faixa densa de valores compila-se para uma tabela de endereços.
+
+\begin{definition}[Tabela de saltos]\label{def:b2:assembly-and-calling-convention:jump-table}
+Uma \emph{tabela de saltos}\index{tabela de saltos} é um vetor de endereços de código, um para cada valor de caso; um \code{switch} sobre $v$
+verifica se $v$ está no intervalo, carrega o elemento no índice $v$ e salta para ele com \code{jr}: um salto indireto,
+qualquer que seja o número de casos.
+\end{definition}
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/switch_table.S}{2}{37}{Uma tabela com quatro
+endereços de casos, a verificação de limites, os casos e o laço de impressão}\label{lst:b2:assembly-and-calling-convention:switch}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/switch_table.txt}{Os tipos 1, 0, 3, 7 e 2;
+tipo 7 falha na verificação de limites.}\label{out:b2:assembly-and-calling-convention:switch}
+
+\section{Codificação}\label{sec:b2:assembly-and-calling-convention:encoding}
+
+\begin{definition}[Formato de instrução, opcode]\label{def:b2:assembly-and-calling-convention:format}
+Cada instrução do RV32I é uma palavra de 32 bits. Seu \emph{opcode}\index{opcode}, os 7 bits menos significativos, junto com os campos
+\code{funct3} e \code{funct7}, seleciona a operação. Um \emph{formato de instrução}\index{formato de instrução} é
+a disposição dos demais campos; o RV32I tem seis, identificados por letra.
+\end{definition}
+
+% ledger: b2:rv-formats
+% ledger: b2:rv-encodings
+\begin{omfigure}
+\begin{tikzpicture}[font=\tiny, x=3.5mm, y=6mm]
+\def\fld#1#2#3#4{\draw[fill=#4] (#1,0) rectangle (#2,1); \node at ({(#1+#2)/2},0.5) {#3};}
+\foreach \y/\name in {0/R, -1/I, -2/S, -3/B, -4/U, -5/J} \node[anchor=east, font=\scriptsize\bfseries] at (-0.4,\y+0.5) {\name};
+\begin{scope}[yshift=0cm]
+\fld{0}{7}{funct7}{black!8}\fld{7}{12}{rs2}{omDef!10}\fld{12}{17}{rs1}{omDef!10}\fld{17}{20}{f3}{black!8}\fld{20}{25}{rd}{omThm!10}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-6mm]
+\fld{0}{12}{imm[11:0]}{omProp!15}\fld{12}{17}{rs1}{omDef!10}\fld{17}{20}{f3}{black!8}\fld{20}{25}{rd}{omThm!10}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-12mm]
+\fld{0}{7}{imm[11:5]}{omProp!15}\fld{7}{12}{rs2}{omDef!10}\fld{12}{17}{rs1}{omDef!10}\fld{17}{20}{f3}{black!8}\fld{20}{25}{imm[4:0]}{omProp!15}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-18mm]
+\fld{0}{7}{imm[12|10:5]}{omProp!15}\fld{7}{12}{rs2}{omDef!10}\fld{12}{17}{rs1}{omDef!10}\fld{17}{20}{f3}{black!8}\fld{20}{25}{imm[4:1|11]}{omProp!15}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-24mm]
+\fld{0}{20}{imm[31:12]}{omProp!15}\fld{20}{25}{rd}{omThm!10}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-30mm]
+\fld{0}{20}{imm[20|10:1|11|19:12]}{omProp!15}\fld{20}{25}{rd}{omThm!10}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\foreach \b/\x in {31/0.5, 25/6.5, 20/11.5, 15/16.5, 12/19.5, 7/24.5, 0/31.5}
+  \node[font=\tiny, text=black!60] at (\x, 1.3) {\b};
+\end{tikzpicture}
+\par\smallskip{\small Os seis formatos, com o bit 31 à esquerda. Os campos de registradores ficam no mesmo lugar em todos os formatos,
+para que o processador possa ler os registradores antes de saber qual é a instrução; os \omterm{def:b2:assembly-and-calling-convention:immediate}{imediatos} são espalhados para tornar isso
+possível. B e J armazenam um deslocamento par sem seu bit 0.}
+\end{omfigure}
+
+A listagem do montador mostra cada palavra ao lado de sua fonte. Aqui, o \code{li} em funcionamento:
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/constants.txt}{\code{constants.S} montado:
+endereço, palavra, desmontagem, fonte.}\label{out:b2:assembly-and-calling-convention:constants}
+
+% ledger: b2:rv-lui
+\begin{proposition}[Construção de uma constante de 32 bits]\label{prop:b2:assembly-and-calling-convention:li}
+Seja $c$ uma palavra de 32 bits. Seja $\mathit{hi} = \lfloor (c + 2^{11}) / 2^{12} \rfloor \bmod 2^{20}$ e seja
+$\mathit{lo}$ os 12 bits menos significativos de $c$ lidos como um número com sinal, em $[-2048, 2047]$. Então \code{lui rd, hi}
+seguido de \code{addi rd, rd, lo} deixa $c$ em \code{rd} (módulo $2^{32}$).
+\end{proposition}
+
+\begin{proof}
+\code{lui} coloca $\mathit{hi} \cdot 2^{12}$ em \code{rd}; \code{addi} soma $\mathit{lo}$, com extensão de sinal. Escreve-se $c = 2^{12} q
++ r$ com $0 \le r < 2^{12}$. Se $r < 2^{11}$, então $c + 2^{11} = 2^{12} q + (r + 2^{11})$ com $r + 2^{11} < 2^{12}$,
+logo $\mathit{hi} = q$; o bit 11 de $c$ é 0, logo $\mathit{lo} = r$, e $2^{12} q + r = c$. Se $r \ge 2^{11}$, então $c +
+2^{11} = 2^{12} (q + 1) + (r - 2^{11})$, logo $\mathit{hi} = q + 1$; o bit 11 é 1, logo $\mathit{lo} = r - 2^{12}$, negativo,
+e $2^{12}(q + 1) + r - 2^{12} = c$. Todas as somas são tomadas módulo $2^{32}$, o que \code{lui} e \code{addi} também fazem.
+\end{proof}
+
+O termo $2^{11}$ é o arredondamento: quando a parte baixa será lida como negativa, a parte alta deve ser uma unidade maior.
+\code{0x12345fff} torna-se \code{lui 0x12346} e \code{addi -1} na \cref{out:b2:assembly-and-calling-convention:constants}.
+Os \omterm{def:b2:assembly-and-calling-convention:immediate}{imediatos} espalhados de B e J também determinam até onde o controle pode ir.
+
+\begin{proposition}[Alcance de desvios e saltos]\label{prop:b2:assembly-and-calling-convention:ranges}
+Um desvio condicional alcança os endereços $\mathit{pc} - 4096$ até $\mathit{pc} + 4094$, e \code{jal} os
+endereços $\mathit{pc} - 2^{20}$ até $\mathit{pc} + 2^{20} - 2$: cerca de $\pm 4$\,KiB e $\pm 1$\,MiB.
+\end{proposition}
+
+\begin{proof}
+Um \omterm{def:b2:assembly-and-calling-convention:immediate}{imediato} de B tem 12 bits armazenados, os bits 12 a 1 de um deslocamento par, cujo bit 0 é 0: um complemento de dois de 13 bits,
+variando de $-2^{12}$ a $2^{12} - 2$. Um \omterm{def:b2:assembly-and-calling-convention:immediate}{imediato} de J armazena os bits 20 a 1: um número par de 21 bits, variando de $-2^{20}$ a
+$2^{20} - 2$. O alvo é $\mathit{pc}$ somado ao deslocamento.
+\end{proof}
+
+A decodificação faz o processo inverso: lê-se o \omterm{def:b2:assembly-and-calling-convention:format}{opcode}, escolhe-se o formato, extraem-se os campos. \code{rv dis} faz isso para um arquivo de
+palavras, como um depurador faz para um despejo de memória:
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/decode.txt}{Cinco palavras de
+\code{words.hex}, desmontadas.}\label{out:b2:assembly-and-calling-convention:decode}
+
+\section{A convenção de chamada}\label{sec:b2:assembly-and-calling-convention:convention}
+
+Uma função compilada hoje deve poder ser chamada a partir de código compilado anos atrás, por outro compilador. Eles concordam quanto a um
+contrato.
+
+% ledger: b2:rv-cc-args
+\begin{definition}[Convenção de chamada, registrador de argumento, registrador de valor de retorno]\label{def:b2:assembly-and-calling-convention:convention}
+Uma \emph{convenção de chamada}\index{convenção de chamada} fixa como as funções passam argumentos e resultados, quais
+registradores uma chamada pode alterar, e como a pilha é usada. No RISC-V, os argumentos inteiros vão nos \emph{registradores
+de argumentos}\index{registradores de argumentos} \code{a0} até \code{a7}, em ordem (os demais, na pilha), e o resultado volta nos
+\emph{registradores de valor de retorno}\index{registradores de valor de retorno} \code{a0} e \code{a1}. \code{jal ra, f}
+(\code{call f}) salta e deixa o endereço de retorno em \code{ra}; \code{jalr zero, 0(ra)} (\code{ret}) volta.
+\end{definition}
+
+\begin{definition}[Registrador salvo pelo chamador, registrador salvo pelo chamado]\label{def:b2:assembly-and-calling-convention:saved}
+Um \emph{registrador salvo pelo chamador}\index{registrador salvo pelo chamador} (\code{t0}--\code{t6}, \code{a0}--\code{a7},
+\code{ra}) pode ser alterado por qualquer chamada: quem chama e precisa do valor depois da chamada deve salvá-lo antes. Um
+\emph{registrador salvo pelo chamado}\index{registrador salvo pelo chamado} (\code{s0}--\code{s11}, \code{sp}) deve ter, depois da chamada, o mesmo
+valor que tinha antes: uma função que usa algum deles o salva na entrada e o restaura antes de retornar.
+\end{definition}
+
+\begin{definition}[Função folha, prólogo, epílogo]\label{def:b2:assembly-and-calling-convention:prologue}
+Uma \emph{função folha}\index{função folha} não chama nenhuma outra função. Uma função não folha, ou uma que usa
+\omterm{def:b2:assembly-and-calling-convention:saved}{registradores salvos pelo chamado}, abre com um \emph{prólogo}\index{prólogo}, que aloca seu quadro de pilha e salva
+\code{ra} e os \omterm{def:b2:assembly-and-calling-convention:saved}{registradores salvos pelo chamado} que ela vai usar, e termina com um \emph{epílogo}\index{epílogo}, que
+os restaura, libera o quadro e retorna.
+\end{definition}
+
+% ledger: b2:rv-sp-align
+\begin{method}[Escrevendo um prólogo e um epílogo]\label{met:b2:assembly-and-calling-convention:frame}
+\begin{enumerate}
+\item Liste o que deve sobreviver a uma chamada: \code{ra}, se a função chama outra; cada valor usado após uma chamada, a ser mantido em
+um registrador \code{s}.
+\item Tamanho do quadro: 4 bytes por registrador salvo, mais as variáveis locais, arredondado para um múltiplo de 16 (o ponteiro de pilha permanece
+alinhado em 16 bytes em toda chamada).
+\item \omterm{def:b2:assembly-and-calling-convention:prologue}{Prólogo}: \code{addi sp, sp, -size}; \code{sw ra, size-4(sp)}; \code{sw s0, size-8(sp)}, e assim por diante.
+\item \omterm{def:b2:assembly-and-calling-convention:prologue}{Epílogo}, em ordem inversa: os carregamentos, depois \code{addi sp, sp, size}, depois \code{ret}. Todo caminho para fora da
+função passa por ele.
+\end{enumerate}
+\end{method}
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/factorial.S}{14}{28}{Uma função recursiva sob a
+convenção}\label{lst:b2:assembly-and-calling-convention:fact}
+
+\omoutput[1-2,5-13,26-30,33-39]{code/bachelor-2/10-assembly-and-calling-convention/outputs/factorial.txt}{O rastro
+de \code{fact(3)}: a primeira chamada, a mais profunda e o primeiro retorno.}\label{out:b2:assembly-and-calling-convention:fact}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, w/.style={draw, minimum width=34mm, anchor=north west, inner sep=1pt}]
+\foreach \i/\who/\ra/\so/\a in {0/main/{ra = 0xffff0000}/{(não utilizado)}/0x7fffffe0,
+    1/{fact(3)}/{ra = 0x00010010}/{s0 = 0 (o de main)}/0x7fffffd0, 2/{fact(2)}/{ra = 0x0001004c}/{s0 = 3}/0x7fffffc0,
+    3/{fact(1)}/{ra = 0x0001004c}/{s0 = 2}/0x7fffffb0, 4/{fact(0)}/{ra = 0x0001004c}/{s0 = 1}/0x7fffffa0} {
+  \node[w, minimum height=4.5mm, fill=omDef!10] at (0,-1.3*\i) {\texttt{\ra}};
+  \node[w, minimum height=4.5mm, fill=omThm!10] at (0,-1.3*\i-0.45) {\texttt{\so}};
+  \node[w, minimum height=4mm, text=black!50] at (0,-1.3*\i-0.9) {8 bytes não usados};
+  \node[anchor=west] at (4.3,-1.3*\i-0.65) {\who};
+  \node[anchor=east, font=\scriptsize\ttfamily] at (-0.15,-1.3*\i-1.3) {\a};
+  \node[anchor=west, font=\tiny, text=black!60] at (3.5,-1.3*\i-0.22) {+12};
+  \node[anchor=west, font=\tiny, text=black!60] at (3.5,-1.3*\i-0.67) {+8};
+}
+\draw[ptr] (6.0,-6.5) node[anchor=west, text=black!70] {\texttt{sp} no passo 28} -- (3.5,-6.5);
+\end{tikzpicture}
+\par\smallskip{\small A pilha quando \code{fact(0)} já salvou seus registradores (passo 28), desenhada a partir do rastro: cinco
+quadros de 16 bytes, cada um com o \code{ra} salvo no deslocamento 12 e o \code{s0} salvo no deslocamento 8 (os outros 8 bytes
+não usados). Cada \code{fact(n)} salvou o \code{n} de seu chamador, que ele restaura na volta.}
+\end{omfigure}
+
+A convenção é uma promessa que cada função faz aos seus chamadores; quebrá-la quebra código distante. Aqui uma função auxiliar
+usa \code{s0} sem salvá-lo:
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/clobber_bug.S}{5}{31}{Uma função chamada que \omterm{def:b2:cpp-polymorphism:virtual}{sobrescreve}
+\code{s0}}\label{lst:b2:assembly-and-calling-convention:clobber}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/clobber_bug.txt}{61 em vez de
+130.}\label{out:b2:assembly-and-calling-convention:clobber}
+
+\code{fine} atribui a \code{s0} o valor 21 em cada chamada, de modo que o total acumulado do chamador recomeça de 21: $21 + 0$, depois $21 +
+40 = 61$. Nenhuma das duas funções, isoladamente, está errada para o seu próprio propósito; o bug é o contrato quebrado, e é por isso que
+ele é tão difícil de encontrar em um programa grande. \code{fine} deveria usar \code{t0}, que pode alterar livremente.
+
+Este \code{main}, como os exemplos curtos anteriores, usa \code{s0}, \code{s1} e \code{s2} sem salvá-los,
+o que a convenção proíbe a um chamado. Aqui isso é inofensivo apenas porque \code{rv} inicia \code{main} com
+\code{ra} apontando para seu endereço de saída: nada é executado depois que \code{main} retorna, então nada precisa que esses registradores sejam mantidos. Um
+\code{main} chamado por código de inicialização real é um chamado como qualquer outro e deve salvar os registradores \code{s} que usa, como
+\code{count.S} faz no problema.
+
+\section{Lendo a saída de um compilador}\label{sec:b2:assembly-and-calling-convention:compiler}
+
+Um compilador faz o mesmo trabalho. \code{gcc -O1 -S} escreve a linguagem de montagem de um arquivo C para a máquina em questão, aqui
+x86-64, uma ISA mais antiga e maior, com 16 registradores, instruções de dois operandos e operandos de memória dentro de operações aritméticas.
+
+\omoutput[3-21]{code/bachelor-2/10-assembly-and-calling-convention/outputs/compiled.txt}{\code{sum(a, n)} compilada
+pelo gcc para x86-64, diretivas removidas (\code{compiled.sh}).}\label{out:b2:assembly-and-calling-convention:gcc-sum}
+
+% ledger: b2:x86-64-args
+As ideias são as mesmas. A convenção do x86-64 passa os primeiros argumentos inteiros em \code{rdi}, \code{rsi},
+\code{rdx}, \code{rcx}, \code{r8}, \code{r9} e retorna em \code{rax} (\code{eax} é a sua metade baixa): aqui \code{a} em
+\code{rdi}, \code{n} em \code{esi}. O laço é um percurso por ponteiro como a \cref{lst:b2:assembly-and-calling-convention:array},
+com o ponteiro final calculado uma única vez (\code{leaq}) e o teste ao fim; o caso $n \le 0$ é tratado por um
+ramo que contorna o laço. A primeira instrução, \code{endbr64}, apenas marca um alvo válido para saltos indiretos, uma
+proteção dos processadores x86-64 recentes. E o \code{switch} de cinco casos tornou-se uma \omterm{def:b2:assembly-and-calling-convention:jump-table}{tabela de saltos}:
+
+\omoutput[22-36]{code/bachelor-2/10-assembly-and-calling-convention/outputs/compiled.txt}{\code{fine_per_day}: uma
+comparação sem sinal (\code{ja}), depois um salto indireto por \code{.L9}.}\label{out:b2:assembly-and-calling-convention:gcc-switch}
+
+\begin{inpractice}[Lendo código de montagem]
+Leia a saída do compilador para verificar o que o otimizador fez, não para escrevê-la: compile com \code{-O1} ou \code{-O2} e
+\code{-S}, ou use \code{objdump -d} em um arquivo objeto. Encontre primeiro os argumentos nos seus registradores, depois o laço
+(um ramo para trás), depois os armazenamentos. Quando um programa falha sob um depurador, a desmontagem e os registradores são
+a referência confiável; a convenção indica quais valores o chamador ainda pode confiar.
+\end{inpractice}
+
+\section{Exercícios}\label{sec:b2:assembly-and-calling-convention:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:assembly-and-calling-convention:1}
+Preveja, em decimal, os valores de \code{a1} a \code{a5} após estas instruções, depois confira com o
+despejo de registradores na solução.
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/exo_regs.S}{3}{10}{Deslocamentos, comparações e
+\code{xori}}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:assembly-and-calling-convention:2}
+Este programa imprime 1. Explique por quê, com base no \cref{met:b2:assembly-and-calling-convention:compile-loop}, e corrija o
+ramo.
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/exo_bge.S}{2}{11}{Um laço que executa uma vez}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:assembly-and-calling-convention:3}
+Escreva \code{max(a0 = address, a1 = n)}, uma \omterm{def:b2:assembly-and-calling-convention:prologue}{função folha} que retorna o maior entre $n \ge 1$ palavras com sinal, e teste-a com
+as temperaturas $-12, 4, -3, 19, 7, -40$. Qual ramo estaria errado para palavras sem sinal?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:assembly-and-calling-convention:4}
+Codifique à mão, em hexadecimal, usando os formatos deste capítulo: \code{addi a0, a0, -1}; \code{sw ra, 12(sp)};
+e \code{beq a0, zero, main} posicionada 8 bytes após \code{main}. (\code{a0} é \code{x10}, \code{ra} \code{x1},
+\code{sp} \code{x2}; os \omterm{def:b2:assembly-and-calling-convention:format}{opcodes} são \code{0010011}, \code{0100011} e \code{1100011}; \code{funct3} vale 0, 2 e 0.)
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:5}
+Decodifique à mão as cinco palavras \code{00b50633}, \code{00452283}, \code{fe0518e3}, \code{00c000ef} e
+\code{0005a503}, como se começassem no endereço \code{0x00010000}. Para o ramo e o salto, indique o alvo.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:6}
+Este programa nunca termina; \code{rv} o interrompe no limite de passos. Explique, seguindo \code{ra}, para onde cada \code{ret}
+vai, e corrija \code{double_plus_two}.
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/exo_ra.S}{3}{19}{Uma função não folha}
+\omoutput[2]{code/bachelor-2/10-assembly-and-calling-convention/outputs/exo_ra.txt}{O limite de passos.}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:7}
+Escreva \code{strcmp(a0, a1)} sob a convenção: negativo, zero ou positivo conforme a primeira string seja menor, igual ou
+maior, comparando bytes como sem sinal. Teste-a com \code{Mill Lane} contra \code{Mill Row}, uma string contra si mesma,
+e \code{Mill} contra \code{Mill Lane}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:8}
+(a) Mostre que o par $(\mathit{hi}, \mathit{lo})$ da \cref{prop:b2:assembly-and-calling-convention:li} é o único
+par com $\mathit{lo} \in [-2048, 2047]$ e $\mathit{hi} \in [0, 2^{20})$. (b) Para quais constantes \code{li}
+precisa de apenas uma instrução, \code{addi} ou \code{lui}? (c) Calcule $\mathit{hi}$ para \code{0x7ffff800} e verifique,
+módulo $2^{32}$, que o par continua funcionando.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:9}
+Compile manualmente \code{int fine(const struct loan *l)}, em que \code{struct loan { int days; short rate; char lost; }},
+que retorne 2000 se \code{lost}, senão $(\mathit{days} - 21) \cdot \mathit{rate}$ quando positivo, senão 0. Dê
+primeiro os deslocamentos e o tamanho da estrutura.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:assembly-and-calling-convention:10}
+Escreva uma busca binária recursiva \code{find(a0 = array, a1 = lo, a2 = hi, a3 = key)} que retorne o índice de
+\code{key} no intervalo ordenado \code{a[lo..hi)}, ou $-1$, segundo a convenção, e teste-a com as sete
+contagens de páginas ordenadas para chaves presentes, ausentes, menores que todas e maiores que todas. Quais registradores ela deve salvar, e por que
+suas chamadas recursivas são \omterm{def:b2:functional-programming:tail}{chamadas de cauda} disfarçadas?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:assembly-and-calling-convention:11}
+Uma \code{fib(n)} recursiva ingênua salva \code{ra}, \code{s0} e \code{s1} em um quadro de 16 bytes, e retorna de \omterm{def:b2:assembly-and-calling-convention:immediate}{imediato},
+sem quadro, para $n < 2$. (a) Prove que ela faz $C(n) = 2F_{n+1} - 1$ chamadas, em que $F$ é a sequência de Fibonacci.
+(b) Qual é a pilha mais profunda, em quadros e em bytes? (c) O teste da solução conta as \code{jal} e
+\code{jalr} executadas: qual número ele deve esperar?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:assembly-and-calling-convention:12}
+Compile com uma \omterm{def:b2:assembly-and-calling-convention:jump-table}{tabela de saltos} \code{switch (shelf) { case 3: 'A'; case 4: case 5: 'B'; case 7: 'D'; default: '?' }}.
+Use uma única comparação sem sinal para a verificação dos limites e explique por que ela também rejeita valores abaixo de 3 e negativos.
+\end{exercise}
+
+\section{Problema: compilando à mão o dígito verificador da biblioteca}\label{sec:b2:assembly-and-calling-convention:problem}
+
+\begin{problem}[{Problema de fim de semana --- compilando à mão o dígito verificador da biblioteca}]\label{pb:b2:assembly-and-calling-convention:1}
+Os códigos de livro da biblioteca terminam com um dígito verificador calculado a partir dos outros dígitos, de modo que um dígito digitado errado seja detectado
+no balcão. Este problema compila a função à mão, chama uma função auxiliar segundo a convenção e prova exatamente quantas
+instruções ela executa.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- A função em C.}\par\nopagebreak
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/check_digit.c}{4}{18}{O dígito verificador em C}
+\begin{enumerate}[beginpenalty=10000]
+\item Calcule manualmente o dígito verificador de 4006 e compare com a saída na solução.
+\item Por que um \code{do}--\code{while} e não um \code{while}? O que \code{check_digit(0)} retornaria?
+\item Mostre que trocar um dígito de um código sempre altera o dígito verificador. (Considere os pesos 1 e 3
+módulo 10.)
+\item Trocar dois dígitos adjacentes $x$ e $y$ altera a soma ponderada em $\pm 2(x - y)$. Quando a troca não
+é detectada?
+\item Quais valores devem sobreviver à chamada de \code{weigh}? Quais podem ser perdidos?
+\item Qual é o tamanho máximo de um código que cabe em uma palavra sem sinal de 32 bits, em dígitos?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- Compilado à mão.}\par\nopagebreak
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/count.S}{5}{22}{O \omterm{def:b2:assembly-and-calling-convention:prologue}{prólogo} e o laço}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Quais registradores guardam \code{code}, \code{i} e \code{sum}, e por que são registradores \code{s}?
+\item O quadro tem 16 bytes para quatro registradores salvos. Escreva o \omterm{def:b2:assembly-and-calling-convention:prologue}{epílogo} e confira-o com \code{count.S}.
+\item Quais instruções calculam \code{code} módulo 10 e \code{code / 10}? Por que as formas sem sinal?
+\item Onde está o teste do laço, e qual método deste capítulo foi aplicado?
+\item Reescreva o laço para manter \code{sum} em \code{a2} em vez de \code{s2}. O que quebra?
+\item A expressão final usa \code{remu} duas vezes. A primeira poderia ser evitada?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- Um auxiliar segundo a convenção.}\par\nopagebreak
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/count.S}{40}{46}{\code{weigh}, uma \omterm{def:b2:assembly-and-calling-convention:prologue}{função folha}}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Por que \code{weigh} não precisa de nenhum \omterm{def:b2:assembly-and-calling-convention:prologue}{prólogo}?
+\item \code{weigh} calcula o peso sem um ramo. Prove que \code{3 - 2 * (i & 1)} vale 3 para $i$ par e 1
+para $i$ ímpar.
+\item \code{weigh} altera \code{t0} e \code{t1}. Isso é permitido? Qual chamador ele quebraria, e como
+o bug desse chamador é evitado?
+\item Expanda \code{weigh} em linha no laço. Quantas instruções por dígito são economizadas?
+\item Um montador real emite \code{call} como duas instruções, \code{auipc} e \code{jalr}, para um alvo que pode estar distante.
+Como isso mudaria a contagem?
+\item O teste do capítulo também executa os códigos 12, 123456789 e 100000000. Preveja suas contagens de instruções.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Cada instrução contada.}\par\nopagebreak
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/run_count.txt}{\code{rv --stats} sobre códigos de
+1, 4 e 9 dígitos.}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Conte as instruções executadas por dígito, de \code{digit:} até \code{bnez}, incluindo \code{weigh}.
+\item Conte as instruções executadas uma única vez, antes e depois do laço.
+\item Prove que um código de $n$ dígitos executa exatamente $an + b$ instruções, e dê $a$ e $b$.
+\item Confira a fórmula com as três contagens da saída.
+\item Por que a contagem depende apenas de $n$, e não dos próprios dígitos?
+\item Enuncie o resultado do problema.
+\end{enumerate}
+\end{problem}

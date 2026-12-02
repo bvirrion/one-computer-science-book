@@ -1,0 +1,611 @@
+% Book 4, Year 2, chapter 15 -- Threads and synchronisation.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 15.
+\chapter{Threads e sincronização}\label{ch:b2:threads-and-synchronisation}
+
+Um ônibus tem um único assento livre. Um cliente chega ao guichê~A e, dez milissegundos depois, outro chega ao guichê~B. Os dois atendentes
+executam o mesmo programa:
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/last_seat.c}{21}{32}{Venda em um
+guichê}\label{lst:b2:threads-and-synchronisation:sell}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/last_seat.txt}{Duas passagens para o
+assento 1.}\label{out:b2:threads-and-synchronisation:hook}
+
+Cada guichê verificou que restava um assento, e restava no momento em que verificou. Entre a verificação e a venda, o
+outro guichê também verificou. Nenhuma linha do programa está errada; o problema é a \omterm{def:b2:threads-and-synchronisation:interleaving}{intercalação} delas. Este capítulo executa várias
+\omterm{def:b2:threads-and-synchronisation:thread}{threads} em um mesmo programa, conta as maneiras como seus passos podem se intercalar, explora todas com um pequeno verificador e
+constrói as ferramentas que eliminam as ruins: travas, variáveis de condição e \omterm{def:b2:threads-and-synchronisation:semaphore}{semáforos}, em C, C++ e Rust.
+
+\begin{recall}
+Livro~2: dois processos que compartilham um recurso podem produzir uma \emph{\omterm{prop:b2:threads-and-synchronisation:interleavings}{condição de corrida}}, um resultado que depende da ordem de
+seus passos; uma \emph{\omterm{prop:b2:threads-and-synchronisation:interleavings}{seção crítica}} usa os dados compartilhados, a \emph{\omterm{prop:b2:threads-and-synchronisation:interleavings}{exclusão mútua}} permite que um processo de cada vez esteja
+nela, e uma \emph{trava} a garante; um \emph{deadlock} é um conjunto de processos, cada um
+esperando por um recurso que outro detém, e exige quatro condições (\omterm{prop:b2:threads-and-synchronisation:interleavings}{exclusão mútua}, \omterm{def:b2:rust-ownership:ownership}{posse} e espera, ausência de preempção,
+espera circular). O \cref{ch:b2:processes-and-system-calls}: um processo tem memória própria. O \cref{ch:b2:rust-ownership}:
+um \omterm{def:b2:rust-ownership:borrow}{empréstimo} exclusivo exclui todos os outros \omterm{def:b2:rust-ownership:borrow}{empréstimos}, então duas \omterm{def:b2:threads-and-synchronisation:thread}{threads} não podem, ambas, alterar um mesmo valor.
+\end{recall}
+
+\section{Threads}\label{sec:b2:threads-and-synchronisation:threads}
+
+\begin{definition}[Thread]\label{def:b2:threads-and-synchronisation:thread}
+Uma \emph{thread}\index{thread} é uma sequência de execução dentro de um processo: ela tem registradores, contador de programa
+e pilha próprios e compartilha com as outras threads do processo todo o restante, sua memória, seus arquivos abertos e seus
+\omterm{def:b2:files-pipes-signals:signal}{manipuladores de sinal}. \code{pthread_create(&t, NULL, f, arg)} inicia uma thread que executa \code{f(arg)};
+\code{pthread_join(t, NULL)} espera que ela termine.
+\end{definition}
+
+Dois processos criados por \code{fork} não compartilham nada que não tenham combinado compartilhar; duas \omterm{def:b2:threads-and-synchronisation:thread}{threads} compartilham todas as
+suas variáveis globais e o heap. É isso que torna a comunicação entre \omterm{def:b2:threads-and-synchronisation:thread}{threads} rápida, e foi isso que fez de \code{seats_left} uma única
+variável vista pelos dois guichês. Em uma máquina com vários núcleos, as \omterm{def:b2:threads-and-synchronisation:thread}{threads} executam ao mesmo tempo; em um único núcleo, o
+escalonador alterna entre elas. Em qualquer caso, os passos de uma \omterm{def:b2:threads-and-synchronisation:thread}{thread} seguem uma ordem própria, e os passos de \omterm{def:b2:threads-and-synchronisation:thread}{threads} diferentes
+se misturam em uma ordem que ninguém escolhe.
+
+\begin{definition}[Entrelaçamento]\label{def:b2:threads-and-synchronisation:interleaving}
+Uma \emph{intercalação}\index{intercalação} (ou \emph{escalonamento}) de \omterm{def:b2:threads-and-synchronisation:thread}{threads} é uma sequência de todos os seus passos que mantém
+os passos de cada \omterm{def:b2:threads-and-synchronisation:thread}{thread} na ordem dessa \omterm{def:b2:threads-and-synchronisation:thread}{thread}.
+\end{definition}
+
+\begin{proposition}[Número de entrelaçamentos]\label{prop:b2:threads-and-synchronisation:interleavings}
+Duas \omterm{def:b2:threads-and-synchronisation:thread}{threads} de $m$ e $n$ passos que nunca esperam têm $\binom{m+n}{m}$ intercalações.
+\end{proposition}
+
+\begin{proof}
+Uma \omterm{def:b2:threads-and-synchronisation:interleaving}{intercalação} é uma sequência de $m + n$ posições. Escolher quais $m$ posições recebem os passos da primeira \omterm{def:b2:threads-and-synchronisation:thread}{thread}
+a determina por completo, pois os passos de cada \omterm{def:b2:threads-and-synchronisation:thread}{thread} preenchem suas posições na ordem dela; toda escolha gera uma \omterm{def:b2:threads-and-synchronisation:interleaving}{intercalação}.
+Há $\binom{m+n}{m}$ escolhas.
+\end{proof}
+
+Duas \omterm{def:b2:threads-and-synchronisation:thread}{threads} de 10 passos têm $\binom{20}{10} = 184\,756$ intercalações; de 20 passos, cerca de $1.4 \times 10^{11}$. Um
+programa pode ser executado milhares de vezes e encontrar apenas algumas delas: testar não mostra que um programa concorrente
+está correto, e o bug do guichê pode aparecer uma vez por ano. Para um pequeno modelo do programa, porém, todas podem ser testadas.
+
+\section{Condições de corrida em dados}\label{sec:b2:threads-and-synchronisation:races}
+
+\code{counter++} não é um único passo. O processador carrega o contador em um registrador, soma 1 e o armazena de volta.
+\code{race.c} escreve os três passos explicitamente (com leituras e escritas \omterm{def:b2:threads-and-synchronisation:atomic}{atômicas} do C11, definidas abaixo, para que o compilador as mantenha
+e o programa continue definido), executa $k$ \omterm{def:b2:threads-and-synchronisation:thread}{threads} que somam 1 um milhão de vezes cada uma, e compara:
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/race.c}{14}{22}{Carga, soma e armazenamento: um incremento que
+pode perder atualizações}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/race.txt}{Uma execução no notebook do autor: o resultado
+com corrida, a fração de incrementos perdidos e o tempo de três versões.}\label{out:b2:threads-and-synchronisation:race}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, s/.style={draw, rounded corners=2pt, minimum height=6mm, inner sep=3pt,
+  font=\scriptsize}]
+\node[anchor=east] at (-0.2,0.8) {thread A};
+\node[anchor=east] at (-0.2,-0.2) {thread B};
+\node[s, fill=omDef!12] (a1) at (1.0,0.8) {\code{r = x}\quad (lê 5)};
+\node[s, fill=omThm!12] (b1) at (3.4,-0.2) {\code{r = x}\quad (lê 5)};
+\node[s, fill=omDef!12] (a2) at (5.8,0.8) {\code{x = r + 1}\quad (escreve 6)};
+\node[s, fill=omThm!12] (b2) at (8.4,-0.2) {\code{x = r + 1}\quad (escreve 6)};
+\draw[-{Stealth[length=2mm]}, gray] (-0.1,-0.85) -- (10.2,-0.85) node[right, font=\scriptsize] {tempo};
+\node[font=\scriptsize, align=center] at (5.0,-1.4) {\code{x} valia 5; depois de dois incrementos vale 6: a atualização de A é
+perdida, sobrescrita por B};
+\end{tikzpicture}
+\par\smallskip{\small Uma atualização perdida. As duas \omterm{def:b2:threads-and-synchronisation:thread}{threads} leem o valor antigo antes que qualquer uma escreva; a segunda escrita
+\omterm{def:b2:cpp-polymorphism:virtual}{sobrescreve} a primeira.}
+\end{omfigure}
+
+Sozinha, a \omterm{def:b2:threads-and-synchronisation:thread}{thread} não perde nada. Com duas \omterm{def:b2:threads-and-synchronisation:thread}{threads}, quase metade dos incrementos desaparece: sempre que as duas se sobrepõem, cada uma
+\omterm{def:b2:cpp-polymorphism:virtual}{sobrescreve} o trabalho da outra. Os números exatos mudam de uma execução para outra; as perdas não desaparecem.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[omrecord, width=0.7\linewidth, height=5cm, ybar, bar width=14pt,
+    xlabel={threads}, ylabel={incrementos perdidos (\%)}, ymin=0, ymax=100, xtick=data,
+    symbolic x coords={1,2,4,8}, xticklabels={1, 2, 4, 8}, enlarge x limits=0.18, nodes near coords,
+    nodes near coords style={font=\scriptsize}]
+  \addplot[fill=omDef!40, draw=omDef] table[x=threads, y=lost]
+    {code/bachelor-2/15-threads-and-synchronisation/figures/lost.dat};
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Os incrementos perdidos da \cref{out:b2:threads-and-synchronisation:race}. Quanto mais \omterm{def:b2:threads-and-synchronisation:thread}{threads}
+se sobrepõem, maior a fração de incrementos que uma \omterm{def:b2:threads-and-synchronisation:thread}{thread} \omterm{def:b2:cpp-polymorphism:virtual}{sobrescreve}.}
+\end{omfigure}
+
+\begin{remark}[Condição de corrida, entre threads]\label{def:b2:threads-and-synchronisation:race}\index{condição de corrida}
+A \omterm{prop:b2:threads-and-synchronisation:interleavings}{condição de corrida} do livro~2, entre processos, é o mesmo bug entre \omterm{def:b2:threads-and-synchronisation:thread}{threads}: o resultado depende da ordem em que
+seus passos se intercalam, e algumas dessas ordens dão um resultado errado. Os incrementos perdidos de \code{race.c} são um deles.
+\end{remark}
+
+\begin{definition}[Condição de corrida de dados]\label{def:b2:threads-and-synchronisation:data-race}
+Dois acessos à mesma posição de memória formam uma \emph{condição de corrida de dados}\index{condição de corrida de dados} quando vêm de
+\omterm{def:b2:threads-and-synchronisation:thread}{threads} diferentes, pelo menos um é uma escrita, pelo menos um não é atômico, e nada ordena um antes do outro. Em C e C++, um
+programa com uma \omterm{prop:b2:threads-and-synchronisation:interleavings}{condição de corrida} de dados tem comportamento indefinido.
+\end{definition}
+
+\begin{definition}[Operação atômica]\label{def:b2:threads-and-synchronisation:atomic}
+Uma operação é \emph{atômica}\index{operação atômica} quando nenhuma outra \omterm{def:b2:threads-and-synchronisation:thread}{thread} pode observá-la pela metade: ela tem efeito
+como um único passo indivisível em cada \omterm{def:b2:threads-and-synchronisation:interleaving}{intercalação}. \code{atomic_fetch_add(&x, 1)} lê, soma e escreve como um único passo.
+\end{definition}
+
+Nossas leituras e escritas são \omterm{def:b2:threads-and-synchronisation:atomic}{atômicas} uma a uma, então \code{race.c} não tem \omterm{def:b2:threads-and-synchronisation:data-race}{condição de corrida de dados}; ainda assim perde atualizações, porque os
+três passos juntos não são atômicos. A \code{seats_left} do gancho, um \code{int} comum, tem uma \omterm{def:b2:threads-and-synchronisation:data-race}{condição de corrida de dados}, e uma
+ferramenta consegue vê-la: compilado com ThreadSanitizer, o programa relata cada par de acessos não ordenados que testemunha.
+(Nesta máquina, a ferramenta precisa que a randomização de endereços esteja desligada, o que \code{setarch -R} faz; \code{trim.sh} mantém
+apenas as linhas que nomeiam a \omterm{prop:b2:threads-and-synchronisation:interleavings}{condição de corrida}.)
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/tsan.txt}{A \omterm{prop:b2:threads-and-synchronisation:interleavings}{condição de corrida} encontrada enquanto
+ela acontece.}
+
+Tal ferramenta relata apenas as condições de corrida da \omterm{def:b2:threads-and-synchronisation:interleaving}{intercalação} que foi executada. Para vê-las todas, pode-se explorar. Um
+\emph{modelo} de um programa lista os passos de cada \omterm{def:b2:threads-and-synchronisation:thread}{thread}; \code{interleavings.py} executa todas as intercalações deles,
+recursivamente, e conta as que terminam mal. Dois estados iguais (mesma posição em cada \omterm{def:b2:threads-and-synchronisation:thread}{thread}, mesmas variáveis) têm o
+mesmo futuro, então a contagem de cada um é calculada uma vez e memorizada:
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/interleavings.py}{30}{62}{Exploração de todos os escalonamentos
+a partir de um estado}\label{lst:b2:threads-and-synchronisation:explore}
+
+Um passo é um rótulo, uma \emph{guarda} (o passo só pode executar quando ela vale, como em uma espera) e uma ação. O contador
+da \cref{out:b2:threads-and-synchronisation:race} torna-se dois passos por \omterm{def:b2:threads-and-synchronisation:thread}{thread}:
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/interleavings.py}{82}{87}{O modelo do contador}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/interleavings.txt}{Todos os escalonamentos de quatro
+modelos pequenos.}\label{out:b2:threads-and-synchronisation:explorer}
+
+Duas \omterm{def:b2:threads-and-synchronisation:thread}{threads} de 3 e 4 passos dão $\binom{7}{3} = 35$ escalonamentos, como diz a proposição. Dos 6
+escalonamentos do contador, 4 perdem uma atualização, e o explorador imprime um deles. Os outros dois modelos são o assunto da próxima seção.
+
+\section{Exclusão mútua}\label{sec:b2:threads-and-synchronisation:mutex}
+
+\begin{remark}[Seção crítica, exclusão mútua, entre threads]\label{def:b2:threads-and-synchronisation:mutex-property}\index{seção crítica}\index{exclusão mútua}
+O livro~2 definiu essas palavras entre processos; entre \omterm{def:b2:threads-and-synchronisation:thread}{threads} elas significam o mesmo. Uma \omterm{prop:b2:threads-and-synchronisation:interleavings}{seção crítica} é uma parte do
+código de uma \omterm{def:b2:threads-and-synchronisation:thread}{thread} que não pode executar enquanto outra \omterm{def:b2:threads-and-synchronisation:thread}{thread} executa uma \omterm{prop:b2:threads-and-synchronisation:interleavings}{seção crítica} sobre os mesmos dados, e as seções críticas estão
+em \omterm{prop:b2:threads-and-synchronisation:interleavings}{exclusão mútua} quando no máximo uma \omterm{def:b2:threads-and-synchronisation:thread}{thread} por vez está dentro de qualquer uma delas.
+\end{remark}
+
+\begin{remark}[Trava, entre threads]\label{def:b2:threads-and-synchronisation:lock}\index{trava}\index{mutex}
+A trava do livro~2, que garante \omterm{prop:b2:threads-and-synchronisation:interleavings}{exclusão mútua}, é para \omterm{def:b2:threads-and-synchronisation:thread}{threads} um objeto chamado \emph{mutex}, com duas operações
+em torno das seções críticas, \emph{lock} e \emph{unlock}: no máximo uma \omterm{def:b2:threads-and-synchronisation:thread}{thread} por vez está entre o lock que chamou
+e o seu unlock, e uma \omterm{def:b2:threads-and-synchronisation:thread}{thread} que chama lock enquanto outra a detém espera.
+\end{remark}
+
+A trava ingênua, uma flag compartilhada testada e depois definida, falha pela razão do gancho: as duas \omterm{def:b2:threads-and-synchronisation:thread}{threads} podem testar a flag antes
+de qualquer uma definir. O explorador encontra 24 escalonamentos ruins entre 42 (veja a \cref{out:b2:threads-and-synchronisation:explorer}).
+O teste e a definição não podem ser separáveis, ou algo mais precisa quebrar o empate. O algoritmo de Peterson o quebra com
+mais uma variável, \code{turn}, e apenas leituras e escritas:
+
+% ledger: b2:peterson-1981
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/locks.c}{8}{23}{Trava de Peterson para as \omterm{def:b2:threads-and-synchronisation:thread}{threads} 0 e
+1}\label{lst:b2:threads-and-synchronisation:peterson}
+
+Uma \omterm{def:b2:threads-and-synchronisation:thread}{thread} anuncia que quer entrar, depois cede a vez à outra, e espera enquanto a outra quer entrar
+e tem a vez. O modelo do explorador não tem escalonamento ruim. A prova vale para qualquer número de passagens:
+
+\begin{theorem}[Algoritmo de Peterson]\label{thm:b2:threads-and-synchronisation:peterson}
+Suponha-se que toda leitura e escrita de \code{flag} e \code{turn} seja um passo de uma única \omterm{def:b2:threads-and-synchronisation:interleaving}{intercalação} das duas
+\omterm{def:b2:threads-and-synchronisation:thread}{threads} (consistência sequencial). Então (1) as duas \omterm{def:b2:threads-and-synchronisation:thread}{threads} nunca estão ambas em suas seções críticas; (2) uma \omterm{def:b2:threads-and-synchronisation:thread}{thread}
+que espera entra antes de a outra \omterm{def:b2:threads-and-synchronisation:thread}{thread} ter entrado mais duas vezes.
+\end{theorem}
+
+\begin{proof}
+(1) Suponha-se que ambas estejam em suas seções críticas em algum momento. Cada uma escreveu \code{turn} ao entrar; digamos que
+a \omterm{def:b2:threads-and-synchronisation:thread}{thread} 0 escreveu por último, \code{turn = 1}, então \code{turn} continua valendo 1 (uma \omterm{def:b2:threads-and-synchronisation:thread}{thread} escreve \code{turn} apenas ao entrar). Veja-se
+o último teste da condição de espera da \omterm{def:b2:threads-and-synchronisation:thread}{thread} 0, que veio depois da sua escrita em \code{turn}. A \omterm{def:b2:threads-and-synchronisation:thread}{thread} 1 já tinha definido
+\code{flag[1]} antes de escrever \code{turn}, o que aconteceu antes da escrita da \omterm{def:b2:threads-and-synchronisation:thread}{thread} 0, e não a limpou desde então, por estar
+em sua \omterm{prop:b2:threads-and-synchronisation:interleavings}{seção crítica}. Logo o teste encontrou \code{flag[1]} verdadeira e \code{turn == 1}, e a \omterm{def:b2:threads-and-synchronisation:thread}{thread} 0 continuou esperando:
+contradição. O caso em que a \omterm{def:b2:threads-and-synchronisation:thread}{thread} 1 escreveu por último é simétrico.
+
+(2) Suponha-se que a \omterm{def:b2:threads-and-synchronisation:thread}{thread} 0 espere. Se a \omterm{def:b2:threads-and-synchronisation:thread}{thread} 1 não está tentando entrar, \code{flag[1]} é falsa, e o próximo teste da \omterm{def:b2:threads-and-synchronisation:thread}{thread} 0 a deixa
+entrar. Caso contrário, a \omterm{def:b2:threads-and-synchronisation:thread}{thread} 1 entra no máximo mais uma vez, e sai limpando \code{flag[1]}; para entrar de novo, ela precisa escrever
+\code{turn = 0}. A partir dessa escrita, a condição de espera da \omterm{def:b2:threads-and-synchronisation:thread}{thread} 0, \code{flag[1]} e \code{turn == 1}, é falsa, então
+a \omterm{def:b2:threads-and-synchronisation:thread}{thread} 0 entra no seu próximo teste; e a \omterm{def:b2:threads-and-synchronisation:thread}{thread} 1 espera, pois \code{flag[0]} continua verdadeira e \code{turn} continua 0 até
+que a \omterm{def:b2:threads-and-synchronisation:thread}{thread} 0 tenha entrado e saído.
+\end{proof}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, b/.style={draw, rounded corners=2pt, fill=omDef!10, align=left, inner sep=3pt,
+  text width=3.6cm}, v/.style={draw, fill=omThm!12, minimum width=1.3cm, minimum height=5mm},
+  w/.style={-{Stealth[length=1.8mm]}}]
+\node[b] (t0) at (0,0) {\textbf{thread 0}\\ 1. \code{flag[0] = true}\\ 2. \code{turn = 1}\\ 3. espera enquanto
+\code{flag[1]} e \code{turn == 1}\\ 4. seção crítica\\ 5. \code{flag[0] = false}};
+\node[b] (t1) at (8.2,0) {\textbf{thread 1}\\ 1. \code{flag[1] = true}\\ 2. \code{turn = 0}\\ 3. espera enquanto
+\code{flag[0]} e \code{turn == 0}\\ 4. seção crítica\\ 5. \code{flag[1] = false}};
+\node[v] (f0) at (4.1,0.8) {\code{flag[0]}}; \node[v] (tu) at (4.1,0) {\code{turn}};
+\node[v] (f1) at (4.1,-0.8) {\code{flag[1]}};
+\draw[w] (t0.east |- f0) -- node[above, pos=0.5] {escreve} (f0.west);
+\draw[w, dashed] (f0.east) -- node[above, pos=0.5] {lê} (t1.west |- f0);
+\draw[w] (t1.west |- f1) -- node[below, pos=0.5] {escreve} (f1.east);
+\draw[w, dashed] (f1.west) -- node[below, pos=0.5] {lê} (t0.east |- f1);
+\draw[{Stealth[length=1.8mm]}-{Stealth[length=1.8mm]}] (t0.east) -- (tu.west);
+\draw[{Stealth[length=1.8mm]}-{Stealth[length=1.8mm]}] (t1.west) -- (tu.east);
+\end{tikzpicture}
+\par\smallskip{\small Protocolo de Peterson. Cada \omterm{def:b2:threads-and-synchronisation:thread}{thread} escreve sua própria flag, lê a da outra, e ambas escrevem e
+leem a \code{turn} compartilhada. Quem escreve \code{turn} por último espera, se a outra também quer entrar.}
+\end{omfigure}
+
+Para $n$ \omterm{def:b2:threads-and-synchronisation:thread}{threads}, o algoritmo da padaria de Lamport funciona como a máquina de senhas no balcão: cada \omterm{def:b2:threads-and-synchronisation:thread}{thread} pega um número
+maior que todos os que vê, e o menor número é atendido primeiro; os empates, possíveis porque duas \omterm{def:b2:threads-and-synchronisation:thread}{threads} podem
+ler os mesmos números, vão para o menor índice de \omterm{def:b2:threads-and-synchronisation:thread}{thread}.
+
+% ledger: b2:lamport-bakery-1974
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/locks.c}{34}{53}{A padaria: pega-se uma senha, depois
+espera-se por todas as menores}\label{lst:b2:threads-and-synchronisation:bakery}
+
+\begin{theorem}[Algoritmo da padaria]\label{thm:b2:threads-and-synchronisation:bakery}
+Sob consistência sequencial, nunca duas \omterm{def:b2:threads-and-synchronisation:thread}{threads} estão em suas seções críticas ao mesmo tempo. Além disso, se a \omterm{def:b2:threads-and-synchronisation:thread}{thread} $i$
+termina de pegar sua senha antes de a \omterm{def:b2:threads-and-synchronisation:thread}{thread} $k$ começar a pegar a sua, então $i$ entra em sua \omterm{prop:b2:threads-and-synchronisation:interleavings}{seção crítica} antes de $k$
+(primeiro a chegar, primeiro a ser atendido).
+\end{theorem}
+
+\begin{proof}
+Escreva $(a, i) < (b, k)$ para a ordem de pares: $a < b$, ou $a = b$ e $i < k$. Mostra-se: se $i$ está em sua \omterm{prop:b2:threads-and-synchronisation:interleavings}{seção
+crítica} enquanto $k$ detém uma senha $n_k \ne 0$, então $(n_i, i) < (n_k, k)$. Dois \omterm{def:b2:threads-and-synchronisation:thread}{threads} assim estariam cada um antes
+do outro, o que é impossível.
+
+Quando $i$ passou pelo seu laço para $k$, primeiro viu \code{choosing[k]} falso em algum momento $t$, depois leu
+\code{number[k]}. Se leu uma senha com $(n_k, k) > (n_i, i)$, essa senha ainda é a de $k$, a menos que $k$ tenha saído
+e pegado uma nova; uma nova senha é tomada depois que $n_i$ foi escrito, logo é maior que $n_i$. Se leu 0, $k$
+não tinha senha naquela leitura; como $k$ não estava escolhendo em $t$, sua senha atual foi tomada por uma escolha que começou
+depois de $t$, depois que $i$ escreveu $n_i$, logo $k$ leu $n_i$ e pegou um número maior. Em todos os casos $(n_i, i) < (n_k, k)$.
+
+Para a segunda afirmação: $k$ começa a escolher depois que $n_i$ é escrito, então lê $n_i$ e pega $n_k > n_i$; enquanto $i$
+espera, o laço de $k$ para $i$ também espera, já que \code{number[i]} é diferente de zero e menor.
+\end{proof}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/locks_demo.txt}{Um \code{counter++} simples sob cada
+trava: nada se perde.}
+
+\code{choosing} parece desnecessário, mas não é: sem ele, uma \omterm{def:b2:threads-and-synchronisation:thread}{thread} poderia ler \code{number[k]} como 0 enquanto $k$ ainda
+calcula sua senha, entrar e, em seguida, ser ultrapassada pela senha pequena de $k$ (\cref{exo:b2:threads-and-synchronisation:11}).
+Ambos os algoritmos ficam em espera ativa, testando em laço, e ambos dependem de consistência sequencial, que os processadores reais
+garantem apenas para operações \omterm{def:b2:threads-and-synchronisation:atomic}{atômicas} da ordem mais forte; o volume do terceiro ano explica as ordens mais fracas. Na prática,
+usa-se a trava do sistema, \code{pthread_mutex_t}, ou uma única instrução \omterm{def:b2:threads-and-synchronisation:atomic}{atômica} quando a \omterm{prop:b2:threads-and-synchronisation:interleavings}{seção crítica} é uma só operação:
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/race.c}{24}{41}{O contador sob um mutex, e como uma
+única instrução \omterm{def:b2:threads-and-synchronisation:atomic}{atômica}}
+
+Ambos são exatos (\cref{out:b2:threads-and-synchronisation:race}), e ambos custam tempo: o laço com \omterm{prop:b2:threads-and-synchronisation:interleavings}{condição de corrida} é rápido
+porque as \omterm{def:b2:threads-and-synchronisation:thread}{threads} não cooperam. O mutex custa mais, porque uma \omterm{def:b2:threads-and-synchronisation:thread}{thread} que encontra a trava ocupada é colocada para dormir
+pelo núcleo e acordada depois.
+
+\section{Espera por uma condição}\label{sec:b2:threads-and-synchronisation:conditions}
+
+Uma trava mantém as \omterm{def:b2:threads-and-synchronisation:thread}{threads} separadas. Muitas vezes, porém, uma \omterm{def:b2:threads-and-synchronisation:thread}{thread} também precisa esperar por algo que outra \omterm{def:b2:threads-and-synchronisation:thread}{thread}
+vai fazer: um consumidor por um elemento, um produtor por uma posição livre.
+
+\begin{definition}[Variável de condição]\label{def:b2:threads-and-synchronisation:condvar}
+Uma \emph{variável de condição}\index{variável de condição} permite que uma \omterm{def:b2:threads-and-synchronisation:thread}{thread} que detém uma trava espere por uma condição sobre os dados
+que a trava protege. \code{pthread_cond_wait(&c, &m)} libera \code{m} e coloca a \omterm{def:b2:threads-and-synchronisation:thread}{thread} para dormir, em um único passo; quando
+outra \omterm{def:b2:threads-and-synchronisation:thread}{thread} chama \code{pthread_cond_signal(&c)} (acorda um que espera) ou \code{pthread_cond_broadcast(&c)} (acorda todos),
+a \omterm{def:b2:threads-and-synchronisation:thread}{thread} adormecida acorda e pega \code{m} de novo antes de retornar.
+\end{definition}
+
+\begin{definition}[Buffer limitado]\label{def:b2:threads-and-synchronisation:bounded-buffer}
+Um \emph{buffer limitado}\index{buffer limitado} é uma fila de no máximo $N$ elementos compartilhada por \omterm{def:b2:threads-and-synchronisation:thread}{threads} \emph{produtoras}, que
+acrescentam elementos, e \omterm{def:b2:threads-and-synchronisation:thread}{threads} \emph{consumidoras}, que os removem; um produtor espera enquanto o buffer está cheio, e um
+consumidor enquanto ele está vazio.
+\end{definition}
+
+É o caso padrão de espera por uma condição. Aqui o buffer é um anel de $N$ posições.
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/bounded_buffer.c}{14}{38}{Colocar e retirar sob uma
+mesma trava, com duas condições}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/bounded_buffer.txt}{Dois produtores, dois consumidores,
+200\,000 elementos por 8 posições.}
+
+A condição é testada em um \code{while}, não em um \code{if}: entre o sinal e o momento em que a \omterm{def:b2:threads-and-synchronisation:thread}{thread} acordada pega a
+trava de novo, outra \omterm{def:b2:threads-and-synchronisation:thread}{thread} pode ter retirado o elemento. O explorador encontra um escalonamento assim
+(\cref{exo:b2:threads-and-synchronisation:6}).
+
+% ledger: b2:ewd123-semaphores
+\begin{definition}[Semáforo]\label{def:b2:threads-and-synchronisation:semaphore}
+Um \emph{semáforo}\index{semáforo} é um inteiro não negativo com duas operações \omterm{def:b2:threads-and-synchronisation:atomic}{atômicas}: $P$ (\code{sem_wait}) espera
+até que o valor seja positivo e o diminui em 1; $V$ (\code{sem_post}) o aumenta em 1, acordando um que espera, se houver
+algum. Um semáforo que começa em $N$ conta $N$ recursos disponíveis.
+\end{definition}
+
+Com dois \omterm{def:b2:threads-and-synchronisation:semaphore}{semáforos}, o anel não precisa de condição alguma: \code{empty} conta as posições livres e \code{full} as ocupadas,
+e o mutex protege apenas os índices.
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/semaphores.c}{15}{34}{O anel com \omterm{def:b2:threads-and-synchronisation:semaphore}{semáforos}: espera
+por uma posição, preenche-a, avisa}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/semaphores.txt}{Todo elemento chega, e os \omterm{def:b2:threads-and-synchronisation:semaphore}{semáforos}
+terminam como começaram.}
+
+\begin{proposition}[Invariante do buffer]\label{prop:b2:threads-and-synchronisation:semaphore}
+Seja \emph{produced} o número de elementos escritos no anel e \emph{consumed} o número lido dele. Em cada
+momento, $0 \le \text{produced} - \text{consumed} \le N$; assim, nenhuma posição é sobrescrita antes de ser lida, e nenhuma é lida
+antes de ser escrita.
+\end{proposition}
+
+\begin{proof}
+O valor de um \omterm{def:b2:threads-and-synchronisation:semaphore}{semáforo} é seu valor inicial mais seus $V$ menos seus $P$ concluídos, e nunca é negativo. Cada elemento lido
+foi precedido por um $P$ concluído em \code{full}, e cada $V$ em \code{full} segue uma escrita de elemento:
+$\text{consumed} \le P(\text{full}) \le V(\text{full}) \le \text{produced}$. Cada elemento escrito foi precedido por um $P$ em
+\code{empty}, e cada $V$ em \code{empty} segue uma leitura de elemento: $\text{produced} \le P(\text{empty}) \le N +
+V(\text{empty}) \le N + \text{consumed}$. Como os índices avançam módulo $N$, o escritor nunca fica mais de $N$
+posições à frente do leitor, nem atrás dele.
+\end{proof}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize]
+\foreach \k in {0,...,7} {
+  \pgfmathsetmacro{\a}{90 - 45*\k}
+  \ifnum\k<3 \def\fillc{omDef!35}\else\ifnum\k>5 \def\fillc{omDef!35}\else\def\fillc{white}\fi\fi
+  \fill[\fillc, draw=black] (\a-21:1.1) arc (\a-21:\a+21:1.1) -- (\a+21:1.9) arc (\a+21:\a-21:1.9) -- cycle;
+  \node at (\a:1.5) {\k};
+}
+\draw[-{Stealth[length=2mm]}, omThm, thick] (90-45*3:2.7) node[right] {\code{in}: próxima casa a preencher} -- (90-45*3:2.0);
+\draw[-{Stealth[length=2mm]}, omThm, thick] (90-45*6:2.7) node[left] {\code{out}: próxima casa a esvaziar} -- (90-45*6:2.0);
+\node[align=left, anchor=west] at (3.6,0.4) {casas cheias: 6, 7, 0, 1, 2\quad \code{full} = 5};
+\node[align=left, anchor=west] at (3.6,-0.3) {casas livres: 3, 4, 5\quad \code{empty} = 3};
+\node[align=left, anchor=west] at (3.6,-1.0) {\code{empty} + \code{full} = 8 entre as operações};
+\end{tikzpicture}
+\par\smallskip{\small O anel de 8 posições. Um produtor pega uma posição livre (P em \code{empty}), preenche a posição
+\code{in}, e avisa (V em \code{full}); um consumidor faz o inverso a partir de \code{out}.}
+\end{omfigure}
+
+Dois outros padrões usam as mesmas ferramentas.
+
+\begin{definition}[Barreira]\label{def:b2:threads-and-synchronisation:barrier}
+Uma \emph{barreira}\index{barreira} para $k$ \omterm{def:b2:threads-and-synchronisation:thread}{threads} tem uma única operação, \emph{espera}, que não retorna em nenhuma delas até que todas as
+$k$ a tenham chamado; em seguida, ela fica pronta para a próxima rodada.
+\end{definition}
+
+Uma \omterm{def:b2:threads-and-synchronisation:barrier}{barreira} separa trabalho que avança em rodadas; \code{pthread_barrier_wait} devolve um valor especial a exatamente uma das
+$k$ \omterm{def:b2:threads-and-synchronisation:thread}{threads}:
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/barrier.c}{12}{27}{Rodadas separadas por duas
+\omterm{def:b2:threads-and-synchronisation:barrier}{barreiras}}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/barrier.txt}{Cada relatório de rodada vê as quatro
+partes daquela rodada.}
+
+\begin{definition}[Trava leitores-escritores]\label{def:b2:threads-and-synchronisation:rwlock}
+Uma \emph{trava leitores-escritores}\index{trava leitores-escritores} pode ser mantida em dois modos: por qualquer número de \omterm{def:b2:threads-and-synchronisation:thread}{threads} ao mesmo tempo
+para leitura, ou por uma única \omterm{def:b2:threads-and-synchronisation:thread}{thread} sozinha para escrita, nunca os dois.
+\end{definition}
+
+Ela pode ser construída como uma trava que conta os leitores. Se os leitores continuam chegando, um escritor pode esperar para sempre.
+
+\begin{definition}[Inanição]\label{def:b2:threads-and-synchronisation:starvation}
+Uma \omterm{def:b2:threads-and-synchronisation:thread}{thread} \emph{sofre inanição}\index{inanição} quando espera para sempre por um recurso que outras \omterm{def:b2:threads-and-synchronisation:thread}{threads} continuam obtendo,
+embora o programa como um todo prossiga.
+\end{definition}
+
+Uma trava que dá preferência a escritores deixa de admitir leitores assim que um escritor passa a esperar (veja o \cref{exo:b2:threads-and-synchronisation:9});
+ela pode, então, fazer os leitores sofrerem \omterm{def:b2:threads-and-synchronisation:starvation}{inanição}. A \omterm{def:b2:threads-and-synchronisation:starvation}{inanição} difere do deadlock, em que ninguém prossegue.
+
+% ledger: b2:ewd310-philosophers
+Cinco filósofos sentam-se a uma mesa redonda, com um garfo entre cada par de pratos; para comer, um filósofo precisa dos dois garfos
+vizinhos. Se cada um pega primeiro o garfo da esquerda e depois o da direita, e os cinco se sentam juntos, cada um segura um garfo e
+espera pelo próximo: um deadlock. Com travas com limite de tempo, o programa informa isso em vez de travar:
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/philosophers.c}{20}{37}{Garfo da esquerda, depois o da direita, com um
+limite de tempo}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/philosophers.txt}{O círculo de
+esperas.}\label{out:b2:threads-and-synchronisation:deadlock}
+
+\begin{proposition}[Ordem das travas]\label{prop:b2:threads-and-synchronisation:order}
+Se as travas são numeradas e toda \omterm{def:b2:threads-and-synchronisation:thread}{thread} que segura várias travas as adquiriu em ordem crescente, nenhum conjunto de
+\omterm{def:b2:threads-and-synchronisation:thread}{threads} pode estar esperando umas pelas outras em um círculo.
+\end{proposition}
+
+A demonstração é o \cref{exo:b2:threads-and-synchronisation:12}. Para a mesa, numere os garfos de 0 a 4: cada filósofo
+pega primeiro o de número menor entre seus dois garfos. Apenas o filósofo 4, entre os garfos 4 e 0, muda: pega primeiro o garfo 0.
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/philosophers_ordered.txt}{Ordenado: todo filósofo
+come, 100\,000 vezes.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize]
+\draw[fill=omDef!6] (0,0) circle (1.9);
+\foreach \i in {0,...,4} {
+  \pgfmathsetmacro{\a}{90 - 72*\i}
+  \pgfmathsetmacro{\f}{90 - 72*\i + 36}
+  \draw[fill=white] (\a:1.25) circle (0.32); \node at (\a:1.25) {P\i};
+  \node[draw, fill=omThm!20, rounded corners=1pt, inner sep=1.5pt] at (\f:1.45) {\i};
+  \node at (\a:2.3) {};
+}
+\node[align=left, anchor=west, font=\scriptsize] at (2.6,0.9) {P$i$ fica entre os garfos $i$ e $i + 1 \bmod 5$.};
+\node[align=left, anchor=west, font=\scriptsize] at (2.6,0.2) {Esquerda primeiro: P0 segura 0 e espera por 1, P1 segura 1
+e espera por 2,\\ \dots, P4 segura 4 e espera por 0: um círculo.};
+\node[align=left, anchor=west, font=\scriptsize] at (2.6,-0.85) {Número menor primeiro: P4 pega 0 antes de 4, então ele
+espera por 0\\ sem segurar nada, e P3 pode pegar o garfo 4: o círculo é quebrado.};
+\end{tikzpicture}
+\par\smallskip{\small A mesa dos filósofos, com os garfos numerados entre os pratos. A ordem da
+\cref{prop:b2:threads-and-synchronisation:order} precisa apenas que um filósofo troque de mãos.}
+\end{omfigure}
+
+\begin{history}
+% ledger: b2:ewd123-semaphores, b2:ewd123-period, b2:ewd310-period, b2:lamport-bakery-1974, b2:peterson-1981
+As notas de Edsger Dijkstra \emph{Processos sequenciais cooperantes}, escritas em meados da década de 1960, apresentam a solução de Th.~J. Dekker
+para a \omterm{prop:b2:threads-and-synchronisation:interleavings}{exclusão mútua} de dois processos, a primeira correta, e introduzem o \omterm{def:b2:threads-and-synchronisation:semaphore}{semáforo} com suas
+operações $P$ e $V$. Alguns anos depois, suas notas \emph{Ordenação hierárquica de processos sequenciais} propuseram os cinco
+filósofos à mesa. Leslie Lamport publicou o algoritmo da padaria em 1974; ele não precisa de \omterm{def:b2:threads-and-synchronisation:atomic}{operação atômica} além
+de ler e escrever um número. O algoritmo de duas \omterm{def:b2:threads-and-synchronisation:thread}{threads} de Gary Peterson, muito mais curto que o de Dekker, apareceu em 1981 em uma
+nota de duas páginas intitulada \emph{Myths about the mutual exclusion problem}.
+\end{history}
+
+\section{Os mesmos programas em C++ e Rust}\label{sec:b2:threads-and-synchronisation:languages}
+
+C++ empacota os mesmos objetos em classes. Um \code{std::lock_guard} trava em seu \omterm{def:b2:cpp-classes-raii:constructor}{construtor} e destrava em seu
+\omterm{def:b2:cpp-classes-raii:constructor}{destrutor}, de modo que nenhum caminho para fora do bloco, \code{return} ou \omterm{def:b2:cpp-classes-raii:exception}{exceção}, pode manter a trava (veja o \cref{ch:b2:cpp-classes-raii}):
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/counter_threads.cpp}{14}{27}{Quatro
+\code{std::thread}s, um contador protegido e um atômico}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/counter_threads.txt}{Ambos exatos.}
+
+% ledger: b2:cpp-counting-semaphore
+\code{std::counting_semaphore} oferece o anel de \omterm{def:b2:threads-and-synchronisation:semaphore}{semáforos} como um \omterm{def:b2:cpp-templates:template}{template de classe}:
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/bounded_queue.hpp}{13}{35}{Uma fila limitada em C++20}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/pc_cpp.txt}{Dois produtores e dois consumidores em uma
+\code{BoundedQueue<long, 8>}.}
+
+C e C++ aceitam uma \omterm{prop:b2:threads-and-synchronisation:interleavings}{condição de corrida} e deixam seu comportamento indefinido. Rust a recusa em tempo de compilação. Uma \omterm{def:b2:threads-and-synchronisation:thread}{thread} iniciada por
+\code{thread::spawn} pode sobreviver à função que a iniciou, então não pode tomar emprestadas as variáveis dessa função:
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/race_refused.rs}{5}{14}{Uma \omterm{def:b2:threads-and-synchronisation:thread}{thread} que toma emprestado
+\code{count}}
+
+\omoutput[1-12]{code/bachelor-2/15-threads-and-synchronisation/outputs/race_refused.txt}{O primeiro de dois erros:
+a \omterm{def:b2:threads-and-synchronisation:thread}{thread} poderia sobreviver a \code{count}.}
+
+O compilador sugere \code{move}; para um \code{i32}, isso daria à \omterm{def:b2:threads-and-synchronisation:thread}{thread} uma cópia própria, e \code{main} imprimiria
+0, o que é seguro, mas não é o que queríamos. Compartilhar um contador exige \omterm{def:b2:cpp-copy-move:shared-ptr}{posse compartilhada}, \code{Arc}, de um valor que
+só pode ser alterado por meio de uma trava, \code{Mutex}:
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/arc_mutex.rs}{5}{20}{\code{Arc<Mutex<u64>>}: a
+única forma de entrar é \code{lock()}}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/arc_mutex.txt}{Exato.}
+
+Os dados ficam dentro do mutex, de modo que não se pode acessá-los sem a trava; o guarda devolvido por \code{lock()} libera a trava
+quando é descartado. Rust também oferece canais, filas entre \omterm{def:b2:threads-and-synchronisation:thread}{threads}; um \code{sync_channel(8)} é o \omterm{def:b2:threads-and-synchronisation:bounded-buffer}{buffer limitado}, e
+sua extremidade receptora percebe o fim do fluxo quando todos os remetentes tiverem sido descartados, como o leitor de um \omterm{def:b2:files-pipes-signals:pipe}{pipe}
+(\cref{ch:b2:files-pipes-signals}):
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/channel_pc.rs}{5}{18}{Produtores e um consumidor unidos
+por um canal}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/channel_pc.txt}{Todos os 200\,000 itens.}
+
+\begin{inpractice}[Guichês, bancos e contadores compartilhados]
+Todo sistema de reservas enfrenta a \omterm{prop:b2:threads-and-synchronisation:interleavings}{condição de corrida} do gancho: dois atendentes, uma poltrona. Os bancos de dados resolvem-na com transações
+(\cref{ch:b2:database-design}), os servidores, com travas ou com uma única \omterm{def:b2:threads-and-synchronisation:atomic}{operação atômica}, como ``decrementar se positivo''. As
+regras de trabalho são curtas: proteja toda variável compartilhada por uma única trava, sempre a mesma; mantenha-a por pouco tempo; adquira várias
+travas em uma ordem global; espere por condições em um \code{while}; e prefira uma linguagem ou uma ferramenta que encontre
+condições de corrida automaticamente.
+\end{inpractice}
+
+\omimg{book4/ai/b2-threads-and-synchronisation-ticket-office.jpg}{0.62\linewidth}{Uma bilheteria com três
+guichês: três atendentes vendendo de um único estoque de poltronas.}
+
+\section{Exercícios}\label{sec:b2:threads-and-synchronisation:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:threads-and-synchronisation:1}
+Duas \omterm{def:b2:threads-and-synchronisation:thread}{threads} executam, cada uma, \code{r = x; x = r + 1;} duas vezes, com \code{x} compartilhado e iniciando em 0. Quais valores finais de
+\code{x} são possíveis? Dê um escalonamento para cada um e diga quantos escalonamentos existem.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:threads-and-synchronisation:2}
+Este programa para após sua segunda linha. Encontre o bug e corrija-o de duas maneiras.
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/exo_early_return.c}{9}{17}{Uma retirada que pode ser
+recusada}
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/exo_early_return.txt}{A terceira chamada nunca
+retorna.}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:threads-and-synchronisation:3}
+Escreva uma classe C++ \code{SafeCounter} com \code{add(d)}, \code{take(d)} (subtraia $d$ somente se o contador tiver
+pelo menos $d$, e diga se o fez) e \code{get()}, segura para ser chamada por muitas \omterm{def:b2:threads-and-synchronisation:thread}{threads}, usando \code{std::lock_guard}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:threads-and-synchronisation:4}
+Quantos entrelaçamentos têm duas \omterm{def:b2:threads-and-synchronisation:thread}{threads} de 5 passos? E três \omterm{def:b2:threads-and-synchronisation:thread}{threads} de 2 passos cada? Generalize a proposição para
+$k$ \omterm{def:b2:threads-and-synchronisation:thread}{threads} de $n_1, \dots, n_k$ passos.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:threads-and-synchronisation:5}
+\code{s} e \code{t} são \omterm{def:b2:threads-and-synchronisation:semaphore}{semáforos} que começam em 0. O que este programa pode imprimir? Liste cada saída possível.
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/exo_sem.c}{9}{28}{Duas \omterm{def:b2:threads-and-synchronisation:thread}{threads}, dois
+\omterm{def:b2:threads-and-synchronisation:semaphore}{semáforos}}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:threads-and-synchronisation:6}
+Em \code{bounded_buffer.c}, substitua \code{while (count == 0)} por \code{if (count == 0)}. Modele um produtor de dois
+itens e dois consumidores de um item cada, com uma trava e uma condição, e deixe o explorador encontrar um escalonamento em que
+um consumidor retire de um buffer vazio.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:threads-and-synchronisation:7}
+Escreva uma \omterm{def:b2:threads-and-synchronisation:barrier}{barreira} para $n$ \omterm{def:b2:threads-and-synchronisation:thread}{threads} a partir de um mutex e de uma \omterm{def:b2:threads-and-synchronisation:condvar}{variável de condição}, \code{barrier2_wait(b)}, que possa ser usada
+repetidas vezes e devolva 1 a exatamente uma \omterm{def:b2:threads-and-synchronisation:thread}{thread} por uso. Por que o teste \code{while (waiting < n)} está errado?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:threads-and-synchronisation:8}
+Prove de novo a parte (1) do \cref{thm:b2:threads-and-synchronisation:peterson}, desta vez quando as duas linhas da entrada
+forem trocadas: primeiro \code{turn = j}, depois \code{flag[i] = true}. Se a prova falhar, dê um escalonamento que quebre a \omterm{prop:b2:threads-and-synchronisation:interleavings}{exclusão
+mútua}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:threads-and-synchronisation:9}
+Escreva em Rust uma \omterm{def:b2:threads-and-synchronisation:rwlock}{trava leitores-escritores} com preferência por escritores, \code{RwLockW}, com \code{read_lock},
+\code{read_unlock}, \code{write_lock} e \code{write_unlock}, a partir de um \code{Mutex} e de um \code{Condvar}. Quais \omterm{def:b2:threads-and-synchronisation:thread}{threads}
+podem sofrer \omterm{def:b2:threads-and-synchronisation:starvation}{inanição}?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:threads-and-synchronisation:10}
+A trava ingênua por flag espera até que \code{flag == 0} e então faz \code{flag = 1}. Exiba, à mão, um escalonamento em que
+as duas \omterm{def:b2:threads-and-synchronisation:thread}{threads} estejam em suas seções críticas; depois explique por que o explorador encontra 24 escalonamentos ruins em 42, ao
+contar os escalonamentos em que cada \omterm{def:b2:threads-and-synchronisation:thread}{thread} passa pela espera antes de a outra definir a flag.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:threads-and-synchronisation:11}
+Modele a padaria para três \omterm{def:b2:threads-and-synchronisation:thread}{threads}, lendo as outras senhas uma de cada vez, e verifique a \omterm{prop:b2:threads-and-synchronisation:interleavings}{exclusão mútua} em todos os
+escalonamentos, para uma e para duas passagens por \omterm{def:b2:threads-and-synchronisation:thread}{thread}. Depois remova \code{choosing} e encontre uma violação.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:threads-and-synchronisation:12}
+Prove a \cref{prop:b2:threads-and-synchronisation:order}. Depois mostre que o círculo dos filósofos é quebrado assim que
+um filósofo pegar os garfos na outra ordem, seja quem for.
+\end{exercise}
+
+\section{Problema: a bilheteria de ônibus com três guichês}\label{sec:b2:threads-and-synchronisation:problem}
+
+\begin{problem}[{Problema de fim de semana --- a bilheteria de ônibus com três guichês}]\label{pb:b2:threads-and-synchronisation:1}
+Uma companhia de ônibus vende poltronas em três guichês que compartilham uma única contagem de poltronas restantes. O problema acompanha a
+\omterm{prop:b2:threads-and-synchronisation:interleavings}{condição de corrida} do gancho desde sua causa até um protocolo verificado em todos os entrelaçamentos, usando \code{office_model.py}:
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/office_model.py}{10}{40}{Três protocolos para
+a compra de um cliente}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/office_model.txt}{Cada escalonamento de cada protocolo,
+para dois guichês.}\label{out:b2:threads-and-synchronisation:office}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- A condição de corrida.}\par\nopagebreak
+\begin{enumerate}
+\item Na \cref{lst:b2:threads-and-synchronisation:sell}, quais linhas formam a verificação e quais formam a venda? O que
+\code{pause_ms(50)} representa?
+\item O cliente do guichê B chega 10 ms depois do cliente do guichê A. Explique a \cref{out:b2:threads-and-synchronisation:hook}
+passo a passo. Por que \code{seats_left} vale 0 e não $-1$?
+\item O que o programa imprimiria se B chegasse 60 ms depois de A?
+\item O modelo \code{naive} tem 3 passos por cliente. Verifique que dois guichês com um cliente cada têm 20
+escalonamentos.
+\item Destes 20, 12 vendem a poltrona 1 duas vezes. Conte diretamente os 8 bons.
+\item Por que o ThreadSanitizer relata a \omterm{prop:b2:threads-and-synchronisation:interleavings}{condição de corrida} mesmo em uma execução que, por acaso, vende a poltrona apenas uma vez?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- Travas.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Em \code{locked}, o passo de trava tem uma guarda. O que ela modela, e por que é um único passo?
+\item Explique por que a versão com trava, com um cliente por guichê, tem apenas 2 escalonamentos.
+\item Com 4 clientes por guichê e 6 poltronas, há 70 escalonamentos: explique $\binom{8}{4}$.
+\item Reescreva \code{sell} de \code{last_seat.c} com um \code{pthread_mutex_t}. Quais linhas ficam dentro?
+\item Com três guichês, seria possível usar a trava de Peterson? Que alternativa a substituiria?
+\item Um atendente mantém a trava enquanto imprime o bilhete (50 ms). O que isso custa para três guichês, e como
+encurtar a \omterm{prop:b2:threads-and-synchronisation:interleavings}{seção crítica}?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- Uma fila limitada.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Os clientes agora fazem fila em um saguão que comporta 8 pessoas; uma porta deixa alguém entrar somente se houver espaço. Qual
+\omterm{def:b2:threads-and-synchronisation:semaphore}{semáforo} é a porta, e qual é o seu valor inicial?
+\item Os três guichês retiram clientes do saguão. Em qual \omterm{def:b2:threads-and-synchronisation:semaphore}{semáforo} eles esperam?
+\item Use a \cref{prop:b2:threads-and-synchronisation:semaphore} para mostrar que o saguão nunca tem mais de 8 pessoas.
+\item Por que ainda é necessária uma trava de \omterm{prop:b2:threads-and-synchronisation:interleavings}{exclusão mútua} em torno dos índices do anel quando dois guichês retiram ao mesmo tempo?
+\item Um guichê precisa chamar os supervisores de dois atendentes, mantendo a trava $a$ e depois a $b$, enquanto outro mantém $b$ e depois $a$. O que
+pode acontecer, e como a \cref{prop:b2:threads-and-synchronisation:order} o impede?
+\item Em \code{semaphores.c}, o que aconteceria se \code{put} pegasse a trava de \omterm{prop:b2:threads-and-synchronisation:interleavings}{exclusão mútua} antes de \code{sem_wait(&empty)}?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Todas as intercalações verificadas.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item No protocolo \code{atomic}, a poltrona é tomada por um único passo indivisível. Qual função em C implementaria isso?
+\item Cada guichê atende 4 clientes em 2 passos cada. Por que nenhuma guarda reduz o número de escalonamentos?
+\item Quantos escalonamentos existem, pela \cref{prop:b2:threads-and-synchronisation:interleavings}?
+\item O que a verificação \code{correct} exige, e por que isso basta para a companhia?
+\item Por que o explorador pode guardar o resultado de um estado e reutilizá-lo? Isso muda a contagem?
+\item Enuncie o resultado da última linha da \cref{out:b2:threads-and-synchronisation:office}.
+\end{enumerate}
+\end{problem}

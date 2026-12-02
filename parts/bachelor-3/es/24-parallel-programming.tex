@@ -1,0 +1,353 @@
+\chapter{Programación paralela}\label{ch:b3:parallel-programming}
+
+Un laptop tiene muchos núcleos, y un programa que usa uno de ellos deja los demás inactivos. Repartir el \omterm{def:b3:parallel-programming:workspan}{trabajo} es fácil de empezar y difícil de terminar: las partes no deben interferir, el tiempo dedicado a repartir y a unir debe seguir siendo pequeño, y algunos pasos no pueden repartirse en absoluto. Este capítulo mide lo que gana un reparto en el laptop, demuestra las dos leyes que lo acotan, modela un cálculo como un grafo cuyo tamaño total y cuyo camino más largo deciden lo rápido que cualquier número de procesadores puede ejecutarlo, y construye la \omterm{def:b3:parallel-programming:scan}{suma de prefijos} paralela, un algoritmo pequeño que parece secuencial y no lo es. Por el camino, el compilador de Rust rechaza una carrera de datos, dos hilos se ralentizan mutuamente sin compartir ni una sola variable, y el compilador de C convierte un bucle en instrucciones que suman cuatro números a la vez.
+
+\begin{recall}
+Los hilos de un proceso comparten su memoria y se ejecutan \omterm{def:b3:file-systems:raid}{entrelazados}, en un orden que nadie controla; una carrera de datos es dos accesos no sincronizados a una misma posición por dos hilos, al menos uno de ellos una escritura. Una caché mantiene la memoria usada recientemente en líneas de 64 bytes cerca del procesador (volumen del segundo año). Divide y vencerás divide un problema en otros más pequeños del mismo tipo, y su coste satisface una recurrencia como $T(n) = 2T(n/2) + n$, cuya solución es $\Theta(n \log n)$ (volumen del primer año). Un hilo con ámbito en Rust puede tomar prestado de la función que lo creó, porque el ámbito espera a que termine antes de retornar.
+\end{recall}
+
+\section{Aceleración y sus límites}\label{sec:b3:parallel-programming:speedup}
+
+\begin{definition}[Aceleración, eficiencia]\label{def:b3:parallel-programming:speedup}
+Sea $T_1$ el tiempo de un cálculo en un procesador y $T_p$ su tiempo en $p$ procesadores. Su \emph{aceleración}\index{aceleración} en $p$ procesadores es $S_p = T_1 / T_p$, y su \emph{eficiencia}\index{eficiencia (paralela)} es $E_p = S_p / p$. Una aceleración de $p$, eficiencia 1, es lineal.
+\end{definition}
+
+El primer programa reparte dos \omterm{def:b3:parallel-programming:workspan}{trabajos} entre $p$ hilos con ámbito. Uno suma $2^{25}$ números, un \omterm{def:b3:parallel-programming:workspan}{trabajo} de una suma por cada número leído de memoria; el otro ejecuta un bucle de desplazamientos y o exclusivos sobre otros tantos números, un \omterm{def:b3:parallel-programming:workspan}{trabajo} de 120 pasos de desplazamiento y o exclusivo, 240 operaciones, por cada número que no toca memoria en absoluto.
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/sum_threads.rs}{15}{42}{Cada \omterm{def:b3:parallel-programming:workspan}{trabajo} dividido en $p$ fragmentos, un hilo con ámbito por fragmento; los resultados parciales se suman tras unir los hilos.}\label{lst:b3:parallel-programming:sum}
+
+\omoutput{code/bachelor-3/24-parallel-programming/outputs/sum_threads.txt}{Una ejecución en el laptop del autor, la mejor de cinco para cada $p$: la suma limitada por memoria se detiene cerca de 3.5, el bucle limitado por cálculo alcanza entre 5 y 6.}\label{out:b3:parallel-programming:sum}
+
+Ninguno de los dos \omterm{def:b3:parallel-programming:workspan}{trabajos} alcanza 8. El bucle limitado por cálculo no comparte nada, así que sus pérdidas no provienen de la comunicación. Crear y unir ocho hilos cuesta microsegundos, nada frente a una ejecución de 80 ms. Las causas más probables están en la máquina: el programa da a cada hilo un fragmento igual, pero el procesador del laptop mezcla núcleos rápidos y más lentos, de modo que el hilo más lento decide cuándo termina el \omterm{def:b3:parallel-programming:workspan}{trabajo}; los núcleos también funcionan a velocidades de reloj más bajas cuando más de ellos están ocupados, y otros programas los comparten. La curva se dobla después de $p = 4$, como predicen estas causas. La suma limitada por memoria se detiene antes por una razón distinta, que ningún número de núcleos corrige: los núcleos comparten el camino hacia la memoria, y unos pocos de ellos ya leen tan deprisa como el camino puede entregar.
+
+Todo programa tiene también partes que no se pueden repartir. Si una fracción $f$ de su tiempo en un procesador es secuencial, la parte restante se acelera como mucho $p$ veces.
+
+\begin{theorem}[Ley de Amdahl]\label{thm:b3:parallel-programming:amdahl}
+Si una fracción $f$ del tiempo de un cálculo en un procesador debe ejecutarse de forma secuencial y el resto se reparte perfectamente entre $p$ procesadores, su \omterm{def:b3:parallel-programming:speedup}{aceleración} es $S_p = 1 / (f + (1 - f)/p)$, que crece con $p$ hacia $1/f$ y nunca lo alcanza.
+\end{theorem}
+
+\begin{proof}
+Con $T_1 = 1$, la parte secuencial tarda $f$ con cualquier número de procesadores, y el resto tarda $(1 - f)/p$, así que $T_p = f + (1 - f)/p$ y $S_p = 1 / (f + (1 - f)/p)$. Al crecer $p$, el denominador decrece estrictamente hacia $f > 0$, así que $S_p$ crece estrictamente hacia $1/f$ sin alcanzarlo.
+\end{proof}
+
+La ley fue presentada por Gene Amdahl en una conferencia de 1967. % ledger: b3:amdahl-1967, b3:amdahl-named
+Su lección es severa: con un 5\,\% de \omterm{def:b3:parallel-programming:workspan}{trabajo} secuencial, un millón de procesadores dan menos de 20.
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.72\linewidth, height=6cm, xlabel={procesadores $p$}, ylabel={aceleración $S_p$}, xmin=1, xmax=64, ymin=0, ymax=40, legend pos=outer north east, legend cell align=left, legend style={font=\small}, samples=64, domain=1:64]
+    \addplot[black!40, dashed] {x};
+    \addlegendentry{lineal}
+    \addplot[omDef, thick] {1/(0.01 + 0.99/x)};
+    \addlegendentry{$f = 1\,\%$}
+    \addplot[omDef, thick, dashed] {1/(0.05 + 0.95/x)};
+    \addlegendentry{$f = 5\,\%$}
+    \addplot[omThm, thick] {1/(0.1 + 0.9/x)};
+    \addlegendentry{$f = 10\,\%$}
+    \addplot[omThm, thick, dashed] {1/(0.2 + 0.8/x)};
+    \addlegendentry{$f = 20\,\%$}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Ley de Amdahl para cuatro fracciones secuenciales. Con un 1\,\% de \omterm{def:b3:parallel-programming:workspan}{trabajo} secuencial, 64 procesadores dan 39; con un 20\,\%, dan 4.7, y ningún número de procesadores da 5.}
+\end{omfigure}
+
+La ley de Amdahl mantiene fijo el problema. En la práctica se usa una máquina más grande para un problema más grande, cuya parte paralela crece mientras su parte secuencial se mantiene igual, y la pregunta pasa a ser cuánto más \omterm{def:b3:parallel-programming:workspan}{trabajo} cabe en el mismo tiempo.
+
+\begin{theorem}[Ley de Gustafson]\label{thm:b3:parallel-programming:gustafson}
+Si una ejecución en $p$ procesadores dedica una fracción $f$ de su tiempo a \omterm{def:b3:parallel-programming:workspan}{trabajo} secuencial y el resto con los $p$ procesadores ocupados, el mismo cálculo tarda $f + (1 - f)p$ veces más en un procesador: su \omterm{def:b3:parallel-programming:speedup}{aceleración} escalada es $p - f(p - 1)$.
+\end{theorem}
+
+\begin{proof}
+Se toma como 1 el tiempo de la ejecución paralela. Su parte secuencial tarda $f$ también en un procesador. Su parte paralela mantiene $p$ procesadores ocupados durante $1 - f$, lo que son $(1 - f)p$ unidades de tiempo de procesador, y un procesador necesita ese mismo tiempo para hacerlo. Así, $T_1 = f + (1 - f)p$ y $T_1 / T_p = f + (1 - f)p = p - f(p - 1)$.
+\end{proof}
+
+La ley lleva el nombre de John Gustafson y de su colega Edwin Barsis; Gustafson la presentó en 1988 en un artículo titulado \emph{Reevaluating Amdahl's law}. % ledger: b3:gustafson-1988, b3:gustafson-barsis
+Las dos leyes no se contradicen: responden a preguntas distintas. Con $f = 10\,\%$ medido en 8 procesadores, la \omterm{def:b3:parallel-programming:speedup}{aceleración} escalada de Gustafson es 7.3, mientras que la ley de Amdahl con $f = 10\,\%$ medido en un procesador da 4.7.
+
+Una \omterm{def:b3:parallel-programming:speedup}{aceleración} puede incluso superar $p$. Cuando los datos de un \omterm{def:b3:parallel-programming:workspan}{trabajo} no caben en la caché de un núcleo, pero sus $p$ partes caben en $p$ cachés, cada parte se ejecuta desde su caché y el conjunto se ejecuta más de $p$ veces más rápido que el original: la \omterm{def:b3:parallel-programming:speedup}{aceleración} superlineal proviene de más caché, no de más procesadores.
+
+\section{Paralelismo de tareas y de datos}\label{sec:b3:parallel-programming:kinds}
+
+\begin{definition}[Paralelismo de tareas, paralelismo de datos, fork--join]\label{def:b3:parallel-programming:kinds}
+\emph{Paralelismo de datos}\index{paralelismo de datos} aplica la misma operación a distintas partes de los datos a la vez, como los fragmentos del \cref{lst:b3:parallel-programming:sum}. \emph{Paralelismo de tareas}\index{paralelismo de tareas} ejecuta cálculos distintos a la vez, como las dos llamadas recursivas de una ordenación. En el patrón \emph{fork--join}\index{fork--join}, un cálculo se bifurca en partes que se ejecutan en paralelo y continúa solo cuando todas han terminado, en el join.
+\end{definition}
+
+Una ordenación por mezcla recursiva es \omterm{def:b3:parallel-programming:kinds}{fork--join}: las dos mitades se ordenan en paralelo y luego se mezclan. El programa en C de abajo bifurca un hilo en cada uno de los $\log_2 p$ niveles superiores de la recursión con hilos POSIX, y lo une antes de la mezcla.
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/psort.c}{22}{40}{Se bifurca la mitad izquierda en un hilo nuevo mientras este ordena la mitad derecha; se une, y luego se mezcla.}\label{lst:b3:parallel-programming:psort}
+
+\omoutput{code/bachelor-3/24-parallel-programming/outputs/psort.txt}{Ordenación de $2^{24}$ enteros en el laptop del autor, la mejor de tres: 4.5 con 8 hilos.}\label{out:b3:parallel-programming:psort}
+
+Cada hilo ordena su propio rango del arreglo, así que no hay dos hilos que escriban el mismo elemento. En C, nada lo comprueba. En Rust, sí lo hace el verificador de préstamos: un hilo con ámbito puede tener una referencia mutable solo si ningún otro hilo tiene una referencia a los mismos datos, que es exactamente la ausencia de carreras de datos.
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/race_reject.rs}{6}{21}{Dos hilos que suman en un mismo contador: una carrera de datos, escrita en Rust.}\label{lst:b3:parallel-programming:race}
+
+\omoutput[1-21,29,31-32]{code/bachelor-3/24-parallel-programming/outputs/race_reject.txt}{El rechazo del compilador, un error preparado a propósito: el contador no puede tomarse en préstamo de forma mutable por dos hilos a la vez. Se omite una nota que apunta a la biblioteca estándar.}\label{out:b3:parallel-programming:race}
+
+El programa se corrige dando a cada hilo su propio contador y sumándolos después del join, como hace \code{sum_threads.rs}, o con un contador atómico o un mutex; los tres compilan.
+
+\section{Trabajo y span}\label{sec:b3:parallel-programming:workspan}
+
+El tiempo de ejecución de un programa paralelo depende de cuántos procesadores lo ejecuten y de cómo se planifiquen. Dos números del propio cálculo lo acotan, sea cual sea la máquina.
+
+\begin{definition}[Trabajo, span, paralelismo]\label{def:b3:parallel-programming:workspan}
+Un cálculo se modela como un grafo dirigido acíclico, su DAG: un nodo por operación, que tarda una unidad de tiempo, y una arista desde cada operación hasta cada operación que usa su resultado. El \emph{trabajo}\index{trabajo (de un cálculo)} $W$ del cálculo, también escrito $T_1$, es su número de nodos; su \emph{span}\index{span} $S$, también escrito $T_\infty$, es el número de nodos de un camino más largo, su camino crítico. Su \emph{paralelismo}\index{paralelismo (razón)} es la razón $W / S$.
+\end{definition}
+
+Un procesador ejecuta un nodo por paso, así que necesita $W$ pasos; con infinitos procesadores se necesitan igualmente $S$ pasos, ya que los nodos de un camino se ejecutan uno tras otro. Con $p$ procesadores, por tanto, $T_p \ge W/p$ (la ley del \omterm{def:b3:parallel-programming:workspan}{trabajo}) y $T_p \ge S$ (la ley del \omterm{def:b3:parallel-programming:workspan}{span}). El \omterm{def:b3:parallel-programming:workspan}{paralelismo} es la mayor \omterm{def:b3:parallel-programming:speedup}{aceleración} que permite el cálculo: $T_1 / T_p \le W / S$.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1.15cm, y=0.95cm, op/.style={draw, circle, minimum size=0.6cm, inner sep=0pt}, crit/.style={op, fill=omThm!25, very thick}]
+  \node[crit] (a1) at (0,3) {1};
+  \node[crit] (a2) at (0,2) {2};
+  \node[op] (b1) at (2,3) {1};
+  \node[op] (b2) at (2,2) {2};
+  \foreach \k in {1,...,4} \node[crit] (c\k) at (1,2-\k) {\k};
+  \draw[-{Stealth}, very thick, omThm] (a1) -- (a2);
+  \draw[-{Stealth}] (b1) -- (b2);
+  \draw[-{Stealth}, very thick, omThm] (a2) -- (c1);
+  \draw[-{Stealth}] (b2) -- (c1);
+  \foreach \k/\l in {1/2, 2/3, 3/4} \draw[-{Stealth}, very thick, omThm] (c\k) -- (c\l);
+  \node[left=4pt of a1, align=right] {mezcla de\\ elementos 0, 1};
+  \node[right=4pt of b1, align=left] {mezcla de\\ elementos 2, 3};
+  \node[right=4pt of c2, align=left] {mezcla de las\\ dos mitades};
+\end{tikzpicture}
+\par\smallskip{\small El DAG de la ordenación por mezcla sobre cuatro elementos, cada mezcla una cadena de un paso por cada elemento que produce. \omterm{def:b3:parallel-programming:workspan}{Trabajo} 8, \omterm{def:b3:parallel-programming:workspan}{span} 6; el camino crítico sombreado pasa por una de las dos mezclas pequeñas y luego por toda la mezcla final.}
+\end{omfigure}
+
+El programa siguiente construye los DAG de los algoritmos del capítulo nodo a nodo y los mide.
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/workspan.py}{8}{16}{El \omterm{def:b3:parallel-programming:workspan}{trabajo} cuenta los nodos; el \omterm{def:b3:parallel-programming:workspan}{span} es la mayor profundidad, y cada nodo está una unidad más profundo que su entrada más profunda.}\label{lst:b3:parallel-programming:workspan}
+
+\omoutput{code/bachelor-3/24-parallel-programming/outputs/workspan.txt}{\omterm{def:b3:parallel-programming:workspan}{Trabajo}, \omterm{def:b3:parallel-programming:workspan}{span} y \omterm{def:b3:parallel-programming:workspan}{paralelismo} de cuatro DAG. Las mezclas secuenciales de la ordenación por mezcla limitan su \omterm{def:b3:parallel-programming:workspan}{paralelismo} a 5 para 1\,024 elementos.}\label{out:b3:parallel-programming:workspan}
+
+Un planificador decide qué nodos listos se ejecutan en cada paso; un nodo está listo cuando todas sus entradas se han ejecutado.
+
+\begin{definition}[Planificador voraz, robo de trabajo]\label{def:b3:parallel-programming:scheduler}
+Un \emph{planificador voraz}\index{planificador voraz} sobre $p$ procesadores nunca deja un procesador inactivo mientras haya un nodo listo: en cada paso ejecuta $\min(p, r)$ de los $r$ nodos listos. Con el \emph{robo de trabajo}\index{robo de trabajo}, cada procesador mantiene una cola de las tareas que ha bifurcado y trabaja desde ella; un procesador cuya cola está vacía toma una tarea de la cola de otro, elegido al azar.
+\end{definition}
+
+\begin{theorem}[Teorema de Brent]\label{thm:b3:parallel-programming:brent}
+Un \omterm{def:b3:parallel-programming:scheduler}{planificador voraz} ejecuta un cálculo de \omterm{def:b3:parallel-programming:workspan}{trabajo} $W$ y \omterm{def:b3:parallel-programming:workspan}{span} $S$ sobre $p$ procesadores en $T_p \le W/p + S$ pasos. Como cualquier planificación necesita al menos $\max(W/p, S)$ pasos, una planificación voraz tarda como mucho el doble que la mejor.
+\end{theorem}
+
+\begin{proof}
+Llámese paso completo al que ejecuta $p$ nodos, e incompleto en caso contrario. Cada paso completo ejecuta $p$ de los $W$ nodos, así que hay como mucho $W/p$ pasos completos. En un paso incompleto, el \omterm{def:b3:parallel-programming:scheduler}{planificador voraz} ejecuta todos los nodos listos. Sea $G$ el DAG de los nodos aún no ejecutados; sus fuentes son exactamente los nodos listos, y todo camino más largo de $G$ empieza en una fuente, pues un camino más largo que empezara debajo de un nodo podría extenderse hasta él. Ejecutar todas las fuentes acorta cada camino más largo de $G$ en su primer nodo, así que cada paso incompleto reduce en uno el \omterm{def:b3:parallel-programming:workspan}{span} de $G$, y hay como mucho $S$ de ellos. Por tanto, $T_p \le W/p + S$. Cualquier planificación tarda al menos $W/p$ pasos y al menos $S$ pasos, así que la mejor tarda $T^*_p \ge \max(W/p, S)$, y $W/p + S \le 2\max(W/p, S) \le 2T^*_p$.
+\end{proof}
+
+El teorema se remonta al artículo de Richard Brent de 1974 sobre la evaluación de expresiones aritméticas en paralelo. % ledger: b3:brent-1974, b3:brent-scheduling
+El programa siguiente planifica dos DAG de forma voraz y compara el resultado con ambas cotas.
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/brent.py}{12}{30}{Un \omterm{def:b3:parallel-programming:scheduler}{planificador voraz}: en cada paso ejecuta hasta $p$ nodos listos, y después descuenta las entradas que sus usuarios todavía esperan.}\label{lst:b3:parallel-programming:brent}
+
+\omoutput{code/bachelor-3/24-parallel-programming/outputs/brent.txt}{Un DAG aleatorio de 2\,000 nodos y la ordenación por mezcla de 256 elementos, en 1 a 8 procesadores. Cada tiempo está entre la cota inferior y la cota de Brent; el peor cociente, 1.5, corresponde a la ordenación por mezcla en 4 procesadores.}\label{out:b3:parallel-programming:brent}
+
+En el DAG aleatorio, cuyo \omterm{def:b3:parallel-programming:workspan}{paralelismo} supera 9, la planificación voraz es casi perfecta hasta 8 procesadores. En la ordenación por mezcla, con \omterm{def:b3:parallel-programming:workspan}{paralelismo} 4, las mezclas finales dejan procesadores inactivos, y añadir más allá de 4 ayuda poco. Un entorno de ejecución real no ve el DAG de antemano: las tareas aparecen a medida que el programa las bifurca. El \omterm{def:b3:parallel-programming:scheduler}{robo de trabajo} las reparte según van apareciendo; Blumofe y Leiserson demostraron en 1999 que ejecuta una computación \omterm{def:b3:parallel-programming:kinds}{fork--join} bien estructurada en tiempo esperado $W/p + O(S)$, cercano a la cota de Brent. % ledger: b3:blumofe-leiserson-1999
+
+\section{Algoritmos paralelos}\label{sec:b3:parallel-programming:algorithms}
+
+\begin{definition}[Reducción paralela, suma de prefijos]\label{def:b3:parallel-programming:scan}
+Una \emph{reducción paralela}\index{reducción paralela} combina $n$ valores con una operación asociativa, como $+$ o $\max$, mediante un árbol de combinaciones: \omterm{def:b3:parallel-programming:workspan}{trabajo} $n - 1$, \omterm{def:b3:parallel-programming:workspan}{span} $\lceil \log_2 n \rceil$. La \emph{suma de prefijos}\index{suma de prefijos}, o scan, de $a_0, \ldots, a_{n-1}$ es la sucesión de los totales acumulados: inclusiva, $a_0 + \cdots + a_i$ en la posición $i$, o exclusiva, $a_0 + \cdots + a_{i-1}$, que empieza en 0.
+\end{definition}
+
+La asociatividad es lo que permite el árbol: $(a + b) + (c + d)$ es igual a $((a + b) + c) + d$, así que los pares pueden sumarse al mismo tiempo. La suma en coma flotante no es exactamente asociativa, y una suma paralela de números en coma flotante puede diferir en sus últimas cifras de la secuencial; los programas de este capítulo suman enteros.
+
+Un scan parece secuencial: cada total necesita el anterior. Hillis y Steele dieron en 1986 un scan de \omterm{def:b3:parallel-programming:workspan}{span} $\log_2 n$, en el que cada elemento suma el que está $2^d$ posiciones a su izquierda en la ronda $d$; hace $n \log_2 n - (n - 1)$ sumas en lugar de $n - 1$. % ledger: b3:hillis-steele-1986
+El scan de Blelloch hace $2(n - 1)$, en un árbol. % ledger: b3:blelloch-1989
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/scan.rs}{21}{52}{Scan exclusivo de Blelloch: el barrido ascendente deja la suma de cada subárbol en su extremo derecho, y el barrido descendente entrega a cada subárbol izquierdo el total anterior y a cada subárbol derecho ese total más la suma izquierda.}\label{lst:b3:parallel-programming:scan}
+
+\omoutput{code/bachelor-3/24-parallel-programming/outputs/scan.txt}{El scan trazado sobre ocho días de lluvia, y después las sumas contadas y las rondas de ambos scans: el de Blelloch hace el doble del \omterm{def:b3:parallel-programming:workspan}{trabajo} mínimo, y el de Hillis y Steele unas $\log_2 n - 1$ veces más.}\label{out:b3:parallel-programming:scan}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=0.9cm, y=0.62cm, cell/.style={draw, minimum width=0.85cm, minimum height=0.55cm, inner sep=0pt}, new/.style={cell, fill=omDef!25}]
+  \node[anchor=east] at (0.3,0) {lluvia};
+  \foreach \v [count=\c] in {0,62,0,29,8,34,0,0} {
+    \node[cell] at (\c,0) {\v};
+  }
+  \foreach \row/\name/\vals/\hot in {
+      1/up 1/{0,62,0,29,8,42,0,0}/{2,4,6,8},
+      2/up 2/{0,62,0,91,8,42,0,42}/{4,8},
+      3/up 4/{0,62,0,91,8,42,0,133}/{8},
+      4/descenso 4/{0,62,0,0,8,42,0,91}/{4,8},
+      5/descenso 2/{0,0,0,62,8,91,0,133}/{2,4,6,8},
+      6/descenso 1/{0,0,62,62,91,99,133,133}/{1,2,3,4,5,6,7,8}} {
+    \node[anchor=east] at (0.3,-\row) {\name};
+    \foreach \v [count=\c] in \vals {
+      \node[cell] at (\c,-\row) {\v};
+    }
+    \foreach \h in \hot {
+      \node[new] at (\h,-\row) {};
+    }
+    \foreach \v [count=\c] in \vals {
+      \node at (\c,-\row) {\v};
+    }
+  }
+\end{tikzpicture}
+\par\smallskip{\small Scan de Blelloch sobre la lluvia de ocho días, en décimas de milímetro, fila a fila tal como la imprime \code{scan.rs}; las celdas sombreadas se escriben en esa ronda, aunque el valor no cambie. Tras el barrido ascendente, la última celda contiene el total, 133; se sustituye por 0 y el barrido descendente termina con los totales acumulados exclusivos.}
+\end{omfigure}
+
+\begin{theorem}[Scan de Blelloch]\label{thm:b3:parallel-programming:blelloch}
+Para $n = 2^k$, el scan de Blelloch calcula las \omterm{def:b3:parallel-programming:scan}{sumas de prefijos} exclusivas con $2(n - 1)$ sumas en $2k$ rondas, siendo independientes las sumas de cada ronda.
+\end{theorem}
+
+\begin{proof}
+Considérense las posiciones $0, \ldots, n - 1$ como las hojas de un árbol binario completo; un nodo de altura $h$ cubre $2^h$ posiciones consecutivas y se almacena en la última de ellas. \emph{Barrido ascendente.} En la ronda $d = 2^{h-1}$, la posición $i$ suma la posición $i - d$: a continuación contiene la suma del hijo izquierdo de su nodo (almacenado en $i - d$) y del hijo derecho (almacenado en $i$), por inducción sobre $h$. Las posiciones escritas en una ronda son distintas y ninguna es leída por otra suma de la ronda, así que las sumas son independientes. La ronda $d$ hace $n/(2d)$ sumas, $n/2 + n/4 + \cdots + 1 = n - 1$ en total, en $k$ rondas. \emph{Barrido descendente.} Afirmación: cuando el barrido descendente llega a la altura $h$, la posición de cada nodo de altura $h$ contiene la suma de todas las posiciones anteriores al nodo. En la raíz contiene 0, puesto por definición. En un nodo cuyo valor $v$ está almacenado en $i$, y cuyo hijo izquierdo está almacenado en $i - d$ y todavía contiene la suma izquierda $\ell$ del barrido ascendente, la ronda escribe $v$ en $i - d$ y $v + \ell$ en $i$: exactamente las sumas anteriores al hijo izquierdo y al hijo derecho. En altura 0, cada posición contiene la suma de las anteriores a ella. El barrido descendente también hace $n - 1$ sumas independientes en $k$ rondas.
+\end{proof}
+
+El DAG de \code{workspan.py} encuentra un \omterm{def:b3:parallel-programming:workspan}{span} de $2k - 1$, uno menos que las $2k$ rondas: la suma de la raíz, calculada por la última suma del barrido ascendente, se sustituye por 0, de modo que ningún camino pasa por ella hacia el barrido descendente.
+
+Un scan en $p$ procesadores no necesita un árbol de $n$ hojas. El scan por bloques del problema de fin de semana divide el arreglo en $p$ bloques: cada procesador suma su bloque, los $p$ totales se someten a un scan y cada procesador vuelve a recorrer su bloque desde el total anterior; el ejercicio~\ref{exo:b3:parallel-programming:11} lo analiza.
+
+Los hilos paralelos también pueden frenarse mutuamente sin compartir datos. Una caché trabaja en líneas de 64 bytes, y un núcleo debe tener una línea en exclusiva para escribirla; dos núcleos que escriben dos variables distintas de una misma línea se pasan la línea de uno a otro.
+
+\begin{definition}[Falso compartido]\label{def:b3:parallel-programming:false-sharing}
+El \emph{falso compartido}\index{falso compartido} se produce cuando hilos en núcleos distintos escriben repetidamente variables distintas que están en la misma línea de caché: la línea se traslada entre las cachés de los núcleos en cada escritura, aunque ninguna variable esté compartida.
+\end{definition}
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/false_sharing.c}{11}{23}{Ocho contadores en una línea de 64 bytes, u ocho en ocho líneas; cada hilo suma solo a su propio contador.}\label{lst:b3:parallel-programming:false-sharing}
+
+\omoutput{code/bachelor-3/24-parallel-programming/outputs/false_sharing.txt}{Una ejecución en el portátil del autor, la mejor de tres: con 8 hilos, los contadores contiguos son unas 17 veces más lentos que los acolchados.}\label{out:b3:parallel-programming:false-sharing}
+
+Con un hilo, las dos disposiciones tardan lo mismo. Con 8, cada hilo hace el mismo \omterm{def:b3:parallel-programming:workspan}{trabajo} que solo, y sin embargo los contadores contiguos tardan más de 30 veces lo que con un hilo, mientras que los acolchados tardan menos del doble. La solución es el relleno de \code{struct padded}: un contador por línea.
+
+\section{Instrucciones vectoriales y aceleradores}\label{sec:b3:parallel-programming:simd}
+
+El \omterm{def:b3:parallel-programming:workspan}{paralelismo} vive también dentro de un núcleo.
+
+\begin{definition}[SIMD, vectorización]\label{def:b3:parallel-programming:simd}
+Una instrucción \emph{SIMD}\index{SIMD} (una instrucción, datos múltiples) aplica una operación a varios valores almacenados uno junto a otro en un registro ancho, sus carriles: un registro de 16 bytes contiene cuatro números en coma flotante de 32 bits. La \emph{vectorización}\index{vectorización} es la reescritura que hace el compilador de un bucle para que cada instrucción procese varias iteraciones, una por carril.
+\end{definition}
+
+Un bucle solo puede vectorizarse si ejecutar varias iteraciones a la vez da el mismo resultado que ejecutarlas en orden. GCC informa de lo que hizo cuando se le pide.
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/saxpy.c}{1}{12}{Dos bucles sobre números en coma flotante: cada iteración del primero es independiente, cada iteración del segundo necesita la anterior.}\label{lst:b3:parallel-programming:saxpy}
+
+\omoutput{code/bachelor-3/24-parallel-programming/outputs/vec.txt}{El compilador vectoriza el primer bucle con vectores de 16 bytes, y su resto con vectores de 8 bytes, pero no la suma acumulada. El ensamblador muestra instrucciones empaquetadas (\code{ps}, cuatro números en coma flotante cada una) y escalares (\code{ss}, un número en coma flotante).}\label{out:b3:parallel-programming:vec}
+
+Los calificadores \code{restrict} prometen que \code{x} e \code{y} no se solapan; sin ellos, el compilador tendría que comprobar en tiempo de ejecución que una escritura en \code{y} no puede cambiar un \code{x[i]} posterior. La suma acumulada es un scan, y su dependencia de distancia uno obliga a cada carril a esperar al anterior.
+
+\begin{omfigure}
+\raisebox{-0.5\height}{\includegraphics[width=0.42\linewidth]{images/book5/b3-24-cray-1.jpg}}\hfill
+\begin{minipage}{0.52\linewidth}\small
+Un Cray-1 en el Deutsches Museum de Múnich (fotografía de Clemens Pfeiffer, 2006, CC BY 2.5). Diseñado por Seymour Cray e instalado por primera vez en Los Alamos en 1976, fue el primer supercomputador que implementó con éxito el diseño de procesador vectorial, con un pico de 160 millones de operaciones de coma flotante por segundo; se vendieron ochenta. Los bancos alrededor de su base albergan las fuentes de alimentación. % ledger: b3:cray-1
+\end{minipage}
+\end{omfigure}
+
+Una unidad de procesamiento gráfico, o GPU, lleva la misma idea mucho más lejos: miles de carriles agrupados en numerosos núcleos, cada grupo ejecuta una instrucción sobre muchos datos, con su propia jerarquía de memoria entre los carriles y la memoria principal. Es adecuada para el \omterm{def:b3:parallel-programming:kinds}{paralelismo de datos} sobre arreglos grandes, sobre todo los productos de matrices de las redes neuronales; las series One Artificial Intelligence Book y One Quant Book vuelven sobre ello con extensión.
+
+\section{Ejercicios}\label{sec:b3:parallel-programming:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:parallel-programming:1}
+Un programa dedica el 10\,\% de su tiempo en un solo procesador a \omterm{def:b3:parallel-programming:workspan}{trabajo} secuencial. ¿Qué \omterm{def:b3:parallel-programming:speedup}{aceleración} da la ley de Amdahl con 8 procesadores, y cuál es su límite? ¿Qué fracción secuencial permitiría una \omterm{def:b3:parallel-programming:speedup}{aceleración} de 6 con 8 procesadores?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:parallel-programming:2}
+Dibújese el DAG de la evaluación de $(a + b)(c + d) + (e + f)(g + h)$, con un nodo por operación. Calcúlense su \omterm{def:b3:parallel-programming:workspan}{trabajo}, su \omterm{def:b3:parallel-programming:workspan}{span} y su \omterm{def:b3:parallel-programming:workspan}{paralelismo}. Hágase lo mismo con $((((a + b) + c) + d) + e)$.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:parallel-programming:3}
+Un cálculo tiene \omterm{def:b3:parallel-programming:workspan}{trabajo} $10^6$ y \omterm{def:b3:parallel-programming:workspan}{span} $10^3$. Acótese el tiempo de una planificación voraz con 8 procesadores, y con 10\,000, por arriba y por abajo. ¿A partir de cuántos procesadores deja de crecer mucho la \omterm{def:b3:parallel-programming:speedup}{aceleración}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:parallel-programming:4}
+\code{exercises/ex4_loops.c} contiene tres bucles: \code{y[i] = 2 * y[i + 1]}, \code{y[i] = y[i - 4] + x[i]} e \code{y[i] = y[i - 1] + x[i]}. Prevéase cuáles de ellos vectoriza \code{gcc -O3} con vectores de 16 bytes de números en coma flotante, y compruébese después con \code{-fopt-info-vec-optimized}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:parallel-programming:5}
+Una suma paralela en C hace que cada uno de sus hilos ejecute \code{total += a[i]} sobre un \code{total} global. Ejecútese \code{exercises/ex5_interleave.py}, que reproduce la carga, la suma y el almacenamiento de dos hilos en un orden fijado por un guion, y explíquese el total que imprime. Corríjase el programa en C para que sea correcto con cualquier \omterm{def:b3:file-systems:raid}{entrelazado} y sin cerrojo en el bucle.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:parallel-programming:6}
+Escríbase \texttt{par\_max(a:\ \&[i64], p:\ usize) -> Option<i64>}, que devuelva el mayor elemento de \code{a} calculado por $p$ hilos con ámbito, y \code{None} si \code{a} está vacío o $p = 0$. Pruébese contra el máximo secuencial.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:parallel-programming:7}
+Demuéstrese que el scan de Hillis y Steele es correcto, que hace $n \log_2 n - (n - 1)$ sumas para $n = 2^k$, y que tiene \omterm{def:b3:parallel-programming:workspan}{span} $\log_2 n$. Para $n = 2^{20}$ y 8 procesadores, compárense los dos scans mediante la cota de Brent.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:parallel-programming:8}
+Demuéstrese que el DAG de la ordenación por mezcla de $n = 2^k$ elementos, con mezclas secuenciales como en \code{workspan.py}, tiene \omterm{def:b3:parallel-programming:workspan}{trabajo} $nk$ y \omterm{def:b3:parallel-programming:workspan}{span} $2n - 2$. ¿Cuál es su \omterm{def:b3:parallel-programming:workspan}{paralelismo}, y por qué el \omterm{def:b3:parallel-programming:workspan}{paralelismo} de \code{psort.c} sigue siendo pequeño?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:parallel-programming:9}
+Crear hilos tiene un costo: modélese el tiempo con $p$ procesadores como $T(p) = f + (1 - f)/p + cp$, con $T_1 = 1$ aparte del costo. Encuéntrese el $p$ real que minimiza $T$, y el $p$ entero óptimo y la \omterm{def:b3:parallel-programming:speedup}{aceleración} para $f = 0.05$ y $c = 0.001$. ¿Qué dice el modelo sobre añadir procesadores más allá de él?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:parallel-programming:10}
+Para mezclar dos arreglos ordenados en paralelo, tómese la mediana del mayor, búsquese por búsqueda binaria dónde cae en el otro, y mézclense en paralelo las dos partes inferiores y las dos superiores. Demuéstrese que esta mezcla tiene \omterm{def:b3:parallel-programming:workspan}{span} $O(\log^2 n)$ y \omterm{def:b3:parallel-programming:workspan}{trabajo} $O(n)$, y dedúzcanse el \omterm{def:b3:parallel-programming:workspan}{trabajo} y el \omterm{def:b3:parallel-programming:workspan}{span} de la ordenación por mezcla que la usa.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:parallel-programming:11}
+Demuéstrese que el scan por bloques del \cref{lst:b3:parallel-programming:weather} es correcto para cualquier $n$ y $p$. Cuéntense sus sumas, y su tiempo con $p$ procesadores si cada bloque cuesta su longitud y el scan intermedio es secuencial. Muéstrese que su \omterm{def:b3:parallel-programming:speedup}{aceleración} sobre el scan secuencial, contada en sumas, se mantiene por debajo de $p/2$, y dígase cómo mantener pequeño el paso intermedio para valores muy grandes de $p$.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:parallel-programming:12}
+Modélese \code{psort.c}: por debajo de los $\log_2 p$ niveles superiores, cada hilo ordena $n/p$ elementos por sí solo, y en los niveles superiores cada mezcla es secuencial. Derívense $T_p$ y las aceleraciones que predice el modelo para $p = 2, 4, 8$ y $n = 2^{24}$, compárense con la \cref{out:b3:parallel-programming:psort}, y explíquese la forma de la brecha.
+\end{exercise}
+
+\section{Problema de fin de semana}\label{sec:b3:parallel-programming:problem}
+
+\begin{problem}[{Problema de fin de semana --- Sumas de prefijos de la lluvia del pueblo}]\label{pb:b3:parallel-programming:1}
+Las dos estaciones meteorológicas del pueblo registran la lluvia de cada día. Un total acumulado responde a preguntas como cuánta lluvia cayó entre dos fechas: una resta de dos totales. Este problema calcula los totales acumulados de $2^{24}$ días, los dos años del pueblo repetidos, de forma secuencial y en paralelo, y compara el tiempo paralelo con lo que permite la teoría.
+
+\omcode{code/bachelor-3/24-parallel-programming/listings/weather_scan.rs}{17}{42}{El scan por bloques: cada bloque lo suma su propio hilo, las sumas de bloques se recorren en orden y cada bloque se vuelve a recorrer desde su desplazamiento.}\label{lst:b3:parallel-programming:weather}
+
+\omoutput{code/bachelor-3/24-parallel-programming/outputs/weather_scan.txt}{Una ejecución en el portátil del autor, la mejor de cinco: el scan por bloques frente al secuencial, para de 1 a 8 hilos.}\label{out:b3:parallel-programming:weather}
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.72\linewidth, height=6cm, xlabel={hilos $p$}, ylabel={aceleración}, xmin=1, xmax=8, ymin=0, ymax=8, legend pos=north west, legend cell align=left, legend style={font=\small}]
+    \addplot[black!40, dashed, domain=1:8] {x};
+    \addlegendentry{lineal}
+    \addplot[omDef, thick, mark=*] table[x=p, y=cpu] {code/bachelor-3/24-parallel-programming/figures/speedup.dat};
+    \addlegendentry{bucle limitado por cálculo}
+    \addplot[omDef, thick, dashed, mark=o] table[x=p, y=mem] {code/bachelor-3/24-parallel-programming/figures/speedup.dat};
+    \addlegendentry{suma limitada por memoria}
+    \addplot[omThm, thick, mark=square*] table[x=p, y=scan] {code/bachelor-3/24-parallel-programming/figures/speedup.dat};
+    \addlegendentry{scan por bloques}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Aceleraciones medidas en el portátil del autor, a partir de las \cref{out:b3:parallel-programming:sum,out:b3:parallel-programming:weather}. Las del scan se miden frente al scan secuencial, que hace la mitad de sus sumas.}
+\end{omfigure}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- El scan secuencial.}
+\begin{enumerate}
+  \item ¿Cuántas sumas hace el scan secuencial de $n$ valores, y cuáles son su \omterm{def:b3:parallel-programming:workspan}{trabajo} y su \omterm{def:b3:parallel-programming:workspan}{span} como DAG?
+  \item ¿Qué dependencia lo vuelve secuencial?
+  \item ¿Cómo se obtiene la lluvia entre el día $i$ y el día $j$ a partir de los totales, y en cuántas operaciones?
+  \item ¿Por qué pueden calcularse los totales en otro orden? ¿Qué propiedad de la suma se usa?
+  \item La lluvia se guarda en décimas de milímetro, como enteros. ¿Por qué no como números en coma flotante?
+  \item ¿Qué dicen los totales de los 8 días de la \cref{out:b3:parallel-programming:scan} sobre la primera semana?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- El algoritmo de Blelloch.}
+\begin{enumerate}[resume]
+  \item ¿Cuáles son el \omterm{def:b3:parallel-programming:workspan}{trabajo} y el número de rondas del scan de Blelloch para $n = 2^{24}$?
+  \item Compruébese en la \cref{out:b3:parallel-programming:scan} que el \omterm{def:b3:parallel-programming:workspan}{trabajo} para $n = 2^{20}$ es $2(n - 1)$.
+  \item ¿Por qué el \omterm{def:b3:parallel-programming:workspan}{span} que mide \code{workspan.py} es una unidad menor que el número de rondas?
+  \item ¿Cuál es el \omterm{def:b3:parallel-programming:workspan}{paralelismo} del scan de Blelloch para $n = 2^{24}$?
+  \item ¿Cuántas sumas necesitan Hillis y Steele para $n = 2^{24}$, y cuándo se preferiría su scan?
+  \item ¿Qué hace de distinto el scan por bloques del \cref{lst:b3:parallel-programming:weather} frente al árbol de Blelloch?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- La cota de Brent.}
+\begin{enumerate}[resume]
+  \item Escríbase la cota de Brent para el scan de Blelloch de $n = 2^{24}$ en $p$ procesadores.
+  \item ¿Qué \omterm{def:b3:parallel-programming:speedup}{aceleración} sobre el scan secuencial garantiza en $p$ procesadores, contada en sumas?
+  \item Calcúlese para $p = 1, 2, 4, 8$.
+  \item ¿Qué límite superior impone la ley del \omterm{def:b3:parallel-programming:workspan}{trabajo} a la misma \omterm{def:b3:parallel-programming:speedup}{aceleración}?
+  \item ¿Por qué las dos cotas casi coinciden aquí?
+  \item ¿Qué serían las cotas con 1\,000 procesadores?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Medido.}
+\begin{enumerate}[resume]
+  \item ¿Por qué el scan por bloques en un solo hilo es más lento que el scan secuencial, pero más rápido que la mitad de su velocidad?
+  \item ¿Qué \omterm{def:b3:parallel-programming:speedup}{aceleración} mide el portátil con 8 hilos, frente a la cota de la pregunta 16?
+  \item El bucle limitado por cálculo de la \cref{out:b3:parallel-programming:sum} alcanza más de 5. ¿Qué hace diferente al scan?
+  \item ¿Por qué la curva del scan se aplana aproximadamente con el mismo número de hilos que la suma limitada por memoria?
+  \item ¿Qué haría que el scan paralelo mereciera la pena en esta máquina?
+  \item Resúmase: ¿qué predice la teoría para 8 núcleos y $n = 2^{24}$, y qué mide el portátil?
+\end{enumerate}
+\end{problem}

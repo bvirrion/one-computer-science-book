@@ -1,0 +1,329 @@
+\chapter{Concurrencycontrole en herstel}\label{ch:b3:transactions-and-recovery}
+
+Een database belooft elke transactie twee dingen die zij niet kan zien: dat de andere transacties die tegelijk lopen haar niet storen, en dat een crash op elk moment niets verliest van wat zij heeft gecommit en niets bewaart van wat zij niet heeft gecommit. Dit hoofdstuk bouwt beide beloften op. Een schedule van verweven lees- en schrijfacties wordt beoordeeld aan de hand van een graaf; \omterm{def:b3:transactions-and-recovery:2pl}{tweefasenvergrendeling} laat elke schedule de toets doorstaan, tegen de prijs van wachten en \omterm{def:b3:concurrency:deadlock}{deadlocks}; multiversie-concurrency vermijdt het meeste wachten en laat één anomalie door, die de twee artsen van de kliniek van Brenmoor aan het eind van het hoofdstuk tegenkomen. Daarna volgt SQLite terwijl het dit alles doet met twee verbindingen, en een minidatabase met een write-ahead log wordt na elke afzonderlijke schrijfactie naar zijn schijf laten crashen en telkens herstellen.
+
+\begin{recall}
+Een transactie is een reeks lees- en schrijfacties die de database als één eenheid uitvoert: zij eindigt met een commit, die de wijzigingen blijvend maakt, of met een rollback, die ze ongedaan maakt. ACID noemt zijn vier garanties: atomiciteit, consistentie, isolatie en duurzaamheid. Een schedule laat de operaties van verschillende transacties door elkaar lopen. De anomalieën die een interleaving kan vertonen zijn de dirty read, de non-repeatable read, de phantom read, de lost update en de write skew; een isolatieniveau benoemt de anomalieën die een database uitsluit (Boek~2). Een verzameling threads is in \omterm{def:b3:concurrency:deadlock}{deadlock} wanneer elk wacht op iets dat alleen een ander uit de verzameling kan leveren (zie \cref{def:b3:concurrency:deadlock}). Een gerichte graaf heeft een topologische orde, waarin voor elke boog de staart vóór de kop komt, precies dan wanneer hij geen cykel heeft (Boek~1).
+\end{recall}
+
+\section{Schedules en serialiseerbaarheid}\label{sec:b3:transactions-and-recovery:schedules}
+
+Een schedule wordt geschreven als een lijst van operaties: $R_1(A)$ is een lezing van item $A$ door transactie $T_1$, $W_2(A)$ een schrijving ervan door $T_2$. Een schedule is serieel wanneer de transacties na elkaar lopen, zonder interleaving. \omterm{def:b3:transactions-and-recovery:schedule}{Seriële schedules} zijn per definitie correct, want elke transactie houdt de database op zich consistent; de vraag is welke verweven schedules even goed zijn als een seriële.
+
+\begin{definition}[Conflicterende operaties, conflictserialiseerbaarheid, precedentiegraaf, view-serialiseerbaarheid, seriële schedule]\label{def:b3:transactions-and-recovery:schedule}
+Een \emph{seriële schedule}\index{seriële schedule} is een schedule waarin de operaties van elke transactie achter elkaar staan. Twee operaties zijn \emph{conflicterende operaties}\index{conflicterende operaties} wanneer zij bij verschillende transacties horen, hetzelfde item raken en minstens één van beide een schrijfactie is. Twee schedules met dezelfde operaties zijn conflictequivalent wanneer elk paar conflicterende operaties in beide in dezelfde volgorde voorkomt. Een schedule heeft \emph{conflictserialiseerbaarheid}\index{conflictserialiseerbaarheid} wanneer hij conflictequivalent is aan een seriële schedule. Zijn \emph{precedentiegraaf}\index{precedentiegraaf} heeft één knoop per transactie en een boog $T_i \to T_j$ telkens wanneer een operatie van $T_i$ in conflict is met een latere operatie van $T_j$. \emph{View-serialiseerbaarheid}\index{view-serialiseerbaarheid} is de zwakkere eigenschap om view-equivalent te zijn aan een seriële schedule: elke lezing leest de waarde die in beide door dezelfde schrijfactie is geschreven, en de laatste schrijfactie op elk item is in beide dezelfde.
+\end{definition}
+
+Het verwisselen van twee naast elkaar liggende operaties die niet in conflict zijn, verandert niets wat een transactie kan waarnemen: twee lezingen zien dezelfde waarden in beide volgorden, en operaties op verschillende items zijn onafhankelijk. Conflictequivalente schedules zijn precies die schedules die zulke verwisselingen in elkaar omzetten, en daarom laten zij de database in dezelfde toestand achter.
+
+\begin{theorem}[De precedentiegraaftoets]\label{thm:b3:transactions-and-recovery:precedence}
+Een schedule is conflictserialiseerbaar dan en slechts dan als zijn \omterm{def:b3:transactions-and-recovery:schedule}{precedentiegraaf} geen cykel heeft. Heeft de graaf geen cykel, dan is elke topologische orde van de graaf de volgorde van een conflictequivalente \omterm{def:b3:transactions-and-recovery:schedule}{seriële schedule}.
+\end{theorem}
+
+\begin{proof}
+Stel dat $S$ conflictequivalent is aan de \omterm{def:b3:transactions-and-recovery:schedule}{seriële schedule} $S'$. Een boog $T_i \to T_j$ ontstaat uit \omterm{def:b3:transactions-and-recovery:schedule}{conflicterende operaties} $p$ van $T_i$ en $q$ van $T_j$ met $p$ vóór $q$ in $S$, dus ook in $S'$, waar elke operatie van $T_i$ dan vóór elke operatie van $T_j$ staat. Dus elke boog gaat vooruit in de volgorde van $S'$, en een cykel $T_{i_1} \to \cdots \to T_{i_1}$ zou $T_{i_1}$ vóór zichzelf plaatsen.
+
+Omgekeerd: laat de graaf cykelvrij zijn en neem er een topologische orde van; laat $S'$ de transacties seriëel in die volgorde uitvoeren, elk met zijn operaties in hun volgorde in $S$. De twee schedules hebben dezelfde operaties. Laat $p$ van $T_i$ en $q$ van $T_j$ in conflict zijn, met $p$ vóór $q$ in $S$. Dan is $T_i \to T_j$ een boog, komt $T_i$ vóór $T_j$ in de topologische orde, en komt $p$ vóór $q$ in $S'$. Elk conflicterend paar is dus op dezelfde manier geordend, en $S'$ is conflictequivalent aan $S$.
+\end{proof}
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/schedules.py}{16}{42}{De conflicttoets, de \omterm{def:b3:transactions-and-recovery:schedule}{precedentiegraaf} en een seriële volgorde, gevonden door herhaaldelijk een transactie zonder resterende voorganger te verwijderen.}\label{lst:b3:transactions-and-recovery:schedules}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/schedules.txt}{Zes schedules beoordeeld aan de hand van hun graaf, en de 70 interleavings van twee transacties die elk $A$ en daarna $B$ lezen en schrijven: slechts 12 slagen.}\label{out:b3:transactions-and-recovery:schedules}
+
+De \emph{interleaved}-schedule slaagt: $T_2$ raakt $A$ pas aan nadat $T_1$ ermee klaar is, en $B$ evenzo. De \emph{lost update} faalt: beide lezen $A$ voordat een van beide schrijft, zodat elke schrijfactie het werk van de ander uitwist, en de graaf toont beide bogen. De \emph{three}-schedule faalt met een cykel door alle drie transacties, hieronder getekend, hoewel geen twee ervan op zichzelf in een cykel zitten.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, node distance=2.6cm, tx/.style={draw, circle, minimum size=0.9cm, fill=omDef!12}]
+  \node[tx] (t1) at (90:1.6) {$T_1$};
+  \node[tx] (t2) at (330:1.6) {$T_2$};
+  \node[tx] (t3) at (210:1.6) {$T_3$};
+  \draw[-{Stealth}, thick] (t1) to[bend left=18] node[right, align=left] {$R_1(A)$ en daarna $W_2(A)$} (t2);
+  \draw[-{Stealth}, thick] (t2) to[bend left=18] node[below=3pt] {$R_2(B)$ en daarna $W_3(B)$} (t3);
+  \draw[-{Stealth}, thick] (t3) to[bend left=18] node[left, align=right] {$R_3(C)$ en daarna $W_1(C)$} (t1);
+\end{tikzpicture}
+\par\smallskip{\small De \omterm{def:b3:transactions-and-recovery:schedule}{precedentiegraaf} van de schedule $R_1(A)\,W_2(A)\,R_2(B)\,W_3(B)\,R_3(C)\,W_1(C)$. Elke boog is gelabeld met het conflict dat hem veroorzaakt. De cykel betekent dat geen seriële volgorde dezelfde conflicten heeft: $T_1$ zou vóór $T_2$ moeten komen, $T_2$ vóór $T_3$ en $T_3$ vóór $T_1$.}
+\end{omfigure}
+
+De laatste schedule, \emph{blinde schrijfacties}, faalt de toets ook, maar is toch view-serialiseerbaar: geen enkele transactie leest, en $T_3$ schrijft als laatste beide items, zoals in de seriële volgorde $T_1, T_2, T_3$. \omterm{def:b3:transactions-and-recovery:schedule}{View-serialiseerbaarheid} laat meer schedules toe, ook deze; het hoofdstuk vermeldt dit alleen, en oefening~\ref{exo:b3:transactions-and-recovery:7} werkt het voorbeeld uit.
+
+\section{Tweefasenvergrendeling}\label{sec:b3:transactions-and-recovery:2pl}
+
+Een scheduler mag alleen serialiseerbare schedules produceren, zonder van tevoren te weten wat elke transactie zal doen. Sloten geven hem daarvoor de middelen: een lezing neemt een gedeeld slot op zijn item, dat andere lezers mogen delen; een schrijfactie neemt een exclusief slot, dat niemand anders mag bezitten; een transactie die een slot vraagt dat in conflict is met een slot dat al is vastgehouden, wacht.
+
+\begin{definition}[Tweefasenvergrendeling, strikte tweefasenvergrendeling, cascaderende abort, herstelbare schedule]\label{def:b3:transactions-and-recovery:2pl}
+Een transactie volgt \emph{tweefasenvergrendeling}\index{tweefasenvergrendeling} wanneer zij alle sloten verwerft voordat zij er één vrijgeeft: eerst een groeifase, daarna een krimpfase. Het moment van haar laatste verwerving is haar \emph{vergrendelpunt}. Bij \emph{strikte tweefasenvergrendeling}\index{strikte tweefasenvergrendeling} houdt zij bovendien haar exclusieve sloten vast tot zij commit of wordt afgebroken; de scheduler van dit hoofdstuk houdt tot dan al zijn sloten vast. Een \emph{cascaderende abort}\index{cascaderende abort} is het afbreken van een transactie die daartoe gedwongen wordt, omdat zij een waarde heeft gelezen die is geschreven door een transactie die vervolgens is afgebroken. Een schedule is een \emph{herstelbare schedule}\index{herstelbare schedule} wanneer elke transactie pas commit nadat alle transacties wier schrijfacties zij las, zijn gecommit.
+\end{definition}
+
+De regel gaat terug op Eswaran, Gray, Lorie en Traiger uit 1976: hun artikel definieert de transactie en de schedule en toont aan dat consistentie vereist dat een transactie na het vrijgeven van een slot geen nieuw slot meer aanvraagt. % ledger: b3:eswaran-1976, b3:eswaran-2pl
+
+\begin{theorem}[Tweefasenvergrendeling geeft conflictserialiseerbaarheid]\label{thm:b3:transactions-and-recovery:2pl}
+Als elke transactie \omterm{def:b3:transactions-and-recovery:2pl}{tweefasenvergrendeling} volgt, is de schedule van de gecommitte transacties conflictserialiseerbaar, en is de volgorde van hun vergrendelpunten een conflictequivalente seriële volgorde.
+\end{theorem}
+
+\begin{proof}
+Neem een boog $T_i \to T_j$ van de \omterm{def:b3:transactions-and-recovery:schedule}{precedentiegraaf}: een operatie $p$ van $T_i$ op een item $x$ is in conflict met een latere operatie $q$ van $T_j$ op $x$. Minstens één van beide is een schrijfactie, dus zijn de twee sloten op $x$ onverenigbaar, en $T_j$ verwierf zijn slot pas nadat $T_i$ het zijne vrijgaf (een gedeeld slot dat tot exclusief wordt opgewaardeerd, telt als een verwerving). Noem $\ell_i$ en $\ell_j$ de vergrendelpunten. Volgens \omterm{def:b3:transactions-and-recovery:2pl}{tweefasenvergrendeling} gaf $T_i$ niets vrij vóór $\ell_i$, dus $\ell_i \le$ het vrijgeven van het slot van $T_i$ op $x$ $<$ de verwerving van het slot van $T_j$ op $x \le \ell_j$. Elke boog gaat dus van een eerder vergrendelpunt naar een strikt later vergrendelpunt, dus de graaf heeft geen cykel, en het opsommen van de transacties op vergrendelpunt is een topologische orde. Met \Cref{thm:b3:transactions-and-recovery:precedence} is het bewijs compleet.
+\end{proof}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=0.55cm, y=0.45cm]
+  \draw[-{Stealth}] (0,0) -- (11,0) node[below left] {tijd};
+  \draw[-{Stealth}] (0,0) -- (0,5.2) node[above] {gehouden sloten};
+  \node[above] at (5.5,6.0) {tweefasenvergrendeling};
+  \begin{scope}[xshift=7.15cm]
+    \draw[-{Stealth}] (0,0) -- (11,0) node[below left] {tijd};
+    \draw[-{Stealth}] (0,0) -- (0,5.2) node[above] {gehouden sloten};
+    \node[above] at (5.5,6.0) {strikte tweefasenvergrendeling};
+  \end{scope}
+  \draw[omDef, very thick] (0,0) -- (1,0) -- (1,1) -- (2.5,1) -- (2.5,2) -- (4,2) -- (4,3) -- (5,3) -- (5,4) -- (6,4) -- (6,3) -- (7.2,3) -- (7.2,2) -- (8.3,2) -- (8.3,1) -- (9.2,1) -- (9.2,0) -- (10,0);
+  \draw[dashed] (6,0) -- (6,4.6) node[above, font=\scriptsize] {vergrendelpunt};
+  \node[font=\scriptsize] at (3,4.4) {groeifase};
+  \node[font=\scriptsize] at (8.6,3.4) {krimpfase};
+  \begin{scope}[xshift=7.15cm]
+    \draw[omThm, very thick] (0,0) -- (1,0) -- (1,1) -- (2.5,1) -- (2.5,2) -- (4,2) -- (4,3) -- (5,3) -- (5,4) -- (9.2,4) -- (9.2,0) -- (10,0);
+    \draw[dashed] (9.2,0) -- (9.2,4.6) node[above, font=\scriptsize] {commit};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Gehouden sloten van één transactie in de tijd. Bij \omterm{def:b3:transactions-and-recovery:2pl}{tweefasenvergrendeling} neemt het aantal alleen toe tot het vergrendelpunt en daarna alleen af. \omterm{def:b3:transactions-and-recovery:2pl}{Strikte tweefasenvergrendeling} houdt elk slot vast tot de commit en laat ze allemaal tegelijk los, zodat geen andere transactie ooit een waarde leest die nog zou kunnen worden teruggedraaid.}
+\end{omfigure}
+
+Sloten vroegtijdig vrijgeven, zoals links, laat een andere transactie een schrijfactie van $T_i$ lezen voordat $T_i$ commit; breekt $T_i$ daarna af, dan moet de lezer eveneens worden afgebroken, een \omterm{def:b3:transactions-and-recovery:2pl}{cascaderende abort}, en als de lezer al gecommit is, is de schedule zelfs niet herstelbaar. \omterm{def:b3:transactions-and-recovery:2pl}{Strikte tweefasenvergrendeling} sluit beide uit (oefening~\ref{exo:b3:transactions-and-recovery:9}), en daarom gebruiken databases die. De scheduler hieronder voert transacties uit die als programma's zijn geschreven, in een volgorde die stap voor stap wordt gegeven, en toont wat elk slotverzoek doet.
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/twopl.py}{20}{52}{De twee beslissingen van de slotbeheerder: wie een verzoek blokkeert, en wat een stap doet. Een commit geeft alles tegelijk vrij: \omterm{def:b3:transactions-and-recovery:2pl}{strikte tweefasenvergrendeling}.}\label{lst:b3:transactions-and-recovery:twopl}
+
+Wachten brengt het gevaar van \cref{ch:b3:concurrency} met zich mee: twee transacties die elk een slot vasthouden dat de ander wil.
+
+\begin{definition}[Wachtgraaf, wound-wait, wait-die]\label{def:b3:transactions-and-recovery:deadlock}
+De \emph{wachtgraaf}\index{wachtgraaf} heeft één knoop per actieve transactie en een boog $T_i \to T_j$ wanneer $T_i$ wacht op een slot dat $T_j$ vasthoudt; bij één slot per verzoek bevinden de transacties zich precies dan in \omterm{def:b3:concurrency:deadlock}{deadlock} wanneer de graaf een cykel heeft. Twee schema's voorkomen in plaats daarvan de cykels, door elke transactie bij de start een tijdstempel te geven, waarbij een kleinere tijdstempel een oudere transactie betekent; die tijdstempel behoudt zij wanneer zij opnieuw start. Bij \emph{wait-die}\index{wait-die} wacht een oudere transactie die een slot vraagt dat door een jongere wordt vastgehouden, en breekt een jongere transactie die een slot vraagt dat een oudere vasthoudt af (zij sterft). Bij \emph{wound-wait}\index{wound-wait} breekt een oudere transactie die een slot vraagt dat door een jongere wordt vastgehouden de jongere af (de transactie wordt verwond), en wacht een jongere die vraagt.
+\end{definition}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/twopl.txt}{Drie uitvoeringen. Zonder gedeelde items wacht niets; wanneer $T_2$ $A$ wil, wacht zij op de commit van $T_1$; wanneer elk vasthoudt wat de ander nodig heeft, wordt de cykel gevonden en de jongere transactie afgebroken.}\label{out:b3:transactions-and-recovery:twopl}
+
+De scheduler zoekt telkens wanneer een transactie begint te wachten naar een cykel, door de bogen vanaf die transactie te volgen, en breekt de jongste transactie op de cykel af; een echt systeem zou haar opnieuw starten. Een timeout is het andere antwoord: die heeft geen graaf nodig, maar breekt ook transacties af die alleen traag waren.
+
+\section{Multiversie-concurrencycontrole}\label{sec:b3:transactions-and-recovery:mvcc}
+
+Bij vergrendeling wacht een lezer op een schrijver en een schrijver op een lezer. Houdt de database bij het schrijven van een nieuwe waarde de oude waarde bij, dan kan een lezer de oude lezen en wacht niemand.
+
+\begin{definition}[Multiversie-concurrencycontrole, snapshotisolatie, serialiseerbare snapshotisolatie]\label{def:b3:transactions-and-recovery:mvcc}
+Bij \emph{multiversie-concurrencycontrole}\index{multiversie-concurrencycontrole} houdt elk item meerdere versies bij, elk gemarkeerd met de commit-tijdstempel van de transactie die het schreef. Bij \emph{snapshotisolatie}\index{snapshotisolatie} leest een transactie voor elk item de nieuwste versie die is gecommit vóór haar start, samen met haar eigen schrijfacties; twee transacties zijn gelijktijdig wanneer elk start voordat de ander commit, en van twee gelijktijdige transacties die hetzelfde item schrijven, breekt de tweede die commit af (de eerste die commit wint). \emph{Serialiseerbare snapshotisolatie}\index{serialiseerbare snapshotisolatie} voegt bij het commit een controle toe die een transactie afbreekt in een gevaarlijke structuur: een structuur waarin zij een item heeft gelezen dat een gelijktijdige transactie schrijft, en een item heeft geschreven dat een gelijktijdige transactie las.
+\end{definition}
+
+Wanneer $T_i$ een versie leest die ouder is dan een versie die een gelijktijdige $T_j$ schrijft, ontstaat een \emph{lees--schrijfantiafhankelijkheid} $T_i \to T_j$: in elke equivalente seriële orde moet $T_i$ eerst komen, omdat zij de schrijfactie van $T_j$ niet heeft gezien. \omterm{def:b3:transactions-and-recovery:mvcc}{Snapshotisolatie} werd voor het eerst beschreven door Berenson en zijn medeauteurs in 1995, en werd geïmplementeerd door Oracle en Microsoft SQL Server. % ledger: b3:fekete-si-first, b3:berenson-1995
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/mvcc.py}{46}{61}{Commit onder \omterm{def:b3:transactions-and-recovery:mvcc}{snapshotisolatie}: de eerste committer wint, daarna, met \code{ssi}, de controle op de gevaarlijke structuur en vervolgens de nieuwe versies.}\label{lst:b3:transactions-and-recovery:mvcc}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/mvcc.txt}{Twee transacties nemen elk een kopie van een boek: de tweede commit breekt af. Twee artsen gaan elk van dienst af omdat ze de ander nog op dienst zagen: beide committen, en niemand is nog van dienst. \omterm{def:b3:transactions-and-recovery:mvcc}{Serialiseerbare snapshotisolatie} breekt er één van beide af.}\label{out:b3:transactions-and-recovery:mvcc}
+
+De artsen vormen een write skew. Elke transactie leest beide rijen, schrijft één andere en commit; geen item wordt door beide geschreven, dus de regel dat de eerste die commit wint, slaat niet aan, en geen transactie zag een waarde die een andere transactie nog niet had gecommit. Het resultaat is er een dat geen seriële orde oplevert: in een seriële orde zou de tweede arts hebben gezien dat de eerste van dienst ging.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1cm, y=1cm]
+  \draw[thick] (0,1.6) node[left] {$T_1$ (Alice)} -- (9.4,1.6);
+  \draw[thick] (0,0) node[left] {$T_2$ (Bob)} -- (9.4,0);
+  \foreach \y in {0,1.6} \fill[omDef] (0.3,\y) circle (2.5pt);
+  \node[above, font=\scriptsize] at (0.3,1.7) {momentopname};
+  \node[below, font=\scriptsize] at (0.3,-0.1) {momentopname};
+  \node[above, align=center, font=\scriptsize] at (2.2,1.7) {leest $A$, $B$:\\ beiden op wacht};
+  \node[below, align=center, font=\scriptsize] at (3.2,-0.1) {leest $A$, $B$:\\ beiden op wacht};
+  \node[above, font=\scriptsize] at (4.8,1.7) {schrijft $A$ = af};
+  \node[below, font=\scriptsize] at (5.8,-0.1) {schrijft $B$ = af};
+  \fill[omThm] (6.8,1.6) circle (2.5pt) node[above, font=\scriptsize] {commit};
+  \fill[omThm] (8.3,0) circle (2.5pt) node[below, font=\scriptsize] {commit};
+  \draw[-{Stealth}, dashed, omThm] (2.4,1.45) -- (5.7,0.15);
+  \draw[-{Stealth}, dashed, omThm] (3.2,0.15) -- (4.8,1.45);
+\end{tikzpicture}
+\par\smallskip{\small Write skew onder \omterm{def:b3:transactions-and-recovery:mvcc}{snapshotisolatie}. Elke transactie leest de snapshot die bij haar start is genomen, dus geen van beide ziet de schrijfactie van de ander; de geschreven items zijn verschillend, dus committen beide. De gestippelde pijlen zijn de twee lees--schrijfantiafhankelijkheden: van de leesactie van $T_1$ op $B$ naar de schrijfactie van $T_2$ erop, en van de leesactie van $T_2$ op $A$ naar de schrijfactie van $T_1$; één in elke richting, en samen vormen zij de cykel die \omterm{def:b3:transactions-and-recovery:mvcc}{serialiseerbare snapshotisolatie} zoekt.}
+\end{omfigure}
+
+\omterm{def:b3:transactions-and-recovery:mvcc}{Snapshotisolatie} sluit de lost update uit maar laat write skew toe (oefening~\ref{exo:b3:transactions-and-recovery:12}). Fekete en zijn medeauteurs gaven in 2005 een theorie over wanneer een programma niet-serialiseerbaar kan draaien onder \omterm{def:b3:transactions-and-recovery:mvcc}{snapshotisolatie}, en over manieren om een programma zo te veranderen dat dat niet kan; Cahill, Röhm en Fekete toonden in 2008 aan dat write skew wordt voorkomen door gevaarlijke drietallen van gelijktijdige transacties te detecteren en af te breken, en hun methode werd het serializable-niveau van PostgreSQL~9.1. % ledger: b3:fekete-2005, b3:fekete-theory, b3:cahill-2008, b3:cahill-dangerous, b3:ssi-postgres
+De controle in \code{mvcc.py} is de eenvoudigste vorm van het idee: bij zijn eigen commit breekt een transactie af die antiafhankelijkheden heeft, zowel binnenkomend als uitgaand, met gelijktijdige transacties. Dat breekt vaker af dan nodig is, en het stopt write skew, maar het is niet volledig, omdat een transactie maar één keer wordt gecontroleerd, namelijk wanneer zij commit. Feketes read-only-anomalie glipt erdoorheen. $T_2$ leest twee rekeningen, $X = 0$ en $Y = 0$; $T_1$ stort 20 op $Y$ en commit; $T_3$ begint; $T_2$, die geen storting zag, haalt 10 van $X$ af met een boete van 1 en commit, omdat nog niemand $X$ heeft gelezen; $T_3$ leest $X = 0$ en $Y = 20$ en commit. De cykel $T_2 \to T_1 \to T_3 \to T_2$ heeft een schrijf--leesboog, en $T_2$, haar spilelement, was al gecommit voordat haar binnenkomende antiafhankelijkheid verscheen; geen seriële orde geeft $T_3$ dat beeld. Cahills methode houdt de vlaggen van gecommitte transacties bij en breekt hier $T_3$ af. Een test bij het hoofdstuk laat dit schema door \code{mvcc.py} lopen en stelt vast dat alle drie gecommit zijn.
+
+\section{Isolatieniveaus in de praktijk}\label{sec:b3:transactions-and-recovery:isolation}
+
+Een isolatieniveau benoemt de anomalieën die een database uitsluit (zie Boek~2). De niveaus corresponderen met de mechanismen van dit hoofdstuk. Read uncommitted zet helemaal geen leessloten. Read committed zet alleen voor de duur van elke lezing een leesslot, of leest een snapshot dat bij elke instructie wordt genomen. Repeatable read houdt lees- en schrijfsloten vast tot het einde van de transactie, maar zet geen slot op \omterm{def:b3:lexical-analysis:scanner}{bereiken}, zodat een herhaalde query een phantom row kan tegenkomen die er tussendoor is ingevoegd. % ledger: b3:repeatable-read-phantom
+Serializable vraagt meer: een slot op elke rij die een conditie kan omvatten, ook rijen die nog niet bestaan.
+
+\begin{definition}[Predicaatslot]\label{def:b3:transactions-and-recovery:isolation}
+Een \emph{predicaatslot}\index{predicaatslot} zet een slot op de verzameling rijen die aan een conditie voldoen, zoals \code{member_id = 41}, en niet op rijen bij naam: een insert of update die een rij oplevert die eraan voldoet, botst met het slot. Een slot zetten op het sleutelbereik van een index die de conditie dekt, is een goedkopere, grovere vorm ervan.
+\end{definition}
+
+Berenson en zijn medeauteurs bekritiseerden de definities van de SQL-standaard van 1992 aan de hand van \omterm{def:b3:transactions-and-recovery:mvcc}{snapshotisolatie}: zij vertoont geen van de anomalieën die de standaard verbiedt, en toch is zij niet serialiseerbaar. % ledger: b3:berenson-si
+Een niveau dat door een lijst verboden anomalieën wordt gedefinieerd, is dus zwakker dan de naam doet vermoeden.
+
+SQLite voert elke transactie serialiseerbaar uit: wat de ene verbinding wijzigt, is voor de andere onzichtbaar totdat zij commit. % ledger: b3:sqlite-serializable
+In de standaardmodus met rollback-journaal vergrendelt het de hele bestand. Lezers houden SHARED-sloten, een willekeurig aantal tegelijk; een toekomstige schrijver houdt het enkele RESERVED-slot vast terwijl hij de wijzigingen in het geheugen voorbereidt; om bij het commit het bestand te schrijven heeft hij het EXCLUSIVE-slot nodig, en hij wacht in PENDING tot de lezers klaar zijn. % ledger: b3:sqlite-locks
+Een gewone \code{BEGIN} start niets tot de eerste toegang, terwijl \code{BEGIN IMMEDIATE} meteen een schrijftransactie start en faalt met \code{SQLITE_BUSY} als een andere actief is. % ledger: b3:sqlite-begin
+In WAL-modus ziet een lezer daarentegen een snapshot van de database zoals die was toen haar lezing begon; lezers blokkeren de schrijver niet, en de schrijver blokkeert de lezers niet, maar er is steeds één schrijver tegelijk. % ledger: b3:sqlite-wal-snapshot
+Het onderstaande script stuurt vanuit één Python-programma stap voor stap twee verbindingen naar één bestand, met een busy-timeout van nul, zodat een stap die zou wachten meteen faalt en de uitvoering elke keer hetzelfde is.
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/sqlite_isolation.py}{30}{44}{Dezelfde stappen in beide journaalmodi: A werkt bij, B probeert te schrijven en leest daarna, A commit terwijl B leest.}\label{lst:b3:transactions-and-recovery:sqlite}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/sqlite_isolation.txt}{In rollback-journalmodus kan A niet committen zolang B zijn SHARED-slot vasthoudt, en commit nadat B klaar is. In WAL-modus commit A meteen, en B blijft 3 lezen uit zijn snapshot tot het einde.}\label{out:b3:transactions-and-recovery:sqlite}
+
+Sommige invarianten omspannen rijen: de bibliotheek staat toe dat een lid tegelijk hoogstens vijf boeken heeft uitgeleend. Elk programma dat boeken uitleent, zou die controle kunnen uitvoeren, maar de controle is veiliger in de database, waar geen programma haar kan vergeten.
+
+\begin{definition}[Trigger]\label{def:b3:transactions-and-recovery:trigger}
+Een \emph{trigger}\index{trigger} is een instructie die in de database is opgeslagen en automatisch wordt uitgevoerd voor of na elke invoeging, wijziging of verwijdering in een gegeven tabel, voor elke getroffen rij; zij kan de rij lezen via \code{NEW} en \code{OLD} en de instructie die haar activeerde afbreken.
+\end{definition}
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/trigger.sql}{4}{9}{Een \omterm{def:b3:transactions-and-recovery:trigger}{trigger} die een zesde uitlening aan hetzelfde lid weigert.}\label{lst:b3:transactions-and-recovery:trigger}
+
+\omoutput[1,18-40]{code/bachelor-3/23-transactions-and-recovery/outputs/trigger.txt}{Lid 41 leent vier boeken, dan een vijfde; de zesde wordt geweigerd, en de teller blijft op vijf.}\label{out:b3:transactions-and-recovery:trigger}
+
+\code{RAISE(ABORT, ...)} beëindigt de instructie met een fout, en de zesde rij wordt niet ingevoegd. % ledger: b3:sqlite-raise
+De \omterm{def:b3:transactions-and-recovery:trigger}{trigger} blijft de invariant bij gelijktijdige uitleningen alleen handhaven omdat SQLite serialiseerbaar is; onder \omterm{def:b3:transactions-and-recovery:mvcc}{snapshotisolatie} zouden twee uitleningen die uit dezelfde snapshot zijn geteld beide de controle kunnen doorstaan, opnieuw een write skew.
+
+\section{Write-ahead-logging en herstel}\label{sec:b3:transactions-and-recovery:recovery}
+
+De \omterm{def:b3:database-storage:buffer}{bufferpool} van \cref{ch:b3:database-storage} schrijft pagina's wanneer hij frames nodig heeft, niet wanneer transacties eindigen. Een pagina kan dus op de schijf terechtkomen met wijzigingen van een transactie die niet is gecommit (\emph{steal}), en de pagina's van een gecommitte transactie kunnen nog alleen in het geheugen staan (\emph{no force}). Na een crash bevat de schijf een mengsel, en een log moet zeggen hoe dat te herstellen is.
+
+\begin{definition}[Write-ahead-log, undo-record, redo-record, logvolgnummer, checkpoint]\label{def:b3:transactions-and-recovery:wal}
+Een \emph{write-ahead-log}\index{write-ahead-log} is een alleen-toevoegbaar bestand met records die elke wijziging beschrijven, waarvan de records de schijf \omterm{def:b3:lexical-analysis:scanner}{bereiken} voordat de pagina's die zij beschrijven. Elk record heeft een \emph{logvolgnummer}\index{logvolgnummer} (LSN), dat langs het log oploopt, en elke pagina draagt de LSN van het laatste record dat erop is toegepast, haar page LSN. Een updaterecord bevat een \emph{redo-record}\index{redo-record}-deel, de nieuwe waarde om de wijziging te herhalen, en een \emph{undo-record}\index{undo-record}-deel, de oude waarde om haar ongedaan te maken; een compensatierecord, of CLR, legt een al uitgevoerde undo vast. Een \emph{checkpoint}\index{checkpoint} is een record van de actieve transacties met hun laatste LSN's, en van de \omterm{def:b3:database-storage:buffer}{vuile pagina}'s met voor elke pagina de LSN van haar eerste wijziging die nog niet op de schijf staat (haar recLSN), vanaf waar het herstel kan beginnen met lezen.
+\end{definition}
+
+Twee regels maken het log toereikend. De WAL-regel: een pagina gaat pas naar de schijf nadat elk logrecord dat haar beschrijft, is weggeschreven. De commitregel: een transactie is gecommit zodra haar commitrecord op de schijf staat, dus het log wordt tot dat record geleegd voordat de commit terugkeert. Het herstel volgt daarna de drie fasen van ARIES, het algoritme van Mohan, Haderle, Lindsay, Pirahesh en Schwarz dat in 1992 werd gepubliceerd, ontworpen voor steal en no force, en gebruikt door IBM Db2 en Microsoft SQL Server. % ledger: b3:mohan-1992, b3:aries-principles
+
+\begin{definition}[ARIES-herstel]\label{def:b3:transactions-and-recovery:aries}
+\emph{Analyse} leest het log vanaf het laatste \omterm{def:b3:transactions-and-recovery:wal}{checkpoint} en reconstrueert de tabel van de transacties die actief waren bij de crash, de \emph{verliezers}, en de tabel van \omterm{def:b3:database-storage:buffer}{vuile pagina}'s. \emph{Redo} herhaalt de geschiedenis: vanaf de kleinste recLSN past het elke update en CLR opnieuw toe waarvan de page LSN aangeeft dat zij niet op haar pagina staat, ook de records van de verliezers. \emph{Undo} rollt de verliezers terug, het nieuwste record eerst, en schrijft voor elke update die het ongedaan maakt een CLR; de \code{undo_next} van de CLR wijst naar het volgende record dat ongedaan moet worden gemaakt, zodat een CLR die later wordt tegengekomen nooit twee keer ongedaan wordt gemaakt.
+\end{definition}
+
+De minidatabase van \code{minidb.py} heeft acht items op vier pagina's, een \omterm{def:b3:database-storage:buffer}{bufferpool} met steal en no force, een log dat wordt geleegd volgens de WAL-regel en bij het commit, rollback met CLR's, en \omterm{def:b3:transactions-and-recovery:wal}{checkpoints}. Elke schrijfactie naar de gesimuleerde schijf, van een logrecord of van een pagina, is een gebeurtenis waarna de schijf wordt gekopieerd: een crash na die gebeurtenis laat precies die kopie achter.
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/minidb.py}{132}{166}{Undo: de records van de verliezers, het nieuwste eerst, elke update ongedaan gemaakt en als CLR gelogd; een crash tijdens het herstel wordt geïnjecteerd vóór een CLR.}\label{lst:b3:transactions-and-recovery:undo}
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/crash_all.py}{10}{33}{De workload: vijf transacties, twee gestolen pagina's, een \omterm{def:b3:transactions-and-recovery:wal}{checkpoint}, een rollback, twee commits; $T_4$ en $T_5$ committen nooit.}\label{lst:b3:transactions-and-recovery:workload}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/crash_all.txt}{Een crash na elk van de 23 schrijfacties naar de schijf, telkens hersteld: altijd de schrijfacties van de gecommitte transacties en geen andere. Vóór het herstel waren alleen de twee vroegste schijven juist. Een tweede crash tijdens undo, op elk van de 59 punten, herstelt ook.}\label{out:b3:transactions-and-recovery:crash}
+
+\begin{theorem}[Herstel is correct]\label{thm:b3:transactions-and-recovery:recovery}
+Laat transacties hun exclusieve sloten tot het einde vasthouden, zoals bij \omterm{def:b3:transactions-and-recovery:2pl}{strikte tweefasenvergrendeling}, en laat de WAL- en commitregels gelden. Na een crash op elk willekeurig moment zetten analyse, redo en undo elk item op de waarde van de laatste schrijfactie erop door een transactie wier commitrecord op de schijf staat, of op zijn beginwaarde als er geen is.
+\end{theorem}
+
+\begin{proof}
+\emph{Na redo bevat elke pagina het effect van elke duurzame update en CLR, in logvolgorde.} Een pagina op de schijf bevat het effect van de records met een LSN van ten hoogste haar page LSN, allemaal duurzaam door de WAL-regel. Een duurzaam record $r$ van pagina $P$ dat niet op de schijf staat, heeft $\mathit{lsn}(r)$ boven de page LSN van $P$, dus $P$ was vanaf $r$ vuil: ofwel stond $P$ in de tabel van \omterm{def:b3:database-storage:buffer}{vuile pagina}'s van het \omterm{def:b3:transactions-and-recovery:wal}{checkpoint} met een recLSN van ten hoogste $\mathit{lsn}(r)$, ofwel was zij schoon bij het \omterm{def:b3:transactions-and-recovery:wal}{checkpoint}, ligt $r$ later, en voegt de analyse $P$ toe met een recLSN van ten hoogste $\mathit{lsn}(r)$. Redo leest vanaf de kleinste recLSN, komt $r$ tegen en past die toe, omdat de page LSN van $P$ onder $\mathit{lsn}(r)$ ligt; records die al op de pagina staan, worden door dezelfde test overgeslagen. Records die bij de crash niet op de schijf stonden, hebben door de WAL-regel ook geen enkele pagina bereikt.
+
+\emph{Verliezers zijn precies de transacties met duurzame updates en zonder duurzaam commit- of endrecord.} Dit is wat de analyse berekent uit de tabel van het \omterm{def:b3:transactions-and-recovery:wal}{checkpoint} en de records daarna.
+
+\emph{Na undo heeft elk item zijn juiste waarde.} Neem een item $x$. Omdat exclusieve sloten tot het einde worden vastgehouden, komen de schrijfacties op $x$ in blokken, één transactie tegelijk, en elk blok eindigt bij het commit van die transactie of bij haar volledige rollback door CLR's voordat iemand anders $x$ schrijft. Na redo houdt $x$ de laatste duurzame schrijfactie erop. Behoort die schrijfactie tot een gecommitte transactie, of tot een rollback die al klaar is, dan is $x$ juist: een voltooide rollback herstelde de waarde van vóór het blok. Anders hoort het laatste blok bij een verliezer $L$, mogelijk al gedeeltelijk teruggerold. Undo volgt de keten van $L$ vanaf zijn laatste record; de \code{undo_next} van een CLR slaat de updates over die al ongedaan zijn gemaakt, en elke resterende update van $x$ wordt ongedaan gemaakt in aflopende LSN-volgorde, tot de waarde van vóór de eerste schrijfactie van $L$ op $x$ overblijft: de waarde die het vorige blok achterliet, die volgens hetzelfde argument juist is. Het ongedaan maken van meerdere verliezers, het nieuwste record eerst, vervlecht nooit verkeerd, omdat hun schrijfacties disjuncte items raken zolang zij actief zijn.
+\end{proof}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/recovery_trace.txt}{Het duurzame log bij crash 22, nadat pagina 3 is geschreven, de vier pagina's op de schijf en de drie fasen. Redo past opnieuw het ene record toe dat niet op de schijf staat, de gecommitte schrijfactie van $T_2$ op $d$; undo maakt $T_4$ en $T_5$ ongedaan.}\label{out:b3:transactions-and-recovery:trace}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=0.78cm, y=1cm, rec/.style={draw, minimum width=0.7cm, minimum height=0.55cm, inner sep=0pt}]
+  \foreach \i/\k in {1/u1,2/u2,3/u1,4/c1,5/e1,6/u3,7/u2,8/ck,9/u4,10/u3,11/clr,12/clr,13/e3,14/c2,15/e2,16/u5,17/u4} {
+    \node[rec] (r\i) at (\i,0) {\i};
+    \node[below=1pt of r\i] {\k};
+  }
+  \node[rec, fill=omDef!25] at (8,0) {8};
+  \draw[very thick, omThm] (17.55,-0.6) -- (17.55,0.6) node[above] {storing};
+  \draw[-{Stealth}, thick] (8,0.45) -- node[above] {analyse} (17,0.45);
+  \draw[-{Stealth}, thick, omDef] (1,1.3) -- node[above] {redo vanaf de kleinste recLSN, 1: alleen record 7 wordt opnieuw toegepast} (17,1.3);
+  \draw[omDef] (1,1.3) -- (1,0.3);
+  \draw[-{Stealth}, thick, omThm] (17,-0.75) to[bend left=40] (16,-0.75);
+  \draw[-{Stealth}, thick, omThm] (16,-0.75) to[bend left=12] node[below] {ongedaan maken: registraties 17 ($T_4$), 16 ($T_5$), 9 ($T_4$)} (9,-0.75);
+\end{tikzpicture}
+\par\smallskip{\small Het log van het herstelspoor, record voor record: $u_i$ een update door $T_i$, $c_i$ een commit, $e_i$ een end, \textit{ck} het \omterm{def:b3:transactions-and-recovery:wal}{checkpoint} (gearceerd), \textit{clr} de compensatierecords van de rollback van $T_3$. Analyse leest vanaf het \omterm{def:b3:transactions-and-recovery:wal}{checkpoint}, redo vanaf LSN 1, en undo loopt terug door de updates 17, 16 en 9 van de verliezers.}
+\end{omfigure}
+
+Het spoor laat ook zien waarom redo de geschiedenis van de verliezers herhaalt. Record 9, de schrijfactie van $T_4$ op $g$, staat al op schijf, en record 16 ook; als een van beide had ontbroken, had redo die opnieuw toegepast, zodat undo, die de oude waarden schrijft die $T_4$ en $T_5$ hebben gelogd, begint vanuit de toestand die het log beschrijft. Een redo die ze overslaat, zou hier prima werken, maar oefening~\ref{exo:b3:transactions-and-recovery:5} vindt de ene crash waarbij het overslaan van de CLR van een verliezer een verkeerde waarde achterlaat.
+
+\section{Oefeningen}\label{sec:b3:transactions-and-recovery:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:1}
+Teken de \omterm{def:b3:transactions-and-recovery:schedule}{precedentiegraaf} van elk schedule en zeg of het conflictserialiseerbaar is; zo ja, geef dan een equivalente seriële orde.\newline (a)~$R_1(A)\,R_2(B)\,W_1(B)\,W_2(A)$.\newline (b)~$R_1(A)\,W_1(A)\,R_2(A)\,R_1(B)\,W_1(B)\,W_2(B)$.\newline (c)~$R_2(A)\,R_1(B)\,W_2(A)\,R_3(A)\,W_1(B)\,W_3(B)\,R_2(B)$.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:2}
+Welke van deze schedules kan de scheduler voor \omterm{def:b3:transactions-and-recovery:2pl}{strikte tweefasenvergrendeling} van \cref{lst:b3:transactions-and-recovery:twopl} precies zo uitvoeren als geschreven, waarbij $C_i$ de commit van $T_i$ is? (a)~$R_1(A)\,R_2(A)\,W_1(B)\,W_2(C)\,C_1\,C_2$. (b)~$R_1(A)\,W_2(A)\,C_1\,C_2$. (c)~$W_1(A)\,C_1\,R_2(A)\,W_2(A)\,C_2$. (d)~het \emph{interleaved} schedule van \cref{out:b3:transactions-and-recovery:schedules} gevolgd door $C_1\,C_2$. Wat toont (d) over de stelling van \omterm{def:b3:transactions-and-recovery:2pl}{tweefasenvergrendeling}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:3}
+Benoem de anomalie die elk spoor laat zien, waarbij $x$ en $y$ bij het begin 10 zijn. (a)~$T_1$ schrijft $x = 20$; $T_2$ leest $x = 20$; $T_1$ voert een rollback uit. (b)~$T_1$ leest $x = 10$; $T_2$ schrijft $x = 20$ en doet een commit; $T_1$ leest $x = 20$. (c)~$T_1$ telt de rijen met \code{copies > 0}: 3; $T_2$ voegt zo'n rij in en doet een commit; $T_1$ telt opnieuw: 4. (d)~$T_1$ en $T_2$ lezen elk $x + y = 20$, wat minstens 10 moet blijven, en verlagen elk een ander item met 10; beide doen een commit.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:4}
+Voorspel, zonder naar \cref{out:b3:transactions-and-recovery:sqlite} te kijken, voor elke journalmodus welke stappen van \cref{lst:b3:transactions-and-recovery:sqlite} falen, en wat de drie lezingen van B teruggeven. Verklaar elke mislukking uit de sloten van SQLite, en waarom de commit van A alleen in één modus opnieuw wordt geprobeerd.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:5}
+\code{ex5_redo.py} herstelt met een redo-fase die alleen de records van gecommitte transacties opnieuw toepast, omdat de andere sowieso ongedaan worden gemaakt. Draai het op elk crashpunt van \cref{lst:b3:transactions-and-recovery:workload}. Bij welke crash gaat het mis, welk item is dan fout, en waarom? Waarom zou de snelkoppeling correct zijn als pagina's nooit gestolen werden?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:6}
+Schrijf \code{WaitDie}, een subklasse van de scheduler van \cref{lst:b3:transactions-and-recovery:twopl} waarvan \code{on_wait} \omterm{def:b3:transactions-and-recovery:deadlock}{wait-die} toepast, waarbij het nummer van een transactie haar tijdstempel is. Test op willekeurige programma's dat elke toegestane wacht een oudere transactie betreft die op een jongere wacht, en tel het aantal ordeningen van het doktersprobleem waarin het een transactie afbreekt.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:7}
+Toon aan dat het schedule met \emph{blinde schrijfacties} van \cref{out:b3:transactions-and-recovery:schedules} view-serialiseerbaar maar niet conflictserialiseerbaar is. Bewijs vervolgens dat elk conflictserialiseerbaar schedule view-serialiseerbaar is.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:8}
+Twee transacties lezen elk eerst en schrijven daarna de items $x_1, \ldots, x_k$ in deze volgorde. Tel met de hand hun serialiseerbare interleavings voor $k = 1$. Bewijs dat een interleaving precies dan conflictserialiseerbaar is wanneer bij elk item de twee operaties van de ene transactie allebei voor die van de andere komen, en dezelfde transactie op elk item als eerste komt. Tel met een programma voor $k \le 4$.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:9}
+Bewijs dat elk schedule dat door \omterm{def:b3:transactions-and-recovery:2pl}{strikte tweefasenvergrendeling} wordt geproduceerd herstelbaar is en geen \omterm{def:b3:transactions-and-recovery:2pl}{cascaderende abort} heeft.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:transactions-and-recovery:10}
+Bewijs dat \omterm{def:b3:transactions-and-recovery:deadlock}{wait-die} nooit een \omterm{def:b3:concurrency:deadlock}{deadlock} laat ontstaan, en dat als een afgebroken transactie herstart met haar oorspronkelijke tijdstempel, elke transactie uiteindelijk commit, onder de aanname dat elke transactie, zodra ze al haar sloten heeft, in eindige tijd eindigt. Geldt hetzelfde voor \omterm{def:b3:transactions-and-recovery:deadlock}{wound-wait}?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:transactions-and-recovery:11}
+Bewijs dat herstel \omterm{def:b3:file-systems:consistency}{idempotent} is bij crashes tijdens herstel: als het herstel zelf crasht na het schrijven van enkele CLR's, geeft een nieuw herstel vanuit het uitgebreide log hetzelfde resultaat als één ononderbroken herstel. \code{crash_all.py} controleert dit op 59 punten.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:transactions-and-recovery:12}
+Bewijs dat \omterm{def:b3:transactions-and-recovery:mvcc}{snapshotisolatie} nooit een lost update toestaat: twee gelijktijdige transacties die beide een item lezen en het daarna schrijven, kunnen niet beide committen. Toon met het schedule van de dokters aan dat het write skew toestaat. Bewijs vervolgens de voorwaarde achter \omterm{def:b3:transactions-and-recovery:mvcc}{serialiseerbare snapshotisolatie}: als een uitvoering onder \omterm{def:b3:transactions-and-recovery:mvcc}{snapshotisolatie} niet serialiseerbaar is, heeft een transactie één read-write-antiafhankelijkheid binnenkomend en één uitgaand, beide met gelijktijdige transacties.
+\end{exercise}
+
+\section{Weekendprobleem}\label{sec:b3:transactions-and-recovery:problem}
+
+\begin{problem}[{Weekendprobleem --- Twee doktoren op wacht in de kliniek van Brenmoor}]\label{pb:b3:transactions-and-recovery:1}
+De regel van de kliniek van Brenmoor is dat ten minste één van de twee doktoren, Alice en Bob, 's nachts op wacht is. Het rooster is een tabel met één rij per dokter. Een dokter die van wacht af wil, voert een transactie uit van vier stappen: lees de rij van Alice, lees de rij van Bob, zet de eigen rij op ‘niet op wacht’ als beide op wacht waren, en doe een commit. Op een avond vragen beide dokters op hetzelfde moment om van wacht af te gaan. Dit probleem doorloopt elke interleaving van de twee transacties onder meerdere protocollen en telt hoeveel nachten de regel wordt geschonden.
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/doctors.py}{18}{37}{Eén interleaving onder \omterm{def:b3:transactions-and-recovery:mvcc}{snapshotisolatie}; met \code{materialise} schrijven beide transacties ook één gedeelde rij.}\label{lst:b3:transactions-and-recovery:doctors}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/doctors.txt}{Elke interleaving van de twee transacties onder vier protocollen: hoe vaak niemand meer op wacht is, en hoe vaak een transactie wordt afgebroken.}\label{out:b3:transactions-and-recovery:doctors}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel I --- De invariant.}
+\begin{enumerate}
+  \item Schrijf de twee transacties als schedules van lees- en schrijfacties, $T_1$ voor Alice en $T_2$ voor Bob, waarbij de schrijfactie voorwaardelijk is.
+  \item Toon aan dat elke transactie op zich de regel handhaaft.
+  \item Toon aan dat beide seriële ordes de regel handhaven, en zeg wat elke dokter in elk ervan aantreft.
+  \item Hoeveel interleavings van de twee transacties zijn er, geteld als ordeningen van hun acht stappen?
+  \item Hoeveel daarvan zijn seriële interleavings?
+  \item Teken de \omterm{def:b3:transactions-and-recovery:schedule}{precedentiegraaf} van de interleaving $R_1(A)\,R_2(A)\,R_1(B)\,R_2(B)\,W_1(A)\,W_2(B)$. Is hij serialiseerbaar?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel II --- Elke interleaving.}
+\begin{enumerate}[resume]
+  \item Onder \omterm{def:b3:transactions-and-recovery:mvcc}{snapshotisolatie}, in welke interleavings ziet elke dokter dat beide op wacht zijn?
+  \item Waarom slaat first committer wins hier nooit aan?
+  \item Hoeveel interleavings schenden de regel onder \omterm{def:b3:transactions-and-recovery:mvcc}{snapshotisolatie}, volgens \cref{out:b3:transactions-and-recovery:doctors}? Verklaar dit getal.
+  \item Waarom schendt geen enkele interleaving de regel onder \omterm{def:b3:transactions-and-recovery:2pl}{strikte tweefasenvergrendeling}?
+  \item In welke interleavings ontstaat een \omterm{def:b3:concurrency:deadlock}{deadlock}, en hoeveel zijn er?
+  \item Waarom verlopen de andere interleavings zonder \omterm{def:b3:concurrency:deadlock}{deadlock}?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel III --- De anomalie.}
+\begin{enumerate}[resume]
+  \item Benoem de anomalie, en geef de twee read-write-antiafhankelijkheden van een geschonden nacht.
+  \item Waarom ziet de controle op dirty reads, non-repeatable reads en phantom reads van een isolatieniveau deze niet?
+  \item Zou SQLite in WAL-modus dit toestaan, met elke transactie gestart met een gewone \code{BEGIN}? Met \code{BEGIN IMMEDIATE}?
+  \item Hoe zou een \omterm{def:b3:transactions-and-recovery:trigger}{trigger} zoals \cref{lst:b3:transactions-and-recovery:trigger} onder \omterm{def:b3:transactions-and-recovery:mvcc}{snapshotisolatie} opgewassen zijn tegen deze anomalie?
+  \item Stel dat de regel gecontroleerd wordt met een query \code{count(*) WHERE on_call}, en dat een derde dokter kan worden ingevoegd. Welke anomalie zou een slot op de twee bestaande rijen missen?
+  \item Welk slot zou dit voorkomen?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel IV --- De oplossingen.}
+\begin{enumerate}[resume]
+  \item Materialiseer het conflict: beide transacties schrijven ook één gedeelde rij van het rooster. Waarom breekt \omterm{def:b3:transactions-and-recovery:mvcc}{snapshotisolatie} nu 68 interleavings af en schendt het er geen?
+  \item \omterm{def:b3:transactions-and-recovery:mvcc}{Serialiseerbare snapshotisolatie} breekt dezelfde 68 af zonder de extra rij. Welke transactie breekt \code{mvcc.py} af, en waarom?
+  \item Vergelijk met \omterm{def:b3:transactions-and-recovery:2pl}{tweefasenvergrendeling}: 48 afbrekingen. Waarom zijn het er minder?
+  \item Onder \omterm{def:b3:transactions-and-recovery:deadlock}{wait-die} telt oefening~\ref{exo:b3:transactions-and-recovery:6} er 52. Waarom meer dan 48?
+  \item Welke oplossing zou voor de kliniek de voorkeur verdienen, die deze transactie twee keer per nacht uitvoert?
+  \item Vat samen: hoeveel van de 70 interleavings breekt \omterm{def:b3:transactions-and-recovery:mvcc}{snapshotisolatie}, hoeveel breken de oplossingen, en wat kosten ze in afbrekingen?
+\end{enumerate}
+\end{problem}

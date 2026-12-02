@@ -1,0 +1,336 @@
+\chapter{Geheugenbeheer en afvalverzameling}\label{ch:b3:garbage-collection}
+
+Een C-programma vraagt geheugen op met \code{malloc} en geeft het terug met \code{free}; een Python-, Java- of Lisp-programma vraagt alleen, en iets anders beslist wanneer een blok opnieuw gebruikt kan worden. Dit hoofdstuk opent beide dozen. Het schrijft de \omterm{def:b3:garbage-collection:allocator}{toewijzer} achter \code{malloc} en meet hoe het vrije geheugen in stukken uiteenvalt; daarna beschrijft het de drie klassieke manieren om de blokken te vinden die een programma niet meer kan gebruiken (\omterm{def:b3:garbage-collection:refcount}{referentietelling}, traceren vanuit de wortels, en kopiëren), bewijst wat elk garandeert, en meet wat elk kost op een model van de server van de stad. Een laatste paragraaf vraagt wat een taal zonder verzamelaar, zoals Rust, in plaats daarvan betaalt.
+
+\begin{recall}
+De heap van het deel van jaar~1 is het gebied waaruit \code{malloc} blokken uitdeelt terwijl een programma loopt; \code{free} geeft er één terug. Een blok dat het programma niet meer kan \omterm{def:b3:lexical-analysis:scanner}{bereiken} maar nooit heeft vrijgegeven, is een geheugenlek; een pointer die wordt gebruikt nadat zijn blok is vrijgegeven, is hangend.
+\end{recall}
+
+\omimg{images/book5/b3-09-core-memory.jpg}{0.5\linewidth}{Een vlak van magnetisch kerngeheugen: 32 bij 32 ferrietringen op de kruisingen van de draden, elk met één bit, 1024 bits in totaal, of 128 byte. Programma's die lijsten en bomen opbouwen terwijl ze draaien, moeten geheugen hergebruiken: een compleet vlak bevat slechts acht van de cellen uit dit hoofdstuk.} % ledger: b3:core-plane-bits
+
+\section{Toewijzers}\label{sec:b3:garbage-collection:allocators}
+
+\begin{definition}[Toewijzer, vrijlijst, eerste pasvorm, beste pasvorm, grenslabel]\label{def:b3:garbage-collection:allocator}
+Een \emph{toewijzer}\index{toewijzer} beheert een gebied van geheugen: op verzoek deelt hij blokken uit en neemt hij ze weer terug. Zijn \emph{vrijlijst}\index{vrijlijst} is de verzameling van zijn vrije blokken, gevonden door alle blokken in adresvolgorde te doorlopen of door de vrije blokken zelf met elkaar te verbinden. Bij een verzoek neemt \emph{eerste pasvorm}\index{eerste pasvorm} het eerste vrije blok dat groot genoeg is, in adresvolgorde; \emph{beste pasvorm}\index{beste pasvorm} neemt het kleinste vrije blok dat groot genoeg is. Een \emph{grenslabel}\index{grenslabel} is een woord aan elk uiteinde van een blok dat de grootte vastlegt en of het in gebruik is.
+\end{definition}
+
+\Cref{lst:b3:garbage-collection:tags} legt de arena aan: de blokken bedekken hem van het ene einde tot het andere, zodat de grootte in de kop van een blok naar het volgende blok leidt, en de voet aan zijn einde laat het blok erna het begin van dit blok vinden. Een bezet woord aan elk uiteinde van de arena, de prologue en de epiloog, bespaart elke doorloop de controle op de grenzen.
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/arena.c}{1}{17}{\omterm{def:b3:garbage-collection:allocator}{Grenslabels}. Groottes zijn veelvouden van 16 byte, dus het laagste bit van een \omterm{def:b3:garbage-collection:allocator}{grenslabel} is vrij om aan te geven of het blok in gebruik is.}\label{lst:b3:garbage-collection:tags}
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/arena.c}{19}{40}{Een lege arena, en de twee plaatsingsstrategieën, elk een doorloop over de blokken.}\label{lst:b3:garbage-collection:fits}
+
+Een verzoek om $n$ byte heeft een blok nodig van $n$ plus twee \omterm{def:b3:garbage-collection:allocator}{grenslabels}, naar boven afgerond op 16 byte. Is het gekozen vrije blok groter, dan splitst de \omterm{def:b3:garbage-collection:allocator}{toewijzer} het en blijft het restant vrij; zou het restant zelfs de eigen labels en een beetje nuttige lading niet kunnen bevatten, dan neemt het verzoek het hele blok (zie \cref{lst:b3:garbage-collection:allocfree}).
+
+\begin{definition}[Fragmentation, samenvoeging van vrije blokken]\label{def:b3:garbage-collection:fragmentation}
+\emph{Interne fragmentatie}\index{interne fragmentatie} is geheugen binnen gebruikte blokken dat het programma niet had gevraagd: labels en afronding. \emph{Externe fragmentatie}\index{externe fragmentatie} is vrij geheugen dat is opgedeeld in blokken die te klein zijn voor een verzoek, hoewel hun totaal dat wel zou kunnen; we meten die als $1 - \text{grootste vrije blok}/\text{totaal vrij}$. \emph{Samenvoeging van vrije blokken}\index{samenvoeging van vrije blokken} voegt een vrijgegeven blok samen met de vrije blokken die er in het geheugen naast liggen, zodat geen twee vrije blokken elkaar raken.
+\end{definition}
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/arena.c}{48}{71}{Toewijzen met splitsing, en vrijgeven met samenvoeging aan beide kanten. De voet op $i - 1$ geeft de grootte van het vorige blok, zodat het begin ervan in constante tijd te vinden is.}\label{lst:b3:garbage-collection:allocfree}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1mm, y=1mm,
+  u/.style={draw, fill=omDef!25, minimum height=6mm, inner sep=0pt},
+  f/.style={draw, fill=white, minimum height=6mm, inner sep=0pt},
+  t/.style={draw, fill=black!20, minimum width=2mm, minimum height=6mm, inner sep=0pt}]
+  \newcommand{\blk}[4]{% x, width, style, label
+    \node[t, anchor=west] at (#1, 0) {};
+    \node[#3, anchor=west, minimum width=#2 mm - 4mm] at (#1 + 2, 0) {#4};
+    \node[t, anchor=west] at (#1 + #2 - 2, 0) {};}
+  \begin{scope}[yshift=12mm]
+    \node[anchor=east] at (-2, 0) {voor};
+    \blk{0}{24}{u}{used 96}
+    \blk{24}{20}{f}{free 64}
+    \blk{44}{24}{u}{freed: 96}
+    \blk{68}{28}{f}{free 128}
+    \blk{96}{20}{u}{used 64}
+  \end{scope}
+  \node[anchor=east] at (-2, 0) {na};
+  \blk{0}{24}{u}{used 96}
+  \blk{24}{72}{f}{free $64 + 96 + 128 = 288$}
+  \blk{96}{20}{u}{used 64}
+  \draw[->, >=Stealth, omThm] (56, 8.5) -- (56, 3.5);
+  \node[font=\scriptsize, text=omThm, anchor=west] at (57, 6) {\code{arena_free}: één label aan elk uiteinde};
+\end{tikzpicture}
+\par\smallskip{\small Vrijgeven van het middelste blok van 96 byte. Zijn buren aan beide kanten zijn vrij: de voet vlak ervoor geeft het begin van het blok van 64, en zijn eigen grootte geeft de kop van het blok van 128. De drie samen worden één blok van 288 byte; de grijze \omterm{def:b3:garbage-collection:allocator}{grenslabels} aan de twee uiteinden worden herschreven, de labels daartussen worden simpelweg vergeten.}
+\end{omfigure}
+
+Welke strategie minder fragmenteert, hangt af van het programma. \Cref{out:b3:garbage-collection:frag} laat één werklast met vaste seed lopen van 20\,000 stappen per strategie: 280 plekken, elk leeg of met een blok, worden willekeurig toegewezen en vrijgegeven, met meestal kleine verzoeken en één op de vijf een buffer van 400 tot 2\,000 byte, in een arena van 64~KiB.
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/frag.txt}{Eén werklast onder \omterm{def:b3:garbage-collection:allocator}{eerste pasvorm} en \omterm{def:b3:garbage-collection:allocator}{beste pasvorm}: de verzoeken waarvoor geen vrij blok groot genoeg was, en de arena aan het eind.}\label{out:b3:garbage-collection:frag}
+
+\omterm{def:b3:garbage-collection:allocator}{Beste pasvorm} weigerde 11 verzoeken en \omterm{def:b3:garbage-collection:allocator}{eerste pasvorm} 17, allemaal buffers van hooguit 2\,016 byte, hoewel er telkens minstens 6\,208 byte vrij was: \omterm{def:b3:garbage-collection:fragmentation}{externe fragmentatie}, geen tekort aan geheugen. \omterm{def:b3:garbage-collection:allocator}{Eerste pasvorm} eindigt met 17 vrije blokken van minder dan 64 byte, restjes die voor vrijwel elk verzoek te klein zijn. \omterm{def:b3:garbage-collection:fragmentation}{Interne fragmentatie} ligt onder 10~\%, de prijs van de labels en de afronding. Een echte \omterm{def:b3:garbage-collection:allocator}{toewijzer} houdt per grootteklasse een aparte \omterm{def:b3:garbage-collection:allocator}{vrijlijst} bij (\emph{gesegmenteerde lijsten}), zodat een klein verzoek nooit de grote blokken doorzoekt en blokken van dezelfde grootte bij elkaar staan; voor een verzoek van een gegeven klasse is de zoektijd constant.
+
+\section{Referentietelling}\label{sec:b3:garbage-collection:refcount}
+
+Vanaf dit punt roept het programma \code{free} niet meer aan: de runtime moet zelf uitzoeken wanneer een blok nooit meer gebruikt kan worden.
+
+\begin{definition}[Referentietelling]\label{def:b3:garbage-collection:refcount}
+\emph{Referentietelling}\index{referentietelling} slaat in elk object zijn \emph{referentieteller}\index{referentieteller} op, het aantal verwijzingen ernaar die door variabelen en door andere objecten worden vastgehouden. Elke kopie van een verwijzing verhoogt de teller van haar doel, elke overschreven of weggegooide verwijzing verlaagt hem, en een object waarvan de teller 0 bereikt, wordt meteen vrijgegeven, waarbij de tellers van de objecten waarnaar het verwijst worden verlaagd.
+\end{definition}
+
+CPython telt verwijzingen. \code{sys.getrefcount} toont een teller die één hoger is dan verwacht, omdat het eigen argument tijdens de uitvoering zelf een verwijzing is (zie \cref{lst:b3:garbage-collection:refcount}). % ledger: b3:py-getrefcount-plus-one
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/refcount.py}{1}{33}{Tellers die stijgen en dalen, een object dat wordt vrijgegeven op het moment dat zijn teller 0 bereikt, en een cykel die met tellen niet kan worden vrijgegeven.}\label{lst:b3:garbage-collection:refcount}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/refcount.txt}{\code{Dune} wordt vrijgegeven door \code{del a}, voordat de volgende regel loopt. \code{Emma} en \code{Ulysses} overleven het wegvallen van hun namen: elk houdt de teller van de ander op 1, totdat de cykelverzamelaar ze onbereikbaar vindt.}\label{out:b3:garbage-collection:refcount}
+
+De goede kant van tellen zit in de eerste helft van de uitvoer: geheugen komt terug op een bekend moment, in kleine stappen, zonder pauze. De slechte kant is de tweede helft: twee objecten die naar elkaar verwijzen, houden hun tellers voor altijd boven 0, of het programma ze nu kan \omterm{def:b3:lexical-analysis:scanner}{bereiken} of niet. CPython voegt daarom een traceerende verzamelaar voor cykels toe, het onderwerp van de volgende paragraaf, en \code{gc.collect} meldt het aantal onbereikbare objecten dat het vond. % ledger: b3:py-gc-collect-returns
+Tellen kent nog twee andere nadelen: elke toekenning van een verwijzing schrijft twee tellers bij, wat duur is wanneer meerdere threads objecten delen, en het vrijgeven van een lange lijst geeft zijn cellen achter elkaar vrij in één doorgang. \emph{Uitgestelde} telling negeert de verwijzingen die in lokale variabelen worden vastgehouden en controleert af en toe op nultellers; \emph{gewogen} telling verdeelt een gewicht over kopieën van een verwijzing, zodat het kopiëren ervan het doel niet aanraakt.
+
+\section{Traceren: markeren-en-vegen}\label{sec:b3:garbage-collection:tracing}
+
+\begin{definition}[Wortelverzameling, bereikbaar object, afval]\label{def:b3:garbage-collection:reachability}
+De \emph{wortelverzameling}\index{wortelverzameling} van een draaiend programma is de verzameling verwijzingen die het buiten de heap vasthoudt: in zijn variabelen, zijn registers en zijn aanroepstapel. Een object is \emph{bereikbaar}\index{bereikbaar object} als een pad van verwijzingen er vanuit een wortel naartoe leidt. Een heapobject dat niet bereikbaar is, is \emph{afval}\index{afval}: geen toekomstige stap van het programma kan het nog lezen.
+\end{definition}
+
+\omterm{def:b3:garbage-collection:reachability}{Afval} is een veilige benadering van ``nooit meer gebruikt'': een onbereikbaar object wordt zeker nooit gebruikt, terwijl een \omterm{def:b3:garbage-collection:reachability}{bereikbaar object} wel of niet gebruikt zal worden. Een verzamelaar geeft alleen \omterm{def:b3:garbage-collection:reachability}{afval} vrij, dus hij geeft nooit een object vrij dat het programma nog zal gebruiken.
+
+De verzamelaars van dit hoofdstuk beheren een heap van \emph{cellen} (\code{heap.h}), elk met een geheel getal en twee verwijzingen, wat genoeg is voor lijsten, bomen en willekeurige grafen. Hun programma is een model van de server van de stad (\code{server.h}): elk verzoek bouwt een lijst van kortlevend werk op, daarna een sessie, een lijst van enkele cellen die in een tabel van de meest recente sessies wordt bewaard, de wortels. Elke verwijzing die het programma over een toewijzing heen bewaart, staat in die tabel, want een toewijzing kan een verzamelronde starten.
+
+\begin{definition}[Afvalverzameling, markeren-en-vegen, tricolore invariant]\label{def:b3:garbage-collection:marksweep}
+\emph{Afvalverzameling}\index{afvalverzameling} is het automatisch vrijgeven van \omterm{def:b3:garbage-collection:reachability}{afval}. Een \emph{markeren-en-vegen}\index{markeren-en-vegen} verzamelaar markeert elk object dat vanuit de wortels \omterm{def:b3:garbage-collection:reachability}{bereikbaar} is, veegt daarna de hele heap en geeft elk object vrij dat niet gemarkeerd is. Tijdens het markeren is een object \emph{wit} als het nog niet is bereikt, \emph{grijs} als het is bereikt maar zijn verwijzingen nog niet zijn onderzocht, \emph{zwart} als het is bereikt en al zijn verwijzingen zijn onderzocht. De \emph{tricolore invariant}\index{tricolore invariant} zegt dat geen zwart object naar een wit verwijst.
+\end{definition}
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/marksweep.c}{24}{56}{Markeren met een expliciete stack: een grijze cel is een gemarkeerde cel die nog op de stack staat. Vegen bezoekt elke cel van de heap.}\label{lst:b3:garbage-collection:marksweep}
+
+\begin{theorem}[Markeren is correct]\label{thm:b3:garbage-collection:tricolour}
+De markeerlus van \cref{lst:b3:garbage-collection:marksweep} handhaaft de \omterm{def:b3:garbage-collection:marksweep}{tricolore invariant}, en hij eindigt met elke bereikbare cel zwart en elke andere cel wit.
+\end{theorem}
+
+\begin{proof}
+Grijze cellen zijn precies de cellen op de stack: een cel is gemarkeerd wanneer ze op de stack wordt gezet en wordt zwart wanneer ze eraf gehaald wordt en haar twee verwijzingen zijn onderzocht. Aan het begin is niets zwart. Eén iteratie haalt een grijze cel $c$ van de stack en onderzoekt haar verwijzingen; elke witte wordt gemarkeerd en op de stack gezet, en wordt daarmee grijs. Daarna is $c$ zwart en verwijst zij naar geen witte cel; geen andere zwarte cel is veranderd of heeft haar zwarte kleur verloren, want kleuren gaan alleen van wit naar grijs naar zwart. De invariant geldt dus na elke iteratie. Elke cel wordt hooguit één keer op de stack gezet, namelijk wanneer ze ophoudt wit te zijn, zodat de lus stopt, met een lege stack: geen grijze cel. Neem een bereikbare cel $x$ en een pad $r = x_0, x_1, \dots, x_k = x$ vanuit een wortel. $x_0$ is door de eerste lus grijs gemaakt, dus is zij aan het eind zwart. Als $x_i$ zwart is, is $x_{i+1}$ volgens de invariant niet wit, en niet grijs omdat er geen grijze meer over is: het is zwart. Met inductie is $x$ zwart. Omgekeerd wordt een cel alleen grijs wanneer ze vanuit een wortel of vanuit een grijze cel is bereikt, dus is elke gemarkeerde cel \omterm{def:b3:garbage-collection:reachability}{bereikbaar}.
+\end{proof}
+
+De invariant maakt het veilig om het markeren te laten verweven met het programma, het onderwerp van verzamelaars die naast het programma lopen: het programma mag verwijzingen veranderen terwijl het markeren aan de gang is, en het mag dan nooit een verwijzing naar een witte cel in een zwarte cel opslaan zonder de verzamelaar te waarschuwen (oefening~\ref{exo:b3:garbage-collection:11} komt dezelfde eis in een andere vorm tegen). De expliciete stack kan elke cel van de heap bevatten; een verzamelaar die zo'n stack niet kan veroorloven, markeert met een begrensde stack, en wanneer die overloopt, scant hij de heap opnieuw op gemarkeerde cellen waarvan de verwijzingen nog naar witte cellen wijzen.
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/ms_demo.txt}{De server op een heap van 3\,000 cellen: 150 sessies van 8 cellen, elk tot een cykel gesloten, en 24 cellen werk per verzoek. In de stabiele toestand markeert een verzamelronde de 1\,208 levende cellen en veegt de overige 1\,792 weg.}\label{out:b3:garbage-collection:ms}
+
+Elke sessie is een cykel, en de verzamelaar geeft ze toch vrij, want een cykel die geen wortel bereikt, is \omterm{def:b3:garbage-collection:reachability}{afval} net als elke andere cel. De kosten van één verzamelronde zijn het aantal bereikbare cellen voor het markeren plus de grootte van de hele heap voor het vegen; tussen twee verzamelrondes in wijst het programma de cellen toe die zijn geveegd.
+
+\section{Kopiërende en generatiegebaseerde verzameling}\label{sec:b3:garbage-collection:copying}
+
+\begin{definition}[Kopieerende verzamelaar, doorstuurwijzer]\label{def:b3:garbage-collection:copying}
+Een \emph{kopieerende verzamelaar}\index{kopieerende verzamelaar} verdeelt de heap in twee helften, de \emph{bronruimte}, waarin het programma cellen toewijst, en de \emph{doelruimte}, die leeg wordt gehouden. Een verzamelronde kopieert elke bereikbare cel uit de bronruimte naar de doelruimte, past elke verwijzing aan zodat die naar de kopieën wijst, en wisselt de rollen van de twee helften om. Wanneer een cel wordt gekopieerd, krijgt haar oude plaats een \emph{doorstuurwijzer}\index{doorstuurwijzer}, het adres van de kopie, zodat latere verwijzingen ernaar worden doorgestuurd in plaats van de cel twee keer te kopiëren.
+\end{definition}
+
+Cheneys algoritme doet dat breedte-eerst en zonder stack: de cellen die naar de doelruimte zijn gekopieerd, vormen de wachtrij. Twee indices lopen door de doelruimte: \code{next}, waar de volgende kopie komt, en \code{scan}, de eerste gekopieerde cel waarvan de verwijzingen nog niet zijn bijgewerkt. De cellen vóór \code{scan} zijn zwart, die tussen \code{scan} en \code{next} grijs, en cellen uit de bronruimte zonder \omterm{def:b3:garbage-collection:copying}{doorstuurwijzer} wit (zie \cref{lst:b3:garbage-collection:cheney}).
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/cheney.c}{22}{46}{Cheneys algoritme: stuur de wortels door, scan daarna de doelruimte tot de scanindex de vrije index inhaalt.}\label{lst:b3:garbage-collection:cheney}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=9mm, y=8mm, >=Stealth,
+  c/.style={draw, minimum width=8mm, minimum height=5mm, inner sep=0pt}]
+  \node[anchor=east] at (-0.6, 2) {van};
+  \foreach \n/\x/\col in {D/0/white, C/1/black!8, B/2/black!8, A/3/black!8, E/4/white} {
+    \node[c, fill=\col] (f\n) at (\x, 2) {};
+    \node[font=\tiny, above] at (f\n.north) {\n};
+  }
+  \node at (fA) {$\to 0$};
+  \node at (fB) {$\to 1$};
+  \node at (fC) {$\to 2$};
+  \node at (fD) {D};
+  \node at (fE) {\textcolor{black!50}{dood}};
+  \node[anchor=east] at (-0.6, 0) {naar};
+  \foreach \n/\x/\col in {A/0/black!45, B/1/black!20, C/2/black!20, e1/3/white, e2/4/white, e3/5/white}
+    \node[c, fill=\col] (t\n) at (\x, 0) {};
+  \node at (tA) {A}; \node at (tB) {B}; \node at (tC) {C};
+  \draw[->] (0.5, -0.9) node[below] {\code{scan}} -- (0.5, -0.3);
+  \draw[->] (2.5, -0.9) node[below] {\code{next}} -- (2.5, -0.3);
+  \draw[->, omThm, densely dashed] (fA.south) -- (tA.north);
+  \draw[->, omThm, densely dashed] (fB.south) -- (tB.north);
+  \draw[->, omThm, densely dashed] (fC.south) -- (tC.north);
+  \node[anchor=west, align=left] at (6, 0.9) {zwart: A (gescand)\\grijs: B, C (gekopieerd)\\wit: D (nog niet bereikt)};
+\end{tikzpicture}
+\par\smallskip{\small Cheneys algoritme op de graaf van oefening~\ref{exo:b3:garbage-collection:8}, nadat de wortel A was gekopieerd en gescand. De verwijzingen van A zijn doorgestuurd: B en C zijn gekopieerd en hun oude plaatsen bevatten \omterm{def:b3:garbage-collection:copying}{doorstuurwijzers} (naar cellen 1 en 2). E, \omterm{def:b3:garbage-collection:reachability}{afval}, wordt nooit aangeraakt. Als B daarna wordt gescand, wordt D naar cel 3 gekopieerd.}
+\end{omfigure}
+
+\begin{theorem}[Cheneys algoritme]\label{thm:b3:garbage-collection:cheney}
+Een verzamelronde kopieert elke vanuit de wortels bereikbare cel precies één keer, en geen andere, laat elke verwijzing naar de kopie van haar doel wijzen, en verricht werk evenredig met het aantal bereikbare cellen plus het aantal wortels.
+\end{theorem}
+
+\begin{proof}
+Een cel wordt alleen gekopieerd door \code{forward}, de eerste keer dat een verwijzing ernaar wordt doorgestuurd; de \omterm{def:b3:garbage-collection:copying}{doorstuurwijzer} die ze achterlaat, zorgt dat elke latere aanroep dezelfde kopie teruggeeft. Elke kopie wordt één keer gescand, wanneer \code{scan} haar passeert, en elk van haar twee verwijzingen wordt dan doorgestuurd, zodat de verzameling gekopieerde cellen gesloten is onder verwijzingen en de doelen van de wortels bevat: ze bevat elke bereikbare cel. Omgekeerd wordt een cel alleen gekopieerd wanneer een wortel of een gekopieerde cel ernaar verwijst, zodat elke gekopieerde cel \omterm{def:b3:garbage-collection:reachability}{bereikbaar} is. Elke verwijzing in de doelruimte en elke wortel is doorgestuurd, en wijst dus naar een kopie. Het werk bestaat uit één doorsturing per wortel en twee per gekopieerde cel, elk in constante tijd. \omterm{def:b3:garbage-collection:reachability}{Afval} wordt nooit onderzocht.
+\end{proof}
+
+Dit is de grote eigenschap van de \omterm{def:b3:garbage-collection:copying}{kopieerende verzamelaar}: de kosten hangen niet af van de hoeveelheid \omterm{def:b3:garbage-collection:reachability}{afval}. \Cref{out:b3:garbage-collection:cheney} draait de werklast van de server uit \cref{out:b3:garbage-collection:ms} onder die verzamelaar, op dezelfde 3\,000 cellen.
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/cheney_demo.txt}{Dezelfde werklast op een kopieerende heap van 3\,000 cellen, dus 1\,500 per helft. Een verzamelronde kopieert de levende cellen en niets anders.}\label{out:b3:garbage-collection:cheney}
+
+Op hetzelfde geheugen voert de \omterm{def:b3:garbage-collection:copying}{kopieerende verzamelaar} 211 verzamelrondes uit in plaats van 34, omdat het programma er maar de helft van heeft: na het kopiëren van 1\,204 levende cellen zijn er in de bronruimte nog maar 296 vrij. Het weekendprobleem geeft die helft een prijs: oefening~\ref{exo:b3:garbage-collection:10} bewijst dat met $L$ levende cellen in een heap van $H$ cellen de \omterm{def:b3:garbage-collection:copying}{kopieerende verzamelaar} $L/(H/2 - L)$ cellen per toegewezen cel kopieert.
+
+De meeste objecten sterven jong: de werklijst van een verzoek is \omterm{def:b3:garbage-collection:reachability}{afval} voordat het verzoek eindigt. \emph{Generatiegebaseerde} verzamelaars wedden op deze \emph{generatiehypothese}: door de jonge objecten vaak en de oude zelden te verzamelen, besteedt men weinig tijd aan objecten die overleven.
+
+\begin{definition}[Generatiegebaseerde verzameling, schrijfbarrière, onthouden verzameling]\label{def:b3:garbage-collection:generational}
+Een \emph{generatiegebaseerde verzamelaar}\index{generatiegebaseerde verzameling} wijst toe in een kleine \emph{kraamkamer} en verzamelt die alleen in een \emph{jonge verzameling}, die de overlevenden naar een oude generatie verplaatst (\emph{promotie}); een \emph{oude verzameling} verzamelt de hele heap. De \emph{onthouden verzameling}\index{onthouden verzameling} bevat de oude objecten die naar objecten in de kraamkamer kunnen verwijzen; een jonge verzameling behandelt ze als wortels. Een \emph{schrijfbarrière}\index{schrijfbarrière} is code die bij elke opslag van een verwijzing in een object wordt uitgevoerd; hier voegt ze het object toe aan de onthouden verzameling wanneer een oud object een verwijzing naar een jong object krijgt.
+\end{definition}
+
+Zonder de \omterm{def:b3:garbage-collection:generational}{onthouden verzameling} zou een jonge verzameling de hele oude generatie moeten doorlopen om de verwijzingen naar de kraamkamer te vinden, en zou ze niet langer jong zijn. In \code{gen.c} is een jonge verzameling de lus van Cheney, toegepast op alleen de kraamkamer, die kopieert naar het vrije einde van de oude generatie (zie \cref{lst:b3:garbage-collection:gen}); een verwijzing naar een oude cel blijft zoals ze is.
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/gen.c}{30}{58}{De twee onderdelen van Cheney in de \omterm{def:b3:garbage-collection:generational}{generatiegebaseerde verzamelaar}: \code{copy} verplaatst een cel alleen als ze jong is of tijdens een oude verzameling; een jonge verzameling begint bij de onthouden cellen en de wortels.}\label{lst:b3:garbage-collection:gen}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=10mm, >=Stealth,
+  c/.style={draw, circle, minimum size=5mm, inner sep=0pt, fill=white}]
+  \draw[fill=black!6] (0, 0) rectangle (6, 1.6);
+  \node[anchor=north west] at (0, 1.6) {oude generatie};
+  \draw[fill=omDef!10] (6.4, 0) rectangle (9, 1.6);
+  \node[anchor=north west] at (6.4, 1.6) {kraamkamer};
+  \node[c] (o1) at (1, 0.6) {};
+  \node[c] (o2) at (2.5, 0.6) {};
+  \node[c, fill=omThm!25] (o3) at (4.5, 0.6) {$s$};
+  \node[c] (y1) at (7.2, 0.6) {$y$};
+  \node[c, fill=black!30] (y2) at (8.3, 0.6) {};
+  \draw[->] (o1) -- (o2);
+  \draw[->, thick, omThm] (o3) to[bend left=15] (y1);
+  \node[font=\scriptsize, text=omThm] at (6.2, 1.85) {\code{gc_write}};
+  \node[draw, rounded corners, anchor=north, align=left] (rs) at (4.5, -0.5) {onthouden verzameling: $\{s\}$};
+  \draw[->, densely dashed] (rs.north) -- (o3.south);
+  \node[anchor=west] at (9.2, 0.6) {grijs: afval};
+  \draw[->] (-0.8, 1.2) node[left] {wortel} -- (o1);
+\end{tikzpicture}
+\par\smallskip{\small Twee generaties. De opslag van een verwijzing naar de jonge cel $y$ in de oude cel $s$ gaat via de \omterm{def:b3:garbage-collection:generational}{schrijfbarrière}, die $s$ toevoegt aan de \omterm{def:b3:garbage-collection:generational}{onthouden verzameling}. De volgende jonge verzameling begint bij de wortels en bij $s$, en promoveert dus $y$; de grijze cel, waar niets naar verwijst, wordt nooit onderzocht.}
+\end{omfigure}
+
+De hier gebruikte werklast heeft geen cyclische sessies, dus de server slaat nooit iets in een cel op nadat ze is aangemaakt: een nieuwe cel kan alleen naar oudere cellen verwijzen en de \omterm{def:b3:garbage-collection:generational}{onthouden verzameling} blijft leeg; oefening~\ref{exo:b3:garbage-collection:11} schrijft de barrière uit voor een programma dat wel opslaat. \Cref{out:b3:garbage-collection:gen} draait de werklast van het weekendprobleem, met 2\,000 levende cellen, onder de \omterm{def:b3:garbage-collection:generational}{generatiegebaseerde verzamelaar} met 12\,000 cellen in totaal.
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/gen_demo.txt}{De \omterm{def:b3:garbage-collection:generational}{generatiegebaseerde verzamelaar} met kraamkamers van 250 tot 2\,000 cellen: jonge en oude verzamelrondes, cellen die door jonge verzamelrondes worden gepromoveerd en door oude worden gekopieerd, en het totaal aantal kopieën per toegewezen cel.}\label{out:b3:garbage-collection:gen}
+
+De \omterm{def:b3:garbage-collection:copying}{kopieerende verzamelaar} kopieert op dezelfde 12\,000 cellen 0.492 cellen per toegewezen cel (zie hieronder \cref{out:b3:garbage-collection:pbcopy}); de generatiegebaseerde 0.390 tot 0.427. De winst is beperkt omdat de hypothese hier maar voor driekwart waar is: 4 van elke 16 cellen horen bij een sessie, die de volgende 500 verzoeken overleeft, zodat elke jonge verzamelronde ze promoveert, en de oude generatie raakt vol met sessies die daar sterven. Als vrijwel alles jong sterft, kopiëren jonge verzamelrondes vrijwel niets en is de winst groot; het programma beslist.
+
+\section{Geheugenveiligheid zonder verzamelaar}\label{sec:b3:garbage-collection:ownership}
+
+Het Rust uit het deel van jaar~2 geeft een waarde vrij wanneer haar enige eigenaar buiten zijn \omterm{def:b3:lexical-analysis:scanner}{bereik} komt, wat de compiler controleert: geen tellingen, geen tracering en geen pauze. Voor een waarde met meerdere eigenaars biedt Rust \code{Rc}, een pointer met \omterm{def:b3:garbage-collection:refcount}{referentietelling}, met de zwakte van elke telling: een cykel tussen \code{Rc}-pointers wordt nooit vrijgegeven. Het verhelpingsmiddel is \code{Weak}, een verwijzing die niet meetelt: \code{Weak::upgrade} geeft \code{None} terug zodra de waarde weg is (zie \cref{lst:b3:garbage-collection:rc}). % ledger: b3:rust-rc-cycle
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/rc_cycle.rs}{21}{44}{Twee leden die elkaars vriend zijn, worden nooit vrijgegeven. Een lid dat zijn sponsor vasthoudt met een \code{Weak}-pointer, houdt haar niet in leven.}\label{lst:b3:garbage-collection:rc}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/rc_cycle.txt}{Ann en Bob lekken: er wordt niets afgedrukt wanneer hun \omterm{def:b3:lexical-analysis:scanner}{bereik} eindigt. Cleo en Dan worden vrijgegeven zodra de laatste sterke telling van Cleo wegvalt.}\label{out:b3:garbage-collection:rc}
+
+De documentatie van Rust geeft de regel voor een boom: sterke pointers van een ouder naar zijn kinderen, zwakke van een kind terug naar zijn ouder. Een derde weg vermijdt het vrijgeven per object helemaal: een \emph{arena}, een gebied waarin een berekening vrij toewijst en dat in één stap wordt vrijgegeven wanneer de berekening eindigt, zoals een compiler dat doet met een volledige syntaxisboom. \Cref{tab:b3:garbage-collection:costs} vat samen wat elke strategie kost. % ledger: b3:rust-rc-cycle
+
+\begin{table}[ht]
+\centering\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{22mm}>{\raggedright\arraybackslash}p{28mm}>{\raggedright\arraybackslash}p{34mm}>{\raggedright\arraybackslash}p{22mm}>{\raggedright\arraybackslash}p{26mm}@{}}
+\hline
+strategie & kosten bij elke pointeropslag & kosten van vrijgeven & cykels & wanneer het geheugen vrijkomt \\
+\hline
+handmatig \code{free} & geen & constant per blok & de taak van de programmeur & wanneer het programma het zegt \\
+\hspace{0pt}\omterm{def:b3:garbage-collection:refcount}{referentietelling} & twee tellingen bijgewerkt & constant per object & lekt & meteen \\
+\omterm{def:b3:garbage-collection:marksweep}{markeren-en-vegen} & geen & levende objecten + hele heap & vrijgegeven & bij een verzamelronde \\
+kopieerend & geen & alleen levende objecten; de helft van het geheugen ongebruikt & vrijgegeven & bij een verzamelronde \\
+\hspace{0pt}generatiegebaseerd & een \omterm{def:b3:garbage-collection:generational}{schrijfbarrière} & levende jonge objecten, zelden oude verzamelrondes & vrijgegeven & bij een verzamelronde \\
+eigendom & geen (gecontroleerd door de compiler) & constant per object & onmogelijk zonder \code{Rc} & einde van het \omterm{def:b3:lexical-analysis:scanner}{bereik} van de eigenaar \\
+arena & geen & één stap voor de arena & vrijgegeven met de arena & wanneer de arena verdwijnt \\
+\hline
+\end{tabular}
+\caption{Wat elke manier om geheugen te beheren kost, en wanneer.}\label{tab:b3:garbage-collection:costs}
+\end{table}
+
+\begin{history}[Verzamelaars]
+Aan het begin staan twee artikelen uit 1960 over lijstverwerking: John McCarthy's \emph{Recursive functions of symbolic expressions and their computation by machine} in april, en George Collins's \emph{A method for overlapping and erasure of lists} in december. % ledger: b3:mccarthy-1960, b3:collins-1960
+C.~J.~Cheney publiceerde in november 1970 zijn niet-recursieve algoritme voor het compacteren van lijsten. % ledger: b3:cheney-1970
+Edsger Dijkstra, Leslie Lamport, A.~J.~Martin, C.~S.~Scholten en E.~F.~M.~Steffens publiceerden in 1978 on-the-fly \omterm{def:b3:garbage-collection:marksweep}{afvalverzameling}. % ledger: b3:dijkstra-onthefly-1978
+Henry Lieberman en Carl Hewitt beschreven in 1983 een realtime-afvalverzamelaar op basis van de levensduur van objecten, en David Ungar beschreef in 1984 generation scavenging. % ledger: b3:lieberman-hewitt-1983, b3:ungar-1984
+\end{history}
+
+\section{Oefeningen}\label{sec:b3:garbage-collection:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:1}
+Een arena bevat, in adresvolgorde, vrije blokken van 96, 48, 160 en 64 byte, gescheiden door bezette blokken, en daarna één groot vrij blok. Verzoeken van 40, 24, 130 en 80 byte komen in die volgorde binnen; elk heeft een blok nodig van zijn grootte plus 16 byte aan \omterm{def:b3:garbage-collection:allocator}{grenslabels}, afgerond op 16. Bepaal welk blok elk verzoek krijgt bij de \omterm{def:b3:garbage-collection:allocator}{eerste pasvorm} en bij de \omterm{def:b3:garbage-collection:allocator}{beste pasvorm}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:2}
+Bepaal, na \texttt{a = O(); b = a; c = [a, b]; d = \{\textquotesingle{}k\textquotesingle{}:\ a\}; del a; b = None; c.append(c[0]); d[\textquotesingle{}k\textquotesingle{}] = None}, de \omterm{def:b3:garbage-collection:refcount}{referentieteller} van het object en wat \code{sys.getrefcount(c[0])} afdrukt.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:3}
+Wortels: $r_1 \to A$ en $r_2 \to D$. Verwijzingen: $A \to B$, $B \to C$, $C \to A$, $E \to F$, $F \to E$, $G \to D$. Bepaal welke objecten \omterm{def:b3:garbage-collection:reachability}{afval} zijn, en welke daarvan \omterm{def:b3:garbage-collection:refcount}{referentietelling} vrijgeeft.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:4}
+In \cref{lst:b3:garbage-collection:rc} wordt de regel die Ann tot Bobs vriend maakt \code{*bob.sponsor.borrow_mut() = Rc::downgrade(&ann);}. Voorspel het eerste blok van de uitvoer.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:5}
+\code{exercises/ex5_sweep_bug.c} is \code{marksweep.c} met één regel weggelaten. Met de werklast uit \cref{out:b3:garbage-collection:ms} markeert het programma steeds minder cellen, veegt het steeds minder op en raakt het geheugen op tijdens verzoek 367. Zoek de regel en verklaar het verloop.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:6}
+Schrijf next fit: een plaatsingsbeleid voor \code{arena.c} dat elke zoektocht begint bij het blok waar de vorige stopte, en bij het eind weer vanaf het begin verdergaat. Verklaar waarom de opgeslagen positie na een \code{arena_free} onjuist kan worden, en leg uit hoe de positie juist blijft.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:7}
+Bewijs met de \omterm{def:b3:garbage-collection:marksweep}{tricolore invariant} dat na \code{mark} en \code{sweep} de \omterm{def:b3:garbage-collection:allocator}{vrijlijst} precies de cellen bevat die eerder \omterm{def:b3:garbage-collection:reachability}{afval} of vrij waren, en dat elke cel weer wit is.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:8}
+De heap bevat de cellen D, C, B, A, E, in die volgorde toegewezen, met $A \to B, C$; $B \to D, A$; $C \to D$; $E \to A$. Alleen A is een wortel. Geef in volgorde de cellen die het algoritme van Cheney kopieert, met de nieuwe waarde van elke verwijzing.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:9}
+Zoek een korte reeks verzoeken op een arena met twee vrije blokken van 2\,000 en 1\,504 byte, in die volgorde, die de \omterm{def:b3:garbage-collection:allocator}{eerste pasvorm} volledig bedient maar de \omterm{def:b3:garbage-collection:allocator}{beste pasvorm} niet.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:garbage-collection:10}
+Een programma houdt precies $L$ cellen levend en blijft eindeloos cellen toewijzen, in een kopieerende heap van $H$ cellen met $H/2 > L$. Bewijs dat de verzamelaar in de stationaire toestand $L/(H/2 - L)$ cellen per toegewezen cel kopieert. Bepaal wat de analoge kosten van \omterm{def:b3:garbage-collection:marksweep}{markeren-en-vegen} zijn, waarbij één eenheid wordt geteld per gemarkeerde cel en één per geveegde cel.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:garbage-collection:11}
+Schrijf \code{gc_write(c, k, v)} voor \code{gen.c}, een schrijfactie van de verwijzing $v$ naar veld $k$ van cel $c$, met een \omterm{def:b3:garbage-collection:generational}{schrijfbarrière}. Test dat een oude cel die een verwijzing naar een jonge cel krijgt die jonge cel bij een jonge verzameling in leven houdt, en dat de jonge cel zonder de barrière verloren gaat.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:garbage-collection:12}
+Bewijs dat \omterm{def:b3:garbage-collection:refcount}{referentietelling} precies de afvalobjecten vrijgeeft die niet \omterm{def:b3:garbage-collection:reachability}{bereikbaar} zijn vanuit een cykel van afvalobjecten.
+\end{exercise}
+
+\section{Weekendprobleem}\label{sec:b3:garbage-collection:problem}
+
+\begin{problem}[{Weekendprobleem --- Het kiezen van de heapgrootte van de server van de stad}]\label{pb:b3:garbage-collection:1}
+De server van de stad bewaart de sessies van de laatste 500 verzoeken, elk 4 cellen; elk verzoek bouwt bovendien 12 cellen werk op die ermee verdwijnen (zie \cref{lst:b3:garbage-collection:server}). Hoeveel geheugen moet de server krijgen? \Cref{out:b3:garbage-collection:pbcopy} draait 20\,000 verzoeken onder de \omterm{def:b3:garbage-collection:copying}{kopieerende verzamelaar} voor heaps van $H$ cellen, van 2.5 tot 16 keer de levende data $L$; \cref{out:b3:garbage-collection:pbms} doet hetzelfde onder \omterm{def:b3:garbage-collection:marksweep}{markeren-en-vegen}.
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/server.h}{24}{35}{Eén verzoek van de server: werk, en daarna een sessie die de oudste vervangt.}\label{lst:b3:garbage-collection:server}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/pb_copying.txt}{De \omterm{def:b3:garbage-collection:copying}{kopieerende verzamelaar}: \omterm{def:b3:garbage-collection:marksweep}{afvalverzamelingen}, gekopieerde cellen, gekopieerde cellen per toegewezen cel, en het model $L/(H/2 - L)$ met $L$ het gemiddelde aantal cellen dat door één \omterm{def:b3:garbage-collection:marksweep}{afvalverzameling} wordt gekopieerd.}\label{out:b3:garbage-collection:pbcopy}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/pb_marksweep.txt}{\omterm{def:b3:garbage-collection:marksweep}{Markeren-en-vegen} op dezelfde verzoeken: gemarkeerde en geveegde cellen, het werk per toegewezen cel (gemarkeerd plus de heap die bij elke \omterm{def:b3:garbage-collection:marksweep}{afvalverzameling} wordt geveegd), en het model $(L + H)/(H - L)$.}\label{out:b3:garbage-collection:pbms}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel I --- Levende data en toewijzing.}
+\begin{enumerate}
+\item Hoeveel cellen zijn levend nadat 500 verzoeken zijn verwerkt, en hoeveel er hooguit nog bij komen terwijl een verzoek bezig is?
+\item Hoeveel cellen wijst één verzoek toe, en welk deel ervan is tegen het eind van het volgende verzoek \omterm{def:b3:garbage-collection:reachability}{afval}?
+\item Hoeveel byte is levend als cellen 16 byte groot zijn? Hoeveel byte wijst de server toe over de 20\,000 verzoeken?
+\item Waarom ligt het aantal cellen dat bij een \omterm{def:b3:garbage-collection:marksweep}{afvalverzameling} wordt gekopieerd dicht bij $L$, maar niet altijd precies gelijk eraan?
+\item De generatiehypothese: welk deel van de cellen sterft voordat 16 cellen meer zijn toegewezen? En voordat 8\,000?
+\item Waarom moet de werklijst die wordt opgebouwd een wortel zijn?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel II --- Het kopieermodel.}
+\begin{enumerate}[resume]
+\item Hoeveel cellen kan het programma na een \omterm{def:b3:garbage-collection:marksweep}{afvalverzameling} toewijzen voordat de volgende komt?
+\item Leid de kosten af, uitgedrukt in $L/(H/2 - L)$ gekopieerde cellen per toegewezen cel.
+\item Wat gebeurt er met de kosten naarmate $H$ naar $2L$ nadert? Wat is de kleinste heap die nog werkt?
+\item Toon aan dat voor $H$ veel groter dan $L$ de kosten dicht bij $2L/H$ liggen, zodat het verdubbelen van de heap de kosten halveert.
+\item Welke heap geeft bij $L = 2\,000$ één gekopieerde cel per toegewezen cel?
+\item Ook het geheugen dat het programma nooit gebruikt, vormt een kostenpost. Welk deel van een kopieerende heap bevat levende data bij $H = 4L$?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel III --- Gemeten.}
+\begin{enumerate}[resume]
+\item Controleer het model aan de kolom met metingen voor $H = 2.5L$ en $H = 8L$.
+\item Waarom ligt de gemeten waarde bij grote $H$ iets onder het model? (Kijk naar het aantal \omterm{def:b3:garbage-collection:marksweep}{afvalverzamelingen}.)
+\item Hoeveel \omterm{def:b3:garbage-collection:marksweep}{afvalverzamelingen} zou $H = 32L$ volgens het model nodig hebben?
+\item Met welke factor daalt het werk van $H = 4L$ naar $H = 8L$? En van $8L$ naar $16L$?
+\item Het totale aantal kopieën bij $H = 16L$ is precies 22 keer 2\,000. Verklaar dat.
+\item Als het kopiëren van een cel 20~ns kost, hoeveel tijd besteedt de verzamelaar dan bij $H = 2.5L$ en bij $H = 6L$ over de 20\,000 verzoeken?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel IV --- Markeren-en-vegen vergeleken.}
+\begin{enumerate}[resume]
+\item Leid het model $(L + H)/(H - L)$ af voor \omterm{def:b3:garbage-collection:marksweep}{markeren-en-vegen}.
+\item Vergelijk de twee verzamelaars bij hetzelfde geheugen, $H = 4L$: welke verricht minder werk per cel, als een kopie en een veegstap gelijk worden geteld?
+\item Waarom daalt de kost van \omterm{def:b3:garbage-collection:marksweep}{markeren-en-vegen} nooit onder 1, hoe groot de heap ook wordt?
+\item Een veegstap is goedkoper dan een kopie: hij leest één cel en mag die aan de \omterm{def:b3:garbage-collection:allocator}{vrijlijst} koppelen. Als een veegstap een kwart van een kopie kost, welke verzamelaar wint dan bij $H = 4L$, en bij $H = 16L$?
+\item Wat levert de \omterm{def:b3:garbage-collection:copying}{kopieerende verzamelaar} in ruil voor de ongebruikte helft, naast snelheid?
+\item Vat samen: welke heapgrootte krijgt de server, en waarom?
+\end{enumerate}
+\end{problem}

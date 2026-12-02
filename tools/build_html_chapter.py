@@ -41,6 +41,8 @@ HTMLBOOK_DIR = Path(__file__).resolve().parent / "htmlbook"
 # KaTeX equivalents of the math macros in styles/onemath.sty (567-614).
 # \st is language-dependent and added per language below.
 KATEX_MACROS = {
+    # (AI books: \text{\textmu m}, micrometres in a formula)
+    "\\textmu": "µ",
     "\\N": "\\mathbb{N}",
     "\\Z": "\\mathbb{Z}",
     "\\Q": "\\mathbb{Q}",

@@ -1,0 +1,575 @@
+% Book 4, Year 2, chapter 2 -- Copying, moving and smart pointers.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 2.
+\chapter{复制、移动与智能指针}\label{ch:b2:cpp-copy-move}
+
+一个函数构造了一个包含一百万个读数的 vector 并将其返回。在 C 语言中，这个问题不会出现：函数
+返回一个指针，由调用者释放该内存块。在 C++ 中，vector 是按值返回的对象，而按值返回的对象
+原则上就是一个副本。下面的程序对此进行计数。其元素类型 \code{Tracked}（见
+\cref{sec:b2:cpp-copy-move:moving}）每当其一个值被复制或移动，就给一个全局计数器加一。
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/hook.cpp}{6}{26}{按值返回的一百万个
+值}\label{lst:b2:cpp-copy-move:hook}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/hook.txt}{返回时未复制任何内容；要求复制则复制了
+一百万个值。}\label{out:b2:cpp-copy-move:hook}
+
+返回 vector 既没有复制，也没有移动：调用者持有的元素，正是函数
+所构造的那些，地址也相同。写 \code{backup = r} 则复制了全部一百万个值。本章解释这两
+行：拥有内存的对象的复制应当如何进行，以及 C++ 如何在源对象即将销毁时转交其内存而非复制它，
+并说明标准\omterm{def:b2:cpp-copy-move:unique-ptr}{智能指针}如何表示堆对象的所有权。
+
+\begin{recall}
+\cref{ch:b2:cpp-classes-raii}：拥有资源的对象在\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}中获取资源，并在其
+\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}中释放其资源（RAII），直到本章为止，此类对象的复制都以 \code{= delete} 禁止。动态数组
+（第~3~册）用一块内存保存 $n$ 个元素，其容量为 $c \geq n$；容量已满时，它分配一个更大的块，并把
+$n$ 个元素搬过去，再释放旧块。容量加倍使追加的摊还代价为常量。
+\end{recall}
+
+\section{复制拥有内存的对象}\label{sec:b2:cpp-copy-move:copying}
+
+\begin{definition}[拷贝构造函数、拷贝赋值运算符]\label{def:b2:cpp-copy-move:copy}
+类 \code{T} 的\emph{拷贝构造函数}\index{拷贝构造函数}是\omterm{def:b2:cpp-classes-raii:constructor}{构造函数} \code{T(const T &)}：它
+由一个已有对象构造新对象，例如 \code{T b = a;}，或在 \code{a} 按值传递时。\emph{拷贝
+赋值运算符}\index{拷贝赋值运算符} \code{T &operator=(const T &)} 使已有对象获得
+另一对象的值，例如 \code{b = a;}。若类两者都未声明，编译器会自动生成它们，依次复制每个成员。
+\end{definition}
+
+对于成员为数和字符串的类，编译器的复制是正确的。对于持有裸
+指针（指向其所拥有的内存块）的类，它复制的是指针，而不是内存块。下面的 \code{Buffer} 拥有一个
+街道名的堆副本；它有\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}，复制则交给编译器生成。
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/shallow.cpp}{6}{26}{采用编译器生成复制操作的
+缓冲区}\label{lst:b2:cpp-copy-move:shallow}
+
+\omoutput[1-6,11-15,18-21,24-26]{code/bachelor-2/02-cpp-copy-move/outputs/shallow.txt}{AddressSanitizer：同一
+内存块被释放两次。}\label{out:b2:cpp-copy-move:shallow}
+
+由 \code{main} 输出的那一行缺失：检测工具终止程序时，输出流尚未
+被清空。报告本身是准确的：第 22 行为 \code{a} 分配的内存块，被第 26 行调用的\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}释放，
+即 \code{b} 的\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}（它先被销毁），随后又被下一个\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}（\code{a} 的）再次释放。不用
+检测工具时，两次释放同一内存块属于未定义行为，实际中会破坏分配器的列表，并导致错误
+出现在远离原因之处。
+
+\begin{definition}[浅拷贝、深拷贝]\label{def:b2:cpp-copy-move:deep}
+对象的\emph{浅拷贝}\index{浅拷贝}只复制其指针，使副本与原对象共享
+它们所指向的内存块。\emph{深拷贝}\index{深拷贝}为副本分配新的内存块，并复制其
+内容，使两个对象互不共享，各自可以单独修改或释放自己的内存块。
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\node[font=\footnotesize\bfseries, anchor=west] at (-0.4,2.1) {浅拷贝};
+\foreach \o/\y in {a/1.2, b/0} {
+  \node[cell, minimum width=1.1cm] (\o n) at (0.6,\y) {12};
+  \node[cell, minimum width=1.1cm, right=0mm of \o n] (\o p) {$\bullet$};
+  \node[anchor=east] at (0,\y) {\texttt{\o}};
+}
+\node[draw, fill=omThm!10, minimum width=2.8cm, minimum height=7mm, font=\ttfamily\scriptsize] (blk) at (4.6,0.6) {港口路\textbackslash 0};
+\draw[ptr] (ap.center) -- (blk.west);
+\draw[ptr] (bp.center) -- (blk.west);
+\node[font=\scriptsize, text=omThm, align=left, anchor=north] at (4.6,0.1) {同一内存块，两个所有者：\\ 被释放两次};
+\begin{scope}[xshift=7.6cm]
+\node[font=\footnotesize\bfseries, anchor=west] at (-0.4,2.1) {深拷贝};
+\foreach \o/\y in {a/1.2, b/0} {
+  \node[cell, minimum width=1.1cm] (\o n) at (0.6,\y) {12};
+  \node[cell, minimum width=1.1cm, right=0mm of \o n] (\o p) {$\bullet$};
+  \node[anchor=east] at (0,\y) {\texttt{\o}};
+  \node[draw, fill=omMeth!10, minimum width=2.8cm, minimum height=7mm, font=\ttfamily\scriptsize] (blk\o) at (4.3,\y) {港口路\textbackslash 0};
+  \draw[ptr] (\o p.center) -- (blk\o.west);
+}
+\end{scope}
+\end{tikzpicture}
+\par\smallskip{\small 两个 \code{Buffer} 对象在 \code{Buffer b = a;} 之后的状态。每个对象保存
+文本的长度 12，以及一个指向 13 字节内存块的指针。左图为编译器的复制：两个指针指向
+同一内存块。右图为分配内存的\omterm{def:b2:cpp-copy-move:copy}{拷贝构造函数}：每个对象各自拥有其内存块。}
+\end{omfigure}
+
+修正办法是手工编写\omterm{def:b2:cpp-copy-move:copy}{拷贝构造函数}和\omterm{def:b2:cpp-copy-move:copy}{拷贝赋值运算符}。\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}为自己分配一块内存，
+并复制其中的字符；赋值运算符则按\cref{sec:b2:cpp-copy-move:value}所述的形式编写。
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/buffer.hpp}{7}{32}{采用\omterm{def:b2:cpp-copy-move:deep}{深拷贝}的
+缓冲区}\label{lst:b2:cpp-copy-move:buffer}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/deep_copy.txt}{三个缓冲区、三个内存块；检测工具
+没有报错。}\label{out:b2:cpp-copy-move:deep-copy}
+
+修改 \code{b} 没有影响 \code{a}，检测工具也没有发现问题。这里编写的三个函数，
+即\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}、\omterm{def:b2:cpp-copy-move:copy}{拷贝构造函数}和\omterm{def:b2:cpp-copy-move:copy}{拷贝赋值运算符}，必须成套出现：需要其中之一的类几乎总需要全部三个，
+因为会释放资源的\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}意味着一个裸资源，而逐成员复制会使其被共享。
+这就是\emph{三法则}，\cref{sec:b2:cpp-copy-move:rules}对其加以补充。
+
+\section{值语义}\label{sec:b2:cpp-copy-move:value}
+
+\begin{definition}[值语义、引用语义]\label{def:b2:cpp-copy-move:value-semantics}
+若一个类型的对象的副本是新的、独立的对象，且具有相同的值，则称该类型具有\emph{值语义}\index{值语义}：
+修改其一绝不会改变另一个，如 \code{int}、\code{std::string} 以及
+\cref{lst:b2:cpp-copy-move:buffer}中的 \code{Buffer}。若复制对象得到的是同一底层数据的第二个名字，则
+称该类型具有\emph{引用语义}\index{引用语义}，如指针，或 Python 中的每个
+对象。
+\end{definition}
+
+C++ 标准库使其容器具有\omterm{def:b2:cpp-copy-move:value-semantics}{值语义}，而拥有内存的类除非有理由不这样做，否则也应如此。
+\cref{lst:b2:cpp-copy-move:buffer}中的赋值有其自己的模式，
+名称取自它的两个步骤。
+
+\begin{method}[复制并交换]\label{met:b2:cpp-copy-move:copy-and-swap}
+为拥有资源的类编写 \code{T &operator=(const T &o)}，其做法是：
+\begin{enumerate}
+\item 借助复制\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}，制作局部副本 \code{tmp}，其内容取自 \code{o}（所有可能失败的工作都在此步完成，
+且在触碰 \code{*this} 之前完成）；
+\item 用不会抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}的操作交换 \code{*this} 与 \code{tmp} 的成员（即对
+指针与数值使用 \code{std::swap}）；
+\item 返回 \code{*this}；函数结束时，\code{tmp} 被销毁，并释放旧的资源。
+\end{enumerate}
+\end{method}
+
+\begin{proposition}[复制并交换具有强保证]\label{prop:b2:cpp-copy-move:copy-and-swap}
+由\cref{met:b2:cpp-copy-move:copy-and-swap}所写的赋值提供强保证：若它抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}，
+目标对象保持不变。当源与目标为同一对象时，它同样正确。
+\end{proposition}
+
+\begin{proof}
+只有第 1 步可能抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}，因为指针与整数的交换不会。若它抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}，复制\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}已自行清理
+（其已部分构造的成员被销毁，见\cref{ch:b2:cpp-classes-raii}），且尚无语句
+改变 \code{*this}：目标保持原值。若第 1 步成功，\code{tmp} 持有
+\code{o} 的值的一份独立副本；交换操作把该值交给 \code{*this}，并把旧资源交给 \code{tmp}，其\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}
+负责释放它们。当 \code{o} 即为 \code{*this} 时，第 1 步在任何内容被释放之前，
+将目标自身的值复制到新的块中，因此结果仍是该值。
+\end{proof}
+
+自赋值的情形并非纸上谈兵：\code{v[i] = v[j]} 在 $i = j$ 时即是一例；若赋值的写法是“释放我的块，分配一个新块，
+复制源的字符”，则在此情形下会读取已释放的内存
+（见\cref{exo:b2:cpp-copy-move:2}）。复制并交换的代价是：即使目标的块已足够大，
+仍要分配新的内存；标准容器在可能时会复用目标的内存，
+作为交换，它们的赋值并不承诺强保证。
+
+\section{移动}\label{sec:b2:cpp-copy-move:moving}
+
+\code{b = a} 在 \code{a} 之后仍会被使用时，其正确含义是复制。若源是即将被销毁的临时对象，
+复制其块再释放原对象便是徒劳：目标本可以直接接管
+该块。C++ 通过源表达式的种类来区分这两种情形。
+
+\begin{definition}[值类别、左值、右值]\label{def:b2:cpp-copy-move:rvalue}
+每个表达式都有\emph{值类别}\index{值类别}。\emph{左值}\index{左值}指名一个
+比该表达式存活更久的对象：如变量 \code{a}、\code{*p}、\code{v[i]}。\emph{纯右值}计算出一个尚无任何名字持有的值：
+如 \code{42}、\code{x + y}、以值返回的调用 \code{f()}、\code{Buffer("Quay")}。\emph{将亡值}指名一个其资源可被取走的对象，
+如 \code{std::move(a)}。纯右值与将亡值
+合称为\emph{右值}\index{右值}。
+\end{definition}
+
+\begin{definition}[右值引用]\label{def:b2:cpp-copy-move:rvalue-reference}
+\emph{右值引用}\index{右值引用} \code{T &&} 是只能绑定到\omterm{def:b2:cpp-copy-move:rvalue}{右值}的引用。当
+函数对 \code{const T &} 与 \code{T &&} 进行重载时，以\omterm{def:b2:cpp-copy-move:rvalue}{左值}调用时选取前者，
+以\omterm{def:b2:cpp-copy-move:rvalue}{右值}调用时选取后者。\code{std::move(a)} 并不移动任何东西：它是把\omterm{def:b2:cpp-copy-move:rvalue}{左值} \code{a} 转换为将亡值的一次强制类型转换，
+这一转换告诉重载决议，\code{a} 可能会被清空。
+\end{definition}
+
+\begin{definition}[移动构造函数、移动赋值运算符、已被移动的对象]\label{def:b2:cpp-copy-move:move}
+\emph{移动构造函数}\index{移动构造函数} \code{T(T &&o)} 与\emph{移动赋值
+运算符}\index{移动赋值运算符} \code{T &operator=(T &&o)} 从\omterm{def:b2:cpp-copy-move:rvalue}{右值}构造或赋值，
+方法是接管 \code{o} 的资源而非复制它们。之后 \code{o} 即成为
+\emph{已被移动的对象}\index{已被移动的对象}：它必须仍然有效，即可以被销毁、可以被赋予新值；但其值是未指定的，
+除非其类另有文档说明。
+\end{definition}
+
+% ledger: b2:cpp11-move
+C++11 引入了\omterm{def:b2:cpp-copy-move:rvalue-reference}{右值引用}与移动。下方的 \code{Buffer} 同时具有复制\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}与\omterm{def:b2:cpp-copy-move:move}{移动构造函数}，
+二者各自打印一行信息以示身份；移动操作接管指针，并使源对象不再持有任何块。
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/move_demo.cpp}{14}{45}{复制、移动与
+两者皆非}\label{lst:b2:cpp-copy-move:move-demo}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/move_demo.txt}{移动之后，\code{a}
+变为空。}\label{out:b2:cpp-copy-move:move-demo}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\node[font=\footnotesize\bfseries, anchor=west] at (-0.5,1.9) {\texttt{Buffer c = std::move(a);} 之前};
+\node[anchor=east] at (0,1.0) {\texttt{a}};
+\node[cell, minimum width=1.0cm] (an) at (0.55,1.0) {9};
+\node[cell, minimum width=1.0cm, right=0mm of an] (ap) {$\bullet$};
+\node[draw, fill=omDef!10, minimum width=2.4cm, minimum height=7mm, font=\ttfamily\scriptsize] (blk) at (4.0,1.0) {磨坊巷\textbackslash 0};
+\draw[ptr] (ap.center) -- (blk.west);
+\begin{scope}[xshift=7.4cm]
+\node[font=\footnotesize\bfseries, anchor=west] at (-0.5,1.9) {之后};
+\node[anchor=east] at (0,1.0) {\texttt{a}};
+\node[cell, minimum width=1.0cm] (an2) at (0.55,1.0) {0};
+\node[cell, minimum width=1.0cm, right=0mm of an2, font=\ttfamily\scriptsize] (ap2) {空};
+\node[anchor=east] at (0,0) {\texttt{c}};
+\node[cell, minimum width=1.0cm] (cn) at (0.55,0) {9};
+\node[cell, minimum width=1.0cm, right=0mm of cn] (cp) {$\bullet$};
+\node[draw, fill=omDef!10, minimum width=2.4cm, minimum height=7mm, font=\ttfamily\scriptsize] (blk2) at (4.0,0) {磨坊巷\textbackslash 0};
+\draw[ptr] (cp.center) -- (blk2.west);
+\node[font=\scriptsize, text=black!60, anchor=north] at (4.0,-0.45) {同一块，新的所有者};
+\end{scope}
+\end{tikzpicture}
+\par\smallskip{\small 移动操作把 \code{a} 的两个成员复制到 \code{c} 中，再清空 \code{a}，使
+恰好有一个对象拥有该块。无需分配任何内存，其代价也不取决于文本的长度。}
+\end{omfigure}
+
+第三条语句根本没有打印任何\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}信息：\code{label} 返回纯\omterm{def:b2:cpp-copy-move:rvalue}{右值} \code{Buffer(t)}，而 C++17
+要求它直接在 \code{d} 中构造。
+
+\begin{definition}[复制省略]\label{def:b2:cpp-copy-move:elision}
+\emph{复制省略}\index{复制省略}是指对象直接在其最终位置被构造，从而省去一次
+复制或移动。自 C++17 起，当对象由同类型的纯\omterm{def:b2:cpp-copy-move:rvalue}{右值}初始化时，此做法得到保证：\code{T x =
+T(...)}、\code{T x = f()}（其中 \code{f} 返回纯\omterm{def:b2:cpp-copy-move:rvalue}{右值}），以及 \code{return T(...);}。当函数返回一个具名的
+局部对象时，编译器也可以（但并非必须）将其直接构造在调用者的对象中（即\emph{具名返回值
+优化}），若未如此，则返回时进行移动。
+\end{definition}
+
+% ledger: b2:cpp17-elision
+这是\cref{out:b2:cpp-copy-move:hook}的第一行：\code{make_readings} 按名字返回其局部向量 \code{v}，
+编译器把 \code{v} 直接构造在调用者的 \code{r} 中；若它没有这样做，返回时就会移动这个
+向量，而移动向量只复制三个指针，不触碰任何元素。第一行统计的是元素的复制与移动次数，因此它
+两种情况下读数相同：它只说明没有元素被复制，而不能说明两者中发生的是哪一种。因此在 C++ 中按值返回大对象开销很小，这是常见的
+写法。
+
+\begin{inpractice}[何时使用 std::move]
+书写 \code{std::move(x)} 仅适用于 \code{x} 是之后不再读取的具名对象的情形：把它传给一个
+会保留它的函数，或把它放入容器。不要书写 \code{return std::move(local);}：它把
+被返回的名字变成将亡值，这会禁止省略并强制发生一次移动。不要从 \code{const} 对象移动：
+\code{std::move} 给出 \code{const T &&}，它只能绑定到\omterm{def:b2:cpp-copy-move:copy}{拷贝构造函数}，因此所谓的“移动”会悄悄
+变成复制。
+\end{inpractice}
+
+会增长的向量面临同样的选择。当它把元素转移到更大的块中时，移动它们
+比复制更便宜。但若某次移动中途抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}，一部分元素已在新块中，另一部分
+已被移出而仍在旧块中，于是 \code{push_back} 的强保证就失效了。因此标准库只有在
+\omterm{def:b2:cpp-copy-move:move}{移动构造函数}声明为 \code{noexcept} 时才移动，否则进行复制。\code{Tracked} 是开头的那个类型，
+它有两个版本，两者只在这一个词上有所不同。
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/tracked.hpp}{9}{31}{统计复制与移动次数的值，共
+两个版本}\label{lst:b2:cpp-copy-move:tracked}
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/growth.cpp}{6}{20}{从
+空向量开始填充}\label{lst:b2:cpp-copy-move:growth}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/growth.txt}{同样的添加操作，在每次
+扩容时被移动或复制。}\label{out:b2:cpp-copy-move:growth}
+
+% ledger: b2:vector-nothrow-move
+每次添加都把其临时对象移入向量，因此每一行都有 $n$ 次移动。取 $n = 1000$ 时，容量依次为
+$1, 2, 4, \dots, 1024$，经 11 次扩容，共搬运 $1 + 2 + \dots + 512 = 1023$ 个元素：
+带 \code{noexcept} 时多出 1023 次移动，不带时则多出 1023 次复制。对任意增长因子，该次数都有界。
+
+\begin{proposition}[增长数组的搬运]\label{prop:b2:cpp-copy-move:growth-moves}
+数组一开始为空，通过追加接收 $n \geq 2$ 个元素。每当它装满时，就转移到一个容量
+至少为原来 $r$ 倍的块中，其中 $r > 1$ 为固定常数，并把全部元素搬过去。则搬运的元素总数
+小于 $\frac{r}{r-1}(n-1)$。对于\omterm{def:b2:cpp-copy-move:move}{移动构造函数}为
+\code{noexcept} 的元素，\code{std::vector} 的每次搬运都是移动，且绝不复制任何元素；否则
+每次搬运都是复制。
+\end{proposition}
+
+\begin{proof}
+设 $c_1 < c_2 < \dots < c_k$ 为数组装满并扩容时的容量；第 $j$ 次扩容搬运 $c_j$
+个元素。由 $c_{j+1} \geq r c_j$ 可得 $c_j \leq c_k / r^{k-j}$，且
+\[ \sum_{j=1}^{k} c_j \leq c_k \sum_{i=0}^{k-1} r^{-i} < c_k \cdot \frac{1}{1 - 1/r} = \frac{r}{r-1}\, c_k . \]
+最后一次扩容发生时，数组已装有 $c_k$ 个元素又接收了一个，所以 $c_k + 1 \leq n$，
+从而和式小于 $\frac{r}{r-1}(n-1)$。若没有发生扩容，则和为 $0$。最后一句说的是
+标准库的规则：当且仅当\omterm{def:b2:cpp-copy-move:move}{移动构造函数}不会抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}，或者
+不存在\omterm{def:b2:cpp-copy-move:copy}{拷贝构造函数}时，库才用\omterm{def:b2:cpp-copy-move:move}{移动构造函数}搬运。
+\end{proof}
+
+当 $r = 2$ 时，界为 $2(n-1)$；$n = 1000$ 时运行共做 1023 次搬运，小于 1998；$n = 1025$ 时则为 2047 次，
+小于 2048。当 $n$ 刚略大于 2 的幂时，界几乎可以取到（见\cref{exo:b2:cpp-copy-move:11}）。计入
+$n$ 次插入本身后，装满 $n$ 个元素的向量所需的元素操作少于 $3n$ 次，这正是
+开头回顾过的摊还常数代价，此时已精确计算。
+
+\section{零规则与五法则}\label{sec:b2:cpp-copy-move:rules}
+
+除普通\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}外，类还可以声明五个特殊成员：\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}、\omterm{def:b2:cpp-copy-move:copy}{拷贝构造函数}、
+\omterm{def:b2:cpp-copy-move:copy}{拷贝赋值运算符}、\omterm{def:b2:cpp-copy-move:move}{移动构造函数}和\omterm{def:b2:cpp-copy-move:move}{移动赋值运算符}。编译器会逐个成员地补写缺失的
+成员，其规则可归结为：声明\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}或拷贝操作，会阻止编译器
+生成移动操作（改用复制），而声明移动操作则会删除拷贝操作。
+
+\begin{definition}[零规则、五法则]\label{def:b2:cpp-copy-move:rules}
+\emph{零规则}\index{零规则}指：若类的所有成员都自行管理其资源（字符串、
+容器、\omterm{def:b2:cpp-copy-move:unique-ptr}{智能指针}），则该类不应声明五个特殊成员中的任何一个：编译器逐成员生成的版本是正确的。
+\emph{五法则}\index{五法则}指：若类自行管理某种资源，从而
+声明了五个特殊成员中的某一个，则应全部声明它们，每个都或显式编写，或写作 \code{= default} 或
+\code{= delete}。
+\end{definition}
+
+\begin{method}[应用零规则]\label{met:b2:cpp-copy-move:rule-of-zero}
+要使一个类具有正确的复制与移动：
+\begin{enumerate}
+\item 把每种资源放在一个已经拥有它的类型的成员中：\code{std::string}、\code{std::vector}、
+\code{std::unique_ptr}，或你自己按\omterm{def:b2:cpp-copy-move:rules}{五法则}只编写一次的小类；
+\item 在该类本身中不声明五个特殊成员中的任何一个；
+\item 检查结果：若每个成员都能复制，则该类能复制；若每个成员都能廉价移动，则该类也能廉价移动。
+\end{enumerate}
+\end{method}
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/rule_of_zero.cpp}{7}{30}{两个不声明任何
+特殊成员的类}\label{lst:b2:cpp-copy-move:rule-of-zero}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/rule_of_zero.txt}{复制为\omterm{def:b2:cpp-copy-move:deep}{深拷贝}，已被移动的向量
+为空，传感器已被移动。}\label{out:b2:cpp-copy-move:rule-of-zero}
+
+\code{Station} 无需任何代码即可正确地复制与移动，因为 \code{std::string} 和 \code{std::vector} 本身就能如此。
+\code{Sensor} 不能被复制，因为其中一个成员不能：只可移动的成员会使其所在的类也只可移动。
+被移动后的 \code{b.readings} 输出为 0，这是标准库向量留下的状态，
+但标准只保证其有效性。在五个特殊成员中，遵循\omterm{def:b2:cpp-copy-move:rules}{零规则}的类一个都不编写；\code{Buffer} 管理一块原始内存，
+是需要把五个全部编写一次的类（见\cref{exo:b2:cpp-copy-move:3}）。
+
+\section{智能指针}\label{sec:b2:cpp-copy-move:smart}
+
+在 C 语言中，函数返回的指针没有说明由谁释放该块内存。C++ 区分指针的两种
+含义：\emph{拥有型}指针，其持有者必须释放对象；另一种是普通指针或引用，它们
+仅指向由他人拥有的对象。拥有型指针是标准库中的对象。
+
+\begin{definition}[智能指针、唯一指针、唯一所有权]\label{def:b2:cpp-copy-move:unique-ptr}
+称\emph{智能指针}\index{智能指针}为这样一个类：它持有指向堆对象的指针，并在
+其\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}中释放该对象。\emph{唯一指针}\index{唯一指针} \code{std::unique_ptr<T>} 是其对象的\emph{唯一}
+所有者（\emph{唯一所有权}\index{唯一所有权}）：它不能被复制，可以被移动，
+移动会转移所有权并使源指针为空，其\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}在持有对象时删除该对象。
+\code{std::make_unique<T>(args)} 分配并构造该对象。
+\end{definition}
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/unique.cpp}{8}{30}{一个相册拥有的
+照片}\label{lst:b2:cpp-copy-move:unique}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/unique.txt}{每张照片
+在其所有者离开时被释放。}\label{out:b2:cpp-copy-move:unique}
+
+\code{std::unique_ptr} 只持有一个指针，别无其他，因此其代价与裸指针相同。下面这条规则很简短：
+应用程序代码中不再出现 \code{new} 与 \code{delete}。然而，有时一个对象会有多个所有者，
+而它们谁也不知道哪一个会最后结束：
+例如一张同时在两个相册中展示的照片，或是被若干请求持有的缓存页面。
+
+\begin{definition}[共享指针、共享所有权、弱指针]\label{def:b2:cpp-copy-move:shared-ptr}
+称\emph{共享指针}\index{共享指针} \code{std::shared_ptr<T>} 为某个对象的可能多个所有者之一
+（\emph{共享所有权}\index{共享所有权}）。该对象附有一个\emph{控制块}，用于统计其
+共享指针的个数：复制一个 \code{shared_ptr} 使计数加一，销毁或重置一个则使其减一，而
+使计数归零的所有者删除该对象。\emph{弱指针}\index{弱指针} \code{std::weak_ptr<T>} 指向由共享指针拥有的
+对象，但不被计为所有者；\code{lock()} 在对象仍存活时返回指向它的 \code{shared_ptr}，
+否则返回空指针。
+\end{definition}
+
+计数使\omterm{def:b2:cpp-copy-move:shared-ptr}{共享指针}的代价高于\omterm{def:b2:cpp-copy-move:unique-ptr}{唯一指针}（需要第二个块，并且每次
+复制时都要更新计数），此外它还有一个盲点。下面的程序中，一张照片拥有其相册，相册又拥有其封面照片。
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/shared_cycle.cpp}{7}{30}{相互拥有的
+相册与照片}\label{lst:b2:cpp-copy-move:shared-cycle}
+
+\omoutput[1-8,18-22,32-36]{code/bachelor-2/02-cpp-copy-move/outputs/shared_cycle.txt}{LeakSanitizer 报告两
+个无人可达的块。}\label{out:b2:cpp-copy-move:shared-cycle}
+
+两个\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}都没有输出。\code{main} 返回时，\code{a} 与 \code{p} 被销毁，各自的计数从
+2 降为 1，即由另一个对象持有的那一份。这一对之外已无任何东西指向它们，但二者都使
+对方的计数保持在零以上：计数只看所有者，不看它们是否可达。修复办法是让这条边的一个方向
+只观察、不拥有。照片需要知道其相册，但并不使相册保持存活。
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/weak_fix.cpp}{7}{34}{照片观察
+其相册}\label{lst:b2:cpp-copy-move:weak-fix}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/weak_fix.txt}{两个对象都已释放；照片目睹了
+其相册的销毁。}\label{out:b2:cpp-copy-move:weak-fix}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, box/.style={draw, rounded corners=2pt, minimum width=2.5cm, minimum height=1.1cm, align=center}]
+\node[font=\footnotesize\bfseries, anchor=west] at (-1.3,2.5) {两条拥有边};
+\node[box, fill=omDef!10] (A) at (0,1.2) {\texttt{Album} Coast\\[1pt] {\scriptsize 强 1，弱 0}};
+\node[box, fill=omThm!10] (P) at (3.8,1.2) {\texttt{Photo} pier\\[1pt] {\scriptsize 强 1，弱 0}};
+\draw[ptr, bend left=25] (A.north east) to node[above, font=\scriptsize] {封面} (P.north west);
+\draw[ptr, bend left=25] (P.south west) to node[below, font=\scriptsize] {相册} (A.south east);
+\node[font=\scriptsize, text=omThm, align=center] at (1.9,-0.4) {\texttt{main} 结束后：计数仍为 1，\\ 没有任何对象被释放};
+\begin{scope}[xshift=8.0cm]
+\node[font=\footnotesize\bfseries, anchor=west] at (-1.3,2.5) {一条弱边};
+\node[box, fill=omDef!10] (A2) at (0,1.2) {\texttt{Album} Coast\\[1pt] {\scriptsize 强 1，弱 1}};
+\node[box, fill=omThm!10] (P2) at (3.8,1.2) {\texttt{Photo} pier\\[1pt] {\scriptsize 强 2，弱 0}};
+\draw[ptr, bend left=25] (A2.north east) to node[above, font=\scriptsize] {封面} (P2.north west);
+\draw[ptr, dashed, black!60, bend left=25] (P2.south west) to node[below, font=\scriptsize] {相册（弱）} (A2.south east);
+\node[draw, dotted, font=\scriptsize] (va) at (-2.0,1.2) {\texttt{a}};
+\draw[ptr, black!60] (va.east) -- (A2.west);
+\node[draw, dotted, font=\scriptsize] (vp) at (5.8,1.2) {\texttt{p}};
+\draw[ptr, black!60] (vp.west) -- (P2.east);
+\node[font=\scriptsize, text=omMeth!80!black, align=center] at (1.9,-0.4) {\texttt{a} 离开：相册强计数为 0，已释放；\\ 然后 \texttt{p} 离开时照片被释放};
+\end{scope}
+\end{tikzpicture}
+\par\smallskip{\small 由 \code{make_shared} 创建的每个对象都带有一个控制块，用于统计其强所有者与
+弱观察者数。左：\code{a} 与 \code{p} 离开后，\cref{lst:b2:cpp-copy-move:shared-cycle} 中的环。
+右：在 \cref{lst:b2:cpp-copy-move:weak-fix} 的代码块中，\code{a} 与 \code{p} 仍然存在；虚线
+边不计数，因此相册随 \code{a} 一起销毁。}
+\end{omfigure}
+
+\begin{inpractice}[选择所有者]
+大多数对象应当恰好只有一个所有者，由 \code{std::unique_ptr} 或普通成员来表明。只有在
+生存期确属共享时才考虑使用 \code{std::shared_ptr}，并画出所有权图：图中每个环
+都必须含有一条弱边。回指父结点、观察者或缓存条目的指针是常见的候选。
+由父结点拥有的子结点甚至可以用裸指针回指父结点，因为父结点总比它活得更久。
+（见\cref{exo:b2:cpp-copy-move:9}）。第~5~册将回到引用计数这一管理内存的技术，以及它的
+替代方案。
+\end{inpractice}
+
+无论对象多大，移动只需复制几个指针；复制的时间则与数据量成正比。下面的
+程序对长度不断增大的 \code{double} 向量，分别测量这两种操作。
+
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/copy_vs_move.cpp}{16}{28}{计时的向量复制与移动，
+（\code{ns} 返回对其参数调用 \code{reps} 次的平均时间）}\label{lst:b2:cpp-copy-move:copy-vs-move}
+
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/copy_vs_move.txt}{作者笔记本电脑上的一次运行；数字
+每次运行都会不同。}\label{out:b2:cpp-copy-move:copy-vs-move}
+
+复制的时间随 $n$ 增长：向量能放进处理器的高速缓存时，每个元素从几百分之一纳秒增至约
+十分之一纳秒；放不进时约为半纳秒（见\cref{ch:b2:caches}）。移动的时间不论长度如何，都
+保持在两纳秒以下，因为它只复制三个指针并清空源对象。
+
+\section{练习}\label{sec:b2:cpp-copy-move:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:cpp-copy-move:1}
+使用 \cref{lst:b2:cpp-copy-move:tracked} 中的 \code{Tracked}，对 A 至 F 中的每一行说明它执行的是复制、移动，
+还是两者都不是，并给出程序打印的两个数。
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/exo_count.cpp}{7}{22}{逐行的复制与移动}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:cpp-copy-move:2}
+下面的类 \code{Text} 以最直接的方式编写了拷贝赋值。程序把一个对象赋给
+它自身。在 AddressSanitizer 下运行时，程序立即停止。解释该报告，然后用两种方法修正该赋值：一是加入自赋值检测，
+二是使用 \cref{met:b2:cpp-copy-move:copy-and-swap}。哪一种修正同时提供强保证？
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/exo_selfassign.cpp}{5}{32}{对自身的赋值}
+\omoutput[1-8]{code/bachelor-2/02-cpp-copy-move/outputs/run_selfassign.txt}{报告的开头。}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:cpp-copy-move:3}
+依\omterm{def:b2:cpp-copy-move:rules}{五法则}补全 \cref{lst:b2:cpp-copy-move:buffer} 中的 \code{Buffer}：增加一个 \code{noexcept}
+\omterm{def:b2:cpp-copy-move:move}{移动构造函数}，使源对象变空；并将\omterm{def:b2:cpp-copy-move:copy}{拷贝赋值运算符}替换为唯一一个
+赋值运算符 \code{operator=(Buffer o)}，其形参按值传递。解释为何这同一个函数既可作为\omterm{def:b2:cpp-copy-move:copy}{拷贝赋值运算符}，
+也可作为\omterm{def:b2:cpp-copy-move:move}{移动赋值运算符}。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:cpp-copy-move:4}
+向量每次装满时容量翻倍，初始容量为 1。精确数出它在
+接收 $n = 2^m$ 个元素，再接收 $n = 2^m + 1$ 个元素的过程中，被转移的元素个数。将二者分别与
+\cref{prop:b2:cpp-copy-move:growth-moves} 及 \cref{out:b2:cpp-copy-move:growth} 相核对。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-copy-move:5}
+对编号的八条语句，逐一说明 \code{W} 的哪个特殊成员会被调用，或说明没有任何成员被调用，并
+说明本章的哪条规则决定了这一结果。八条中有一条取决于编译器：是哪一条，
+另一编译器可能输出什么？
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/exo_which.cpp}{4}{28}{八条语句}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-copy-move:6}
+下面的程序本应为每天保存当天的任务列表。解释其输出。这是否为未定义行为？
+修正该循环，使每天都从相同的三项任务开始，并指出修正中哪一行执行了复制。
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/exo_after_move.cpp}{6}{18}{每天保存的任务列表}
+\omoutput{code/bachelor-2/02-cpp-copy-move/outputs/exo_after_move.txt}{输出。}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-copy-move:7}
+编写类模板 \code{UniquePtr<T>}，使其行为符合\cref{def:b2:cpp-copy-move:unique-ptr}：
+一个由 \code{T *} 构造的\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}，禁止复制，带 \code{noexcept} 的\omterm{def:b2:cpp-copy-move:move}{移动构造函数}及移动赋值（自我移动不得
+删除对象），并提供 \code{*}、\code{->}、\code{get}、\code{release}、\code{reset} 以及判空。测试
+一个包含一百个 \code{UniquePtr} 的向量，每个对象恰好被释放一次。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-copy-move:8}
+按\cref{exo:b2:cpp-copy-move:3}的形式再次证明\cref{prop:b2:cpp-copy-move:copy-and-swap}，其中
+形参按值传递。可能抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}的那次复制现在发生在何处？若它抛出\omterm{def:b2:cpp-classes-raii:exception}{异常}，目标对象
+为何仍保持不变？该函数同时提供的移动赋值是否给出强保证？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:cpp-copy-move:9}
+用结点表示一棵带名字的地点树（镇、街区、建筑），每个结点通过
+\code{std::vector<std::unique_ptr<Node>>} 拥有其子结点，并用原始指针 \code{Node *} 指向其父结点。编写 \code{add}、
+\code{path}（\code{town/west/mill}）以及 \code{move_child(i, to)}，后者将整棵子树移动到另一结点之下。
+为何此处使用原始父指针是安全的，而指向父结点的 \code{std::shared_ptr} 会造成泄漏？被移动的
+子树的地址是否会改变？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:cpp-copy-move:10}
+编写字符串类 \code{SmallString}，将不超过 15 个字符的字符串保存在对象内部的成员数组里，
+较长的字符串则放在堆中的一块内存里（即\emph{小缓冲区优化}）。为其实现五个特殊成员。当源对象较小时，
+\omterm{def:b2:cpp-copy-move:move}{移动构造函数}必须做什么，为何此时它并不比复制更便宜？测试复制与
+在小字符串与长字符串的每种组合之间进行的移动、自赋值，以及由它们组成的向量的增长。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:cpp-copy-move:11}
+(a) 证明\cref{prop:b2:cpp-copy-move:growth-moves}中的界不能改进为 $\frac{r}{r-1}(n-1)
+\cdot \alpha$（对任意 $\alpha < 1$）：取 $r = 2$，给出一些 $n$ 的值，使转移次数除以
+$2(n-1)$ 趋于 $1$。(b) 对 $r = 1.5$，该证明给出什么结论？从容量 1 出发，
+按因子 1.5 向下取整增长（但每次至少增加一个位置，容量依次为 $1, 2, 3, 4, 6, 9, \dots$），增长到 $n = 100$ 时共发生多少次转移？(c) 若数组不按因子增长，
+而是每次固定增加 $d$ 个位置，则存放 $n$ 个元素时共有多少次转移？由此对
+摊还代价作出结论。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:cpp-copy-move:12}
+站点保存显示其读数的各个显示器，每个显示器又保存其所属的站点。解释输出，画出
+\code{main} 结束时带计数的所有权图，并用一个 \code{std::weak_ptr} 修正程序。
+应当是哪一条边？为何不是另一条？证明在修正后的版本中，对任意多个显示器，
+当指向站点的最后一个外部 \code{shared_ptr} 消失时，每个对象都会被释放。
+\omcode{code/bachelor-2/02-cpp-copy-move/listings/exo_observers.cpp}{6}{37}{一个站点及其显示器}
+\omoutput[1-5,63-64]{code/bachelor-2/02-cpp-copy-move/outputs/exo_observers.txt}{报告的开头和
+结尾。}
+\end{exercise}
+
+\section{问题：自我复制的照片库}\label{sec:b2:cpp-copy-move:problem}
+
+\begin{problem}[{周末问题——自我复制的照片库}]\label{pb:b2:cpp-copy-move:1}
+一个照片库编辑 $4000 \times 3000$ 像素的图像，每个像素一个字节，按值保存于 \code{Image} 类的对象中，
+该类统计其复制与移动的次数。它以两种风格执行相同的两步编辑，然后把三张图像归入
+一本相册。
+
+\omcodes{code/bachelor-2/02-cpp-copy-move/listings/pipeline.cpp}{9-22,24-29,31-49}{编辑
+流水线}\label{lst:b2:cpp-copy-move:pipeline}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——统计复制次数。}\par\nopagebreak
+\begin{enumerate}[beginpenalty=10000]
+\item 一次 \code{Image} 的复制会分配并复制多少字节？
+\item 在版本 1 中，\code{Image} 在哪些语句中被复制（即计算 \code{a} 时）？预测第一份报告中
+的复制次数与移动次数。
+\item 本次运行中，为何 \code{return out;} 在 \code{brighten1} 中不计为移动？若
+使用不执行具名返回值优化的编译器，它会计为多少次？
+\item 在版本 2 中，第二份报告所需的那次复制发生在哪里？若 \code{photo} 之后仍会
+被再次使用，这次复制为何必须发生？
+\item 第二份报告的两次移动发生在何处？为何 \code{return im;} 是移动而不被省略？
+\item 为何 \code{brighten2} 的结果传入 \code{darken2} 的形参时，既不复制也不移动？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——增加移动。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 预测第三份报告（使用 \code{std::move(photo)}）。之后程序可以对 \code{photo} 做什么？
+\item 预测第四份报告：三次 \code{push_back} 调用，向量从容量 0 开始增长，
+如\cref{out:b2:cpp-copy-move:growth}所示。
+\item 整个运行中共复制多少字节？请与 \code{Image} 的\omterm{def:b2:cpp-copy-move:move}{移动构造函数}没有
+\code{noexcept} 的版本作比较。
+\item 用 \code{album.reserve(3)} 改写相册部分；第四份报告会变成什么？
+\item \code{Image} 声明其五个特殊成员只是为了计数。按\omterm{def:b2:cpp-copy-move:rules}{零规则}可以省去其中哪几个，
+省去之后，该类在复制和移动时会怎样？
+\item 根据上面的计数，给出一条规则，说明编辑函数的形参类型应当
+如何在 \code{const Image &} 与 \code{Image} 之间选择。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——相册与照片。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 照片库现在允许一张照片属于多个相册，相册用
+\code{std::vector<std::shared_ptr<Photo>>} 保存其照片。为何 \code{std::unique_ptr} 不再可行？
+\item 每张照片用 \code{std::vector<std::shared_ptr<Album>>} 保存包含它的相册列表。画出
+两个相册共享一张照片的所有权图，标出每个强引用计数，此时照片库
+自身指向相册的指针均已消失。
+\item 哪些对象会泄漏？对于上面大小的照片，共泄漏多少字节？
+\item 用\omterm{def:b2:cpp-copy-move:shared-ptr}{弱指针}修正。哪些边变为弱引用，之后各计数是多少？
+\item 删除某个相册后，照片的列表中仍保留一个已过期的 \code{weak_ptr}。编写用于删除
+已过期元素的循环，使用 \code{expired()} 或 \code{lock()}。
+\item 屏幕上显示的照片在绘制期间不得消失，即使此时它的最后一个相册正被程序的其他部分
+删除。哪个调用可为绘制代码提供这一保证？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——复制的代价。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 在\cref{out:b2:cpp-copy-move:copy-vs-move}中，估计 $n = 10^3$ 和
+$n = 10^7$ 时每个元素的复制时间。两者为何不同？
+\item 根据这些数据估计一次 \code{Image} 复制的时间（其元素为字节，而不是
+\code{double}s，请说明你的假设）。
+\item 照片库每晚用版本 1 处理 50\,000 张照片，然后归档。估计其中花在复制上的时间，
+以及版本 2 借助 \code{std::move} 所节省的时间。
+\item 为何移动一列的数值不随 $n$ 增长？说出 \code{std::vector} 移动时所涉及的成员。
+\item 含 $n$ 张图像的向量在不使用 \code{reserve} 的情况下按倍增增长。借助\cref{prop:b2:cpp-copy-move:growth-moves}，
+给出若 \code{Image} 的移动不带 \code{noexcept}，$n = 1000$ 时复制字节数的上界。
+\item 陈述本题的结论：增长数组的转移次数，以及带与不带
+\code{noexcept} 移动时各自的代价。
+\end{enumerate}
+\end{problem}

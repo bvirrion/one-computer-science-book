@@ -1,0 +1,481 @@
+% Book 4, Year 2, chapter 20 -- The application layer: DNS, HTTP and TLS.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 20.
+\chapter{应用层：DNS、HTTP 与 TLS}\label{ch:b2:application-layer}
+
+一个程序请求 \code{http://www.brenmoor.test/} 上的页面，方式与浏览器在键入地址时的做法相同：
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/visit.txt}{初次访问：\omterm{def:b2:application-layer:dns}{域名}查询、建立连接、
+发出请求、获得页面。}\label{out:b2:application-layer:hook}
+
+三个协议参与其中。\emph{\omterm{def:b2:application-layer:dns}{域名系统}}把\omterm{def:b2:application-layer:dns}{域名}转换为地址，TCP 与该地址建立连接，
+HTTP 负责传送请求和页面。三个服务器都是本章自己的程序，运行在本机上：
+\omterm{def:b2:application-layer:dns}{域名}服务器监听 UDP 端口 44202，网页服务器监听 TCP 端口 44203。本章将构建它们，
+使用真实格式通信，然后加上使通信保密的 TLS 这一层，并统计一次初次访问
+需要多少次往返。
+
+\begin{recall}
+第~1~册：像 \code{library.brenmoor.example} 这样的名字在\omterm{def:b2:application-layer:dns}{域名系统}中查询，\omterm{def:b2:application-layer:dns}{域名系统}以
+一个地址应答。第~2~册：HTTP 请求给出方法和路径，响应包含状态、头部和主体；一个
+安全连接使用密钥，以及由可信机构签名的证书。\cref{ch:b2:sockets}：\omterm{def:b2:sockets:socket}{套接字}和
+端口。\cref{ch:b2:transport-layer}：UDP 数据报、TCP 的握手及其字节流。
+\end{recall}
+
+\section{域名系统}\label{sec:b2:application-layer:dns}
+
+% ledger: b2:test-tld
+% ledger: b2:dns-zone
+\begin{definition}[域名、域名系统、区域]\label{def:b2:application-layer:dns}
+一个\emph{域名}\index{域名}是按从最具体到最一般顺序书写的标签序列，
+例如 \code{www.brenmoor.test}；这些名字构成一棵树，其根结点的名字为空。\emph{域名系统}
+（DNS）\index{域名系统}是一个分布式数据库，把名字映射为地址等数据。它被划分为
+\emph{区域}\index{区域（DNS）}：区域是树的一部分，其数据由某一机构保管，它可以
+\emph{委派}一棵子树给另一个区域。
+\end{definition}
+
+\code{.test} 这个名字保留用于测试，因此没有真实的服务器应答它：Brenmoor 镇的\omterm{def:b2:application-layer:dns}{区域}
+\code{brenmoor.test}，只存在于本章的程序中。
+
+\begin{definition}[解析器、权威服务器]\label{def:b2:application-layer:resolver}
+某个\omterm{def:b2:application-layer:dns}{区域}的\emph{权威服务器}\index{权威服务器}负责应答该\omterm{def:b2:application-layer:dns}{区域}内的名字，而对于
+被委派子树内的名字，它以\emph{转介}作答：给出该子树服务器的名字与地址。一个
+\emph{解析器}\index{解析器}为某个名字查找数据。在\emph{迭代解析}中，它自己逐个询问服务器，
+沿着转介从根向下逐级追踪；在\emph{递归解析}中，它请求另一个解析器完成全部工作，
+只把最终答案送回。
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, n/.style={draw, rounded corners=2pt, inner sep=2pt, fill=white},
+    q/.style={-{Stealth[length=1.6mm]}, omThm, thick}]
+\node[n] (root) at (4,3.3) {根（空名）};
+\node[n] (ex) at (2.4,2.2) {\code{example}}; \node[n] (test) at (5.2,2.2) {\code{test}};
+\node[n] (bren) at (5.2,1.1) {\code{brenmoor.test}};
+\node[n] (www) at (2.4,0) {\code{www}}; \node[n] (mail) at (4.0,0) {\code{mail}};
+\node[n] (library) at (5.6,0) {\code{library}}; \node[n] (ns) at (7.2,0) {\code{ns}};
+\draw (root) -- (test); \draw (root) -- (ex); \draw (test) -- (bren);
+\foreach \l in {www, mail, library, ns} {\draw (bren) -- (\l);}
+\draw[omDef, dashed, rounded corners=6pt] (1.7,-0.8) rectangle (7.9,1.45);
+\node[text=omDef, anchor=south east] at (7.85,-0.77) {区域 \code{brenmoor.test}};
+\node[n, fill=omDef!12] (res) at (10,2.2) {解析器};
+\draw[q] (res) to[bend right=12] node[above, text=omThm] {1} (root.east);
+\draw[q] (res) -- node[above, text=omThm] {2} (test);
+\draw[q] (res) to[bend left=10] node[above, text=omThm] {3} (bren.east);
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b2:application-layer:dns}{域名}树的一部分。根的服务器把\omterm{def:b2:application-layer:resolver}{解析器}转介至 \code{test} 的服务器（查询 1），
+它们再把\omterm{def:b2:application-layer:resolver}{解析器}转介至 \code{brenmoor.test} 的服务器（查询 2），其\omterm{def:b2:application-layer:dns}{区域}保存着答案（查询 3）。}
+\end{omfigure}
+
+\begin{definition}[资源记录、资源记录的生存期]\label{def:b2:application-layer:record}
+% ledger: b2:dns-types
+% ledger: b2:dns-aaaa
+\emph{资源记录}\index{资源记录}是关于某个名字的一条事实：包括名字、类型、\emph{生存期}（TTL，
+即\omterm{def:b2:network-layer:ttl}{生存时间}）和数据。常见的类型有 A（IPv4 地址，类型 1）、AAAA（IPv6 地址，28）、NS（该\omterm{def:b2:application-layer:dns}{区域}的
+\omterm{def:b2:application-layer:dns}{域名}服务器，2）、CNAME（该名字是另一名字的别名，5）、MX（邮件服务器，带优先级，15）和
+TXT（文本，16）。\omterm{def:b2:application-layer:resolver}{解析器}可以把一条记录保存在高速缓存中，保存时间为该记录的生存期（以秒为单位），但不得更久。
+\end{definition}
+
+\begin{method}[迭代解析]\label{met:b2:application-layer:resolve}
+要查找某个名字的类型为 $t$ 的记录：从根服务器开始。向当前服务器询问该名字与 $t$。若
+应答中有答案，则返回这些答案（别名 CNAME 的情形下，若\omterm{def:b2:application-layer:dns}{区域}中存有其目标的记录，则附带这些记录）。
+若应答说明该名字不存在，则停止。若是转介，则从所列出的服务器中选取一个，其地址
+由应答的附加记录（即\emph{粘合记录}）给出，并依次询问该服务器。
+\end{method}
+
+\omoutput[1-1,9-23]{code/bachelor-2/20-application-layer/outputs/resolve.txt}{迭代解析在一个玩具网络上的运行，该网络有三台服务器，报文采用下一节的线格式：
+一个别名，以及一个不存在的名字。}\label{out:b2:application-layer:resolve}
+
+\code{zone.py} 中的服务器依据记录列表作答；转介来自一条 NS 记录，其名字位于
+该服务器自身\omterm{def:b2:application-layer:dns}{区域}之下。每个问题需要与一台服务器往返一次，因此一个不保存任何信息的\omterm{def:b2:application-layer:resolver}{解析器}
+为小镇中的每个名字付出三次往返。
+
+\subsection{报文格式}
+
+% ledger: b2:dns-header
+% ledger: b2:dns-port
+% ledger: b2:dns-limits
+查询与应答采用同一种格式。12 字节的头部包含一个标识符，应答会复制该标识符，以便客户端
+将其与所提的问题对应。头部另有 16 位标志和 4 个计数；随后是问题，以及三个记录列表：
+应答记录、权威部分（转介的 NS 记录）和附加记录（粘合记录）。一条报文通过一个
+UDP 数据报送往 53 号端口，超过 512 字节时改用 TCP。
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=1.55em]{16}
+\bitheader{0,1,4,5,6,7,8,9,11,12,15} \\
+\bitbox{16}{\scriptsize 标识符} \\
+\bitbox{1}{\tiny QR} & \bitbox{4}{\scriptsize 操作码} & \bitbox{1}{\tiny AA} & \bitbox{1}{\tiny TC} &
+\bitbox{1}{\tiny RD} & \bitbox{1}{\tiny RA} & \bitbox{3}{\scriptsize Z} & \bitbox{4}{\scriptsize RCODE} \\
+\bitbox{16}{\scriptsize QDCOUNT：问题数} \\
+\bitbox{16}{\scriptsize ANCOUNT：应答数} \\
+\bitbox{16}{\scriptsize NSCOUNT：权威记录数} \\
+\bitbox{16}{\scriptsize ARCOUNT：附加记录数}
+\end{bytefield}
+\par\smallskip{\small DNS 头部，由 6 个 16 位字段组成。在应答中 QR 为 1；AA 表示服务器为\omterm{def:b2:application-layer:resolver}{权威服务器}；
+TC 表示报文被截断；RD 表示希望递归，RA 表示递归可用；RCODE 为 3 表示该名字
+不存在。}
+\end{omfigure}
+
+% ledger: b2:dns-compression
+\omterm{def:b2:application-layer:dns}{域名}按其标签写出，每个标签之前有其长度（至多 63），并以一个零字节结束，这个零字节即
+根的空标签。由于同一应答中的\omterm{def:b2:application-layer:dns}{域名}会重复相同的后缀，一个\omterm{def:b2:application-layer:dns}{域名}可以以一个\emph{指针}结束：两个
+字节，其前两位为 1，其余 14 位给出自报文开头算起的、某个后缀的偏移量，该后缀
+此前已经写出。
+
+\omcode{code/bachelor-2/20-application-layer/listings/dns_message.py}{10}{23}{写入\omterm{def:b2:application-layer:dns}{域名}，
+带压缩}\label{lst:b2:application-layer:encode}
+
+\omcode{code/bachelor-2/20-application-layer/listings/dns_message.py}{26}{41}{读取\omterm{def:b2:application-layer:dns}{域名}：指针必须
+指向更早的位置}\label{lst:b2:application-layer:read}
+
+指针可以指向任何位置，包括它自身，于是粗心的读取程序会在一条 14 字节
+来自任何人的报文上无限循环下去。上面的读取程序拒绝任何不指向更早位置的指针。
+
+\begin{proposition}[压缩必然终止]\label{prop:b2:application-layer:compression}
+若每个指针都指向一个严格早于其所在标签段起点的偏移量，则
+从一条 $n$ 字节的报文中读取一个\omterm{def:b2:application-layer:dns}{域名}，至多经过 $n$ 步即结束。
+\end{proposition}
+
+\begin{proof}
+读取按段进行：一段从\omterm{def:b2:application-layer:dns}{域名}的位置或某个指针的目标处开始，并向前推进，
+逐标签前进，直到遇到零字节或指针为止。段内每一步都向前移动，且一段总在
+报文末尾之前结束。指针在严格小于当前段起点的偏移处开始新的一段，
+因此各段的起点严格递减。每个读到的字节都不早于其所在段的起点，
+且早于前一段的起点（第一段则早于报文末尾），因此各段读取的
+字节区间互不相交，总步数至多为 $n$。
+\end{proof}
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/dns_message.txt}{一次查询和一次应答，
+经编码再解码。}\label{out:b2:application-layer:message}
+
+使用压缩后应答占 84 字节，而不是 143 字节。在真实的\omterm{def:b2:sockets:socket}{套接字}上，该\omterm{def:b2:application-layer:dns}{区域}的服务器对
+其任一记录的查询都作答；对它不持有的\omterm{def:b2:application-layer:dns}{域名}，服务器返回 RCODE 3，“无此\omterm{def:b2:application-layer:dns}{域名}”：
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/dns_demo.txt}{对 brenmoor.test 服务器发出的五次查询，
+地址为 127.0.0.1、UDP 端口为 44200。}\label{out:b2:application-layer:demo}
+
+\subsection{高速缓存}
+
+\omterm{def:b2:application-layer:resolver}{解析器}在各自的生存期内保存应答和转介。一台主机以递归方式向附近的一个\omterm{def:b2:application-layer:resolver}{解析器}发起查询；该
+\omterm{def:b2:application-layer:resolver}{解析器}进行迭代解析，其高速缓存为其后的每台主机服务。收益取决于一个\omterm{def:b2:application-layer:dns}{域名}被
+查询的频繁程度：若对一个\omterm{def:b2:application-layer:dns}{域名}的查询以每秒 $r$ 次的速率随机到达，且其记录的
+生存期为 $T$ 秒，则由高速缓存作答的比例为 $rT/(1 + rT)$（见\cref{exo:b2:application-layer:8}）。
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/resolver_cache.txt}{高速缓存作答的查询比例，
+模拟了 200\,000 次查询。}\label{out:b2:application-layer:cache}
+
+每小时被查询一次、生存期为一小时的\omterm{def:b2:application-layer:dns}{域名}仍可节省一半的查询；繁忙的\omterm{def:b2:application-layer:dns}{域名}几乎从不被
+向上游查询。代价是数据可能陈旧：\omterm{def:b2:application-layer:dns}{区域}中已变更的记录，可能在高速缓存中被作答，长达
+其旧生存期之久；这正是\omterm{def:b2:application-layer:dns}{区域}在变更前一段时间就缩短记录生存期的原因。
+
+\section{HTTP 协议}\label{sec:b2:application-layer:http}
+
+% ledger: b2:http-ports
+HTTP 请求是若干行文本：一个方法、一个路径和一个版本，然后是头部、一个空行，以及
+对发送正文的方法才有的正文。响应以状态行开始，接着是头部和正文。默认端口为 80，
+基于 TLS 的 HTTP 则为 443。先手工发出一个请求，再用两种方式抓取二十个页面：
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/http_demo.txt}{在\omterm{def:b2:sockets:socket}{套接字}上手工输入的一个请求，随后
+通过两个客户端库发出的二十个请求。}\label{out:b2:application-layer:http}
+
+\begin{definition}[持久连接，队首阻塞]\label{def:b2:application-layer:persistent}
+% ledger: b2:http-persistent
+\emph{持久连接}\index{持久连接}在一条连接上依次承载多个请求及其响应，一个接一个，
+而不是只承载一个；它是 HTTP/1.1 的默认方式，\code{Connection: close} 头部
+表示应答之后将关闭该连接。\emph{队首阻塞}\index{队首阻塞}是指一个响应因同一连接上或同一有序流中
+排在它之前的某个内容尚未完成而遭受的延迟。
+\end{definition}
+
+在\omterm{def:b2:application-layer:persistent}{持久连接}上，客户端必须知道每个正文在何处结束，因此服务器要么发送一个
+\code{Content-Length} 头部，要么在事先不知道长度时发送一个\emph{分块}正文：由若干块组成，每块
+之前都有以十六进制表示的大小，并以大小为 0 的最后一块结束（见\cref{exo:b2:application-layer:5}）。镇上的
+服务器在每条连接上依次读取请求：
+
+\omcode{code/bachelor-2/20-application-layer/listings/http_server.py}{11}{34}{Web 服务器的一条连接，从
+第一个请求到关闭}\label{lst:b2:application-layer:server}
+
+\code{urllib} 每次都要求关闭连接，因此每个页面都要付出一次 TCP 握手；\code{http.client}
+则为全部二十个页面保持一条连接。不过，在 HTTP/1.1 的连接上，第二个响应须等第一个
+响应完成后才能开始。浏览器会同时打开多条连接，以并行获取页面的各个部分。
+
+\begin{definition}[流复用]\label{def:b2:application-layer:streams}
+% ledger: b2:http2-frame
+在 HTTP/2 中，一条连接承载带编号的\emph{流}\index{流（HTTP/2）}，每个请求及其响应各占一条，
+其数据以\emph{帧}的形式传输：每个帧以 9 字节头部开始，头部给出其长度、类型（如 DATA 为 0、
+HEADERS 为 1）、标志及其所属流的编号。不同流的帧可以交错传输，因此各响应
+在一条连接上同时推进：这就是\emph{流复用}\index{流复用}。
+\end{definition}
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=0.8em]{40}
+\bitheader{0,23,24,31,32,39} \\
+\bitbox{24}{\scriptsize 载荷长度} & \bitbox{8}{\scriptsize 类型} & \bitbox{8}{\scriptsize 标志} \\
+\bitbox{1}{\tiny R} & \bitbox{31}{\scriptsize 流标识符} & \bitbox[]{8}{}
+\end{bytefield}
+\par\smallskip{\small HTTP/2 帧的 9 字节头部（72 位，分两行画出）。负载默认
+至多 $2^{14}$ 字节，紧随其后。}
+\end{omfigure}
+
+复用消除了响应之间的\omterm{def:b2:application-layer:persistent}{队首阻塞}，却未消除其下层的阻塞：帧仍在同一条
+TCP 字节流中传输，一个丢失的 TCP 报文段会阻挡其后的所有数据，直到它被重新发送。下面是一个模型：四个页面，
+每个页面 8 个数据包，往返时间为 50 ms，第五个数据包丢失：
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/hol_blocking.txt}{每个页面何时完成，模型中丢失一个
+数据包（\code{hol_blocking.py}）。}\label{out:b2:application-layer:hol}
+
+HTTP/1.1 依次获取各个页面，丢失使它们全部延迟。HTTP/2 则并行获取它们，但丢失
+仍使全部四个页面都延迟到 107 ms，即丢失数据包的副本抵达之时。在 HTTP/3 中，每个流各自有序，
+只有丢失过数据包的那个页面需要等待（见\cref{exo:b2:application-layer:10}）。
+
+\begin{dated}{2026}
+% ledger: b2:http3
+HTTP/3 于 2022 年 6 月标准化，在 QUIC（\cref{ch:b2:transport-layer}）之上承载 HTTP：其流即 QUIC
+流，各自按序交付，因此一条流上的丢失不会拖累其他流。它与
+HTTP/2 和 HTTP/1.1 并用，二者仍广泛使用；服务器在其 HTTP/1.1 或
+HTTP/2 响应中声明它支持 HTTP/3。
+\end{dated}
+
+\section{电子邮件}\label{sec:b2:application-layer:mail}
+
+% ledger: b2:smtp
+邮件通过 SMTP 在服务器之间传递，经 TCP 25 端口，以文本行对话的形式进行。要将一封信投递至
+\code{clerk@example.net}，服务器查询 \code{example.net} 的 MX 记录，先尝试
+优先级值最小的那个，随即与之连接，双方交换如下：
+
+\begin{center}\small
+\begin{tabular}{@{}l l l@{}}
+\textbf{客户端} & \textbf{服务器} & \textbf{含义} \\
+& \code{220 mail.example.net} & 就绪 \\
+\code{EHLO post.example.org} & \code{250} & 问候 \\
+\code{MAIL FROM:<ada@example.org>} & \code{250} & 发件人 \\
+\code{RCPT TO:<clerk@example.net>} & \code{250} & 一个收件人（可有多个） \\
+\code{DATA} & \code{354} & 发送信件 \\
+信件内容，然后是只含 \code{.} 的一行 & \code{250} & 已接受 \\
+\code{QUIT} & \code{221} & 关闭 \\
+\end{tabular}
+\end{center}
+
+三位数字的代码供程序使用，其后的文字供人阅读；首位数字表示命令
+是否成功（2）、需要补充（3），或失败（临时为 4，永久为 5）。信件本身，连同其 \code{From}，
+\code{To} 和 \code{Subject} 行，对 SMTP 而言只是数据：协议中没有任何东西检查 \code{From} 行
+是否真实，这正是邮件系统自行加入签名和校验的原因。
+
+\section{传输层安全}\label{sec:b2:application-layer:tls}
+
+迄今为止的一切都在网络上以明文传输：路径上的任何人都能读取或篡改页面。TLS 在
+TCP 与应用之间增加了一层。
+
+\begin{definition}[传输层安全]\label{def:b2:application-layer:tls}
+% ledger: b2:tls13-record
+\emph{传输层安全}（TLS）\index{传输层安全}是一层运行于可靠字节流
+（如 TCP）之上的协议层，它为其上层应用提供一条私密（加密）、受保护（防止
+篡改）、并绑定到已验证名称的字节流。它把应用的字节切分为\emph{TLS
+记录}\index{TLS记录}，每条数据至多 $2^{14}$ 字节，加密发送，其前附有 5 字节的
+头部（内容类型、版本号和长度）。
+\end{definition}
+
+% ledger: b2:tls13-handshake
+在传输任何数据记录之前，\emph{握手}协商密钥并证明服务器的身份。在 TLS 1.3 中，握手只需
+一次往返：
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, w/.style={-{Stealth[length=1.8mm]}, thick}]
+\node[font=\small\bfseries] at (0,0.3) {客户端}; \node[font=\small\bfseries] at (9,0.3) {服务器};
+\draw[gray] (0,0) -- (0,-4.2); \draw[gray] (9,0) -- (9,-4.2);
+\draw[w, omDef] (0,-0.3) -- node[above, sloped] {ClientHello（版本、密码、密钥共享）} (9,-0.8);
+\draw[w, omDef] (9,-1.6) -- node[above, sloped, align=center] {ServerHello（密钥共享），随后加密：\\
+EncryptedExtensions, Certificate, CertificateVerify, Finished} (0,-2.1);
+\draw[w, omDef] (0,-2.5) -- node[above, sloped] {Finished，随后为 HTTP 请求（加密）} (9,-3.0);
+\draw[w, omThm] (9,-3.4) -- node[above, sloped] {响应（加密）} (0,-3.9);
+\node[anchor=east, align=right] at (-0.1,-2.1) {密钥已知，\\ 服务器已验证};
+\end{tikzpicture}
+\par\smallskip{\small 在已打开的 TCP 连接上进行的 TLS 1.3 握手。第一次往返之后，双方都已有
+了密钥，客户端已检查服务器的证书及其签名；请求随客户端的
+Finished 消息一同发出。}
+\end{omfigure}
+
+证书将服务器的公钥与其名称绑定，并由客户端信任的权威机构签名；
+密钥与签名的数学见三年级分册。Python 的 \code{ssl} 模块在\omterm{def:b2:sockets:socket}{套接字}上提供 TLS。下面的
+会话为 \code{www.brenmoor.test} 制作证书，所用工具为 \code{openssl}（自签名证书，
+客户端被告知信任它），然后运行一对回显程序，以及一个请求另一名称的客户端：
+
+\omoutput[1-7]{code/bachelor-2/20-application-layer/outputs/tls_demo.txt}{127.0.0.1 上的 TLS：经验证的连接，
+随后是为错误名称出示的证书。}\label{out:b2:application-layer:tls}
+
+第二个客户端拒绝了这个连接：证书有效，但并非为 \code{mail.brenmoor.test} 签发的。检查
+名称和检查签名同样重要；若跳过这一步，客户端便会接受
+任何持有任一证书的服务器。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, b/.style={draw, minimum height=8mm, inner sep=2pt, align=center}]
+\node[b, minimum width=16mm, anchor=west] (ip) at (0,0) {IP 头部 \\ 地址};
+\node[b, minimum width=16mm, anchor=west] (tcp) at (ip.east) {TCP 头部 \\ 端口};
+\node[b, minimum width=16mm, anchor=west] (tls) at (tcp.east) {TLS记录 \\ 头部};
+\node[b, minimum width=50mm, anchor=west, fill=omDef!20] (data) at (tls.east) {HTTP 请求或响应，\\
+内容类型、身份验证标签};
+\draw[decorate, decoration={brace, amplitude=4pt, mirror}] (ip.south west) -- node[below=4pt] {路径上的每台路由器
+都能看到} (tls.south east);
+\draw[decorate, decoration={brace, amplitude=4pt}] (data.north west) -- node[above=4pt] {加密：只有
+通信两端能读取它} (data.north east);
+\end{tikzpicture}
+\par\smallskip{\small 一个 TLS 连接的数据包。TLS 隐藏内容并防止其被篡改，但不隐藏
+谁与谁通信、何时通信以及通信量多少。}
+\end{omfigure}
+
+TLS 没有隐藏的部分同样重要。地址和端口对每台\omterm{def:b2:network-layer:routing}{路由器}都可见，记录的大小和
+时间也同样可见。连接前的\omterm{def:b2:application-layer:dns}{域名}查询通常以明文传输，ClientHello
+通常也以明文携带站点名称，以便同时托管多个站点的服务器能选出正确的证书。
+
+\subsection{首次访问的代价}
+
+本章的每个协议都要等到上一个响应到达后，才能开始下一步，因此首次访问是一连串
+的往返。
+
+\begin{proposition}[访问的往返次数]\label{prop:b2:application-layer:round-trips}
+设页面足够小，一次往返即可到达，并设 RTT 为到服务器的往返时间。首次
+通过 HTTPS 访问，使用 TCP 和 TLS 1.3，所需时间为\omterm{def:b2:application-layer:dns}{域名}查询的时间加上 $3\,\mathrm{RTT}$。在新
+连接上的访问，若\omterm{def:b2:application-layer:dns}{域名}已缓存于本机，则需 $3\,\mathrm{RTT}$，而已打开连接上的请求
+只需 $1\,\mathrm{RTT}$。
+\end{proposition}
+
+\begin{proof}
+客户端在知道地址之前无法建立连接。TCP 握手需要一次往返，客户端
+须在收到 SYN+ACK 之后才能发送（其最后的 ACK 随 ClientHello 一同发出）。客户端只有在
+收到服务器的 Finished 之后才能发送请求，这又是一次往返。响应在请求发出后
+经过一次往返才返回。这些等待各自都是完整的一次往返，彼此不能重叠，因此共为 $3\,\mathrm{RTT}$；在已打开的
+连接上只剩最后一段。
+\end{proof}
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/budget.txt}{往返至服务器为 80 ms、
+至\omterm{def:b2:application-layer:resolver}{解析器}为 10 ms，以及从\omterm{def:b2:application-layer:resolver}{解析器}到各\omterm{def:b2:application-layer:dns}{域名}服务器为 40 ms 时的预算。}\label{out:b2:application-layer:budget}
+
+首次访问（无缓存）的 370 ms 中有 130 ms 用于\omterm{def:b2:application-layer:dns}{域名}解析，这正是\omterm{def:b2:application-layer:resolver}{解析器}要做缓存的原因，其余时间
+用于握手，这也是浏览器保持连接打开、以及 TLS 1.3 把握手缩短为一次往返的原因。
+
+\begin{inpractice}
+打开一个页面通常比这更费时：页面会引用数十个其他资源（图片、样式表、
+脚本），这些资源往往位于其他服务器上，每个都有各自需要查询的\omterm{def:b2:application-layer:dns}{域名}和连接。缩短往返链条
+（\omterm{def:b2:application-layer:persistent}{持久连接}、靠近用户的缓存、每个页面使用更少的服务器）往往比提高
+\omterm{def:b2:link-layer:frame}{链路}速度更能节省时间。
+\end{inpractice}
+
+\omimg{book4/ai/b2-application-layer-datacentre-aisle.jpg}{0.6\linewidth}{数据中心里的服务器机架通道。繁忙的
+网站会在若干这样的建筑中部署多份服务器，\omterm{def:b2:application-layer:dns}{域名系统}可以把每个用户导向附近的一座。
+AI 插图。}
+
+\section{练习}\label{sec:b2:application-layer:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:application-layer:1}
+译码 DNS 首部 \code{2a 17 85 83 00 01 00 00 00 00 00 00}：这是查询还是应答，设置了哪些标志，
+以及它对所询问的\omterm{def:b2:application-layer:dns}{域名}说明了什么？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:application-layer:2}
+一条消息从偏移 12 处起的字节为 \code{03 77 77 77 c0 0c}。若读取者跟随每个指针，它会得到什么结果？
+试给出在长为 $n$ 字节的消息中，读取者必须跟随的指针数的上界，无论是否使用
+\cref{prop:b2:application-layer:compression}的规则。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:application-layer:3}
+逐字节写出一个标识为 \code{0b0e} 的查询，它请求 \code{www.brenmoor.test} 的 AAAA 记录，
+并要求递归查询。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:application-layer:4}
+一台机器向其\omterm{def:b2:application-layer:resolver}{解析器}查询 \code{mail.brenmoor.test}。\omterm{def:b2:application-layer:resolver}{解析器}在以下三种情况下各发出多少次
+查询：缓存为空、缓存中有到 \code{brenmoor.test} 的转介、缓存中有应答？
+机器在每种情况下要等待多少次往返？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:5}
+编写 \code{dechunk(data)}，它解码分块编码的消息体，并返回结果与所用的字节数，
+若编码被截断，则抛出错误。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:6}
+该服务器声明 12 字节，却只发送了 10 字节。客户端会怎样处理？为什么？
+\omcode{code/bachelor-2/20-application-layer/listings/exo_content_length.py}{9}{13}{长度错误}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:7}
+服务器的第一版每个连接只应答一个请求，且只认识 \code{GET}。请写出相应的修改，使连接
+保持打开，除非客户端要求关闭连接或使用 HTTP/1.0，并使服务器应答 \code{HEAD}，
+即只发送 \code{GET} 的首部而不带消息体。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:8}
+对某\omterm{def:b2:application-layer:dns}{域名}的查询按速率为 $r$ 的泊松过程到达，\omterm{def:b2:application-layer:resolver}{解析器}在每次向上游发出查询后，将应答缓存 $T$ 秒。
+试证明：由缓存直接应答的查询所占的比例为 $rT/(1 + rT)$。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:9}
+编写一个\omterm{def:b2:application-layer:resolver}{解析器}，它采用迭代解析，按生存期保存应答与转介，
+并从其已知服务器的最近\omterm{def:b2:application-layer:dns}{区域}开始每次解析。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:application-layer:10}
+在\cref{out:b2:application-layer:hol}的模型中，数据包从第 25 ms 起每毫秒发出一个，丢失的数据包的副本
+在其后第三个数据包发出之后 $3 \times 25$ ms 到达。试计算使用 HTTP/2 和使用 HTTP/3 时各页面何时加载完成，
+并说明为何 HTTP/1.1 最慢。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:application-layer:11}
+在 127.0.0.1 上编写一对 TLS 回显程序：服务器使用从文件读取的证书和密钥，客户端只信任该
+证书，并检查服务器的名称。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:application-layer:12}
+握手完成后，测量 TLS 对长度为 1 字节至 100\,000 字节的消息所发送的字节数，并解释
+每条记录多出的字节。对于长度为 1、100 和 16\,384 字节的消息，开销占流量的比例各为多少？
+\end{exercise}
+
+\section{问题：Brenmoor 镇上网}\label{sec:b2:application-layer:problem}
+
+\begin{problem}[{周末问题——Brenmoor 镇上网}]\label{pb:b2:application-layer:1}
+该镇将其\omterm{def:b2:application-layer:dns}{域名}服务器、\omterm{def:b2:application-layer:resolver}{解析器}和网站上线，并想知道首次访问的代价是多少。
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——\omterm{def:b2:application-layer:dns}{区域}及其服务器。}\par\nopagebreak
+\begin{enumerate}
+\item 按类型列出 \code{zone.py} 中该镇\omterm{def:b2:application-layer:dns}{区域}的记录，并说明每种记录的用途。
+\item 为什么\omterm{def:b2:application-layer:dns}{区域} \code{test} 必须保存 \code{ns.brenmoor.test} 的地址，尽管该名称位于
+\code{brenmoor.test} 之中？
+\item 在\cref{out:b2:application-layer:demo}中，为何 MX 查询的应答只比该查询长 21
+字节？
+\item \code{library} 有一条 CNAME 记录。服务器对其 A 记录发送什么？为何要在同一个应答中发送？
+\item RCODE 为 3 能告诉\omterm{def:b2:application-layer:resolver}{解析器}什么，而 RCODE 为 0 的空应答不能？
+\item 为何服务器拒绝指针不指回前面的名称，而不是跟随它？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——带缓存的\omterm{def:b2:application-layer:resolver}{解析器}。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 空\omterm{def:b2:application-layer:resolver}{解析器}依次查询 \code{www}、\code{mail}，然后在一小时内再次查询
+\code{www}，共发出多少次查询？
+\item 经过三天无查询后，它为 \code{www} 发出多少次查询？
+\item 该镇的网站每天被查询 1000 次。若生存期为 3600 s，则
+有多大比例的\omterm{def:b2:application-layer:dns}{域名}查询会到达该镇的服务器？
+\item 该镇迁移了其 Web 服务器。部分用户最多还能访问旧地址多久，该镇
+如何缩短这一时间？
+\item 为什么\omterm{def:b2:application-layer:resolver}{解析器}对一个记录集合整体采用其中最短的生存期？
+\item 为什么机器要请求\omterm{def:b2:application-layer:resolver}{解析器}进行递归解析，而不自己进行迭代解析？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——使用\omterm{def:b2:application-layer:persistent}{持久连接}的 Web 服务器。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 在\cref{out:b2:application-layer:http}中，每个客户端各付出了多少次 TCP 握手？
+\item 往返时间为 80 ms 时，\omterm{def:b2:application-layer:persistent}{持久连接}在二十个页面上共节省了多少时间？
+\item 服务器如何知道一个请求在何处结束，客户端又如何知道一个响应在何处结束？
+\item 为什么服务器不能在同一连接上先于第一个请求应答第二个请求？
+\item 在\cref{out:b2:application-layer:hol}中，使用 HTTP/2 时丢包会延迟哪些页面，延迟多少？
+\item 为什么 HTTP/3 需要传输层协议以外的 TCP 才能避免这种延迟？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——首次加载页面的代价。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 利用\cref{prop:b2:application-layer:round-trips}，无缓存的首次访问在
+\cref{out:b2:application-layer:budget}中需要多长时间？其中有多少是\omterm{def:b2:application-layer:dns}{域名}查询的时间？
+\item 在新连接上再次访问需要多长时间，在已打开的连接上再次访问又需要多长时间？
+\item 若 TLS 握手需两次往返，每个新连接会增加多少次往返？
+\item 一个页面需要来自 3 台服务器的 30 个资源。若每台服务器保持一个连接打开，该页面要付出多少次
+握手？
+\item 在这样的访问中，TLS 隐藏了什么？网络上的观察者仍能获知什么？
+\item 请给出结论：首次访问（\omterm{def:b2:application-layer:dns}{域名}查询、建立连接、握手、请求）与再次访问
+各自的往返次数预算。
+\end{enumerate}
+\end{problem}

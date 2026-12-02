@@ -55,6 +55,11 @@ def tikz_hash(tikz):
         path = Path(m.group(2).strip())
         if path.exists():
             normalized += hashlib.sha1(path.read_bytes()).hexdigest()
+        elif "\\" in str(path):
+            # (a \foreach-built name: every file it matches)
+            for p in sorted(Path().glob(re.sub(r"\\[a-zA-Z]+", "*",
+                                                str(path)))):
+                normalized += hashlib.sha1(p.read_bytes()).hexdigest()
     # so are the data files a pgfplots \addplot table reads (the quant
     # books' figdata/…csv): regenerated data rebuilds the figure
     for m in DATA_FILE_RE.finditer(tikz):
@@ -86,6 +91,21 @@ def stage_rasters(tikz, tmp):
     embedded bitmap should be as light as a standalone photo)."""
     def repl(m):
         opts, path = m.group(1), m.group(2).strip()
+        if "\\" in path:
+            # AI books: a name built by a \foreach (…/align_\name_\s.png):
+            # every file the pattern matches, as JPEGs under omimg/ (the
+            # book directories are links into the repo), same names
+            pattern = re.sub(r"\\[a-zA-Z]+", "*", path)
+            matches = sorted(Path().glob(pattern))
+            if not matches:
+                raise ParseError(f"raster figure not found: {path}")
+            for src in matches:
+                data, _, _ = build_raster(str(src), "")
+                dest = tmp / "omimg" / src.with_suffix(".jpg")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+            return "\\includegraphics" + (f"[{opts}]" if opts else "") \
+                + "{omimg/" + str(Path(path).with_suffix(".jpg")) + "}"
         data, _, _ = build_raster(path, "")
         name = f"img-{hashlib.sha1(data).hexdigest()[:12]}.jpg"
         (tmp / name).write_bytes(data)

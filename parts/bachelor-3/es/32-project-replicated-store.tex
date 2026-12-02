@@ -1,0 +1,304 @@
+% Book 5, Year 3, chapter 32 -- project: a replicated key-value store in Rust.
+% Provenance (never printed): sources/book5/BRIEFS.md, chapter 32.
+\chapter{Proyecto: un almacén clave--valor replicado}\label{ch:b3:project-replicated-store}
+
+El servidor clave--valor del volumen del segundo año guarda su mapa en una sola máquina: cuando esa máquina se detiene, el servicio se detiene, y cuando su disco se estropea, los datos se pierden con él. Este capítulo construye de nuevo el mismo tipo de servidor, en Rust y solo con la biblioteca estándar, y lo ejecuta como tres réplicas que se ponen de acuerdo en cada escritura mediante \omterm{def:b3:replication-and-consensus:raft}{Raft}. Sobrevive a la caída de cualquier réplica, a una caída en mitad de una escritura en disco y a un líder eliminado mientras los clientes escriben; después se comprueba que el historial registrado de las operaciones de los clientes es \omterm{def:b3:concurrency:linearisability}{linealizable}. El trabajo se realiza en seis hitos, cada uno con su código, su salida y sus pruebas, y termina con una medición.
+
+\begin{recall}
+\omterm{def:b3:replication-and-consensus:raft}{Raft} (la \cref{def:b3:replication-and-consensus:raft}): \omterm{def:b3:replication-and-consensus:raft}{mandatos de elección}, \omterm{def:b3:replication-and-consensus:raft}{elección de líder}, el \omterm{def:b3:replication-and-consensus:raft}{registro replicado}, la regla de confirmación para las entradas del \omterm{def:b3:replication-and-consensus:raft}{mandato de elección} propio del líder, la propiedad de coincidencia de registros (el \cref{thm:b3:replication-and-consensus:log-matching}) y la completitud del líder. \omterm{def:b3:concurrency:linearisability}{Linealizabilidad} (la \cref{def:b3:concurrency:linearisability}) y el comprobador de fuerza bruta que prueba todos los órdenes permitidos. El \omterm{def:b3:transactions-and-recovery:wal}{registro de escritura anticipada} (la \cref{def:b3:transactions-and-recovery:wal}), cuyos registros llegan al disco antes de que se confíe en los cambios que describen. Los \omterm{def:b3:distributed-systems:failures}{fallos de parada} de la \cref{def:b3:distributed-systems:failures}. Del volumen del segundo año: el protocolo clave--valor basado en líneas sobre TCP, que debe delimitar sus mensajes porque TCP transporta un flujo de bytes; hilos y canales en Rust; el CRC-32, que detecta toda ráfaga de errores de hasta 32 bits de longitud.
+\end{recall}
+
+\textbf{Especificación.} El almacén guarda un mapa de claves a valores, ambos sin espacios. Un cliente abre una conexión TCP con una réplica y envía un comando por línea, \code{SET key value}, \code{GET key} o \code{DEL key}, y recibe una línea por cada uno: \code{OK}, \code{VALUE v}, \code{NOTFOUND}, \code{ERR} con un motivo, o \code{REDIRECT n} cuando debe consultarse en su lugar la réplica $n$; dos comandos más, \code{STATUS} y \code{DUMP}, informan del papel de una réplica y de todo su mapa, para las pruebas. Las tres réplicas escuchan en \code{127.0.0.1:24321} a \code{24323}. Toda escritura pasa por el líder de \omterm{def:b3:replication-and-consensus:raft}{Raft} y el cliente recibe la respuesta solo cuando está confirmada, de modo que las escrituras son \omterm{def:b3:concurrency:linearisability}{linealizables}; las lecturas las responde el líder desde su mapa. Cada réplica fuerza su estado de \omterm{def:b3:replication-and-consensus:raft}{Raft} a un \omterm{def:b3:transactions-and-recovery:wal}{registro de escritura anticipada} antes de actuar sobre él, de modo que una réplica que se reinicia, tras una caída en cualquier byte de una escritura, recupera todo lo que confirmó. Cualquier réplica puede caer en cualquier momento; el almacén sigue respondiendo, y la réplica se pone al día cuando vuelve.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >={Stealth[length=1.8mm]},
+  b/.style={draw, rounded corners=2pt, align=center, minimum height=13mm, minimum width=34mm},
+  w/.style={draw, font=\scriptsize, fill=omMeth!12, minimum width=20mm, minimum height=5mm}]
+\node[b, fill=omDef!8] (n1) at (0,0) {nodo 1, líder\\[-1pt]{\scriptsize\code{127.0.0.1:24321}}\\[-1pt]{\scriptsize Raft, mapa, hilos}};
+\node[b] (n2) at (7,1.6) {nodo 2, seguidor\\[-1pt]{\scriptsize\code{127.0.0.1:24322}}};
+\node[b] (n3) at (7,-1.6) {nodo 3, seguidor\\[-1pt]{\scriptsize\code{127.0.0.1:24323}}};
+\foreach \n in {1,2,3} \node[w, below=1.5mm of n\n] (w\n) {\texttt{node\n/wal.log}};
+\foreach \n in {1,2,3} \draw[->, omMeth] (n\n) -- (w\n);
+\node[draw, rounded corners=2pt, minimum width=15mm, minimum height=9mm] (c) at (-4.4,0) {cliente};
+\draw[->] ([yshift=1.8mm]c.east) -- node[above, font=\scriptsize] {\code{SET k v}} ([yshift=1.8mm]n1.west);
+\draw[<-] ([yshift=-1.8mm]c.east) -- node[below, font=\scriptsize] {\code{OK}} ([yshift=-1.8mm]n1.west);
+\draw[->, omProp] ([yshift=1.2mm]n1.east) -- node[above, sloped, font=\scriptsize] {\code{APPEND}} ([yshift=1.2mm]n2.west);
+\draw[<-, omProp] ([yshift=-1.2mm]n1.east) -- node[below, sloped, font=\scriptsize] {\code{APPENDED}} ([yshift=-1.2mm]n2.west);
+\draw[->, omProp] ([yshift=1.2mm]n1.east) -- node[above, sloped, font=\scriptsize] {\code{APPEND}} ([yshift=1.2mm]n3.west);
+\draw[<-, omProp] ([yshift=-1.2mm]n1.east) -- node[below, sloped, font=\scriptsize] {\code{APPENDED}} ([yshift=-1.2mm]n3.west);
+\draw[->, dashed] (c.south) to[bend right=22] node[below, font=\scriptsize, pos=0.6] {\code{GET k} a nodo 3: \code{REDIRECT 1}} (n3.south west);
+\end{tikzpicture}
+\par\smallskip{\small El almacén en funcionamiento. Un cliente escribe en el líder, que añade el comando a su registro, lo fuerza a su archivo de registro y lo envía a ambos seguidores; cada seguidor lo fuerza a su propio archivo y responde. Con la respuesta de un solo seguidor la entrada ya está en la mayoría de los discos, y el líder la aplica a su mapa y responde \code{OK}. Un seguidor al que un cliente le pregunta lo redirige al líder.}
+\end{omfigure}
+
+El código es un crate de Cargo, \code{store}, de unas 1\,400 líneas repartidas en ocho módulos: \code{protocol} (el protocolo del cliente), \code{wal} (el archivo de registro), \code{raft} (el algoritmo de consenso), \code{sim} (una red simulada para probar \code{raft}), \code{node} (una réplica como proceso), \code{client}, \code{lincheck} (el comprobador de \omterm{def:b3:concurrency:linearisability}{linealizabilidad}) y \code{main} (la línea de comandos). Un solo binario, \code{store}, ejecuta una réplica con \code{store node 2} y sirve como cliente y como herramienta con sus otros subcomandos.
+
+\section{Hito 1: un nodo y su protocolo}\label{sec:b3:project-replicated-store:protocol}
+
+Un comando es una línea de texto: palabras separadas por espacios y terminada en un salto de línea. El salto de línea es el delimitador: TCP puede entregar una línea en varios trozos o varias líneas en un solo trozo, y el servidor lee bytes hasta tener una línea completa antes de analizar nada. El analizador convierte una línea en un comando o en el motivo por el que no lo es; el motivo vuelve al cliente después de \code{ERR}.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/protocol.rs}{26}{47}{El analizador. Una clave no puede contener \code{=}, porque \code{DUMP} imprime sus pares como \code{key=value}; una línea de más de 1\,024 bytes se rechaza antes de dividirla.}\label{lst:b3:project-replicated-store:parse}
+
+Cada conexión la atiende su propio hilo, que lee líneas, las analiza y entrega cada comando válido al bucle principal de la réplica junto con un canal por el que recibir la respuesta. El hilo nunca toca el mapa; solo lo hace el bucle principal, así que el mapa no necesita cerrojo. El mismo puerto recibe también los mensajes de las otras réplicas: una conexión cuya primera línea es \code{PEER n} procede de la réplica $n$ y, desde ese momento, transporta mensajes de \omterm{def:b3:replication-and-consensus:raft}{Raft}.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{87}{118}{Una conexión. \code{read_line} solo devuelve el control al llegar a un salto de línea o al final del flujo; la línea de un cliente pasa al bucle principal como un evento, y el hilo espera la respuesta en su propio canal.}\label{lst:b3:project-replicated-store:serve}
+
+Un clúster de una sola réplica ya es un clúster de \omterm{def:b3:replication-and-consensus:raft}{Raft}: su mayoría es uno, así que se elige líder a sí misma en cuanto vence su \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de espera} de elección, y confirma una entrada en cuanto esta está en su propio archivo de registro. La sesión siguiente arranca una réplica así y le habla dos veces: primero a través de una conexión TCP sin procesar abierta desde la shell, y después con el cliente \code{store send}.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m1_session.txt}{Una sola réplica. Seis líneas escritas de una vez vuelven como seis respuestas, en orden, dos de ellas errores. El registro de la réplica muestra que al arrancar encontró un archivo de registro vacío y que lideró el \omterm{def:b3:replication-and-consensus:raft}{mandato de elección}~1.}\label{out:b3:project-replicated-store:m1}
+
+El cliente de \code{store send} abre una conexión, escribe el comando, lee una línea e imprime qué réplica respondió. Cuando la respuesta es \code{REDIRECT n}, pregunta a la réplica $n$ a su vez, como máximo cuatro veces; la salida muestra entonces todas las réplicas por las que pasa. Las pruebas de este hito imprimen cada comando y cada respuesta y los vuelven a analizar, y comprueban el mensaje de error de las líneas mal formadas.
+
+\section{Hito 2: el registro de escritura anticipada}\label{sec:b3:project-replicated-store:wal}
+
+\omterm{def:b3:replication-and-consensus:raft}{Raft} conserva tres cosas a través de una caída: el \omterm{def:b3:replication-and-consensus:raft}{mandato de elección} actual, el servidor por el que votó en ese mandato y su registro; el artículo de \omterm{def:b3:replication-and-consensus:raft}{Raft} exige que se actualicen en almacenamiento estable antes de que el servidor responda a cualquier mensaje. % ledger: b3:raft-persist
+El almacén las escribe como registros añadidos a un archivo por réplica, \code{wal.log}. Un registro de voto contiene un \omterm{def:b3:replication-and-consensus:raft}{mandato de elección} y un voto; un registro de entrada contiene un índice, un \omterm{def:b3:replication-and-consensus:raft}{mandato de elección} y un comando. Cada registro comienza con la longitud de su carga útil y con el CRC-32 de la carga útil, ambos como enteros little-endian de 4 bytes.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=4.6mm, y=1cm,
+  f/.style={draw, minimum height=9mm, inner sep=1pt, align=center, anchor=south west}]
+\foreach \x/\n/\top/\val in {0/4/length/13, 4/4/CRC-32/{\tiny 0x85028524}, 8/1/V/{}, 9/8/election term/1, 17/4/voted for/1} {
+  \node[f, minimum width=\n*4.6mm, fill=omDef!8] at (\x,1.3) {\top\\\val};
+  \node[anchor=north] at (\x+\n/2,1.3) {\n};
+}
+\node[anchor=east, align=right, font=\small] at (-0.3,1.75) {voto\\[-2pt]{\scriptsize 21 bytes, en 0}};
+\foreach \x/\n/\top/\val in {0/4/length/21, 4/4/CRC-32/{\tiny 0xDA839FBB}, 8/1/E/{}, 9/8/index/1, 17/8/election term/1, 25/4/command/\code{NOOP}} {
+  \node[f, minimum width=\n*4.6mm, fill=omMeth!10] at (\x,-0.2) {\top\\\val};
+  \node[anchor=north] at (\x+\n/2,-0.2) {\n};
+}
+\node[anchor=east, align=right, font=\small] at (-0.3,0.25) {entrada\\[-2pt]{\scriptsize 29 bytes, en 21}};
+\end{tikzpicture}
+\par\smallskip{\small Los dos primeros registros del archivo de registro de la \cref{out:b3:project-replicated-store:m2}, con el tamaño de cada campo en bytes. La longitud cuenta solo la carga útil, a partir de la letra; la suma de comprobación se calcula sobre los mismos bytes. El comando de la entrada ocupa el resto de la carga útil, así que su longitud es la longitud de la carga útil menos 17.}
+\end{omfigure}
+
+\omcodes{code/bachelor-3/32-project-replicated-store/listings/store/src/wal.rs}{28-47,68-86}{Codificación de un registro y decodificación de un archivo completo. La decodificación se detiene en el primer registro que queda truncado o cuya suma de comprobación no coincide, y devuelve la longitud de la parte válida.}\label{lst:b3:project-replicated-store:decode}
+
+Una caída en mitad de una adición deja un registro incompleto al final del archivo: su cabecera, parte de su carga útil o nada en absoluto. El campo de longitud, por sí solo, no notaría el caso de un registro cuya carga útil está completa pero cuyos bytes no son los escritos, por ejemplo tras escribirse solo en parte un \omterm{def:b3:file-systems:disk}{sector}; la suma de comprobación sí lo nota (el ejercicio~\ref{exo:b3:project-replicated-store:5} rompe el decodificador de otra forma).
+
+\begin{proposition}[Reproducción de un registro incompleto]\label{prop:b3:project-replicated-store:replay}
+Sea un archivo de registro formado por las codificaciones $e_1 e_2 \cdots e_n$ de los registros $r_1, \ldots, r_n$, y sea $P$ un prefijo cualquiera suyo, de longitud $L$. Entonces \code{decode_all} sobre $P$ devuelve $r_1, \ldots, r_k$ y la longitud $|e_1 \cdots e_k|$, donde $k$ es el mayor número con $|e_1 \cdots e_k| \leq L$.
+\end{proposition}
+
+\begin{proof}
+Hechos empleados: \code{decode_payload} invierte la parte de carga útil de \code{encode}; la suma de comprobación de una carga útil sin cambios coincide. Por inducción sobre $j \leq k$, tras $j$ pasos el decodificador ha devuelto $r_1, \ldots, r_j$ y se sitúa en el desplazamiento $|e_1 \cdots e_j|$: para $j < k$, el registro $e_{j+1}$ está por completo dentro de $P$, así que su cabecera y su carga útil se leen enteras, su suma de comprobación coincide y su carga útil se decodifica en $r_{j+1}$. En el desplazamiento $|e_1 \cdots e_k|$ quedan menos de 8 bytes y la cabecera no puede leerse, o bien la cabecera de $e_{k+1}$ está, pero los $len$ bytes de su carga útil no están todos en $P$, ya que $e_{k+1}$ no termina dentro de $P$; en ambos casos el bucle se detiene.
+\end{proof}
+
+Al arrancar, \code{Wal::open} lee el archivo, conserva los registros válidos y lo corta al final del último, de modo que el siguiente registro se añade justo después y no tras los bytes incompletos, donde ninguna reproducción llegaría nunca a él. Una adición es un único \code{write_all} de todos los registros del paso seguido de \code{sync_all}, que solo devuelve el control cuando los datos y los metadatos del archivo han sido enviados al disco. % ledger: b3:rust-sync-all
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/wal.rs}{92}{117}{Apertura de un archivo de registro y adición a él: una escritura y un vaciado forzado para todos los registros de un paso.}\label{lst:b3:project-replicated-store:wal}
+
+La sesión escribe dos veces, muestra el comienzo del archivo de registro en hexadecimal, detiene la réplica y corta los últimos 5 bytes del archivo. Una caída real solo puede dejar incompleto un registro cuyo \code{sync_all} no había devuelto el control, es decir, un registro cuyo cliente nunca recibió \code{OK}; la sesión deja incompleto un registro confirmado solo porque una shell no puede hacer caer un proceso en mitad de una escritura a voluntad.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m2_session.txt}{El archivo de registro tras dos escrituras: un voto, la entrada vacía \code{NOOP} del líder, y luego las dos escrituras, de 21, 29, 40 y 42 bytes, 132 en total. Cortado a 127 bytes, el archivo se reproduce en tres registros; la réplica lo corta a 90 bytes, gana el \omterm{def:b3:replication-and-consensus:raft}{mandato de elección}~2 y añade un voto y una nueva entrada vacía: $90 + 21 + 29 = 140$. La escritura incompleta desaparece y se vuelve a leer la anterior.}\label{out:b3:project-replicated-store:m2}
+
+Las pruebas de este hito cortan un archivo de seis registros en cada uno de sus bytes y comprueban que \code{Wal::open} devuelve exactamente los registros completos anteriores al corte, deja el archivo con esa longitud y acepta un nuevo registro después de ellos; invierten, uno a uno, cada byte del archivo y comprueban que la reproducción se detiene en el registro que lo contiene; y comprueban el CRC-32 frente a su valor de comprobación estándar, \code{0xCBF43926} para la cadena ASCII \code{123456789}.
+
+\section{Hito 3: Raft como máquina de estados pura}\label{sec:b3:project-replicated-store:raft}
+
+Un nodo de \omterm{def:b3:replication-and-consensus:raft}{Raft} reacciona a tres cosas: el paso del tiempo, la llegada de un mensaje y un comando de cliente. En \code{raft.rs} cada una es una llamada a método, \code{tick}, \code{receive} y \code{propose}, y ninguna lee un reloj, un socket o un archivo. Cada una rellena un \code{Output} con lo que el nodo debe hacer a continuación: los registros que forzar al archivo de registro, los mensajes que enviar y las entradas recién confirmadas, para aplicarlas. El orden forma parte del contrato: primero los registros, después los mensajes. Como el módulo no hace nada más, puede ejecutarse sin cambios dentro de una prueba, sobre una red simulada o dentro de un proceso sobre una red real.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{151}{188}{El tiempo. Un seguidor o candidato cuyo temporizador vence inicia una elección en un nuevo \omterm{def:b3:replication-and-consensus:raft}{mandato de elección}, persistiendo su voto por sí mismo antes de pedir los de los demás; un líder envía sus mensajes de adición cada \code{HEARTBEAT} tics. Un nuevo líder propone de inmediato una entrada vacía.}\label{lst:b3:project-replicated-store:tick}
+
+La entrada vacía \code{NOOP} es el dispositivo del artículo de \omterm{def:b3:replication-and-consensus:raft}{Raft}: un nuevo líder no sabe qué entradas de su registro están confirmadas, y la regla de confirmación solo le permite confirmar entradas de su propio \omterm{def:b3:replication-and-consensus:raft}{mandato de elección}, así que confirma una vacía y, con ella, las anteriores. % ledger: b3:raft-noop
+El voto sigue la restricción de elección del \cref{ch:b3:replication-and-consensus}: un candidato obtiene un voto solo si su registro está al menos tan actualizado como el del votante, comparado primero por el \omterm{def:b3:replication-and-consensus:raft}{mandato de elección} de la última entrada y después por la longitud.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{236}{255}{Una petición de voto. Un mensaje con un \omterm{def:b3:replication-and-consensus:raft}{mandato de elección} mayor ya ha convertido al nodo en seguidor de ese mandato. El voto se guarda en disco antes de enviar la respuesta.}\label{lst:b3:project-replicated-store:vote}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{309}{345}{Un seguidor que recibe entradas, una vez que ha rechazado cualquier mensaje de un \omterm{def:b3:replication-and-consensus:raft}{mandato de elección} anterior. Rechaza cuando no tiene una entrada en \code{prev_index} con el \omterm{def:b3:replication-and-consensus:raft}{mandato de elección} del líder en ese punto, y su respuesta indica al líder dónde probar a continuación; en otro caso elimina un sufijo en conflicto y añade las nuevas entradas.}\label{lst:b3:project-replicated-store:append}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{347}{358}{La regla de confirmación del líder, aplicada tras cada respuesta positiva de un seguidor.}\label{lst:b3:project-replicated-store:commit}
+
+Probar este código con procesos reales encontraría pocos bugs: las redes reales pierden pocos mensajes, y los fallos ocurren cuando el probador lo decide. El simulador de \code{sim.rs} ejecuta tres nodos en un proceso, sobre una red propia. El tiempo avanza en tics. Un mensaje se entrega entre 1 y 3 tics después de enviarse, o se pierde con una probabilidad dada; en cada tic cada nodo se cae con una probabilidad dada, permanece caído entre 20 y 59 tics y se reinicia a partir de los registros que había forzado en su disco simulado, y nada más. El líder propone un nuevo comando cada 2 tics. Toda elección aleatoria procede de un único generador sembrado con el número de la ejecución, de modo que una ejecución que falla puede reproducirse exactamente.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/sim.rs}{173}{210}{Un tic del simulador: reinicios, caídas, después el tic de cada nodo en ejecución y el siguiente comando del líder. Una caída conserva el disco del nodo y pierde todo lo demás.}\label{lst:b3:project-replicated-store:sim}
+
+Tras cada paso, el simulador comprueba las \omterm{def:b3:concurrency:properties}{propiedades de seguridad} de \omterm{def:b3:replication-and-consensus:raft}{Raft}. Seguridad de elección: ningún \omterm{def:b3:replication-and-consensus:raft}{mandato de elección} tiene dos líderes. Completitud del líder: un nodo que se convierte en líder contiene todas las entradas ya aplicadas en cualquier lugar. Seguridad de la máquina de estados: ningún índice se aplica nunca con dos entradas distintas. Al final de la ejecución, se comprueba la concordancia de registros: dos registros que coinciden en el \omterm{def:b3:replication-and-consensus:raft}{mandato de elección} en algún índice coinciden en todo lo anterior a él.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m3_session.txt}{Una ejecución contada evento a evento, y mil ejecuciones con un 5\,\% de mensajes perdidos y una probabilidad de caída de 0.2\,\% por nodo y tic: 2\,217 caídas, 1\,699 elecciones, 182\,137 entradas confirmadas, y ninguna propiedad rota.}\label{out:b3:project-replicated-store:m3}
+
+Una ejecución sin violación no demuestra nada sobre la siguiente, pero el simulador sí detecta implementaciones erróneas. Se pueden activar en él dos fallos, y las caídas se vuelven más frecuentes, un 0.5\,\% por nodo y tic: un nodo que pierde sus registros de voto al reiniciarse, y una caída que pierde los registros del último paso del nodo, como si el nodo hubiera enviado sus mensajes antes de forzar su registro. De 2\,000 ejecuciones, el primero rompe la seguridad en 107 y el segundo en 18, mientras que el código correcto la rompe en ninguna (el \cref{exo:b3:project-replicated-store:11}).
+
+\section{Hito 4: tres procesos}\label{sec:b3:project-replicated-store:network}
+
+Una réplica es un proceso con tres tipos de hilos. El escucha acepta conexiones e inicia un hilo para cada una (el \cref{lst:b3:project-replicated-store:serve}). Para cada una de las otras réplicas, un hilo emisor es dueño de la conexión con ella: recibe mensajes de \omterm{def:b3:replication-and-consensus:raft}{Raft} por un canal, los escribe y se reconecta cuando la conexión se rompe; un mensaje que no puede escribirse se descarta, lo cual \omterm{def:b3:replication-and-consensus:raft}{Raft} tolera, ya que el líder vuelve a enviarlo en su siguiente latido. El bucle principal es dueño de todo lo demás: el nodo de \omterm{def:b3:replication-and-consensus:raft}{Raft}, el mapa y el archivo de registro. Cada entrada le llega como un evento en un único canal, de modo que atiende una entrada cada vez y no necesita ningún cerrojo.
+
+Los mensajes de \omterm{def:b3:replication-and-consensus:raft}{Raft} viajan como líneas de texto, igual que los comandos del cliente:
+
+\begin{center}
+\small
+\begin{tabular}{p{0.45\linewidth}p{0.45\linewidth}}
+\hline
+línea & mensaje \\
+\hline
+\texttt{VOTE?\ t last\_index last\_term} & petición de voto en el \omterm{def:b3:replication-and-consensus:raft}{mandato de elección} $t$ \\
+\code{VOTE t g} & la respuesta, $g = 1$ si se concede \\
+\code{APPEND t prev prev_term commit n} & entradas tras el índice \code{prev}; las $n$ líneas siguientes son las entradas, cada una \code{term command} \\
+\code{APPENDED t s match} & la respuesta, $s = 1$ si tiene éxito; \code{match} es el último índice que se sabe coincidente \\
+\hline
+\end{tabular}
+\end{center}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{192}{211}{El bucle principal espera un evento hasta que venza el siguiente tic; un tic vence cada 10 ms, tanto si llegan eventos como si no. Con \code{--batch} toma también todos los demás eventos que ya esperan, para la medición al final del capítulo.}\label{lst:b3:project-replicated-store:loop}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{212}{243}{Los eventos. La escritura de un cliente se propone a \omterm{def:b3:replication-and-consensus:raft}{Raft} y su canal de respuesta se guarda en \code{pending} bajo el índice de la entrada; una lectura se responde de inmediato desde el mapa; un seguidor responde con el líder que conoce.}\label{lst:b3:project-replicated-store:events}
+
+Los \omterm{def:b3:kernel-and-scheduling:metrics}{tiempos de espera} de elección de una réplica se sortean entre 15 y 30 tics de 10 ms, de 150 a 300 ms, el \omterm{def:b3:lexical-analysis:scanner}{intervalo} que el artículo de \omterm{def:b3:replication-and-consensus:raft}{Raft} da como ejemplo. % ledger: b3:raft-timeouts
+Para las sesiones de este capítulo, el indicador \code{--stagger} da a la réplica $n$ un \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de espera} de unos $100 + 200(n - 1)$ ms en su lugar, de modo que la réplica~1 es la primera en presentarse y las sesiones pueden repetirse con el mismo líder. Cada réplica escribe en su propio directorio, de \code{node1} a \code{node3}, su archivo de registro y un archivo \code{pid} que contiene su número de proceso, el cual las sesiones usan para detenerla.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m4_session.txt}{Tres réplicas. La réplica~1 es elegida en el \omterm{def:b3:replication-and-consensus:raft}{mandato de elección}~1; pedida por un cliente, los seguidores la redirigen. La réplica~3 aplica la escritura solo cuando se entera de que está confirmada, por una adición posterior, así que la sesión espera a que su mapa sea igual al del líder antes de imprimirlo.}\label{out:b3:project-replicated-store:m4}
+
+\section{Hito 5: matar al líder}\label{sec:b3:project-replicated-store:kill}
+
+La sesión de este hito escribe cinco claves a través de la réplica~1 y después la mata con \code{kill -9}, lo que no da al proceso ninguna oportunidad de hacer nada más: sus hilos, sus conexiones y su mapa desaparecen, y solo queda su archivo de registro.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m5_session.txt}{El líder muerto. La réplica~2 es elegida en el \omterm{def:b3:replication-and-consensus:raft}{mandato de elección}~2 y sirve las cinco claves escritas a través de la réplica~1; tras su reinicio, la réplica~1 reproduce su registro, seis entradas, y el nuevo líder le envía las dos que le faltaban.}\label{out:b3:project-replicated-store:m5}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1.12cm, y=1cm, >={Stealth[length=1.6mm]},
+  ev/.style={fill, circle, inner sep=1.2pt}]
+\foreach \n/\y in {1/2.8, 2/1.4, 3/0} \node[anchor=east, font=\small] at (-0.2,\y) {node \n};
+\draw[thick] (0,2.8) -- (3.2,2.8); \draw[thick, dashed, black!40] (3.2,2.8) -- (8.8,2.8); \draw[thick] (8.8,2.8) -- (12,2.8);
+\draw[thick] (0,1.4) -- (12,1.4); \draw[thick] (0,0) -- (12,0);
+\node[ev] at (0.4,2.8) {}; \node[above, align=center] at (0.4,2.8) {líder,\\mandato 1};
+\node[above, align=center] at (1.8,2.8) {\code{SET} a con valor e,\\confirmada};
+\draw[->, omProp] (1.5,2.8) -- (1.7,1.4); \draw[->, omProp] (1.9,2.8) -- (2.3,0);
+\node[font=\normalsize, red!70!black] at (3.2,2.8) {$\times$}; \node[above=1.5mm] at (3.2,2.8) {\code{kill -9}};
+\node[ev] at (4.2,1.4) {}; \node[above, align=center] at (4.2,1.4) {candidato,\\mandato 2};
+\draw[->] (4.2,1.4) -- node[left] {\code{VOTE?}} (4.5,0);
+\draw[->] (4.9,0) -- node[right] {\code{VOTE}} (5.2,1.4);
+\node[ev] at (5.6,1.4) {}; \node[above, align=center] at (5.7,1.4) {líder,\\mandato 2};
+\node[ev] at (6.8,0) {}; \node[below, align=center] at (6.8,0) {\code{GET c}:\\\code{REDIRECT 2}};
+\node[ev] at (7.1,1.4) {}; \node[below] at (7.1,1.4) {\code{VALUE 1}};
+\node[ev] at (8.0,1.4) {}; \node[above, align=center] at (8.0,1.4) {\code{SET f 2}:\\\code{OK}};
+\node[ev] at (8.8,2.8) {}; \node[above, align=center] at (8.8,2.8) {en marcha: 6 entradas,\\mandato 1};
+\draw[->, omProp] (9.6,1.4) -- node[right, align=left] {\code{APPEND}, prev 6,\\entradas 7 y 8} (9.9,2.8);
+\node[ev] at (11.3,2.8) {}; \node[above, align=center] at (11.3,2.8) {6 claves,\\al día};
+\end{tikzpicture}
+\par\smallskip{\small Los eventos de la \cref{out:b3:project-replicated-store:m5}, en su orden, sin escala. Mientras la réplica~1 está caída, las réplicas 2 y 3 forman mayoría: eligen un líder y confirman. La entrada 7 es el \code{NOOP} del nuevo líder, la entrada 8 la escritura de \code{f}.}
+\end{omfigure}
+
+Ninguna de las cinco escrituras confirmadas puede perderse. Cada una se confirmó solo cuando estaba en los archivos de registro de una mayoría, la réplica~1 y al menos una de las otras; cualquier nuevo líder necesita el voto de una de esas dos réplicas además del suyo propio, y la restricción de elección hace que esa réplica rechace a un candidato cuyo registro no contiene la entrada. Esta es la completitud del líder, recordada arriba; la sesión solo muestra un caso de ella, y la prueba \code{kill_the_leader} del crate lo repite con veinte escrituras repartidas entre las tres réplicas.
+
+Un cliente cuya escritura estaba en vuelo cuando murió el líder está en otra situación: su conexión se rompe, o su respuesta nunca llega, y no puede saber si su escritura fue confirmada. El nuevo líder puede tener la entrada y confirmarla, o no tenerla. Cuando una réplica que era líder pierde ese papel, responde a cada escritura aún pendiente con \code{ERR unknown outcome}, la única respuesta veraz; lo mismo ocurre con una escritura cuyo índice fue ocupado después por una entrada de otro líder.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{244}{272}{El final del bucle principal: los registros forzados antes de que salga ningún mensaje, después los mensajes, y luego las entradas confirmadas aplicadas en orden, respondiendo cada una a su cliente si esta réplica la propuso.}\label{lst:b3:project-replicated-store:apply}
+
+\section{Hito 6: la comprobación de consistencia}\label{sec:b3:project-replicated-store:check}
+
+El comando \code{store load} ejecuta cuatro hilos de cliente, cada uno enviando 150 comandos aleatorios sobre tres claves y registrando cada uno como una línea: el cliente, los instantes en que se envió la petición y en que se recibió la respuesta, en microsegundos sobre un reloj compartido por los hilos, la clave y el resultado. Una petición cuya respuesta nunca llegó, o llegó como error, se registra con \code{?} en lugar de su fin y de cualquier resultado que habría tenido: puede haber surtido efecto o no, en cualquier momento posterior a su inicio.
+
+El verificador trata cada clave como un registro, un valor que una escritura reemplaza, una lectura devuelve y un borrado vacía, y busca como en el \cref{ch:b3:concurrency}: elige una operación que pueda ir primero, es decir, una que empezó antes de que terminara cada una de las operaciones restantes con respuesta; la aplica al registro si su resultado registrado coincide; y repite el proceso. Recuerda los estados que ya ha refutado, un conjunto de operaciones restantes con un valor de registro, para no explorarlos dos veces. Las operaciones sin respuesta pueden omitirse al final.
+
+\omcodes{code/bachelor-3/32-project-replicated-store/listings/store/src/lincheck.rs}{46-55,57-86}{La búsqueda para una clave. \code{step} indica cómo cambia el registro si la operación surte efecto ahora, o que no puede, porque su resultado sería distinto.}\label{lst:b3:project-replicated-store:lincheck}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1.05cm, y=0.75cm, >={Stealth[length=1.6mm]},
+  op/.style={draw, fill=omDef!10, minimum height=4mm, inner sep=0pt}]
+\draw[->] (0,-0.6) -- (12,-0.6) node[right] {ms};
+\foreach \t in {0,2,...,10} { \draw (\t,-0.65) -- (\t,-0.55); \node[below] at (\t,-0.65) {\t}; }
+\foreach \c/\y in {1/4, 2/3, 3/2, 4/1} \node[anchor=east, font=\small] at (-0.2,\y) {client \c};
+\newcommand{\hop}[4]{\node[op, minimum width=#3*1.05cm-0.4pt, anchor=west] at (#1,#2) {}; \node at (#1+#3/2,#2+0.45) {#4};}
+\hop{0}{4}{4}{\code{SET a}}
+\hop{2}{3}{4}{\code{GET}: \code{a}}
+\hop{3}{2}{5}{\code{SET b}}
+\hop{7}{3}{2}{\code{GET}: \code{b}}
+\hop{10}{4}{1}{\code{GET}: ?}
+\node[op, minimum width=5.6cm, anchor=west, fill=omDef!4, dashed] at (5,1) {}; \node at (7.5,1.45) {\code{DEL}, sin respuesta};
+\draw[dashed, ->] (10.4,1) -- (11.8,1);
+\foreach \x/\y/\k in {1/4/1, 3.5/3/2, 5/2/3, 8/3/4, 9.5/1/5} { \fill[omProp] (\x,\y) circle (2pt); \node[omProp, below=1pt] at (\x,\y-0.15) {\k}; }
+\end{tikzpicture}
+\par\smallskip{\small Un pequeño historial de una clave, con cada petición dibujada desde su envío hasta su respuesta. Los puntos numerados son una linealización: la escritura de \code{a}, la lectura de \code{a}, la escritura de \code{b}, la lectura de \code{b} y, después, el borrado, que quizá tampoco haya ocurrido nunca. La última lectura puede devolver, por tanto, \code{b} o nada, y el verificador acepta ambos; rechaza \code{a}, que fue sobrescrita antes de que empezara esa lectura.}
+\end{omfigure}
+
+Comprobar cada clave por separado basta, porque la \omterm{def:b3:concurrency:linearisability}{linealizabilidad} es local.
+
+\begin{proposition}[Localidad]\label{prop:b3:project-replicated-store:local}
+Una historia de operaciones sobre varias claves es \omterm{def:b3:concurrency:linearisability}{linealizable} si las operaciones sobre cada clave, consideradas solas, forman una historia \omterm{def:b3:concurrency:linearisability}{linealizable}.
+\end{proposition}
+
+\begin{proof}
+Hechos usados: la \cref{def:b3:concurrency:linearisability}. Se fija para cada clave $k$ una linealización, un orden $o_1, o_2, \ldots$ de sus operaciones que sea una historia correcta de un registro y que conserve el orden en tiempo real. Se asigna a cada operación $o_j$ el instante $t(o_j) = \max_{i \leq j} \mathrm{start}(o_i)$. Entonces $t(o_j) \geq \mathrm{start}(o_j)$, y $t(o_j) \leq \mathrm{end}(o_j)$: si algún $o_i$ con $i \leq j$ empezó después de que terminara $o_j$, $o_j$ precedería a $o_i$ en tiempo real y aparecería antes en el orden, así que $i > j$, una contradicción. Los instantes nunca decrecen a lo largo del orden. Se ordenan ahora todas las operaciones de todas las claves por instante, y las operaciones de una misma clave con instantes iguales por su lugar en el orden de esa clave. El resultado conserva el orden de cada clave, de modo que cada clave ve una historia correcta de registro, y las operaciones sobre claves distintas no interactúan. Conserva el orden en tiempo real: si $a$ terminó antes de que empezara $b$, entonces $t(a) \leq \mathrm{end}(a) < \mathrm{start}(b) \leq t(b)$.
+\end{proof}
+
+La sesión ejecuta la carga contra tres réplicas y mata al líder a los 0.4 segundos de empezar, y luego comprueba el historial.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m6_session.txt}{Seiscientas operaciones; las que estaban en vuelo en el momento de la caída tienen resultado desconocido; el historial tiene una linealización en cada una de las tres claves.}\label{out:b3:project-replicated-store:m6}
+
+Un historial que resulta \omterm{def:b3:concurrency:linearisability}{linealizable} solo muestra que esta ejecución no hizo nada mal. Las lecturas del almacén, en realidad, no siempre son \omterm{def:b3:concurrency:linearisability}{linealizables}: un líder responde una lectura desde su mapa, y en dos situaciones su mapa va por detrás del estado confirmado (véase el \cref{exo:b3:project-replicated-store:7}). El remedio del artículo de \omterm{def:b3:replication-and-consensus:raft}{Raft} consiste en que un líder se asegure de que no ha sido depuesto antes de responder a una lectura, intercambiando antes latidos con una mayoría; un arrendamiento basado en latidos evita ese intercambio, pero hace que la seguridad dependa de una deriva acotada del reloj. % ledger: b3:raft-reads
+Los tests de la caja cubren los seis hitos:
+
+\begin{center}
+\small
+\begin{tabular}{p{0.22\linewidth}p{0.68\linewidth}}
+\hline
+archivo de test & qué comprueba \\
+\hline
+\code{lincheck.rs} & el protocolo impreso y vuelto a leer; el verificador sobre historiales hechos a mano, entre ellos el de la figura anterior, una lectura obsoleta y escrituras y borrados sin respuesta \\
+\code{wal_crash.rs} & un corte en cada byte (\cref{prop:b3:project-replicated-store:replay}); cada byte invertido detiene la reproducción en su registro; el valor de comprobación del CRC-32 \\
+\code{raft_sim.rs} & 2\,000 ejecuciones simuladas sin violación de seguridad; el resumen del \cref{out:b3:project-replicated-store:m3}; ambas averías detectadas; la restricción de elección; una lectura obsoleta de un líder depuesto \\
+\code{cluster.rs} & tres procesos: el líder muerto, cada escritura confirmada leída de nuevo desde el nuevo líder, el antiguo líder puesto al día; un historial bajo una caída comprobado como \omterm{def:b3:concurrency:linearisability}{linealizable} \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{Medición}\label{sec:b3:project-replicated-store:measure}
+
+La \omterm{def:b3:replication-and-consensus:replication}{replicación} tiene un precio. El comando \code{store bench} ejecuta 16 clientes que envían comandos \code{SET} al líder durante 3 segundos, esperando cada uno su respuesta antes de enviar el siguiente, y cuenta las escrituras confirmadas. El indicador \code{--batch} hace que el bucle principal tome todos los eventos ya en espera, hasta 256, antes de forzar el registro, de modo que una sola \code{sync_all} cubra las escrituras de muchos clientes.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/bench.txt}{Escrituras por segundo en el portátil del autor, una réplica y tres en la misma máquina, cada una sin y con agrupación.}\label{out:b3:project-replicated-store:bench}
+
+Sin agrupación, cada escritura cuesta un vaciado forzado del registro en el líder, y con tres réplicas, otro más en un seguidor antes de que el líder pueda contar una mayoría: una réplica confirma unas 260 escrituras por segundo, y tres, unas 150. Con agrupación, las escrituras que esperan en el mismo momento comparten sus vaciados, y la ganancia es grande: más de seis veces con una réplica y más de dos veces con tres. El ejercicio~\ref{exo:b3:project-replicated-store:12} construye un modelo de estas cifras.
+
+\begin{inpractice}
+Tres cosas que necesita un almacén para uso real quedan fuera de este. Tubería: el líder puede enviar nuevas entradas a un seguidor antes de que las anteriores estén confirmadas, de modo que la red y los discos trabajen a la vez. Una cota para el registro, que aquí crece sin fin: una réplica puede escribir de vez en cuando una instantánea de su mapa y eliminar el registro anterior a ella, y enviar la instantánea también a un seguidor que haya quedado demasiado atrás (el ejercicio~\ref{exo:b3:project-replicated-store:9} solo compacta el archivo). Cambios en el conjunto de réplicas, que menciona el \cref{ch:b3:replication-and-consensus}: añadir una réplica no debe permitir nunca que el conjunto antiguo y el nuevo formen dos mayorías a la vez.
+\end{inpractice}
+
+\section{Ejercicios}\label{sec:b3:project-replicated-store:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:1}
+Escríbanse los bytes que envía un cliente para fijar la clave \code{ferry} a \code{8h15}, y cuéntense. Después indíquese la respuesta del servidor a cada una de las líneas \code{SET a=b 1}, \code{SET a b=c}, \code{GET a b}, \code{DEL}\,\textvisiblespace\,\textvisiblespace\code{a} (dos espacios), \code{status}, y a los tres bytes \code{GET} enviados sin salto de línea justo antes de que el cliente cierre la conexión.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:2}
+La réplica del \cref{out:b3:project-replicated-store:m2} se cae cuando exactamente 100 bytes de su archivo de registro han llegado al disco. ¿Qué registros encuentra al reiniciarse, cuánto mide el archivo después de \code{Wal::open}, y qué valor de \code{bridge} puede leer un cliente? ¿Qué clientes pueden haber recibido \code{OK}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:3}
+Tres réplicas tienen registros cuyas entradas llevan los \omterm{def:b3:replication-and-consensus:raft}{mandatos de elección} S1: 1, 1, 2; S2: 1, 1, 3; S3: 1, 1. Las tres están en el \omterm{def:b3:replication-and-consensus:raft}{mandato de elección} 3 y ninguna ha votado en él. ¿Cuáles de ellas pueden ganar el \omterm{def:b3:replication-and-consensus:raft}{mandato de elección} 4? Si gana S1, ¿qué le ocurre a la tercera entrada de S2, y por qué eso no pierde ninguna escritura confirmada?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:4}
+Tres réplicas se arrancan con \code{--stagger}, y la sesión ejecuta \code{store send 1 SET x 1}, mata la réplica~2 con \code{kill -9}, ejecuta \code{store send 3 SET y 2}, mata la réplica~3 de la misma forma, y ejecuta \code{store send 1 SET z 3}, \code{store send 1 GET x} y \code{store send 1 STATUS}. Prevéase cada línea que imprimen los comandos, y explíquese la tercera.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:5}
+Una primera versión de \code{decode_all} confiaba en el campo de longitud: tomaba como carga útil los bytes desde el final de la cabecera hasta \code{min(at + 8 + len, bytes.len())}, sin comprobar la suma de comprobación. Córtese el archivo de registro de las dos escrituras \code{SET bridge open} y \code{SET bridge closed} 5 bytes antes de su final y muéstrese lo que reproduce esta versión. Corríjase, y pruébese la corrección en cada corte.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:6}
+Añádase un comando \code{CAS key old new}, que fija \code{key} a \code{new} si contiene \code{old}, responde \code{OK} si lo contenía, \code{VALUE v} con el valor encontrado si no lo contenía, y \code{NOTFOUND} si la clave no existe. ¿Debe decidirlo el líder al recibirlo, o al aplicarlo? Impleméntese la decisión y pruébese que todas las réplicas dan las mismas respuestas sobre un registro de cuatro comandos.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:7}
+Muéstrense dos ejecuciones en las que un \code{GET} respondido por el almacén devuelve un valor que ningún historial puede linealizar: una con un líder aislado de las otras dos réplicas, otra con un líder recién elegido. Después descríbase un índice de lectura: qué registra el líder al recibir un \code{GET}, qué espera, y por qué cada una de las dos ejecuciones queda entonces respondida correctamente o no se responde.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:8}
+Con tres réplicas, sin pérdidas ni otro tráfico, cuéntense los mensajes de \omterm{def:b3:replication-and-consensus:raft}{Raft} desde el momento en que el líder propone una escritura hasta el momento en que la aplica, y los mensajes con los que los seguidores se enteran de que la escritura está confirmada. ¿Cuáles son las cifras para $N$ réplicas?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:9}
+El archivo de registro solo crece: cada registro de voto se conserva, y también cada entrada que después fue reemplazada por otra distinta. Escríbase una función que compacte una lista de registros en la lista más corta que, al reproducirse, dé el mismo \omterm{def:b3:replication-and-consensus:raft}{mandato de elección}, voto y registro, y pruébese que ambas reproducciones llegan al mismo estado sobre un registro que empieza con una entrada vacía en el índice 1, y luego tiene 20 \omterm{def:b3:replication-and-consensus:raft}{mandatos de elección} en los que cada mandato $t$ escribe un registro de voto y cinco entradas desde el índice $2t$ en adelante. ¿Cuántos de sus 121 registros permanecen?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:10}
+Demuéstrese que la búsqueda del \cref{lst:b3:project-replicated-store:lincheck} devuelve verdadero si y solo si el historial de la clave tiene una linealización de la que se han eliminado algunas operaciones sin respuesta. Demuéstrese primero que una operación solo puede ser la primera de tal linealización si empezó antes de que terminara cada operación con respuesta, y después que recordar los estados refutados no cambia ningún resultado.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:11}
+La primera avería del simulador reinicia un nodo sin sus registros de voto; la segunda pierde, en una caída, los registros del último paso del nodo, después de que sus mensajes se hubieran enviado. Para cada una, explíquese qué \omterm{def:b3:concurrency:properties}{propiedad de seguridad} se rompe y cómo, y construyase una ejecución corta que la rompa. De 2\,000 ejecuciones con una pérdida del 5\,\% y una caída del 0.5\,\% por nodo y tick, la primera avería rompe la seguridad en 107 ejecuciones, 106 de ellas primero por la seguridad de elección, y la segunda en 18, 17 de ellas primero por la completitud del líder. ¿Por qué cada avería rompe esa propiedad con más frecuencia?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:12}
+A partir del \cref{out:b3:project-replicated-store:bench}, estímese el tiempo de un vaciado forzado en el portátil del autor. Constrúyase un modelo de las cuatro cifras, con el tiempo de vaciado y el número de escrituras en espera cuando el bucle principal toma sus eventos, y dígase qué acota la ganancia de la agrupación con 16 clientes. ¿Por qué la ganancia es menor con tres réplicas que con una?
+\end{exercise}

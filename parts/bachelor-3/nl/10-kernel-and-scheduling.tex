@@ -1,0 +1,316 @@
+\chapter{De kernel en processorplanning}\label{ch:b3:kernel-and-scheduling}
+
+Een laptop draait veel meer processen dan hij processorkernen heeft, en elk proces gedraagt zich alsof het een eigen processor heeft. Boek~2 gebruikte die illusie van buitenaf, via systeemaanroepen. Dit hoofdstuk bouwt haar van binnenuit op: hoe de besturing in de \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} terechtkomt en er weer uit gaat, hoe de \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} het ene programma stopt en het andere precies waar het was hervat, en hoe zij beslist welke het volgende draait. Het wisselen wordt geschreven in RISC-V-assembly en geteld op \code{rv}; het beslissen wordt bestudeerd met een simulator, en de klassieke beleidsregels worden vergeleken, en van sommige is bewezen dat ze optimaal of eerlijk zijn.
+
+\begin{recall}
+In Boek~2 is een proces een actief programma met een eigen geheugen; het vraagt het besturingssysteem om een dienst met een systeemaanroep, en de processor voert de code van het besturingssysteem uit in kernelmodus, waarin geprivilegieerde instructies zijn toegestaan, en keert daarna terug naar gebruikersmodus.
+\end{recall}
+
+\section{De kernel}\label{sec:b3:kernel-and-scheduling:kernel}
+
+\begin{definition}[Kernel, monolithische kern, microkern]\label{def:b3:kernel-and-scheduling:kernel}
+De \emph{kernel}\index{kernel} is het deel van het besturingssysteem dat in kernelmodus draait: alleen zij raakt de apparaten, de geheugenindeling en de geprivilegieerde toestand van de processor aan, en elk proces bereikt die via haar. Een \emph{monolithische kern}\index{monolithische kern} draait al zijn diensten (bestandssystemen, apparaatstuurprogramma's, netwerkstack, planner) in kernelmodus, in één adresruimte. Een \emph{microkern}\index{microkern} houdt in kernelmodus alleen wat de privileges nodig heeft, adresruimten, threads en berichten daartussen, en draait de andere diensten als gewone processen die berichten uitwisselen.
+\end{definition}
+
+De afweging is snelheid tegenover isolatie. In een \omterm{def:b3:kernel-and-scheduling:kernel}{monolithische kern} is een aanroep van het bestandssysteem naar een schijfstuurprogramma een functieaanroep; in een \omterm{def:b3:kernel-and-scheduling:kernel}{microkern} zijn het twee berichten, die elk de kern in en uit gaan. Daar staat tegenover dat een foutief stuurprogramma in een \omterm{def:b3:kernel-and-scheduling:kernel}{microkern} één proces laat crashen, dat opnieuw gestart kan worden, terwijl het in een \omterm{def:b3:kernel-and-scheduling:kernel}{monolithische kern} alles kan beschadigen. De interface van systeemaanroepen is in beide gelijk: een tabel met de functies van de kern, geïndexeerd op het nummer dat het programma in een register zet. \code{rv} heeft zo'n tabel (\code{Machine.ecalls}), met print, read, \code{sbrk} en exit.
+
+\section{Interrupts en traps}\label{sec:b3:kernel-and-scheduling:traps}
+
+\begin{definition}[Interrupt, trap, hardwareuitzondering, interruptvector, timerinterrupt]\label{def:b3:kernel-and-scheduling:interrupt}
+Een \emph{trap}\index{trap} is een overdracht van de besturing van het actieve programma naar de \omterm{def:b3:kernel-and-scheduling:kernel}{kernel}, door de processor zelf gedaan midden in een instructiestroom. Hij wordt veroorzaakt door de instructie die wordt uitgevoerd, een \emph{hardwareuitzondering}\index{hardwareuitzondering} (een illegale instructie, een load uit een adres dat een fout oplevert, een systeemaanroep), of door een gebeurtenis buiten het programma, een \emph{interrupt}\index{interrupt} (een apparaat heeft data, een timer is afgelopen). De \emph{interruptvector}\index{interruptvector} is het adres, of de tabel met adressen, waar de processor naartoe springt bij een trap. Een \emph{timerinterrupt}\index{timerinterrupt} is een interrupt die wordt opgewekt wanneer een klok een waarde bereikt die de \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} heeft ingesteld.
+\end{definition}
+
+Op RISC-V schrijft een \omterm{def:b3:kernel-and-scheduling:interrupt}{trap} naar machinemodus het adres van de onderbroken instructie, of van de instructie die de uitzondering veroorzaakte, in het register \code{mepc}, en een code voor de oorzaak in \code{mcause}, waarvan het hoogste bit aangeeft of het een \omterm{def:b3:kernel-and-scheduling:interrupt}{interrupt} was; de processor springt daarna naar het adres dat in \code{mtvec} is ingesteld. De instructie \code{mret} keert terug naar het adres in \code{mepc}. % ledger: b3:rv-mepc, b3:rv-mcause, b3:rv-mtvec
+De machinetimerinterrupt komt in afwachting wanneer de vrijlopende teller \code{mtime} de waarde van \code{mtimecmp} bereikt, die de \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} schrijft om de volgende tik te kiezen. % ledger: b3:rv-mtimecmp
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, x=10mm, y=10mm,
+  b/.style={draw, rounded corners=2pt, align=center, inner sep=3pt, minimum height=8mm}]
+  \draw[densely dashed, black!50] (-0.5, 0.9) -- (12.5, 0.9);
+  \node[anchor=west, font=\scriptsize, black!60] at (-0.5, 1.15) {gebruikersmodus};
+  \node[anchor=west, font=\scriptsize, black!60] at (-0.5, 0.6) {kernelmodus};
+  \node[b, fill=omDef!10] (p) at (-0.3, 2) {programma\\actief};
+  \node[b, fill=omThm!12, font=\scriptsize] (hw) at (4.1, 2) {processor:\\\code{mepc} = pc\\\code{mcause} = oorzaak\\pc = \code{mtvec}};
+  \node[b, fill=black!6] (save) at (3.8, -0.4) {bewaar de\\registers};
+  \node[b, fill=black!6] (h) at (7, -0.4) {afhandelen:\\systeemaanroep, fout,\\apparaat, timer};
+  \node[b, fill=black!6] (rest) at (10.3, -0.4) {herstel de\\registers};
+  \node[b, fill=omDef!10, font=\scriptsize] (back) at (10.3, 2) {\code{mret}: pc = \code{mepc}\\(+4 na een \code{ecall})};
+  \draw[->] (p) -- node[above, font=\scriptsize] {onderbreking} (hw);
+  \draw[->] (hw) -- (save);
+  \draw[->] (save) -- (h);
+  \draw[->] (h) -- (rest);
+  \draw[->] (rest) -- (back);
+  \draw[->] (back.east) -- ++(0.6, 0) node[right, font=\scriptsize, align=left] {zelfde programma,\\of een ander};
+\end{tikzpicture}
+\par\smallskip{\small Een \omterm{def:b3:kernel-and-scheduling:interrupt}{trap}. De processor doet drie dingen zelf, in één stap: hij legt vast waar het programma was en waarom het stopte, en springt naar het toegangspunt van de \omterm{def:b3:kernel-and-scheduling:kernel}{kernel}. De \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} bewaart de registers die de handler gaat gebruiken, behandelt de gebeurtenis, herstelt registers (misschien die van een ander proces), en keert terug. Bij een systeemaanroep telt de \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} 4 op bij het bewaarde adres, zodat het programma verdergaat na zijn \code{ecall}.}
+\end{omfigure}
+
+\begin{definition}[Verdringing, contextwisseling, procesbesturingsblok]\label{def:b3:kernel-and-scheduling:switch}
+\emph{Verdringing}\index{verdringing} is het afnemen van de processor door de \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} van een actief proces dat er niet om heeft gevraagd die af te staan. Een \emph{contextwisseling}\index{contextwisseling} bewaart de toestand van het actieve proces (zijn registers en programmateller) en laadt de bewaarde toestand van een ander, die dan verdergaat waar hij was gestopt. Het \emph{procesbesturingsblok}\index{procesbesturingsblok} is de administratie van de \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} over een proces: de bewaarde toestand, de geheugenindeling, zijn geopende bestanden, zijn planningsinformatie.
+\end{definition}
+
+Zonder de timer houdt een programma dat nooit een systeemaanroep doet en nooit een fout geeft de processor voor altijd. Met de timer krijgt de \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} bij elke tik de besturing terug, wat het programma ook doet. \code{rv} heeft geen timer, maar een \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} die in Python eromheen is geschreven, kan de instructies tellen en elke 50 instructies de besturing overnemen (zie \cref{lst:b3:kernel-and-scheduling:timer}). De twee programma's die zij om de beurt draait, zijn lussen die de processor nooit afstaan (\code{two_loops.S}).
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/timer.py}{1}{40}{Een \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} met \omterm{def:b3:kernel-and-scheduling:switch}{verdringing} in Python rond \code{rv}: één \omterm{def:b3:kernel-and-scheduling:switch}{procesbesturingsblok} per programma, een timer elke 50 instructies, en een \omterm{def:b3:kernel-and-scheduling:switch}{contextwisseling} die alle 32 registers en de programmateller bewaart en herstelt.}\label{lst:b3:kernel-and-scheduling:timer}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/timer.txt}{Twee lussen die elk hun letter 12 keer afdrukken, door de timer door elkaar gevlochten: geen van beide programma's bevat één instructie die de besturing aan de ander overgeeft.}\label{out:b3:kernel-and-scheduling:timer}
+
+\section{De contextwisseling}\label{sec:b3:kernel-and-scheduling:switch}
+
+Zoals in \cref{lst:b3:kernel-and-scheduling:timer} gebeurt, bewaart de wisseling van de \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} alle registers, omdat het programma was gestopt tussen twee willekeurige instructies. Een wisseling waar het programma om vraagt door een functie aan te roepen, heeft minder nodig: volgens de aanroepconventie heeft de aanroeper al bewaard wat hij nodig heeft van de registers die een aanroep mag wijzigen. Alleen de door aanroepe bewaarde registers, \code{s0}--\code{s11}, met \code{ra} en \code{sp}, moeten intact blijven. % ledger: b3:rv-preserved
+Dat is de wisseling die in de meeste \omterm{def:b3:kernel-and-scheduling:kernel}{kernels} centraal staat, aangeroepen door de eigen code van de \omterm{def:b3:kernel-and-scheduling:kernel}{kernel}: de trap-ingang bewaart de registers van het onderbroken programma op de kernelstack van dat proces, en de wisseling hoeft daarna alleen van de ene kernelstack naar de andere te gaan.
+
+\begin{recall}
+In de RISC-V-aanroepconventie van Boek~2 dragen \code{a0}--\code{a7} argumenten en resultaten, \code{ra} het returnadres en \code{sp} de stapelwijzer; een functie mag \code{t0}--\code{t6} en \code{a0}--\code{a7} wijzigen, en moet \code{s0}--\code{s11} en \code{sp} laten zoals het ze aantrof.
+\end{recall}
+
+\Cref{lst:b3:kernel-and-scheduling:coroutines} draait twee coroutines, elk op zijn eigen stack en elk tellend in \code{s1}; \cref{lst:b3:kernel-and-scheduling:switch} is de wisseling, 28 stores en loads en een \code{ret}. De \code{ret} keert terug naar het adres in de \emph{geladen} \code{ra}: naar de andere coroutine, net na de aanroep waarmee zij de processor had afgestaan.
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/switch.S}{30}{50}{Twee coroutines die de processor aan elkaar doorgeven; elk telt in \code{s1}.}\label{lst:b3:kernel-and-scheduling:coroutines}
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/switch.S}{62}{91}{De wisseling: bewaar de door aanroepe bewaarde registers, \code{ra} en \code{sp} van de ene context, laad die van de andere en keer ernaar terug.}\label{lst:b3:kernel-and-scheduling:switch}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=5mm, >=Stealth,
+  w/.style={draw, minimum width=22mm, minimum height=5mm, inner sep=0pt}]
+  \foreach \ctx/\x/\ra/\sp/\sone in {ctx\_a/0/binnen \texttt{loop\_a}/stack\_a/1, ctx\_b/4.6/\texttt{task\_b}/stack\_b/0} {
+    \node[font=\small] at (\x + 1.1, 1.2) {\texttt{\ctx}};
+    \node[w, anchor=west] at (\x, 0) {\ra};
+    \node[w, anchor=west] at (\x, -1) {\sp};
+    \node[w, anchor=west] at (\x, -2) {s0: 0};
+    \node[w, anchor=west] at (\x, -3) {s1: \sone};
+    \node[w, anchor=west] at (\x, -4) {s2 \dots s11};
+  }
+  \foreach \y/\f in {0/ra, -1/sp, -2/s0, -3/s1, -4/s2\dots} \node[anchor=east] at (-0.1, \y) {\f};
+  \draw[->, thick, omThm] (3.3, -1.5) -- node[above, font=\scriptsize] {bewaar} (2.3, -1.5);
+  \draw[->, thick, omMeth] (3.5, -1.5) -- node[above, font=\scriptsize] {laad} (4.5, -1.5);
+  \node[draw, rounded corners, fill=omThm!8, align=center] at (3.4, -5.8) {\code{switch(ctx_a, ctx_b)}\\terwijl A draait};
+\end{tikzpicture}
+\par\smallskip{\small De eerste wisseling van A naar B in \cref{lst:b3:kernel-and-scheduling:coroutines}. De registers van A gaan naar \code{ctx_a}: zijn \code{ra} is de instructie na zijn aanroep van \code{switch}, zijn \code{s1} is 1. De context van B is voorbereid door \code{main}: \code{ra} = \code{task_b}, \code{sp} = de bovenkant van de stack van B, de rest 0. De \code{ret} aan het eind van de wisseling start daarom B.}
+\end{omfigure}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/switch_count.txt}{De coroutines wisselen elkaar af. Elk van de 8 wisselingen voert 29 instructies uit, 14 stores en 14 loads: de 112 loads van de uitvoering zitten allemaal in de wisselingen.}\label{out:b3:kernel-and-scheduling:switchcount}
+
+Van de 371 instructies van de uitvoering zitten er 232 in de 8 wisselingen. De wisseling van een echte \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} verandert ook de geheugenindeling wanneer de twee processen verschillen, wat een indirecte kost heeft die veel groter is dan de instructies, omdat de caches en de adresvertalingen van het oude proces voor het nieuwe niet bruikbaar zijn: hoofdstuk~\ref{ch:b3:virtual-memory} komt erop terug. De C-bibliotheek biedt programma's hetzelfde mechanisme aan als \code{ucontext}: \code{getcontext} captures de huidige context, \code{makecontext} bereidt er één voor die een functie op een gegeven stack uitvoert, en \code{swapcontext} bewaart er één en hervat de andere (zie \cref{lst:b3:kernel-and-scheduling:ucontext}). POSIX markeerde deze functies in 2004 als verouderd en verwijderde ze later, en adviseerde in plaats daarvan threads te gebruiken; de GNU C-bibliotheek biedt ze nog steeds aan. % ledger: b3:ucontext-obsolescent, b3:ucontext-removed
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/ucontext_switch.c}{9}{41}{Hetzelfde ping-pong met \code{ucontext}. Wanneer \code{task_a} terugkeert, hervat de context in \code{uc_link}, die van \code{main}.}\label{lst:b3:kernel-and-scheduling:ucontext}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/ucontext_switch.txt}{De ping-pong in C.}\label{out:b3:kernel-and-scheduling:ucontext}
+
+\section{Planningsbeleid}\label{sec:b3:kernel-and-scheduling:policies}
+
+\begin{definition}[Doorlooptijd, wachttijd en responstijd]\label{def:b3:kernel-and-scheduling:metrics}
+Voor een taak die aankomt op tijdstip $a$, $b$ eenheden processortijd nodig heeft (zijn \emph{burst}), voor het eerst draait op tijdstip $f$ en eindigt op tijdstip $c$: zijn \emph{doorlooptijd}\index{doorlooptijd} is $c - a$, zijn \emph{wachttijd}\index{wachttijd} $c - a - b$, de tijd die hij gereed doorbracht maar niet actief was, en zijn \emph{responstijd}\index{responstijd} $f - a$.
+\end{definition}
+
+\begin{definition}[Planningsbeleid]\label{def:b3:kernel-and-scheduling:policies}
+Een \emph{planningsbeleid}\index{planningsbeleid} bepaalt welke taak die gereed is als volgende draait, en hoe lang. \emph{Eerst aangekomen, eerst bediend}\index{eerst aangekomen, eerst bediend} laat de taken tot hun einde lopen in de volgorde van aankomst. \emph{Kortste taak eerst}\index{kortste taak eerst} laat de taak die gereed is met de kleinste burst tot het einde lopen. \emph{Kortste resterende tijd eerst}\index{kortste resterende tijd eerst} is de preëmptieve vorm: telkens wanneer een taak aankomt, draait de taak met het minste werk dat nog over is. \emph{Round robin} laat de taken die gereed zijn om de beurt draaien, elk hoogstens een \emph{tijdschijf}\index{tijdschijf} $q$, het \emph{quantum}, en zet hem daarna achteraan de wachtrij.
+\end{definition}
+
+\code{sched.py} simuleert ze (zie \cref{lst:b3:kernel-and-scheduling:sim}): de tijd springt van de ene beslissing naar de volgende, een taak die tijdens een beurt aankomt sluit aan bij de wachtrij vóór de taak die actief was, en een taakwissel kan \code{switch} eenheden tijd kosten.
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/sched.py}{38}{75}{De simulator. De planning is de functie \code{pick}, plus een quantum en de vraag of aankomsten de lopende taak verdringen.}\label{lst:b3:kernel-and-scheduling:sim}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/fcfs_sjf.txt}{Vijf taken, A tot en met E, die aankomen op tijdstippen 0, 1, 2, 3, 6 met bursts 8, 4, 9, 5, 2, onder vier soorten \omterm{def:b3:kernel-and-scheduling:policies}{planningsbeleid}: de gemiddelden, daarna elke tijdlijn als \code{job[start,end)}.}\label{out:b3:kernel-and-scheduling:policies}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=4.2mm, y=6mm]
+  \tikzset{seg/.style={draw, minimum height=5mm, inner sep=0pt, anchor=south west}}
+  \newcommand{\row}[3]{% y, label, list of start/end/name
+    \node[anchor=east] at (-0.4, #1 + 0.4) {#2};
+    \foreach \s/\e/\n in {#3} {
+      \pgfmathsetmacro{\w}{(\e - \s) * 4.2}
+      \node[seg, minimum width=\w mm, fill=black!6] at (\s, #1) {\n};
+    }}
+  \row{3}{FCFS}{0/8/A, 8/12/B, 12/21/C, 21/26/D, 26/28/E}
+  \row{2}{SJF}{0/8/A, 8/10/E, 10/14/B, 14/19/D, 19/28/C}
+  \row{1}{SRTF}{0/1/A, 1/5/B, 5/6/D, 6/8/E, 8/12/D, 12/19/A, 19/28/C}
+  \row{0}{RR $q = 3$}{0/3/A, 3/6/B, 6/9/C, 9/12/D, 12/15/A, 15/17/E, 17/18/B, 18/21/C, 21/23/D, 23/25/A, 25/28/C}
+  \foreach \t in {0, 4, ..., 28} {
+    \draw (\t, -0.2) -- (\t, -0.35);
+    \node[below] at (\t, -0.3) {\t};
+  }
+\end{tikzpicture}
+\par\smallskip{\small De tijdlijnen van \cref{out:b3:kernel-and-scheduling:policies}. \omterm{def:b3:kernel-and-scheduling:policies}{Kortste taak eerst} zet E, de kortste, vóór B, D en C; \omterm{def:b3:kernel-and-scheduling:policies}{kortste resterende tijd eerst} onderbreekt ook A, op 1, en D, op 6. Round robin geeft elke taak de processor binnen 9 eenheden na zijn aankomst, ten koste van later klaar zijn voor A, B en C dan bij \omterm{def:b3:kernel-and-scheduling:policies}{eerst aangekomen, eerst bediend}.}
+\end{omfigure}
+
+\omterm{def:b3:kernel-and-scheduling:policies}{Kortste resterende tijd eerst} heeft de beste gemiddelden, en round robin de slechtste \omterm{def:b3:kernel-and-scheduling:metrics}{doorlooptijd} maar een \omterm{def:b3:kernel-and-scheduling:metrics}{responstijd} die dicht bij de beste ligt. Een \omterm{def:b3:kernel-and-scheduling:policies}{planningsbeleid} is een keuze van wat men optimaliseert. Voor \omterm{def:b3:kernel-and-scheduling:metrics}{wachttijd}, met alle taken tegelijk aanwezig, is \omterm{def:b3:kernel-and-scheduling:policies}{kortste taak eerst} de best mogelijke volgorde.
+
+\begin{recall}
+Het boek van jaar~1 bewees hebzuchtige algoritmen optimaal door uitwisseling: neem een optimale oplossing die afwijkt van de hebzuchtige, wissel twee elementen om die dichter bij de hebzuchtige te brengen, en toon aan dat de wisseling de oplossing niet slechter maakt.
+\end{recall}
+
+\begin{theorem}[Kortste taak eerst is optimaal]\label{thm:b3:kernel-and-scheduling:sjf}
+Voor taken die allemaal op tijdstip 0 aanwezig zijn, minimaliseert het tot het einde laten lopen van de taken in oplopende volgorde van burst de gemiddelde \omterm{def:b3:kernel-and-scheduling:metrics}{wachttijd} over alle volgorden.
+\end{theorem}
+
+\begin{proof}
+In de volgorde $b_1, b_2, \dots, b_n$ wacht de $k$-de taak $b_1 + \dots + b_{k-1}$, dus de totale \omterm{def:b3:kernel-and-scheduling:metrics}{wachttijd} is $\sum_{k} (n - k)\, b_k$: de taak op positie $k$ vertraagt de $n - k$ taken erna. Neem een volgorde waarin twee buren niet op orde staan, $b_k > b_{k+1}$. Het omwisselen ervan verandert het totaal met $(n - k) b_{k+1} + (n - k - 1) b_k - (n - k) b_k - (n - k - 1) b_{k+1} = b_{k+1} - b_k < 0$. Een optimale volgorde heeft dus geen zo'n paar: ze is gesorteerd. Ook het verdelen van de processor over taken helpt niet, want dat vertraagt alleen de taak die het eerst klaar zou zijn.
+\end{proof}
+
+\code{test_sched.py} controleert de stelling tegen elke volgorde bij 200 willekeurige verzamelingen taken. Bij aankomsten op verschillende tijdstippen is \omterm{def:b3:kernel-and-scheduling:policies}{kortste resterende tijd eerst} de preëmptieve tegenhanger, en volgens \cref{out:b3:kernel-and-scheduling:policies} presteert die beter. Beide hebben de bursts vooraf nodig, die een \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} niet kent; ze kan de volgende burst van elk proces alleen schatten uit de eerdere, bijvoorbeeld met een exponentieel gemiddelde. En beide kunnen een lange taak laten verhongeren zolang korte taken blijven aankomen (oefening~\ref{exo:b3:kernel-and-scheduling:12}). Round robin laat niemand verhongeren en begrenst de \omterm{def:b3:kernel-and-scheduling:metrics}{responstijd}.
+
+\begin{theorem}[Responstijd van round robin]\label{thm:b3:kernel-and-scheduling:rr}
+Met $n$ taken die op tijdstip 0 gereed zijn, quantum $q$ en geen kosten voor wisselen, draait elke taak voor het eerst vóór tijdstip $(n - 1)q$.
+\end{theorem}
+
+Het bewijs is oefening~\ref{exo:b3:kernel-and-scheduling:8}. Het quantum ruilt \omterm{def:b3:kernel-and-scheduling:metrics}{responstijd} tegen doorvoer: elke wissel kost tijd, en het weekendprobleem meet hoeveel.
+
+\begin{definition}[Meerniveau-feedbackwachtrij]\label{def:b3:kernel-and-scheduling:mlfq}
+Een \emph{meerniveau-feedbackwachtrij}\index{meerniveau-feedbackwachtrij} houdt meerdere round-robinwachtrijen bij met afnemende prioriteit, met langere quanta lager. Een nieuwe taak komt in de bovenste wachtrij; een taak die zijn hele quantum opmaakt, zakt één niveau; een taak die de processor eerder afstaat, om op invoer te wachten, behoudt zijn niveau. De hoogste niet-lege wachtrij draait, en een taak die in een hogere wachtrij aankomt, verdringt een lagere.
+\end{definition}
+
+Het beleid leert wat het niet verteld kan worden: een taak die blijft rekenen onthult zich als een lange en zakt, en een interactieve taak, die kort rekent tussen invoer door, blijft bovenaan en reageert meteen (zie \cref{out:b3:kernel-and-scheduling:mlfq}). Twee zwakke punten worden verteld, niet gesimuleerd: veel interactieve taken kunnen de onderste wachtrij laten verhongeren, het redmiddel is om af en toe elke taak weer naar boven te brengen; en een taak die de processor afstaat vlak voor zijn quantum eindigt, blijft voor altijd bovenaan, tenzij de planner de gebruikte processortijd per niveau telt in plaats van per beurt.
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/mlfq.py}{13}{42}{Drie niveaus, quanta 2, 4 en 8, gesimuleerd per tijdseenheid.}\label{lst:b3:kernel-and-scheduling:mlfq}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/mlfq.txt}{Een lange berekening, \code{render}, en een editor, \code{edit}, die na elke toetsaanslag één eenheid nodig heeft. \code{render} zakt in twee beurten naar het onderste niveau; \code{edit} blijft bovenaan en draait na de eerste toetsaanslag meteen.}\label{out:b3:kernel-and-scheduling:mlfq}
+
+\begin{definition}[Eerlijke-deelplanning: loterij en stride]\label{def:b3:kernel-and-scheduling:share}
+\emph{Eerlijke-deelplanning}\index{eerlijke-deelplanning} geeft elke client een aandeel van de processor evenredig aan het aantal tickets dat hij bezit. \emph{Loterijplanning}\index{loterijplanning} trekt bij elk quantum willekeurig een ticket, en de houder ervan draait. \emph{Stridenplanning}\index{stridenplanning} geeft elke client een \emph{stride}, een grote constante gedeeld door zijn tickets, en een \emph{pass}, aanvankelijk gelijk aan zijn stride; bij elk quantum draait de client met de kleinste pass en groeit zijn pass met zijn stride.
+\end{definition}
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/stride.py}{11}{27}{Een loterij- en een stridenplanner voor dezelfde drie clients.}\label{lst:b3:kernel-and-scheduling:stride}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/stride.txt}{Quanta ontvangen door A, B en C, die 100, 50 en 250 tickets bezitten. De loterij klopt gemiddeld; stride zit bij elk controlepunt binnen één quantum.}\label{out:b3:kernel-and-scheduling:stride}
+
+\begin{theorem}[Stridenplanning is bijna exact]\label{thm:b3:kernel-and-scheduling:stride}
+Laat $k$ clients $t_1, \dots, t_k$ tickets bezitten, $T = \sum_i t_i$, met exacte strides $s_i = L/t_i$ en beginpassen $s_i$. Na $N$ quanta heeft client $i$ $n_i$ quanta ontvangen, met
+\[ -1 < n_i - N\frac{t_i}{T} \le (k - 1)\frac{t_i}{T}. \]
+In het bijzonder is de fout kleiner dan één quantum voor twee clients, en kleiner dan $k - 1$ voor elk aantal.
+\end{theorem}
+
+Het bewijs is oefening~\ref{exo:b3:kernel-and-scheduling:10}. De fout van de loterij na $t$ quanta groeit als $\sqrt{t}$: haar grootste fout over 1\,000 quanta was 27.6 quanta, die van de stridenplanner 0.88.
+
+\begin{definition}[Realtimeplanning, deadline, rate-monotone planning, vroegste deadline eerst]\label{def:b3:kernel-and-scheduling:realtime}
+\emph{Realtimeplanning}\index{realtimeplanning} moet elke taak afronden vóór zijn \emph{deadline}\index{deadline}, een tijdstip dat vooraf vastligt. Een periodieke taak $i$ levert elke $T_i$ eenheden een taak op die $C_i$ eenheden processortijd nodig heeft en vóór de volgende oplevering klaar moet zijn. \emph{Rate-monotone planning}\index{rate-monotone planning} geeft elke taak een vaste prioriteit, hoger bij een kortere periode. \emph{Vroegste deadline eerst}\index{vroegste deadline eerst} draait op elk moment de gereed zijnde taak wiens deadline het dichtst nabij is.
+\end{definition}
+
+Twee resultaten van Liu en Layland worden hier vermeld, met de benutting $U = \sum_i C_i / T_i$, het deel van de processor dat de taken nodig hebben. \omterm{def:b3:kernel-and-scheduling:realtime}{Rate-monotone planning} haalt elke \omterm{def:b3:kernel-and-scheduling:realtime}{deadline} als $U \le n(2^{1/n} - 1)$ voor $n$ taken, een grens die naar $\ln 2 \approx 0.69$ daalt; \omterm{def:b3:kernel-and-scheduling:realtime}{vroegste deadline eerst} haalt elke \omterm{def:b3:kernel-and-scheduling:realtime}{deadline} zolang $U \le 1$, wat geen beleid kan verbeteren. % ledger: b3:liu-layland-1973
+Oefening~\ref{exo:b3:kernel-and-scheduling:11} bewijst de eerste grens voor twee taken.
+
+\begin{history}[Planners]
+Fernando Corbató, Marjorie Merwin-Daggett en Robert Daley beschreven in mei 1962 een experimenteel tijdgedeeld systeem. % ledger: b3:corbato-1962
+C.~L.~Liu en James Layland publiceerden in januari 1973 hun planningsalgoritmen voor harde-realtime-multiprogrammering. % ledger: b3:liu-layland-1973
+Carl Waldspurger en William Weihl presenteerden in 1994 \omterm{def:b3:kernel-and-scheduling:share}{loterijplanning}. % ledger: b3:waldspurger-weihl-1994
+\end{history}
+
+\section{Oefeningen}\label{sec:b3:kernel-and-scheduling:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:1}
+Teken de round-robintijdlijn met $q = 2$ voor P (komt aan op 0, burst 5), Q (1, 3) en R (2, 1). Wanneer is elke taak klaar?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:2}
+Vier taken die op tijdstip 0 aanwezig zijn hebben bursts 6, 2, 8 en 3. Geef de gemiddelde \omterm{def:b3:kernel-and-scheduling:metrics}{wachttijd} onder \omterm{def:b3:kernel-and-scheduling:policies}{eerst aangekomen, eerst bediend} in die volgorde, en onder \omterm{def:b3:kernel-and-scheduling:policies}{kortste taak eerst}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:3}
+Welke van deze geven de besturing door een \omterm{def:b3:kernel-and-scheduling:interrupt}{trap} aan de RISC-V-kernel, en welke soort: een \code{ecall}; een gehele deling door nul; een lading uit adres 0; de timer die \code{mtimecmp} bereikt; een toets ingedrukt; een ongeldige instructie; een \code{ret}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:4}
+In \code{switch.S} schakelt \code{main} over naar \code{ctx_b} in plaats van \code{ctx_a}. Voorspel de uitvoer.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:5}
+\code{switch_bug.S} is \code{switch.S} met een wissel die \code{s1} niet bewaart en niet laadt. Er worden slechts twee regels afgedrukt. Verklaar die, en waarom het programma daarna normaal stopt.
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/switch_bug.txt}{De wissel zonder \code{s1}.}\label{out:b3:kernel-and-scheduling:switchbug}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:6}
+Schrijf niet-verdringende prioriteitsplanning met veroudering: een lager getal draait eerst, en de prioriteit van een taak verbetert met 1 voor elke \code{age} eenheden die ze heeft gewacht. Test dit op een taak met lage prioriteit van 3 eenheden op tijdstip 0 en tien taken met hoge prioriteit van elk 3 eenheden die om de 3 eenheden aankomen: hoe laat eindigt de lage taak zonder veroudering?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:7}
+Toon aan dat de verhouding van de gemiddelde \omterm{def:b3:kernel-and-scheduling:metrics}{wachttijd} onder \omterm{def:b3:kernel-and-scheduling:policies}{eerst aangekomen, eerst bediend} tot die onder \omterm{def:b3:kernel-and-scheduling:policies}{kortste taak eerst}, voor taken die allemaal op tijdstip 0 aanwezig zijn, willekeurig groot kan worden.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:8}
+Bewijs \cref{thm:b3:kernel-and-scheduling:rr}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:9}
+Tel uit \cref{lst:b3:kernel-and-scheduling:switch} het aantal instructies dat één wissel uitvoert, inclusief de instructies die de aanroep voorbereiden en uitvoeren, en controleer het totaal aan de hand van \cref{out:b3:kernel-and-scheduling:switchcount}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:kernel-and-scheduling:10}
+Bewijs \cref{thm:b3:kernel-and-scheduling:stride}. (Toon eerst aan dat de passes altijd binnen één stride van de kleinste pass liggen.) Controleer de grens aan de hand van \cref{out:b3:kernel-and-scheduling:stride}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:kernel-and-scheduling:11}
+Twee periodieke taken met periodes $T_1 < T_2$ draaien onder \omterm{def:b3:kernel-and-scheduling:realtime}{rate-monotone planning}. Bewijs dat elke \omterm{def:b3:kernel-and-scheduling:realtime}{deadline} wordt gehaald wanneer $C_1/T_1 + C_2/T_2 \le 2(\sqrt{2} - 1) \approx 0.828$.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:kernel-and-scheduling:12}
+Bouw een werkbelasting waarin \omterm{def:b3:kernel-and-scheduling:policies}{kortste resterende tijd eerst} een taak van 20 eenheden zo lang laat wachten als gewenst, en repareer dat daarna met veroudering: de sleutel wordt het resterende werk min de gewachte tijd gedeeld door \code{age}. Hoe lang duurt de lange taak met 100 korte taken van 2 eenheden, met en zonder veroudering, $\mathit{age} = 2$?
+\end{exercise}
+
+\section{Weekendprobleem}\label{sec:b3:kernel-and-scheduling:problem}
+
+\begin{problem}[{Weekendprobleem --- De wachtrij van de drukkerij}]\label{pb:b3:kernel-and-scheduling:1}
+De drukkerij van de stad heeft één machine en een wachtrij. Zestig taken komen willekeurig binnen, gemiddeld één om de 45 tijdseenheden; vier op vijf zijn klein (2 tot 12 eenheden), één op vijf lang (40 tot 120). Overschakelen van de ene taak naar de andere kost $s = 1$ eenheid. \Cref{out:b3:kernel-and-scheduling:pb} draait \omterm{def:b3:kernel-and-scheduling:policies}{eerst aangekomen, eerst bediend}, \omterm{def:b3:kernel-and-scheduling:policies}{kortste taak eerst} en round robin voor elk quantum van 1 tot 20; de figuur daarna zet de gemiddelden uit.
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/rr_quantum.py}{1}{29}{De werkbelasting van de drukkerij en de variatie van het quantum.}\label{lst:b3:kernel-and-scheduling:pb}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/rr_quantum.txt}{Gemiddelden voor elk \omterm{def:b3:kernel-and-scheduling:policies}{planningsbeleid}; voor round robin het aantal wissels, het aandeel van de bezette tijd van de machine dat aan wisselen opgaat, het model $s/(q + s)$, en de belasting zodra het wisselen is betaald.}\label{out:b3:kernel-and-scheduling:pb}
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.8\linewidth, height=5.6cm, ymode=log, xmin=0.5, xmax=20.5,
+      xlabel={quantum $q$}, ylabel={tijdseenheden}, legend pos=north east, legend cell align=left,
+      ytick={5, 10, 20, 50, 100, 200, 400}, yticklabels={5, 10, 20, 50, 100, 200, 400}]
+    \addplot[omThm, thick, mark=*, mark size=1.2pt] table[x=q, y=turnaround]
+      {code/bachelor-3/10-kernel-and-scheduling/figures/quantum.dat};
+    \addlegendentry{RR doorlooptijd}
+    \addplot[omDef, thick, mark=square*, mark size=1.2pt] table[x=q, y=response]
+      {code/bachelor-3/10-kernel-and-scheduling/figures/quantum.dat};
+    \addlegendentry{RR responstijd}
+    \addplot[black!60, dashed, domain=0.5:20.5] {51.6};
+    \addlegendentry{FCFS doorlooptijd}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Round robin op de taken van de drukkerij, op een logaritmische schaal. Onder $q = 3$ eten de wissels een kwart of meer van de machine op en explodeert de \omterm{def:b3:kernel-and-scheduling:metrics}{doorlooptijd}; vanaf $q = 9$ tot 20 is hij vlak, onder die van \omterm{def:b3:kernel-and-scheduling:policies}{eerst aangekomen, eerst bediend}; de \omterm{def:b3:kernel-and-scheduling:metrics}{responstijd} is het kleinst rond $q = 5$ en groeit daarna, onregelmatig.}
+\end{omfigure}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel I --- Zonder verdringing.}
+\begin{enumerate}
+\item Wat is de belasting, het aandeel van de tijd dat de machine zonder wisselen bezet zou zijn? Waarom moet die onder 1 blijven?
+\item \omterm{def:b3:kernel-and-scheduling:policies}{Eerst aangekomen, eerst bediend} geeft een gemiddelde \omterm{def:b3:kernel-and-scheduling:metrics}{doorlooptijd} van 51.6 eenheden. Waarom is de gemiddelde \omterm{def:b3:kernel-and-scheduling:metrics}{responstijd}, 20.7, zo groot terwijl de meeste taken klein zijn?
+\item Waarom verbetert \omterm{def:b3:kernel-and-scheduling:policies}{kortste taak eerst} beide gemiddelden, en met hoeveel?
+\item Waarom is \omterm{def:b3:kernel-and-scheduling:policies}{kortste taak eerst} niet eerlijk voor de lange taken? Geef de situatie waarin een lange taak het langst wacht.
+\item Hoeveel wissels zijn er bij \omterm{def:b3:kernel-and-scheduling:policies}{eerst aangekomen, eerst bediend} hoogstens? Welk aandeel van de bezette tijd kosten ze?
+\item Waar let een klant met een taak van 3 eenheden op: \omterm{def:b3:kernel-and-scheduling:metrics}{doorlooptijd} of \omterm{def:b3:kernel-and-scheduling:metrics}{responstijd}? En de drukkerij?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel II --- Round robin met een wisselkost.}
+\begin{enumerate}[resume]
+\item Als elke beurt een heel quantum gebruikt, toon aan dat het aandeel van de bezette tijd dat aan wisselen opgaat $s/(q + s)$ is.
+\item Waarom is de gemeten overhead kleiner dan $s/(q + s)$ voor elk $q \ge 2$?
+\item Met belasting $\rho$ en elke beurt een heel quantum, toon aan dat de belasting van de machine zodra de wissels zijn betaald $\rho (q + s)/q$ is. Voor welke $q$ is die hier onder 1?
+\item Verklaar de \omterm{def:b3:kernel-and-scheduling:metrics}{doorlooptijd} van 402.7 bij $q = 1$ uit de laatste kolom.
+\item Waarom groeit de \omterm{def:b3:kernel-and-scheduling:metrics}{responstijd} van round robin met $q$? Waar gaat hij naartoe naarmate $q$ groeit?
+\item Wat wordt round robin wanneer $q$ elke burst overtreft?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel III --- Gemeten.}
+\begin{enumerate}[resume]
+\item Lees het quantum $q^*$ af met de kleinste gemiddelde \omterm{def:b3:kernel-and-scheduling:metrics}{doorlooptijd}, en de waarde ervan. Met hoeveel verslaat het \omterm{def:b3:kernel-and-scheduling:policies}{eerst aangekomen, eerst bediend}, en \omterm{def:b3:kernel-and-scheduling:policies}{kortste taak eerst}?
+\item Over welk \omterm{def:b3:lexical-analysis:scanner}{bereik} van $q$ ligt de \omterm{def:b3:kernel-and-scheduling:metrics}{doorlooptijd} binnen 3~\% van het minimum?
+\item Vergelijk de overhead bij $q = 2$ met het model, en verklaar de overeenkomst.
+\item Bij $q = 5$ is de overhead 8.2~\%, ongeveer de helft van het model van 16.7~\%. Hoeveel wissels zouden volle quanta nodig hebben, tegenover de 166 gemeten, en waarom zijn er minder?
+\item Waarom is de \omterm{def:b3:kernel-and-scheduling:metrics}{responstijd} bij $q = 1$ (11.9) groter dan bij $q = 5$ (3.4), terwijl een korter quantum een snellere eerste beurt zou moeten geven?
+\item Tel de wissels bij $q = 20$: waarom liggen ze dicht bij het aantal beurten dat \omterm{def:b3:kernel-and-scheduling:policies}{eerst aangekomen, eerst bediend} zou nodig hebben?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel IV --- Het quantum kiezen.}
+\begin{enumerate}[resume]
+\item Een vuistregel stelt het quantum zo in dat de meeste taken binnen één beurt eindigen. Welk $q$ suggereert die hier, en hoe presteert die?
+\item Als de wisselkost verdubbelt naar $s = 2$, welke quanta zouden de machine overbelast maken?
+\item Wat zou veranderen als de kleine taken interactief waren en een snelle eerste reactie nodig hadden?
+\item Waarom zou een \omterm{def:b3:kernel-and-scheduling:mlfq}{meerniveau-feedbackwachtrij} bij deze drukkerij passen?
+\item Een lange taak van 120 eenheden komt aan in een lege drukkerij bij $q = 17$. Hoeveel wissels veroorzaakt die als er verder niets binnenkomt?
+\item Vat samen: welk quantum wordt gekozen, wat kost dat aan wisselen, en wat levert dat op ten opzichte van \omterm{def:b3:kernel-and-scheduling:policies}{eerst aangekomen, eerst bediend}?
+\end{enumerate}
+\end{problem}

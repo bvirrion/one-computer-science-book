@@ -1,0 +1,327 @@
+\chapter{Dispositivos de armazenamento e sistemas de arquivos}\label{ch:b3:file-systems}
+
+A memória esquece tudo quando a energia acaba; os arquivos não podem esquecer. Este capítulo desce até os dispositivos que os guardam, um disco cuja cabeça precisa se deslocar e esperar o prato, um chip de memória flash que não pode sobrescrever uma página no lugar, e volta até as estruturas sobre as quais um sistema de arquivos se constrói: um \omterm{def:b3:file-systems:layout}{superbloco}, mapas de bits, inodos, blocos alcançados diretamente ou por meio de blocos de ponteiros, e diretórios que são eles mesmos arquivos. Um sistema de arquivos pequeno e completo, \code{minifs}, é escrito em C sobre um arquivo de imagem; em seguida, a máquina é interrompida no meio de uma atualização, em todos os instantes possíveis, para ver o que uma falha danifica e como um journal a repara. Duas últimas ideias tornam o armazenamento rápido e seguro em escala: escrever tudo como um log, e espalhar os dados por vários discos, para que um deles possa falhar.
+
+\begin{recall}
+No livro do segundo ano, um processo alcança um arquivo por meio de um descritor de arquivo, um número pequeno que o núcleo lhe dá quando abre o arquivo. O próprio arquivo é descrito por um inodo, que guarda seu tamanho, seu proprietário, suas permissões e onde seus dados ficam, mas não seu nome: um nome é uma \omterm{def:b3:file-systems:layout}{entrada de diretório}, um link para um inodo, e um inodo pode ter vários. Livros anteriores descreveram o disco rígido e o SSD como a memória duradoura do computador, e o ou exclusivo (XOR) de dois bits como 1 quando eles diferem.
+\end{recall}
+
+\section{Discos e memória flash}\label{sec:b3:file-systems:devices}
+
+Um disco rígido armazena bits como manchas magnetizadas em pratos giratórios, lidos e escritos por uma cabeça na ponta de um braço que se move sobre eles.
+
+\begin{omfigure}
+\raisebox{-0.5\height}{\includegraphics[width=0.44\linewidth]{images/book5/b3-12-hard-disk.jpg}}\hfill
+\begin{tikzpicture}[font=\scriptsize, >=Stealth, baseline=(current bounding box.center)]
+  \coordinate (c) at (0, 0);
+  \fill[black!8] (0, 0) circle (2.1);
+  \foreach \r in {0.7, 1.05, 1.4, 1.75} \draw[black!40] (0, 0) circle (\r);
+  \fill[omThm!45] (0, 0) ++(20:1.4) arc (20:45:1.4) -- ++(45:0.35) arc (45:20:1.75) -- cycle;
+  \fill[black!60] (0, 0) circle (0.25);
+  \draw[very thick, black!70] (3.3, -1.6) -- (1.5, 0.75);
+  \fill[omDef] (1.5, 0.75) circle (0.08);
+  \fill[black!70] (3.3, -1.6) circle (0.12);
+  \draw[->, omDef] (2.6, -0.9) arc (-60:-20:0.9);
+  \node[align=left, anchor=west] at (2.2, 1.8) {setor: a menor unidade\\lida ou escrita};
+  \draw[black!50] (2.2, 1.8) -- (1.2, 0.9);
+  \node[anchor=north] at (0, -2.2) {trilha: um círculo};
+  \node[anchor=west] at (3.0, -0.9) {busca};
+  \draw[->, black!60] (-1.9, 1.5) arc (140:100:1.6);
+  \node[anchor=east] at (-1.9, 1.5) {rotação};
+\end{tikzpicture}
+\par\smallskip{\small À esquerda: um disco rígido de notebook de 2.5 polegadas, aberto, com seu prato e, à direita, o braço que carrega a cabeça. % ledger: b3:hd-photo
+Direita: a geometria. O braço move a cabeça até uma trilha, uma \emph{busca}; em seguida, a rotação do prato traz o \omterm{def:b3:file-systems:disk}{setor} desejado sob ela.}
+\end{omfigure}
+
+\begin{definition}[Bloco de disco, setor, tempo de busca, latência rotacional]\label{def:b3:file-systems:disk}
+Um \emph{setor}\index{setor} é a menor unidade que um disco lê ou escreve. Um \emph{bloco de disco}\index{bloco de disco} é a unidade que um sistema de arquivos aloca e transfere, um número fixo de setores consecutivos. O \emph{tempo de busca}\index{tempo de busca} de um acesso é o tempo que o braço leva para levar a cabeça sobre a trilha certa; a \emph{latência rotacional}\index{latência rotacional} é o tempo que o prato então leva para trazer o primeiro setor sob a cabeça.
+\end{definition}
+
+O tempo de um acesso é a soma da busca, da \omterm{def:b3:file-systems:disk}{latência rotacional} e da transferência:
+\[ T = t_{\text{busca}} + \frac{1}{2}\,\frac{60}{\mathit{rpm}} + \frac{\text{bytes}}{\text{taxa de transferência}}, \]
+onde, em média, o prato deve girar meia volta. Para um disco hipotético que gira a 7\,200 rotações por minuto, com busca média de 9~ms, a \omterm{def:b3:file-systems:disk}{latência rotacional} sozinha é de 4.2~ms, e a leitura de 4~KiB a 150~MB/s leva 0.03~ms para transferir: quase todos os 13~ms vão para mover a mecânica, e nada para os dados. Um disco, portanto, lê grandes sequências de blocos consecutivos muito mais depressa do que blocos espalhados, e a ordem em que atende às requisições que o aguardam importa.
+
+\begin{definition}[Escalonamento de disco, SCAN]\label{def:b3:file-systems:disk-scheduling}
+\emph{Escalonamento de disco}\index{escalonamento de disco} escolhe a ordem em que um disco atende às requisições de sua fila. \emph{Menor \omterm{def:b3:file-systems:disk}{tempo de busca} primeiro} atende à requisição mais próxima da cabeça. O \emph{algoritmo SCAN}\index{algoritmo SCAN}, ou elevador, move a cabeça em uma direção até o último cilindro, atendendo a cada requisição no caminho, e então volta e faz o mesmo no sentido oposto.
+\end{definition}
+
+\omcode{code/bachelor-3/12-file-systems/listings/disk_sched.py}{8}{41}{Três escalonadores, e a distância que a cabeça percorre. Um cilindro é o conjunto de trilhas sob as cabeças em uma posição do braço.}\label{lst:b3:file-systems:sched}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/disk_sched.txt}{Dez requisições em um disco de 200 cilindros, com a cabeça na posição 100.}\label{out:b3:file-systems:sched}
+
+Aqui, o menor \omterm{def:b3:file-systems:disk}{tempo de busca} primeiro percorre menos, mas atende primeiro às requisições perto da cabeça, e uma requisição distante pode esperar para sempre enquanto novas chegam perto da cabeça; o SCAN percorre um pouco mais e limita toda espera (exercício~\ref{exo:b3:file-systems:11}). A própria controladora de um disco também pode reordenar as requisições que mantém, pois sabe onde o prato está.
+
+A memória flash não tem partes móveis nem busca, mas tem uma restrição própria. Ela é escrita por \emph{páginas} de alguns quilobytes, e uma página só pode ser escrita uma vez: para escrevê-la de novo, todo o \emph{\omterm{def:b3:file-systems:flash}{bloco de apagamento}} que a contém, com muitas páginas, deve ser apagado antes.
+
+\begin{definition}[Bloco de apagamento, camada de tradução flash, nivelamento de desgaste, amplificação de escrita]\label{def:b3:file-systems:flash}
+Um \emph{bloco de apagamento}\index{bloco de apagamento} é a menor unidade de memória flash que pode ser apagada. A \emph{camada de tradução flash}\index{camada de tradução flash} (FTL) é o software da controladora que mapeia as páginas lógicas que o computador escreve para páginas físicas: uma sobrescrita vai para uma página nova e a cópia antiga vira lixo, e a \emph{limpeza} apaga um bloco depois de copiar para fora suas páginas ainda válidas. O \emph{nivelamento de desgaste}\index{nivelamento de desgaste} espalha os apagamentos por todos os blocos, pois cada bloco suporta um número limitado deles. A \emph{amplificação de escrita}\index{amplificação de escrita} é a razão entre as páginas escritas na memória flash e as páginas que o computador pediu para escrever.
+\end{definition}
+
+\omcode{code/bachelor-3/12-file-systems/listings/ftl.py}{8}{43}{Uma FTL sobre 64 \omterm{def:b3:file-systems:flash}{blocos de apagamento} de 64 páginas. Ela escreve em um bloco por vez; quando não resta nenhum bloco apagado, limpa o bloco com menos páginas válidas.}\label{lst:b3:file-systems:ftl}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/ftl.txt}{\omterm{def:b3:file-systems:flash}{Amplificação de escrita} quando uma fração $u$ da memória flash guarda dados que o computador sobrescreve aleatoriamente. A fração de páginas válidas nos blocos limpos a prevê exatamente.}\label{out:b3:file-systems:ftl}
+
+A limpeza de um bloco cuja fração $v$ de páginas é válida copia $vP$ páginas para liberar $(1 - v)P$ para dados novos: cada página que o computador escreve custa $1/(1 - v)$ páginas de memória flash, que é a amplificação medida, com duas casas decimais. A limpeza gulosa escolhe blocos mais vazios que a média, então a amplificação fica muito abaixo de $1/(1 - u)$; mas ela ainda cresce sem limite à medida que a memória flash enche. No modelo, dois remédios reduzem $u$: manter parte da memória flash \omterm{def:b3:semantic-analysis:scope}{oculta} do computador, e informar ao dispositivo quais páginas um arquivo apagado não usa mais.
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.72\linewidth, height=5.2cm, xmin=0.48, xmax=0.92, ymin=0, ymax=10.5,
+      xlabel={fração $u$ da memória flash em uso}, ylabel={amplificação de escrita}, legend pos=north west,
+      legend cell align=left]
+    \addplot[omThm, thick, mark=*] table[x=u, y=wa] {code/bachelor-3/12-file-systems/figures/wa.dat};
+    \addlegendentry{limpeza gulosa, medida}
+    \addplot[black!60, dashed, thick] table[x=u, y=average] {code/bachelor-3/12-file-systems/figures/wa.dat};
+    \addlegendentry{limpeza de um bloco de uso médio, $1/(1 - u)$}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small O custo de sobrescrever no lugar na memória flash, a partir da \cref{out:b3:file-systems:ftl}. Com 90~\% de ocupação, cada página escrita custa 5.6 páginas de memória flash.}
+\end{omfigure}
+
+\section{Organização de um sistema de arquivos}\label{sec:b3:file-systems:layout}
+
+Um sistema de arquivos transforma um dispositivo, um vetor de blocos, em uma árvore de arquivos nomeados. Todo sistema de arquivos do tipo Unix se apoia nas mesmas poucas estruturas.
+
+\begin{definition}[Superbloco, mapa de bits de blocos, tabela de inodes, blocos diretos e indiretos, entrada de diretório]\label{def:b3:file-systems:layout}
+O \emph{superbloco}\index{superbloco} descreve o sistema de arquivos: seu tamanho e onde estão suas outras estruturas. O \emph{mapa de bits de blocos}\index{mapa de bits de blocos} tem um bit por bloco, marcado quando o bloco está em uso, e um mapa de bits de inodos faz o mesmo para os inodos. A \emph{tabela de inodes}\index{tabela de inodes} guarda os inodos, em posições fixas, de modo que um número de inodo indique sua posição. Os \emph{blocos diretos}\index{blocos diretos} de um inodo são os blocos cujos números ele mesmo guarda; um \emph{bloco indireto}\index{bloco indireto} é um bloco que guarda números de blocos, alcançado a partir do inodo. Uma \emph{entrada de diretório}\index{entrada de diretório} associa um nome a um número de inodo; um diretório é um arquivo cujos dados são suas entradas.
+\end{definition}
+
+\code{minifs} mantém 1\,024 blocos de 1~KiB em um arquivo de imagem (veja a \cref{lst:b3:file-systems:layout}): um \omterm{def:b3:file-systems:layout}{superbloco}, os dois mapas de bits, oito blocos de inodos, um journal de 32 blocos reservado para mais tarde, e os dados. Seu inodo guarda dez números de \omterm{def:b3:file-systems:layout}{blocos diretos} e um \omterm{def:b3:file-systems:layout}{bloco indireto} de 256 números.
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.h}{9}{22}{A organização, e um inodo de 64 bytes.}\label{lst:b3:file-systems:layout}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1mm, y=1mm]
+  \foreach \a/\b/\l/\c in {0/12/{0}/black!25, 12/21/{1}/omDef!25, 21/30/{2}/omDef!25, 30/55/{3--10}/omThm!20,
+                          55/85/{11--42}/omMeth!20, 85/140/{43--1023}/black!5} {
+    \draw[fill=\c] (\a, 0) rectangle (\b, 8);
+    \node at ({(\a + \b) / 2}, 4) {\l};
+  }
+  \node[below, align=center] at (6, 0) {super-\\bloco};
+  \node[below, align=center] at (21, 0) {mapas de bits};
+  \node[below, align=center] at (42.5, 0) {tabela de inodes\\128 inodos};
+  \node[below, align=center] at (70, 0) {journal\\(na \cref{sec:b3:file-systems:crash})};
+  \node[below, align=center] at (112.5, 0) {blocos de dados};
+\end{tikzpicture}
+\par\smallskip{\small Os 1\,024 blocos de uma imagem \code{minifs}, por número de bloco, a partir das primeiras linhas da \cref{out:b3:file-systems:demo} (fora de escala). O bloco 1 é o mapa de bits de inodos, o bloco 2 o \omterm{def:b3:file-systems:layout}{mapa de bits de blocos}.}
+\end{omfigure}
+
+Para encontrar o $k$-ésimo bloco de um arquivo, \code{bmap} procura no inodo, para $k < 10$, e caso contrário no \omterm{def:b3:file-systems:layout}{bloco indireto}; quando solicitado, ele aloca o bloco e também o próprio \omterm{def:b3:file-systems:layout}{bloco indireto}, no caminho (veja a \cref{lst:b3:file-systems:bmap}). Escrever bytes é então um laço sobre blocos: encontrar ou alocar o bloco, lê-lo se for sobrescrito apenas em parte, alterá-lo, escrevê-lo; e, ao final, escrever o inodo, com seu novo tamanho e seus ponteiros (veja a \cref{lst:b3:file-systems:write}).
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{136}{156}{O $k$-ésimo bloco do arquivo. A alocação define \code{*fresh}.}\label{lst:b3:file-systems:bmap}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, >=Stealth, x=10mm, y=5mm,
+  s/.style={draw, minimum width=16mm, minimum height=5mm, inner sep=1pt},
+  d/.style={draw, fill=black!6, minimum width=8mm, minimum height=5mm}]
+  \node[font=\small] at (0, 1.4) {inodo};
+  \node[s, fill=omThm!12] at (0, 0.2) {tipo, tamanho};
+  \foreach \i/\l in {1/direct[0], 2/direct[1], 3/{\dots}, 4/direct[9], 5/indirect} \node[s, fill=omThm!12] (p\i) at (0, -\i + 0.2) {\l};
+  \node[d] (b0) at (3, 1) {47};
+  \node[d] (b1) at (3, -0.4) {48};
+  \node[d] (b9) at (3, -2.4) {56};
+  \draw[->] (p1.east) -- (b0.west);
+  \draw[->] (p2.east) -- (b1.west);
+  \draw[->] (p4.east) -- (b9.west);
+  \node[draw, fill=omDef!12, minimum width=14mm, minimum height=18mm, align=center] (ind) at (3.2, -5.6) {256 números\\de blocos};
+  \draw[->] (p5.east) -- (ind.west);
+  \node[d] (c0) at (6, -4.6) {58};
+  \node[d] (c1) at (6, -5.8) {59};
+  \node at (6, -6.8) {\dots};
+  \draw[->] (ind.east) -- (c0.west);
+  \draw[->] (ind.east) -- (c1.west);
+  \node[anchor=west, align=left] at (6.6, -5.3) {blocos do arquivo 10 a 265:\\3 leituras cada, com as do inodo};
+  \node[anchor=west, align=left] at (3.6, -0.6) {blocos do arquivo 0 a 9:\\2 leituras cada};
+\end{tikzpicture}
+\par\smallskip{\small Um inodo do \code{minifs}, com os números de blocos de \code{big.dat} na \cref{out:b3:file-systems:demo}, cujo \omterm{def:b3:file-systems:layout}{bloco indireto} é o 57. Arquivos pequenos precisam apenas do inodo; um arquivo maior custa mais um bloco, de ponteiros, e mais uma leitura para cada um de seus blocos além do décimo. O inodo do ext2 tem 12 ponteiros diretos e um ponteiro indireto simples, um duplo e um triplo, cada nível uma árvore um nível mais profunda. % ledger: b3:ext2-pointers
+}
+\end{omfigure}
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{158}{186}{Escrita de bytes: primeiro os blocos de dados, depois o inodo. \code{fs_write} envolve isso em uma transação, que não faz nada até o journal estar ligado.}\label{lst:b3:file-systems:write}
+
+Um diretório é um arquivo de entradas de 32 bytes, lido e escrito pelas mesmas funções. Criar um arquivo aloca um inodo no mapa de bits de inodos, escreve o inodo e acrescenta uma entrada ao diretório (veja a \cref{lst:b3:file-systems:create}).
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{214}{228}{Criação de um arquivo: quatro escritas de blocos, nesta ordem.}\label{lst:b3:file-systems:create}
+
+\omcode{code/bachelor-3/12-file-systems/listings/fs_demo.c}{8}{35}{Um sistema de arquivos em um arquivo de imagem: dois arquivos, um diretório, um arquivo dentro dele e um arquivo de 12~KiB.}\label{lst:b3:file-systems:demo}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/fs_demo.txt}{O layout, uma listagem de cada diretório com os números de inodos e blocos, e um arquivo lido de volta.}\label{out:b3:file-systems:demo}
+
+O bloco 43, o primeiro bloco de dados, pertence ao diretório raiz; cada arquivo então ocupa os blocos livres de menor número. O arquivo de 12~KiB preenche seus dez \omterm{def:b3:file-systems:layout}{blocos diretos}, e seus dois últimos blocos vêm depois do \omterm{def:b3:file-systems:layout}{bloco indireto}, o 57.
+
+\section{Consistência após falha}\label{sec:b3:file-systems:crash}
+
+Criar um arquivo e escrever 1\,500 bytes nele faz nove escritas de blocos no \code{minifs}: o mapa de bits de inodos, o inodo, os dados do diretório e o inodo do diretório, depois, para cada um dos dois blocos de dados, o \omterm{def:b3:file-systems:layout}{mapa de bits de blocos} e o bloco, e o inodo do arquivo. Um disco escreve um bloco por vez. Se a energia faltar entre duas dessas escritas, o disco guarda um estado que nenhuma sequência correta de operações poderia ter produzido.
+
+\begin{definition}[Consistência após falha, journaling, reprodução idempotente]\label{def:b3:file-systems:consistency}
+Um sistema de arquivos tem \emph{consistência após falha}\index{consistência após falha} quando, qualquer que seja o instante em que a máquina para, o disco depois guarda um estado consistente: todo bloco em uso está marcado no mapa de bits e pertence a um arquivo, e todo inodo alocado está em um diretório. O \emph{journaling}\index{journaling} alcança isso escrevendo primeiro, em um journal, os blocos que uma operação vai alterar, depois um registro de confirmação, e só então os blocos em seus lugares; após uma falha, as operações confirmadas são copiadas novamente do journal. Essa \emph{reprodução} é \emph{idempotente}\index{reprodução idempotente}: reproduzi-la uma ou várias vezes deixa o mesmo estado.
+\end{definition}
+
+Um verificador no estilo do \code{fsck} do Unix encontra o dano: ele percorre a árvore de diretórios a partir da raiz, marcando cada inodo e bloco que alcança, e compara com os mapas de bits (veja a \cref{lst:b3:file-systems:check}). A \cref{lst:b3:file-systems:crash} para a máquina depois de cada número possível de escritas, reinicia e verifica.
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{346}{364}{O veredito do verificador: os mapas de bits contra o que a árvore usa.}\label{lst:b3:file-systems:check}
+
+\omcode{code/bachelor-3/12-file-systems/listings/crash.c}{31}{56}{Uma falha depois de cada escrita, em sequência. \code{crash_at} faz com que toda escrita posterior desapareça.}\label{lst:b3:file-systems:crash}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/crash.txt}{Sem journal: os blocos escritos, em ordem, e depois o estado após cada falha.}\label{out:b3:file-systems:crash}
+
+O dano é de um único tipo, um inodo ou um bloco marcado como em uso sem que nada o use: um vazamento, que um verificador pode reparar limpando o bit. Isso ocorre porque o \code{minifs} escreve em uma ordem cuidadosa: o mapa de bits antes do bloco que ele aloca, o bloco antes do ponteiro para ele, o inodo antes da \omterm{def:b3:file-systems:layout}{entrada de diretório} que o nomeia. A ordem oposta deixaria um ponteiro para um bloco ainda livre no mapa de bits, que a próxima alocação entregaria a outro arquivo: dois arquivos compartilhando um bloco, o pior dano de todos. A ordenação cuidadosa limita o dano; ela não o impede. Um verificador ainda precisa ler o disco inteiro após uma falha, e um arquivo de 0 bytes, criado mas nunca escrito, pode sobreviver a uma falha no meio de uma operação que deveria tê-lo escrito por inteiro.
+
+Um journal torna cada operação tudo-ou-nada. A \cref{lst:b3:file-systems:commit} escreve os blocos da operação no journal, depois um descritor que lista onde cada um pertence e carrega a marca de confirmação, em uma única escrita de bloco; depois os blocos em seus lugares; depois ele apaga o descritor.
+
+\omcode{code/bachelor-3/12-file-systems/listings/minifs.c}{51}{81}{Confirmação, e reprodução na montagem: um bloco do journal é copiado para casa somente se seu descritor carrega a marca de confirmação.}\label{lst:b3:file-systems:commit}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=15mm, y=6mm]
+  \foreach \x/\l/\c in {0/{journal 12}/omMeth!20, 1/{journal 13}/omMeth!20, 2/{journal 14}/omMeth!20, 3/{confirmação 11}/omThm!35,
+                        4/{no lugar 1}/black!8, 5/{no lugar 3}/black!8, 6/{no lugar 43}/black!8, 7/{apagar 11}/omDef!20}
+    \node[draw, fill=\c, minimum width=14.4mm, minimum height=6mm] at (\x, 0) {\l};
+  \draw[omThm, very thick] (3.5, -0.9) -- (3.5, 0.9);
+  \node[align=center, omThm] at (3.5, 1.6) {ponto de confirmação};
+  \node[align=center] at (1, -1.6) {falha aqui: a operação\\nunca aconteceu};
+  \node[align=center] at (5.5, -1.6) {falha aqui: a reprodução\\nas completa};
+\end{tikzpicture}
+\par\smallskip{\small A primeira transação da \cref{out:b3:file-systems:journal}, a criação de \code{log.txt}: três blocos registrados no log, a confirmação, três blocos escritos em seus lugares, o journal apagado. Uma falha antes da confirmação perde a operação por inteiro; depois dela, a reprodução na próxima montagem escreve os três blocos de novo, tenham ou não já chegado aos seus lugares.}
+\end{omfigure}
+
+\omcode{code/bachelor-3/12-file-systems/listings/journal.c}{1}{4}{As mesmas falhas, com o journal ligado.}\label{lst:b3:file-systems:journal}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/journal.txt}{Com journal: o dobro de escritas, e um disco consistente após cada falha. \code{log.txt} está ausente, vazio ou completo com seus 1\,500 bytes.}\label{out:b3:file-systems:journal}
+
+Cada bloco é escrito duas vezes, e esse é o preço. Um sistema de arquivos pode, portanto, colocar no journal apenas os metadados (mapas de bits, inodos, diretórios) e escrever os blocos de dados em seus lugares; o exercício~\ref{exo:b3:file-systems:12} mostra por que essa ordem importa.
+
+\section{Sistemas de arquivos estruturados em log}\label{sec:b3:file-systems:lfs}
+
+\begin{definition}[Sistema de arquivos estruturado em log, limpeza de segmentos]\label{def:b3:file-systems:lfs}
+Um \emph{sistema de arquivos estruturado em log}\index{sistema de arquivos estruturado em log} escreve toda alteração, de dados e de metadados igualmente, no fim de um log, em segmentos grandes e sequenciais, nunca no lugar; um mapa de inodos registra onde está a cópia mais recente de cada inodo. A \emph{limpeza de segmentos}\index{limpeza de segmentos} recupera espaço: ela lê um segmento, escreve no fim do log os seus blocos que ainda estão vivos e libera o segmento.
+\end{definition}
+
+Em um disco, escrever segmentos inteiros transforma toda escrita em uma escrita sequencial, o tipo mais rápido; e uma falha só pode cortar o fim do log. O custo é a limpeza, o mesmo mecanismo da FTL, com a mesma álgebra: limpar segmentos em que uma fração $u$ está viva custa, por bloco de dados novo, a leitura do segmento, a escrita de seus blocos vivos e a escrita do novo bloco, $2/(1 - u)$ blocos de tráfego de disco (exercício~\ref{exo:b3:file-systems:10}). Mendel Rosenblum e John Ousterhout publicaram o projeto de um sistema de arquivos desse tipo em 1992. % ledger: b3:rosenblum-ousterhout-1992
+Uma FTL como a da \cref{lst:b3:file-systems:ftl} é ela mesma estruturada em log, seja qual for o sistema de arquivos que roda por cima dela.
+
+\section{Redundância entre discos}\label{sec:b3:file-systems:raid}
+
+\begin{definition}[RAID, striping, espelhamento, bloco de paridade]\label{def:b3:file-systems:raid}
+\emph{RAID}\index{RAID} (redundant array of independent disks, arranjo redundante de discos independentes) apresenta vários discos como um só. \emph{Striping}\index{striping} espalha blocos consecutivos pelos discos, de modo que uma transferência grande use todos de uma vez (RAID 0, sem redundância). \emph{Espelhamento}\index{espelhamento} mantém uma cópia de cada bloco em dois discos (RAID 1). Um \emph{bloco de paridade}\index{bloco de paridade} guarda o XOR dos blocos de uma faixa nos outros discos, de modo que qualquer um deles possa ser reconstruído como o XOR dos demais (RAID 5, com a paridade migrando de disco em disco).
+\end{definition}
+
+Se $p = d_0 \oplus d_1 \oplus d_2 \oplus d_3$, então $d_1 = d_0 \oplus d_2 \oplus d_3 \oplus p$, pois $x \oplus x = 0$: o bloco perdido é o XOR dos sobreviventes.
+
+\omcode{code/bachelor-3/12-file-systems/listings/raid5.py}{9}{35}{Paridade, \omterm{def:b3:file-systems:raid}{striping} com paridade rotativa e leitura de volta.}\label{lst:b3:file-systems:raid}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/raid5.txt}{As cinco primeiras faixas, o resumo dos dados e o resumo depois que o disco 2 é perdido e reconstruído.}\label{out:b3:file-systems:raid}
+
+A paridade se move para que nenhum disco se torne o gargalo: toda escrita pequena também deve atualizar a paridade de sua faixa. O \omterm{def:b3:file-systems:raid}{RAID} 6 acrescenta um segundo bloco de redundância independente por faixa, para sobreviver a duas falhas. Quão seguro é o \omterm{def:b3:file-systems:raid}{RAID} 5? Suponha que cada um dos $N$ discos falhe ao acaso, com um tempo médio até a falha $M$, e que um disco com defeito seja substituído e reconstruído em um tempo $R$ muito menor que $M$. A primeira falha ocorre após $M/N$ em média; os dados só se perdem se um dos $N - 1$ outros falhar durante as $R$ horas da reconstrução, o que acontece com probabilidade de cerca de $(N - 1)R/M$. O tempo médio até a perda de dados é de cerca de
+\[ \frac{M/N}{(N - 1)R/M} = \frac{M^2}{N(N - 1)R}, \]
+o quadrado do tempo de vida dos discos: esse é o ganho de um único \omterm{def:b3:file-systems:raid}{bloco de paridade}. O modelo supõe falhas independentes; discos comprados juntos, na mesma caixa, falham juntos com mais frequência do que ele diz. David Patterson, Garth Gibson e Randy Katz defenderam a ideia de arranjos de discos baratos em 1988. % ledger: b3:patterson-gibson-katz-1988
+
+\begin{history}[Armazenamento]
+O \emph{A case for redundant arrays of inexpensive disks}, de Patterson, Gibson e Katz, apareceu no SIGMOD em 1988, % ledger: b3:patterson-gibson-katz-1988
+e o \omterm{def:b3:file-systems:lfs}{sistema de arquivos estruturado em log}, de Rosenblum e Ousterhout, no ACM Transactions on Computer Systems em fevereiro de 1992. % ledger: b3:rosenblum-ousterhout-1992
+\end{history}
+
+\section{Exercícios}\label{sec:b3:file-systems:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:file-systems:1}
+Um disco hipotético gira a 7\,200 rpm, tem tempo médio de busca de 9~ms e transfere 150~MB/s. Quanto tempo leva a leitura de 4~KiB em um lugar aleatório? E de 4~MiB?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:file-systems:2}
+A cabeça está no cilindro 50, movendo-se para cima, em um disco de 200 cilindros; a fila contém 82, 17, 43, 140, 24, 16 e 190. Determine a ordem de atendimento do SCAN e a distância percorrida pela cabeça.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:file-systems:3}
+Quantos blocos, e de quais tipos, um arquivo de 50~KiB usa em \code{minifs}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:file-systems:4}
+Depois da \cref{lst:b3:file-systems:demo}, o programa desvincula \code{notes.txt}, depois cria \code{todo.txt} e escreve 3 bytes nele. Qual inodo e qual bloco \code{todo.txt} recebe, e onde ele aparece na listagem do diretório raiz?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:5}
+Uma primeira versão de \code{fs_unlink} está abaixo. Depois que ela remove um arquivo de 3\,000 bytes, o verificador relata três problemas. Quais são eles, e o que está faltando?
+
+\omcode{code/bachelor-3/12-file-systems/exercises/ex5_unlink_bug.c}{2}{19}{\code{unlink}, como escrita inicialmente.}\label{lst:b3:file-systems:unlinkbug}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:6}
+Acrescente ao \code{minifs} um ponteiro de indireção dupla, o campo \code{dindirect}: escreva \code{bmap_double(in, k, fresh)}, que \code{bmap} chama para os blocos além dos cobertos pelo \omterm{def:b3:file-systems:layout}{bloco indireto} quando \code{DOUBLE_INDIRECT} estiver definida. Quantas leituras custa então um byte no deslocamento de 290~KiB?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:7}
+Prove que a reprodução da \cref{lst:b3:file-systems:commit} é \omterm{def:b3:file-systems:consistency}{idempotente}, e que, após uma falha em qualquer momento, seguida de uma reprodução (ela mesma possivelmente interrompida por falhas), o disco contém ou o estado anterior à operação, ou o estado posterior a ela.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:8}
+Quantas leituras de blocos \code{fs_read} faz para ler um byte no deslocamento $k$ de um arquivo de \code{minifs}, dado o número de seu inodo? Confira com a \cref{out:b3:file-systems:reads}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:file-systems:9}
+Uma faixa de um \omterm{def:b3:file-systems:raid}{RAID} 5 contém os bytes de dados \code{0x3C}, \code{0xA5}, \code{0x0F} e \code{0x81}. Calcule o byte de paridade e, em seguida, reconstrua \code{0xA5} após a perda de seu disco.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:file-systems:10}
+Um \omterm{def:b3:file-systems:lfs}{sistema de arquivos estruturado em log} limpa segmentos cuja fração $u$ de blocos está ativa, lendo cada segmento por inteiro. Mostre que escrever novos dados custa $2/(1 - u)$ blocos de tráfego de disco por bloco de dados novos, e $1$ quando $u = 0$. Por que pode valer a pena limpar segmentos que não são os mais vazios?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:file-systems:11}
+Mostre que o menor \omterm{def:b3:file-systems:disk}{tempo de busca} primeiro pode fazer uma requisição esperar para sempre, enquanto o SCAN atende cada requisição em no máximo duas varreduras do disco; limite o percurso da cabeça antes de uma requisição ser atendida em um disco de $C$ cilindros.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:file-systems:12}
+O \omterm{def:b3:file-systems:consistency}{journaling} de metadados registra no log apenas mapas de bits, inodos e diretórios; os blocos de dados são escritos no lugar, fora do journal. Mostre a falha que o \omterm{def:b3:file-systems:consistency}{journaling} de metadados permite se um novo bloco de dados for escrito depois do commit, e explique por que escrever os blocos de dados no lugar antes do commit, o modo \emph{ordered}, a impede.
+\end{exercise}
+
+\section{Problema de fim de semana}\label{sec:b3:file-systems:problem}
+
+\begin{problem}[{Problema de fim de semana --- Quão grande pode ser um arquivo?}]\label{pb:b3:file-systems:1}
+O tamanho dos ponteiros de um inodo decide até que tamanho um arquivo pode crescer e quantas leituras custa alcançar seu último byte. Este problema calcula ambos para um inodo clássico, mede-os no \code{minifs} e compara com extensões.
+
+\omcode{code/bachelor-3/12-file-systems/listings/max_file.py}{1}{28}{O maior arquivo, região por região, para 12 ponteiros diretos e um ponteiro indireto simples, um duplo e um triplo.}\label{lst:b3:file-systems:max}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/max_file.txt}{As regiões do arquivo para três tamanhos de bloco.}\label{out:b3:file-systems:max}
+
+\omcode{code/bachelor-3/12-file-systems/listings/file_reads.c}{7}{29}{\code{minifs} medido: preenche-se um arquivo até que os ponteiros se esgotem e contam-se as leituras de um byte.}\label{lst:b3:file-systems:reads}
+
+\omoutput{code/bachelor-3/12-file-systems/outputs/file_reads.txt}{O maior arquivo do \code{minifs}, e as leituras por byte.}\label{out:b3:file-systems:reads}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- O inodo clássico.}
+\begin{enumerate}
+\item Com blocos de 4~KiB e números de bloco de 4 bytes, quantos números de bloco um bloco de ponteiros comporta?
+\item Quantos bytes são alcançados pelos 12 ponteiros diretos e pelos ponteiros indiretos simples, duplo e triplo?
+\item Determine o maior arquivo exatamente, em bytes, e confira-o com a \cref{out:b3:file-systems:max}.
+\item Qual parte do arquivo domina, e por que isso torna os ponteiros diretos quase irrelevantes para o máximo?
+\item O ext2 usa blocos de 1, 2 ou 4~KiB, % ledger: b3:ext2-blocksize
+e sua documentação dá limites de tamanho de arquivo de 16~GB, 256~GB e 2\,048~GB para eles. % ledger: b3:ext2-file-limit
+Qual desses limites a árvore de ponteiros explica?
+\item Suponha que o inodo também conte o tamanho do arquivo em unidades de 512 bytes, em um campo de 32 bits. Qual limite resulta, e qual tamanho de bloco ele restringe?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- Leituras por acesso.}
+\begin{enumerate}[resume]
+\item Sem cache, quantas leituras de blocos chegam a um byte em cada região, e o que é lido em cada uma delas?
+\item Em qual região está o byte no deslocamento de 1~GiB, e quanto custa lê-lo?
+\item E o byte no deslocamento de 10~GiB?
+\item Ao ler um arquivo de 4~GiB do início ao fim, quantos blocos de ponteiros são lidos, e qual fração de todas as leituras isso representa?
+\item Com todos os blocos de ponteiros mantidos na memória, quanto custa uma leitura em um deslocamento aleatório?
+\item Por que o inodo também precisa ser lido, e onde ele é encontrado a partir de seu número?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- \code{minifs} medido.}
+\begin{enumerate}[resume]
+\item Preveja o maior arquivo do \code{minifs} a partir de seu inodo, e compare com a \cref{out:b3:file-systems:reads}.
+\item Explique as 2 e 3 leituras de blocos.
+\item Quantos blocos do disco o maior arquivo usa, incluindo o bloco de ponteiros?
+\item O que faz o \code{fs_write} que finalmente retorna 0, e por que ele deixa o disco consistente?
+\item Com o exercício~\ref{exo:b3:file-systems:6}, quão grande poderia ser um arquivo, e o que o limita primeiro nesta imagem?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Extensões.}
+\begin{enumerate}[resume]
+\item Uma \emph{extensão} descreve uma sequência de blocos consecutivos pelo seu primeiro bloco e seu comprimento. Quantas extensões descrevem um arquivo de 4~GiB escrito de uma só vez em um disco vazio, e quantos bytes de ponteiro o inodo clássico precisou para ele?
+\item Qual é o pior caso para extensões, e como ele se compara com os ponteiros?
+\item Com as extensões ordenadas pelo deslocamento do arquivo no inodo, quantas leituras alcançam qualquer byte, e como a extensão é encontrada?
+\item Por que as extensões também ajudam o disco, além de economizar espaço?
+\item Para um arquivo de 3~KiB, qual representação é melhor, e isso faz diferença?
+\item Resuma: quão grande pode ser um arquivo com o inodo clássico e blocos de 4~KiB, quanto custa alcançar seu último bloco, e o que as extensões mudam?
+\end{enumerate}
+\end{problem}

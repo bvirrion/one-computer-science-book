@@ -1,0 +1,304 @@
+% Book 5, Year 3, chapter 32 -- project: a replicated key-value store in Rust.
+% Provenance (never printed): sources/book5/BRIEFS.md, chapter 32.
+\chapter{Project: een gerepliceerde sleutel-waardeopslag}\label{ch:b3:project-replicated-store}
+
+De key-value-server uit het deel van jaar~2 houdt zijn map op één machine: als die machine stopt, stopt de dienst, en als de schijf ervan kapotgaat, gaan de gegevens met haar verloren. Dit hoofdstuk bouwt opnieuw zo'n server, in Rust met alleen de standaardbibliotheek, en laat hem draaien als drie replica's die het over elke schrijfactie eens worden via \omterm{def:b3:replication-and-consensus:raft}{Raft}. Hij overleeft de crash van één willekeurige replica, een crash midden in een schrijfactie naar de schijf, en een leider die wordt gedood terwijl clients schrijven; een opgenomen geschiedenis van de bewerkingen van de clients wordt daarna gecontroleerd op linearizeerbaarheid. Het werk verloopt in zes mijlpalen, elk met zijn code, uitvoer en tests, en eindigt met een meting.
+
+\begin{recall}
+\omterm{def:b3:replication-and-consensus:raft}{Raft} (zie \cref{def:b3:replication-and-consensus:raft}): \omterm{def:b3:replication-and-consensus:raft}{election terms}, \omterm{def:b3:replication-and-consensus:raft}{leiderverkiezing}, het \omterm{def:b3:replication-and-consensus:raft}{gerepliceerd logboek}, de commitregel voor logregels uit de eigen \omterm{def:b3:replication-and-consensus:raft}{election term} van de leider, logovereenstemming (zie \cref{thm:b3:replication-and-consensus:log-matching}) en volledigheid van de leider. Linearizeerbaarheid en de brute-force-controle die elke toegestane volgorde uitprobeert (zie \cref{def:b3:concurrency:linearisability}). Het \omterm{def:b3:transactions-and-recovery:wal}{write-ahead-log}, waarvan de records de schijf \omterm{def:b3:lexical-analysis:scanner}{bereiken} voordat op de wijzigingen die ze beschrijven wordt vertrouwd (zie \cref{def:b3:transactions-and-recovery:wal}). De \omterm{def:b3:distributed-systems:failures}{crashfouten} van \cref{def:b3:distributed-systems:failures}. Uit het deel van jaar~2: het op regels gebaseerde key-value-protocol over TCP, dat zijn berichten moet afbakenen omdat TCP een stroom bytes draagt; threads en kanalen in Rust; de CRC-32, die elke burst van fouten tot 32 bits lang opspoort.
+\end{recall}
+
+\textbf{Specificatie.} De store houdt een map bij van sleutels naar waarden, beide zonder spaties. Een client opent een TCP-verbinding met een replica en stuurt per regel één commando, \code{SET key value}, \code{GET key} of \code{DEL key}, en ontvangt voor elk één regel: \code{OK}, \code{VALUE v}, \code{NOTFOUND}, \code{ERR} met een reden, of \code{REDIRECT n} wanneer replica $n$ in plaats daarvan moet worden gevraagd; twee extra commando's, \code{STATUS} en \code{DUMP}, geven de rol van een replica en zijn hele map weer, voor het testen. De drie replica's luisteren op \code{127.0.0.1:24321} tot \code{24323}. Elke schrijfactie gaat via de Raft-leider en wordt pas bevestigd als hij is gecommit, zodat schrijfacties \omterm{def:b3:concurrency:linearisability}{linearizeerbaar} zijn; lezen worden door de leider beantwoord vanuit zijn map. Elke replica legt zijn Raft-toestand vast in een \omterm{def:b3:transactions-and-recovery:wal}{write-ahead-log} voordat hij erop handelt, zodat een replica die herstart na een crash op elke byte van een schrijfactie alles herstelt wat hij heeft bevestigd. Elke replica mag op elk moment crashen; de store blijft antwoorden, en de replica haalt de achterstand in wanneer hij terugkomt.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >={Stealth[length=1.8mm]},
+  b/.style={draw, rounded corners=2pt, align=center, minimum height=13mm, minimum width=34mm},
+  w/.style={draw, font=\scriptsize, fill=omMeth!12, minimum width=20mm, minimum height=5mm}]
+\node[b, fill=omDef!8] (n1) at (0,0) {replica 1, leider\\[-1pt]{\scriptsize\code{127.0.0.1:24321}}\\[-1pt]{\scriptsize Raft, map, threads}};
+\node[b] (n2) at (7,1.6) {replica 2, volger\\[-1pt]{\scriptsize\code{127.0.0.1:24322}}};
+\node[b] (n3) at (7,-1.6) {replica 3, volger\\[-1pt]{\scriptsize\code{127.0.0.1:24323}}};
+\foreach \n in {1,2,3} \node[w, below=1.5mm of n\n] (w\n) {\texttt{node\n/wal.log}};
+\foreach \n in {1,2,3} \draw[->, omMeth] (n\n) -- (w\n);
+\node[draw, rounded corners=2pt, minimum width=15mm, minimum height=9mm] (c) at (-4.4,0) {client};
+\draw[->] ([yshift=1.8mm]c.east) -- node[above, font=\scriptsize] {\code{SET k v}} ([yshift=1.8mm]n1.west);
+\draw[<-] ([yshift=-1.8mm]c.east) -- node[below, font=\scriptsize] {\code{OK}} ([yshift=-1.8mm]n1.west);
+\draw[->, omProp] ([yshift=1.2mm]n1.east) -- node[above, sloped, font=\scriptsize] {\code{APPEND}} ([yshift=1.2mm]n2.west);
+\draw[<-, omProp] ([yshift=-1.2mm]n1.east) -- node[below, sloped, font=\scriptsize] {\code{APPENDED}} ([yshift=-1.2mm]n2.west);
+\draw[->, omProp] ([yshift=1.2mm]n1.east) -- node[above, sloped, font=\scriptsize] {\code{APPEND}} ([yshift=1.2mm]n3.west);
+\draw[<-, omProp] ([yshift=-1.2mm]n1.east) -- node[below, sloped, font=\scriptsize] {\code{APPENDED}} ([yshift=-1.2mm]n3.west);
+\draw[->, dashed] (c.south) to[bend right=22] node[below, font=\scriptsize, pos=0.6] {\code{GET k} naar replica 3: \code{REDIRECT 1}} (n3.south west);
+\end{tikzpicture}
+\par\smallskip{\small De store in werking. Een client schrijft naar de leider, die het commando aan zijn log toevoegt, het vastzet in zijn logbestand en het naar beide volgers stuurt; elke volger zet het vast in zijn eigen bestand en antwoordt. Met het antwoord van één volger staat de logregel op een meerderheid van de schijven, en de leider past haar toe op zijn map en antwoordt \code{OK}. Een volger die door een client is aangesproken, stuurt de client door naar de leider.}
+\end{omfigure}
+
+De code is één Cargo-crate, \code{store}, van ongeveer 1\,400 regels in acht modules: \code{protocol} (het clientprotocol), \code{wal} (het logbestand), \code{raft} (het consensusalgoritme), \code{sim} (een gesimuleerd netwerk voor het testen van \code{raft}), \code{node} (een replica als proces), \code{client}, \code{lincheck} (de linearizeerbaarheidscontrole) en \code{main} (de commandoregel). Eén binair bestand, \code{store}, draait een replica met \code{store node 2} en dient zowel als client als als hulpprogramma met zijn overige subcommando's.
+
+\section{Mijlpaal 1: één replica en zijn protocol}\label{sec:b3:project-replicated-store:protocol}
+
+Een commando is één regel tekst: woorden gescheiden door spaties, afgesloten door een regeleinde. Het regeleinde is de afbakening: TCP mag een regel in meerdere stukken leveren of meerdere regels in één stuk, en de server leest bytes tot hij een volledige regel heeft voordat hij iets ontleedt. De parser zet een regel om in een commando, of in de reden waarom de regel dat niet is; die reden gaat na \code{ERR} terug naar de client.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/protocol.rs}{26}{47}{De parser. Een sleutel mag geen \code{=} bevatten, omdat \code{DUMP} zijn paren afdrukt als \code{key=value}; een regel langer dan 1\,024 bytes wordt geweigerd voordat hij wordt gesplitst.}\label{lst:b3:project-replicated-store:parse}
+
+Elke verbinding wordt bediend door een eigen thread, die regels leest, ze ontleedt en elk geldig commando doorgeeft aan de hoofdlus van de replica, samen met een kanaal waarop het antwoord kan worden ontvangen. De thread raakt de map nooit aan; alleen de hoofdlus doet dat, dus de map heeft geen slot nodig. Dezelfde poort ontvangt ook de berichten van de andere replica's: een verbinding waarvan de eerste regel \code{PEER n} is, komt van replica $n$, en draagt vanaf dan Raft-berichten.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{87}{118}{Een verbinding. \code{read_line} keert alleen terug bij een regeleinde of aan het eind van de stroom; de regel van een client gaat als evenement naar de hoofdlus, en de thread wacht op het antwoord op zijn eigen kanaal.}\label{lst:b3:project-replicated-store:serve}
+
+Een cluster van één replica is al een Raft-cluster: zijn meerderheid is één, dus verkiest hij zichzelf zodra zijn verkiezingstimeout verloopt, en hij commit een logregel zodra die in zijn eigen logbestand staat. De sessie hieronder start zo'n replica en praat er twee keer mee: eerst via een ruwe TCP-verbinding die de shell opent, daarna met de client \code{store send}.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m1_session.txt}{Eén replica. Zes regels die in één keer worden geschreven, komen terug als zes antwoorden, in volgorde, waarvan er twee foutmeldingen zijn. Het logboek van de replica laat zien dat hij bij het starten een leeg logbestand vond en in \omterm{def:b3:replication-and-consensus:raft}{election term}~1 leider was.}\label{out:b3:project-replicated-store:m1}
+
+De client van \code{store send} opent een verbinding, schrijft het commando, leest één regel en drukt af welke replica heeft geantwoord. Wanneer het antwoord \code{REDIRECT n} is, vraagt hij op zijn beurt replica $n$ om antwoord, hoogstens vier keer; de uitvoer toont dan elke replica die onderweg wordt bevraagd. De tests van deze mijlpaal drukken elk commando en elk antwoord af en ontleden ze terug, en controleren de foutmelding bij misvormde regels.
+
+\section{Mijlpaal 2: het write-ahead-log}\label{sec:b3:project-replicated-store:wal}
+
+\omterm{def:b3:replication-and-consensus:raft}{Raft} bewaart drie dingen over een crash heen: de huidige \omterm{def:b3:replication-and-consensus:raft}{election term}, de server op wie hij in die term heeft gestemd, en zijn logboek; het Raft-paper eist dat ze op stabiele opslag worden bijgewerkt voordat de server op enig bericht reageert. % ledger: b3:raft-persist
+De store schrijft ze als records die worden toegevoegd aan één bestand per replica, \code{wal.log}. Een stemrecord bevat een \omterm{def:b3:replication-and-consensus:raft}{election term} en een stem; een logrecord bevat een index, een \omterm{def:b3:replication-and-consensus:raft}{election term} en een commando. Elk record begint met de lengte van zijn payload en de CRC-32 van de payload, beide als 4-byte little-endian gehele getallen.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=4.6mm, y=1cm,
+  f/.style={draw, minimum height=9mm, inner sep=1pt, align=center, anchor=south west}]
+\foreach \x/\n/\top/\val in {0/4/length/13, 4/4/CRC-32/{\tiny 0x85028524}, 8/1/V/{}, 9/8/election term/1, 17/4/voted for/1} {
+  \node[f, minimum width=\n*4.6mm, fill=omDef!8] at (\x,1.3) {\top\\\val};
+  \node[anchor=north] at (\x+\n/2,1.3) {\n};
+}
+\node[anchor=east, align=right, font=\small] at (-0.3,1.75) {stem\\[-2pt]{\scriptsize 21 bytes, bij 0}};
+\foreach \x/\n/\top/\val in {0/4/length/21, 4/4/CRC-32/{\tiny 0xDA839FBB}, 8/1/E/{}, 9/8/index/1, 17/8/election term/1, 25/4/command/\code{NOOP}} {
+  \node[f, minimum width=\n*4.6mm, fill=omMeth!10] at (\x,-0.2) {\top\\\val};
+  \node[anchor=north] at (\x+\n/2,-0.2) {\n};
+}
+\node[anchor=east, align=right, font=\small] at (-0.3,0.25) {logrecord\\[-2pt]{\scriptsize 29 bytes, bij 21}};
+\end{tikzpicture}
+\par\smallskip{\small De eerste twee records van het logbestand uit \cref{out:b3:project-replicated-store:m2}, met de grootte van elk veld in bytes. De lengte telt alleen de payload, vanaf de letter af; de checksum wordt over dezelfde bytes berekend. Het commando van een logrecord neemt de rest van de payload in beslag, dus de lengte ervan is de lengte van de payload min 17.}
+\end{omfigure}
+
+\omcodes{code/bachelor-3/32-project-replicated-store/listings/store/src/wal.rs}{28-47,68-86}{Het coderen van een record, en het decoderen van een heel bestand. Decoderen stopt bij het eerste record dat afgekapt is of waarvan de checksum faalt, en geeft de lengte van het goede deel terug.}\label{lst:b3:project-replicated-store:decode}
+
+Een crash midden in een toevoeging laat een afgebroken record achter aan het eind van het bestand: de header, een deel van de payload, of helemaal niets. Het lengteveld alleen merkt het geval niet op van een record waarvan de payload er wel is maar waarvan de bytes niet die zijn welke geschreven werden, bijvoorbeeld nadat een \omterm{def:b3:file-systems:disk}{sector} maar gedeeltelijk was geschreven; de checksum merkt het wel op (oefening~\ref{exo:b3:project-replicated-store:5} breekt de decoder op de andere manier).
+
+\begin{proposition}[Replay van een afgebroken logboek]\label{prop:b3:project-replicated-store:replay}
+Laat een logbestand de coderingen $e_1 e_2 \cdots e_n$ zijn van de records $r_1, \ldots, r_n$, en laat $P$ een willekeurig prefix ervan zijn, met lengte $L$. Dan geeft \code{decode_all} op $P$ de records $r_1, \ldots, r_k$ terug en de lengte $|e_1 \cdots e_k|$, waarbij $k$ het grootste getal is met $|e_1 \cdots e_k| \leq L$.
+\end{proposition}
+
+\begin{proof}
+Gebruikte feiten: \code{decode_payload} is de inverse van het payloadgedeelte van \code{encode}; de checksum van een ongewijzigde payload klopt. Door inductie op $j \leq k$: na $j$ stappen heeft de decoder $r_1, \ldots, r_j$ teruggegeven en staat hij op offset $|e_1 \cdots e_j|$. Voor $j < k$ ligt het record $e_{j+1}$ geheel binnen $P$, dus zijn header en zijn payload worden volledig gelezen, zijn checksum klopt, en zijn payload decodeert tot $r_{j+1}$. Op offset $|e_1 \cdots e_k|$ resteren ofwel minder dan 8 bytes, zodat de header niet kan worden gelezen, ofwel is de header van $e_{k+1}$ er wel, maar zijn de $len$ bytes van zijn payload niet allemaal in $P$, want $e_{k+1}$ eindigt niet binnen $P$; in beide gevallen stopt de lus.
+\end{proof}
+
+Bij het starten leest \code{Wal::open} het bestand, houdt de goede records over en snijdt het bestand af aan het eind van de laatste, zodat het volgende record direct daarna wordt toegevoegd en niet na de afgebroken bytes, waar geen replay het ooit zou \omterm{def:b3:lexical-analysis:scanner}{bereiken}. Een toevoeging is één \code{write_all} van alle records van de stap, gevolgd door \code{sync_all}, die pas terugkeert wanneer de gegevens en metadata van het bestand naar de schijf zijn verzonden. % ledger: b3:rust-sync-all
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/wal.rs}{92}{117}{Het openen van een logbestand, en het toevoegen eraan: één write en één geforceerde flush voor alle records van een stap.}\label{lst:b3:project-replicated-store:wal}
+
+De sessie schrijft tweemaal, toont het begin van het logbestand in hexadecimaal, stopt de replica, en snijdt de laatste 5 bytes van het bestand af. Een echte crash kan alleen een record afbreken waarvan \code{sync_all} nog niet was teruggekeerd, dus een record waarvan de client nooit \code{OK} heeft ontvangen; de sessie breekt een bevestigd record alleen af omdat een shell een proces niet op commando midden in een schrijfactie kan laten crashen.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m2_session.txt}{Het logbestand na twee schrijfacties: een stem, de lege logregel \code{NOOP} van de leider, dan de twee schrijfacties, 21, 29, 40 en 42 bytes, 132 in totaal. Afgekapt tot 127 bytes levert de replay van het bestand drie records op; de replica snijdt het af tot 90 bytes, wint \omterm{def:b3:replication-and-consensus:raft}{election term}~2 en voegt een stem en een nieuwe lege logregel toe: $90 + 21 + 29 = 140$. De afgebroken schrijfactie is weg en de eerdere wordt teruggelezen.}\label{out:b3:project-replicated-store:m2}
+
+De tests van deze mijlpaal kappen een bestand van zes records af bij elke byte ervan, en controleren dat \code{Wal::open} precies de hele records vóór de knip teruggeeft, het bestand op hun lengte laat staan, en een nieuw record erachter accepteert; ze draaien om de beurt elke byte van het bestand om en controleren dat de replay stopt bij het record dat die byte bevat; en ze controleren de CRC-32 tegen zijn standaard controlewaarde, \code{0xCBF43926} voor de ASCII-string \code{123456789}.
+
+\section{Mijlpaal 3: Raft als pure toestandsmachine}\label{sec:b3:project-replicated-store:raft}
+
+Een Raft-replica reageert op drie dingen: de tijd die verstrijkt, een binnenkomend bericht, en het commando van een client. In \code{raft.rs} is elk daarvan een methodeaanroep, \code{tick}, \code{receive} en \code{propose}, en geen van hen leest een klok, een socket of een bestand. Elk vult een \code{Output} met wat de replica hierna moet doen: de records die naar het logbestand moeten worden vastgelegd, de te verzenden berichten, en de logregels die nieuw gecommit zijn, om toe te passen. De volgorde is onderdeel van het contract: eerst de records, dan de berichten. Omdat de module verder niets doet, kan hij ongewijzigd in een test draaien, op een gesimuleerd netwerk, of binnen een proces op een echt netwerk.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{151}{188}{Tijd. Een volger of kandidaat wiens timer verloopt, begint een verkiezing in een nieuwe \omterm{def:b3:replication-and-consensus:raft}{election term} en legt zijn stem voor zichzelf vast voordat hij die van de anderen opvraagt; een leider stuurt zijn append-berichten elke \code{HEARTBEAT} ticks. Een nieuwe leider stelt meteen een lege logregel voor.}\label{lst:b3:project-replicated-store:tick}
+
+De lege logregel \code{NOOP} is het hulpmiddel uit het Raft-paper: een nieuwe leider weet niet welke logregels in zijn logboek gecommit zijn, en de commitregel laat hem alleen logregels van zijn eigen \omterm{def:b3:replication-and-consensus:raft}{election term} committen; dus commit hij een lege logregel, en de eerdere logregels komen daarmee mee. % ledger: b3:raft-noop
+De stemming volgt de verkiezingsbeperking van \cref{ch:b3:replication-and-consensus}: een kandidaat krijgt alleen een stem als zijn log minstens even actueel is als dat van de kiezer, vergeleken op de \omterm{def:b3:replication-and-consensus:raft}{election term} van de laatste logregel eerst en daarna op de lengte.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{236}{255}{Een verzoek om een stem. Een bericht met een grotere \omterm{def:b3:replication-and-consensus:raft}{election term} heeft de replica in die term al tot volger gemaakt. De stem wordt vastgelegd voordat het antwoord wordt verzonden.}\label{lst:b3:project-replicated-store:vote}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{309}{345}{Een volger die logregels ontvangt, nadat hij elk bericht van een oudere \omterm{def:b3:replication-and-consensus:raft}{election term} heeft geweigerd. Hij weigert als hij geen logregel op \code{prev_index} heeft met de \omterm{def:b3:replication-and-consensus:raft}{election term} van de leider daar, en zijn antwoord vertelt de leider waar hij hierna moet proberen; anders verwijdert hij een conflicterend suffix en voegt hij de nieuwe logregels toe.}\label{lst:b3:project-replicated-store:append}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{347}{358}{De commitregel van de leider, die na elk geslaagd antwoord van een volger wordt uitgeprobeerd.}\label{lst:b3:project-replicated-store:commit}
+
+Het testen van deze code op echte processen zou weinig bugs aan het licht brengen: echte netwerken verliezen weinig berichten, en crashes gebeuren wanneer de tester dat beslist. De simulator van \code{sim.rs} draait drie knopen in één proces, op een eigen netwerk. De tijd schrijdt voort in ticks. Een bericht wordt 1 tot 3 ticks nadat het is verzonden afgeleverd, of met een gegeven kans verloren; bij elke tick crasht elke knoop met een gegeven kans, blijft 20 tot 59 ticks uitgevallen en herstart vanuit de records die hij op zijn gesimuleerde schijf had vastgelegd, en verder niets. De leider stelt elke 2 ticks een nieuw commando voor. Elke willekeurige keuze komt uit één generator die wordt geseed met het nummer van de run, zodat een run die faalt exact opnieuw kan worden afgespeeld.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/sim.rs}{173}{210}{Een tick van de simulator: herstarts, crashes, daarna de tick van elke actieve knoop en het volgende commando van de leider. Een crash houdt de schijf van de knoop intact en verliest al het andere.}\label{lst:b3:project-replicated-store:sim}
+
+Na elke stap controleert de simulator de veiligheidseigenschappen van \omterm{def:b3:replication-and-consensus:raft}{Raft}. Verkiezingsveiligheid: geen enkele \omterm{def:b3:replication-and-consensus:raft}{election term} heeft twee leiders. Volledigheid van de leider: een knoop die leider wordt, bevat elke logregel die ergens al is toegepast. Veiligheid van de toestandsmachine: geen index wordt ooit met twee verschillende logregels toegepast. Aan het eind van de run controleert de simulator ook logovereenstemming: twee logboeken die op een bepaalde index dezelfde \omterm{def:b3:replication-and-consensus:raft}{election term} hebben, komen overeen in alles tot en met die index.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m3_session.txt}{Eén run, gebeurtenis voor gebeurtenis verteld, en duizend runs met 5\,\% van de berichten verloren en een crashkans van 0.2\,\% per knoop en tick: 2\,217 crashes, 1\,699 verkiezingen, 182\,137 gecommitte logregels, en geen enkele eigenschap geschonden.}\label{out:b3:project-replicated-store:m3}
+
+Een run zonder schending bewijst niets over de volgende, maar de simulator vangt wel kapotte implementaties op. Twee fouten kunnen erin worden ingeschakeld, en crashes worden vaker gemaakt, 0.5\,\% per knoop en tick: een knoop die zijn stemmen bij een herstart verliest, en een crash die de records van de laatste stap van de knoop verliest, alsof de knoop zijn berichten had verzonden voordat hij zijn logboek vastlegde. Van 2\,000 runs breekt de eerste de veiligheid in 107 en de tweede in 18, terwijl de correcte code het in geen enkele breekt (oefening~\ref{exo:b3:project-replicated-store:11}).
+
+\section{Mijlpaal 4: drie processen}\label{sec:b3:project-replicated-store:network}
+
+Een replica is een proces met drie soorten threads. De listener accepteert verbindingen en start voor elke verbinding een thread (\cref{lst:b3:project-replicated-store:serve}). Voor elke andere replica bezit een zendthread de verbinding ermee: hij ontvangt Raft-berichten op een kanaal, schrijft ze weg en maakt opnieuw verbinding wanneer de verbinding breekt; een bericht dat niet kan worden weggeschreven wordt weggegooid, wat \omterm{def:b3:replication-and-consensus:raft}{Raft} verdraagt, omdat de leider het bij zijn volgende heartbeat opnieuw verstuurt. De hoofdlus beheert al het andere: de Raft-knoop, de map en het logbestand. Elke invoer bereikt hem als een evenement op één kanaal, zodat hij één invoer tegelijk afhandelt en geen slot nodig heeft.
+
+Raft-berichten reizen als regels tekst, net als clientcommando's dat doen:
+
+\begin{center}
+\small
+\begin{tabular}{p{0.45\linewidth}p{0.45\linewidth}}
+\hline
+regel & bericht \\
+\hline
+\texttt{VOTE?\ t last\_index last\_term} & verzoek om een stem in \omterm{def:b3:replication-and-consensus:raft}{election term} $t$ \\
+\code{VOTE t g} & het antwoord, $g = 1$ als de stem is toegekend \\
+\code{APPEND t prev prev_term commit n} & logregels na index \code{prev}; de volgende $n$ regels zijn de logregels, elk \code{term command} \\
+\code{APPENDED t s match} & het antwoord, $s = 1$ bij succes; \code{match} is de laatste index waarvan bekend is dat hij overeenkomt \\
+\hline
+\end{tabular}
+\end{center}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{192}{211}{De hoofdlus wacht op een evenement tot de volgende tick aan de beurt is; een tick is elke 10 ms aan de beurt, ongeacht of er evenementen blijven binnenkomen. Met \code{--batch} neemt hij ook elk ander evenement dat al wacht, voor de meting aan het eind van het hoofdstuk.}\label{lst:b3:project-replicated-store:loop}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{212}{243}{De evenementen. De schrijfopdracht van een client wordt aan \omterm{def:b3:replication-and-consensus:raft}{Raft} voorgesteld en zijn antwoordkanaal wordt in \code{pending} bewaard onder de index van de logregel; een leesopdracht wordt meteen uit de map beantwoord; een volger antwoordt met de leider die hij kent.}\label{lst:b3:project-replicated-store:events}
+
+De verkiezingstimeouts van een replica worden getrokken tussen 15 en 30 ticks van 10 ms, 150 tot 300 ms, het interval dat het Raft-paper als voorbeeld geeft. % ledger: b3:raft-timeouts
+Voor de sessies van dit hoofdstuk geeft de vlag \code{--stagger} replica $n$ in plaats daarvan een timeout van ongeveer $100 + 200(n - 1)$ ms, zodat replica~1 het eerst kandidaat wordt en de sessies met dezelfde leider opnieuw kunnen worden uitgevoerd. Elke replica schrijft naar zijn eigen map, \code{node1} tot en met \code{node3}, zijn logbestand en een bestand \code{pid} met zijn processnummer, waarmee de sessies hem stoppen.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m4_session.txt}{Drie replica's. Replica~1 wordt gekozen in \omterm{def:b3:replication-and-consensus:raft}{election term}~1; op verzoek van een client sturen de volgers hem door. Replica~3 past de schrijfopdracht pas toe wanneer hij uit een latere append verneemt dat hij gecommit is, dus wacht de sessie tot zijn map gelijk is aan die van de leider voordat hij die afdrukt.}\label{out:b3:project-replicated-store:m4}
+
+\section{Mijlpaal 5: de leider doden}\label{sec:b3:project-replicated-store:kill}
+
+De sessie van deze mijlpaal schrijft vijf sleutels via replica~1 en doodt die daarna met \code{kill -9}, wat het proces geen kans geeft om nog iets te doen: zijn threads, zijn verbindingen en zijn map verdwijnen, en alleen zijn logbestand blijft over.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m5_session.txt}{De leider gedood. Replica~2 wordt gekozen in \omterm{def:b3:replication-and-consensus:raft}{election term}~2 en bedient de vijf sleutels die via replica~1 zijn geschreven; na zijn herstart speelt replica~1 zijn logboek af, zes logregels, en stuurt de nieuwe leider hem de twee die hij miste.}\label{out:b3:project-replicated-store:m5}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1.12cm, y=1cm, >={Stealth[length=1.6mm]},
+  ev/.style={fill, circle, inner sep=1.2pt}]
+\foreach \n/\y in {1/2.8, 2/1.4, 3/0} \node[anchor=east, font=\small] at (-0.2,\y) {node \n};
+\draw[thick] (0,2.8) -- (3.2,2.8); \draw[thick, dashed, black!40] (3.2,2.8) -- (8.8,2.8); \draw[thick] (8.8,2.8) -- (12,2.8);
+\draw[thick] (0,1.4) -- (12,1.4); \draw[thick] (0,0) -- (12,0);
+\node[ev] at (0.4,2.8) {}; \node[above, align=center] at (0.4,2.8) {leider,\\term 1};
+\node[above, align=center] at (1.8,2.8) {\code{SET} a naar e,\\gecommit};
+\draw[->, omProp] (1.5,2.8) -- (1.7,1.4); \draw[->, omProp] (1.9,2.8) -- (2.3,0);
+\node[font=\normalsize, red!70!black] at (3.2,2.8) {$\times$}; \node[above=1.5mm] at (3.2,2.8) {\code{kill -9}};
+\node[ev] at (4.2,1.4) {}; \node[above, align=center] at (4.2,1.4) {kandidaat,\\term 2};
+\draw[->] (4.2,1.4) -- node[left] {\code{VOTE?}} (4.5,0);
+\draw[->] (4.9,0) -- node[right] {\code{VOTE}} (5.2,1.4);
+\node[ev] at (5.6,1.4) {}; \node[above, align=center] at (5.7,1.4) {leider,\\term 2};
+\node[ev] at (6.8,0) {}; \node[below, align=center] at (6.8,0) {\code{GET c}:\\\code{REDIRECT 2}};
+\node[ev] at (7.1,1.4) {}; \node[below] at (7.1,1.4) {\code{VALUE 1}};
+\node[ev] at (8.0,1.4) {}; \node[above, align=center] at (8.0,1.4) {\code{SET f 2}:\\\code{OK}};
+\node[ev] at (8.8,2.8) {}; \node[above, align=center] at (8.8,2.8) {omhoog: 6 logregels,\\term 1};
+\draw[->, omProp] (9.6,1.4) -- node[right, align=left] {\code{APPEND}, prev 6,\\logregels 7 en 8} (9.9,2.8);
+\node[ev] at (11.3,2.8) {}; \node[above, align=center] at (11.3,2.8) {6 sleutels,\\ingehaald};
+\end{tikzpicture}
+\par\smallskip{\small De gebeurtenissen van \cref{out:b3:project-replicated-store:m5}, in hun volgorde, niet op schaal. Terwijl replica~1 uitligt, vormen replica's 2 en 3 een meerderheid: ze kiezen een leider en committen. Logregel 7 is de \code{NOOP} van de nieuwe leider, logregel 8 de schrijfopdracht van \code{f}.}
+\end{omfigure}
+
+Geen van de vijf bevestigde schrijfopdrachten kan verloren gaan. Elk daarvan werd pas bevestigd toen hij op de logbestanden van een meerderheid stond, replica~1 en minstens één van de anderen; elke nieuwe leider heeft naast zijn eigen stem de stem van een van die twee replica's nodig, en de verkiezingsbeperking zorgt ervoor dat die replica een kandidaat weigert wiens logboek de logregel mist. Dit is de volledigheid van de leider, hierboven herhaald; de sessie laat slechts één geval ervan zien, en de test \code{kill_the_leader} van de crate herhaalt het met twintig schrijfopdrachten verspreid over de drie replica's.
+
+Een client wiens schrijfopdracht in behandeling was toen de leider stierf, bevindt zich in een andere positie: zijn verbinding breekt, of zijn antwoord komt nooit, en hij kan niet zeggen of zijn schrijfopdracht is gecommit. De nieuwe leider kan de logregel hebben en committen, of hem niet hebben. Wanneer een replica die leider was zijn rol verliest, beantwoordt hij elke schrijfopdracht die nog in behandeling is met \code{ERR unknown outcome}, het enige eerlijke antwoord; hetzelfde gebeurt met een schrijfopdracht wier index later door een logregel van een andere leider is ingevuld.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{244}{272}{Het einde van de hoofdlus: de records die worden vastgelegd voordat een bericht vertrekt, dan de berichten, dan de gecommitte logregels in volgorde toegepast, elk met een antwoord aan zijn client als deze replica hem heeft voorgesteld.}\label{lst:b3:project-replicated-store:apply}
+
+\section{Mijlpaal 6: de consistentiecontrole}\label{sec:b3:project-replicated-store:check}
+
+Het commando \code{store load} draait vier clientthreads, elk van die threads stuurt 150 willekeurige commando's op drie sleutels en legt elk daarvan vast als een regel: de client, de tijdstippen waarop het verzoek is verzonden en het antwoord is ontvangen, in microseconden op één klok die de threads delen, de sleutel en het resultaat. Een verzoek waarvan het antwoord nooit kwam, of dat als fout kwam, wordt vastgelegd met \code{?} in plaats van zijn eindtijd en van elk resultaat dat het zou hebben gehad: het kan wel of niet effect hebben gehad, op elk moment na zijn start.
+
+De controleur behandelt elke sleutel als een register, een waarde die een schrijfopdracht vervangt, een leesopdracht teruggeeft en een verwijdering leegmaakt, en zoekt zoals in \cref{ch:b3:concurrency}: kies een operatie die als eerste mag komen, dat wil zeggen een operatie die is begonnen voordat elke overgebleven operatie met een antwoord was geëindigd; pas die toe op het register als het vastgelegde resultaat klopt; roep de zoekactie recursief aan. Hij onthoudt de toestanden die hij al heeft weerlegd, een verzameling van overgebleven operaties met een registerwaarde, zodat hij ze nooit twee keer onderzoekt. Operaties zonder antwoord mogen aan het eind worden weggelaten.
+
+\omcodes{code/bachelor-3/32-project-replicated-store/listings/store/src/lincheck.rs}{46-55,57-86}{De zoekactie voor één sleutel. \code{step} zegt hoe het register verandert als de operatie nu effect heeft, of dat dat niet kan, omdat het resultaat dan anders zou zijn.}\label{lst:b3:project-replicated-store:lincheck}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1.05cm, y=0.75cm, >={Stealth[length=1.6mm]},
+  op/.style={draw, fill=omDef!10, minimum height=4mm, inner sep=0pt}]
+\draw[->] (0,-0.6) -- (12,-0.6) node[right] {ms};
+\foreach \t in {0,2,...,10} { \draw (\t,-0.65) -- (\t,-0.55); \node[below] at (\t,-0.65) {\t}; }
+\foreach \c/\y in {1/4, 2/3, 3/2, 4/1} \node[anchor=east, font=\small] at (-0.2,\y) {client \c};
+\newcommand{\hop}[4]{\node[op, minimum width=#3*1.05cm-0.4pt, anchor=west] at (#1,#2) {}; \node at (#1+#3/2,#2+0.45) {#4};}
+\hop{0}{4}{4}{\code{SET a}}
+\hop{2}{3}{4}{\code{GET}: \code{a}}
+\hop{3}{2}{5}{\code{SET b}}
+\hop{7}{3}{2}{\code{GET}: \code{b}}
+\hop{10}{4}{1}{\code{GET}: ?}
+\node[op, minimum width=5.6cm, anchor=west, fill=omDef!4, dashed] at (5,1) {}; \node at (7.5,1.45) {\code{DEL}, geen antwoord};
+\draw[dashed, ->] (10.4,1) -- (11.8,1);
+\foreach \x/\y/\k in {1/4/1, 3.5/3/2, 5/2/3, 8/3/4, 9.5/1/5} { \fill[omProp] (\x,\y) circle (2pt); \node[omProp, below=1pt] at (\x,\y-0.15) {\k}; }
+\end{tikzpicture}
+\par\smallskip{\small Een kleine geschiedenis van één sleutel, elk verzoek getekend van zijn verzending tot zijn antwoord. De genummerde stippen vormen één linearisatie: de schrijfopdracht van \code{a}, de leesopdracht van \code{a}, de schrijfopdracht van \code{b}, de leesopdracht van \code{b}, en daarna de verwijdering, die ook nooit kan hebben plaatsgevonden. De laatste leesopdracht mag dus \code{b} teruggeven of niets, en de controleur accepteert beide; hij weigert \code{a}, dat was overschreven voordat die leesopdracht begon.}
+\end{omfigure}
+
+Het is genoeg om elke sleutel afzonderlijk te controleren, omdat lineariseerbaarheid lokaal is.
+
+\begin{proposition}[Lokaliteit]\label{prop:b3:project-replicated-store:local}
+Een geschiedenis van operaties op meerdere sleutels is lineariseerbaar als de operaties op elke sleutel, afzonderlijk genomen, een lineariseerbare geschiedenis vormen.
+\end{proposition}
+
+\begin{proof}
+Gebruikte feiten: \cref{def:b3:concurrency:linearisability}. Kies voor elke sleutel $k$ een linearisatie, een volgorde $o_1, o_2, \ldots$ van zijn operaties die een correcte geschiedenis van een register is en de real-time volgorde bewaart. Geef elke operatie $o_j$ het tijdstip $t(o_j) = \max_{i \leq j} \mathrm{start}(o_i)$. Dan geldt $t(o_j) \geq \mathrm{start}(o_j)$, en $t(o_j) \leq \mathrm{end}(o_j)$: als een $o_i$ met $i \leq j$ begon nadat $o_j$ was geëindigd, zou $o_j$ in real time aan $o_i$ voorafgaan en in de volgorde voor hem komen, dus $i > j$, een tegenspraak. De tijdstippen dalen nooit langs de volgorde. Sorteer nu alle operaties van alle sleutels op tijdstip, en operaties van één sleutel met gelijke tijdstippen op hun plaats in de volgorde van die sleutel. Het resultaat behoudt de volgorde van elke sleutel, dus ziet elke sleutel een correcte registergeschiedenis, en de operaties op verschillende sleutels beïnvloeden elkaar niet. Het behoudt de real-time volgorde: als $a$ eindigde voordat $b$ begon, dan is $t(a) \leq \mathrm{end}(a) < \mathrm{start}(b) \leq t(b)$.
+\end{proof}
+
+Het verloop van de sessie laadt de belasting op drie replica's en doodt de leider 0.4 seconden erna; daarna wordt de geschiedenis gecontroleerd.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m6_session.txt}{Zeshonderd operaties, waarvan die welke bij de doding nog liepen een onbekende uitkomst hebben; de geschiedenis heeft op elk van de drie sleutels een linearisatie.}\label{out:b3:project-replicated-store:m6}
+
+Een geschiedenis die lineariseerbaar blijkt, laat alleen zien dat deze run niets verkeerds heeft gedaan. De leesoperaties van de store zijn in feite niet altijd lineariseerbaar: een leider beantwoordt een lezing uit zijn kaart, en in twee situaties loopt die kaart achter op de vastgelegde toestand (oefening~\ref{exo:b3:project-replicated-store:7}). Het Raft-artikel lost dit op door te eisen dat een leider zich ervan vergewist dat hij niet is afgezet voordat hij een lezing beantwoordt, door eerst met een meerderheid hartslagen uit te wisselen; een huur op basis van hartslagen vermijdt die uitwisseling, maar maakt de veiligheid afhankelijk van een begrensde klokafwijking. % ledger: b3:raft-reads
+De tests van de crate dekken de zes mijlpalen:
+
+\begin{center}
+\small
+\begin{tabular}{p{0.22\linewidth}p{0.68\linewidth}}
+\hline
+test-bestand & wat er wordt gecontroleerd \\
+\hline
+\code{lincheck.rs} & het protocol geprint en weer ingelezen; de checker op met de hand gemaakte geschiedenissen, waaronder die van de figuur hierboven, een verouderde lezing, en onbeantwoorde schrijf- en wisoperaties \\
+\code{wal_crash.rs} & een afkapping bij elke byte (\cref{prop:b3:project-replicated-store:replay}); elke omgekeerde byte stopt de replay bij zijn record; de controlewaarde van CRC-32 \\
+\code{raft_sim.rs} & 2\,000 gesimuleerde runs zonder schending van de veiligheid; de samenvatting van \cref{out:b3:project-replicated-store:m3}; beide fouten gevangen; de verkiezingsbeperking; een verouderde lezing door een afgezette leider \\
+\code{cluster.rs} & drie processen: de leider gedood, elke bevestigde schrijfoperatie teruggelezen van de nieuwe leider, de oude leider ingehaald; een geschiedenis onder een doding gecontroleerd als lineariseerbaar \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{Meting}\label{sec:b3:project-replicated-store:measure}
+
+\omterm{def:b3:replication-and-consensus:replication}{Replicatie} heeft een prijs. Het commando \code{store bench} laat 16 clients \code{SET}-commando's naar de leider sturen gedurende 3 seconden; elke client wacht op het antwoord voordat hij het volgende stuurt, en het commando telt de bevestigde schrijfoperaties. De vlag \code{--batch} zorgt dat de hoofdlus alle gebeurtenissen die al wachten meeneemt, tot 256, voordat hij het logboek forceert, zodat één \code{sync_all} de schrijfoperaties van veel clients dekt.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/bench.txt}{Schrijfoperaties per seconde op de laptop van de auteur, één replica en drie op dezelfde machine, elk zonder en met batching.}\label{out:b3:project-replicated-store:bench}
+
+Zonder batching kost elke schrijfoperatie een geforceerde flush van het logboek bij de leider, en bij drie replica's een tweede bij een volger voordat de leider een meerderheid kan tellen: één replica bevestigt ongeveer 260 schrijfoperaties per seconde, drie ongeveer 150. Met batching delen de schrijfoperaties die op hetzelfde moment wachten hun flushes, en de winst is groot: meer dan zesvoud voor één replica en meer dan tweevoud voor drie. Oefening~\ref{exo:b3:project-replicated-store:12} bouwt een model van deze getallen.
+
+\begin{inpractice}[In de praktijk]
+Drie dingen die een store voor echt gebruik nodig heeft, ontbreken in deze. Pipelining: de leider mag nieuwe items naar een volger sturen voordat de vorige zijn bevestigd, zodat het netwerk en de schijven tegelijk werken. Een grens aan het logboek, dat hier voor altijd groeit: een replica kan van tijd tot tijd een snapshot van zijn kaart schrijven en het logboek ervoor verwijderen, en de snapshot sturen naar een volger die te ver achterloopt (oefening~\ref{exo:b3:project-replicated-store:9} comprimeert alleen het bestand). Wijzigingen in de verzameling replica's, waarover \cref{ch:b3:replication-and-consensus} spreekt: het toevoegen van een replica mag nooit toestaan dat de oude en de nieuwe verzameling tegelijk twee meerderheden vormen.
+\end{inpractice}
+
+\section{Oefeningen}\label{sec:b3:project-replicated-store:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:1}
+Schrijf de bytes die een client stuurt om de toets \code{ferry} op \code{8h15} te zetten, en tel ze. Geef daarna het antwoord van de server op elk van de regels \code{SET a=b 1}, \code{SET a b=c}, \code{GET a b}, \code{DEL}\,\textvisiblespace\,\textvisiblespace\code{a} (twee spaties), \code{status}, en op de drie bytes \code{GET} die zonder nieuwe regel worden gestuurd vlak voordat de client de verbinding sluit.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:2}
+De replica van \cref{out:b3:project-replicated-store:m2} crasht zodra precies 100 bytes van zijn logboekbestand op de schijf zijn aangekomen. Welke records vindt hij bij herstart, hoe lang is het bestand na \code{Wal::open}, en welke waarde van \code{bridge} kan een client lezen? Welke clients mogen \code{OK} hebben ontvangen?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:3}
+Drie replica's bevatten logboeken waarvan de items de verkiezingstermen hebben S1: 1, 1, 2; S2: 1, 1, 3; S3: 1, 1. Alle drie zitten in verkiezingsterm 3 en geen van hen heeft in die term gestemd. Welke van hen kan verkiezingsterm 4 winnen? Als S1 wint, wat gebeurt er met het derde item van S2, en waarom gaat daarbij geen bevestigde schrijfoperatie verloren?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:4}
+Drie replica's worden gestart met \code{--stagger}, en de sessie voert \code{store send 1 SET x 1} uit, doodt replica~2 met \code{kill -9}, voert \code{store send 3 SET y 2} uit, doodt replica~3 op dezelfde manier, en voert \code{store send 1 SET z 3}, \code{store send 1 GET x} en \code{store send 1 STATUS} uit. Voorspel elke regel die de commando's afdrukken, en leg de derde uit.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:5}
+Een eerste versie van \code{decode_all} vertrouwde het lengteveld: ze nam de bytes vanaf het einde van de kop tot \code{min(at + 8 + len, bytes.len())} als de lading, zonder de controlesom na te gaan. Knip het logboekbestand van de twee schrijfoperaties \code{SET bridge open} en \code{SET bridge closed} 5 bytes voor het einde af, en laat zien wat deze versie afspeelt. Repareer het, en test de reparatie bij elke afkapping.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:6}
+Voeg een commando \code{CAS key old new} toe, dat \code{key} op \code{new} zet als die \code{old} bevat, \code{OK} antwoordt als dat zo was, \code{VALUE v} met de gevonden waarde als dat niet zo was, en \code{NOTFOUND} als de toets ontbreekt. Moet de leider dit beslissen wanneer hij het ontvangt, of wanneer hij het toepast? Implementeer de beslissing en test dat elke replica dezelfde antwoorden geeft op een logboek van vier commando's.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:7}
+Toon twee runs waarin een \code{GET} die de store beantwoordt een waarde teruggeeft die een geschiedenis niet kan lineariseren: één met een leider die van de twee andere replica's is afgesneden, één met een leider die net is verkozen. Beschrijf daarna een leesindex: wat de leider noteert bij het ontvangen van een \code{GET}, waarop hij wacht, en waarom elk van de twee runs dan correct of helemaal niet wordt beantwoord.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:8}
+Tel bij drie replica's, zonder verlies en zonder ander verkeer, de Raft-berichten vanaf het moment dat de leider een schrijfoperatie voorstelt tot het moment dat hij die toepast, en de berichten waarmee de volgers te weten komen dat de schrijfoperatie is vastgelegd. Wat zijn de aantallen voor $N$ replica's?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:9}
+Het logboekbestand groeit alleen: elk stemrecord blijft staan, en evenzo elk item dat later door een ander is vervangen. Schrijf een functie die een lijst van records comprimeert tot de kortste lijst die dezelfde verkiezingsterm, stem en log oplevert bij het opnieuw afspelen, en test dat de twee bij het opnieuw afspelen dezelfde toestand opleveren op een logboek dat begint met een leeg item op index 1, en daarna 20 verkiezingstermen heeft waarin elke term $t$ een stemrecord schrijft en vijf items vanaf index $2t$. Hoeveel van zijn 121 records blijven er over?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:10}
+Bewijs dat de zoekopdracht van \cref{lst:b3:project-replicated-store:lincheck} dan en slechts dan waar teruggeeft als de geschiedenis van de sleutel een linearisatie heeft waaruit enkele operaties zonder antwoord zijn verwijderd. Bewijs eerst dat een operatie alleen de eerste van zo'n linearisatie kan zijn als ze begon voordat elke operatie met een antwoord was geëindigd, en bewijs daarna dat het onthouden van weerlegde toestanden geen enkel resultaat verandert.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:11}
+De eerste fout van de simulator start een knoop opnieuw zonder zijn stemrecords; de tweede verliest bij een crash de records van de laatste stap van de knoop, nadat zijn berichten zijn verstuurd. Leg voor elk uit welke \omterm{def:b3:concurrency:properties}{veiligheidseigenschap} breekt en hoe, en construeer een korte run die haar breekt. Van 2\,000 runs met 5\,\% verlies en 0.5\,\% crashes per knoop en tik breekt de eerste fout de veiligheid in 107 runs, 106 daarvan eerst via de verkiezingsveiligheid, en de tweede in 18 runs, 17 daarvan eerst via de volledigheid van de leider. Waarom breekt elke fout die eigenschap het vaakst?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:12}
+Schat uit \cref{out:b3:project-replicated-store:bench} de tijd van één geforceerde flush op de laptop van de auteur. Bouw een model van de vier getallen, met de flushtijd en het aantal schrijfoperaties dat wacht wanneer de hoofdlus zijn gebeurtenissen neemt, en zeg wat de winst van batching bij 16 clients begrenst. Waarom is de winst kleiner met drie replica's dan met één?
+\end{exercise}

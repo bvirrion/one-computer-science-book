@@ -1,0 +1,311 @@
+\chapter{Réplication et consensus}\label{ch:b3:replication-and-consensus}
+
+Un service hébergé sur une seule machine s'arrête quand cette machine s'arrête. Garder des copies sur plusieurs machines lui permet de survivre, et soulève la question que préparait le chapitre précédent~: les copies reçoivent les requêtes dans des ordres différents et perdent des messages~; que voit alors un client, et comment les copies restent-elles semblables~? Ce chapitre précise ce qu'un client peut attendre d'un ensemble de copies, compte combien de copies une lecture et une écriture doivent atteindre, démontre que l'accord entre machines est impossible en général et montre comment un protocole réel, \omterm{def:b3:replication-and-consensus:raft}{Raft}, y parvient malgré tout, puis valide une transaction sur plusieurs machines et repère le cas où elle doit attendre.
+
+\begin{recall}
+Un historique est \omterm{def:b3:concurrency:linearisability}{linéarisable} si ses opérations peuvent être ordonnées de sorte que cet ordre soit un historique séquentiel correct et conserve avant une autre chaque opération qui a retourné avant que l'autre ne soit appelée~; la \omterm{def:b3:concurrency:memory-model}{cohérence séquentielle} exige seulement que les opérations de chaque thread conservent leur ordre de programme (\cref{def:b3:concurrency:linearisability,def:b3:concurrency:memory-model}). La \omterm{def:b3:distributed-systems:clocks}{relation de précédence causale} ordonne les événements liés par l'ordre des processus et par les messages~; les processus peuvent tomber en panne, et les messages peuvent être perdus (\cref{def:b3:distributed-systems:clocks,def:b3:distributed-systems:failures}). Un \omterm{def:b3:transactions-and-recovery:wal}{journal à écriture anticipée} enregistre chaque modification sur disque avant la modification elle-même, de sorte qu'une panne puisse être récupérée (\cref{def:b3:transactions-and-recovery:wal}).
+\end{recall}
+
+\section{Réplication et modèles de cohérence}\label{sec:b3:replication-and-consensus:consistency}
+
+\begin{definition}[Réplication, réplication primaire--secondaire, réplication de machine à états]\label{def:b3:replication-and-consensus:replication}
+La \emph{réplication}\index{réplication} conserve des copies des mêmes données, les répliques, sur plusieurs machines. Dans la \emph{réplication primaire--secondaire}\index{réplication primaire--secondaire}, une réplique, la primaire, reçoit chaque requête, l'applique et transmet le résultat aux secondaires~; si elle tombe en panne, une secondaire prend le relais. Dans la \emph{réplication de machine à états}\index{réplication de machine à états}, chaque réplique est une machine à états déterministe démarrée dans le même état, et les répliques appliquent les mêmes commandes dans le même ordre, de sorte qu'elles passent par les mêmes états.
+\end{definition}
+
+La \omterm{def:b3:replication-and-consensus:replication}{réplication de machine à états} ramène le problème à une question d'ordre~: si chaque réplique s'accorde sur la suite des commandes, le déterminisme fait le reste. S'accorder sur cette suite est le sujet des troisième et quatrième sections. Avant cela, un client doit savoir ce qu'il peut attendre lorsqu'il s'adresse à des répliques qui peuvent accuser du retard les unes par rapport aux autres.
+
+\begin{definition}[Modèle de cohérence, cohérence causale, cohérence à terme]\label{def:b3:replication-and-consensus:consistency}
+Un \emph{modèle de cohérence}\index{modèle de cohérence} est un ensemble d'historiques autorisés~: les lectures et les écritures d'un ensemble de clients sur des registres partagés, avec la valeur que chaque lecture a retournée. Sous la \emph{cohérence causale}\index{cohérence causale}, chaque client voit toutes les écritures dans un ordre qui respecte leur ordre causal, c'est-à-dire la \omterm{def:b3:distributed-systems:clocks}{relation de précédence causale} dans laquelle une écriture précède toute lecture qui retourne sa valeur, et chaque lecture retourne la dernière écriture dans l'ordre que voit son client. Sous la \emph{cohérence à terme}\index{cohérence à terme}, si les écritures cessent, toutes les répliques finissent par contenir les mêmes valeurs, de sorte que les lectures de chaque client retournent finalement la même valeur pour chaque registre.
+\end{definition}
+
+La \omterm{def:b3:concurrency:linearisability}{linéarisabilité}, la \omterm{def:b3:concurrency:memory-model}{cohérence séquentielle} et la \omterm{def:b3:replication-and-consensus:consistency}{cohérence causale} forment une chaîne, chacune plus faible que la précédente~: un historique \omterm{def:b3:concurrency:linearisability}{linéarisable} est séquentiellement cohérent, puisque conserver l'ordre réel conserve l'ordre de chaque client, et un historique séquentiellement cohérent est causalement cohérent, puisqu'un seul ordre total sert tous les clients. La \omterm{def:b3:replication-and-consensus:consistency}{cohérence à terme} est d'une autre nature~: elle autorise n'importe quelles lectures pendant que les écritures se poursuivent et exige seulement la convergence ensuite. Le programme ci-dessous décide chaque modèle par force brute, en essayant chaque ordre des opérations, sur quatre petits historiques de deux registres $x$ et $y$, valant tous deux 0 au départ.
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/consistency.py}{36}{65}{Un ordre est légal si chaque lecture retourne la dernière écriture qui la précède~; un modèle demande un ordre légal qui respecte le temps réel, ou l'ordre de programme, ou, pour chaque client séparément, l'ordre causal.}\label{lst:b3:replication-and-consensus:consistency}
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/consistency.txt}{Chaque historique sépare deux modèles~: H2 est séquentiel mais non \omterm{def:b3:concurrency:linearisability}{linéarisable}, H3 causal mais non séquentiel, H4 à \omterm{def:b3:replication-and-consensus:consistency}{cohérence à terme} mais non causal.}\label{out:b3:replication-and-consensus:consistency}
+
+Dans H2, l'écriture de 1 sur $x$ par A se termine avant que B ne lise 0~: aucun ordre qui respecte le temps réel ne place la lecture avant l'écriture, mais les deux lectures de B dans l'ordre de programme, 0 puis 1, s'insèrent autour de l'écriture. Dans H3, A écrit $x$ et B écrit $y$ au même moment~; C lit $x = 1$ puis $y = 0$, tandis que D lit $y = 1$ puis $x = 0$. C a vu $x$ en premier et D a vu $y$ en premier, donc aucun ordre unique ne convient aux deux, pourtant les deux écritures sont concurrentes et chaque client peut les ordonner à sa façon. Dans H4, B lit l'écriture de $x$ par A puis écrit $y$~; C lit ce $y$ puis l'ancien $x$, ce qu'aucun ordre causal ne permet, mais les deux registres se fixent à 1 à la fin.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, box/.style={draw, rounded corners=6pt, thick}]
+  \draw[box, omDef!35] (0,0) rectangle (11,4.2); \node[anchor=north west] at (0.1,4.15) {à terme};
+  \draw[box, omDef!55] (0.4,0.3) rectangle (8.2,3.6); \node[anchor=north west] at (0.5,3.55) {causale};
+  \draw[box, omDef!75] (0.8,0.6) rectangle (5.6,3.0); \node[anchor=north west] at (0.9,2.95) {séquentielle};
+  \draw[box, omDef] (1.2,0.9) rectangle (3.2,2.4); \node[anchor=north west] at (1.3,2.35) {linéarisable};
+  \node at (2.2,1.4) {H1}; \node at (4.4,1.4) {H2}; \node at (6.9,1.4) {H3}; \node at (9.6,1.4) {H4};
+\end{tikzpicture}
+\par\smallskip{\small Les quatre modèles et les historiques de la \cref{out:b3:replication-and-consensus:consistency}, chacun dans le plus petit modèle qui le contient. Le cadre extérieur ne compte que les historiques qui convergent~: un historique causal dans lequel deux clients ne s'accordent jamais se trouve hors de celui-ci.}
+\end{omfigure}
+
+Certaines données n'ont besoin d'aucun accord sur l'ordre. Un compteur de pages vues peut être tenu par chaque réplique comme son propre décompte des incréments reçus, et deux répliques peuvent fusionner leurs états en prenant pour chaque réplique le plus grand décompte~: les fusions peuvent avoir lieu dans n'importe quel ordre, un nombre quelconque de fois, et toutes les répliques finissent avec le même total.
+
+\begin{definition}[Type de données répliqué sans conflit]\label{def:b3:replication-and-consensus:crdt}
+Un \emph{type de données répliqué sans conflit}\index{type de données répliqué sans conflit} (CRDT) est un type de données dont les répliques acceptent des mises à jour sans coordination et échangent leurs états, fusionnés par une opération commutative, associative et idempotente, de sorte que des répliques ayant reçu les mêmes mises à jour détiennent le même état, quel que soit l'ordre des fusions.
+\end{definition}
+
+Le nom et une étude systématique sont dus à Shapiro, Preguiça, Baquero et Zawirski en 2011. % ledger: b3:crdt-2011
+L'exercice~\ref{exo:b3:replication-and-consensus:12} montre ce qui échoue lorsque le compteur est conservé plutôt comme une seule valeur dont la dernière écriture l'emporte.
+
+\section{Quorums}\label{sec:b3:replication-and-consensus:quorums}
+
+\begin{definition}[Quorum, quorum de lecture, quorum d'écriture]\label{def:b3:replication-and-consensus:quorum}
+Dans un système de $N$ répliques, chaque valeur est stockée avec un numéro de version~; une écriture est envoyée à toutes les répliques et réussit dès que $W$ d'entre elles l'ont stockée~; une lecture interroge toutes les répliques et retourne, parmi les $R$ premières réponses, la valeur de version la plus élevée. Les ensembles de $W$ répliques sont les \emph{quorums d'écriture}\index{quorum d'écriture}, les ensembles de $R$ répliques les \emph{quorums de lecture}\index{quorum de lecture}~; un \emph{quorum}\index{quorum} est l'un ou l'autre.
+\end{definition}
+
+Gifford a décrit un tel schéma en 1979, en attribuant un nombre de voix à chaque réplique au lieu d'une réplique, une voix. % ledger: b3:gifford-1979
+
+\begin{theorem}[Intersection des quorums]\label{thm:b3:replication-and-consensus:quorums}
+Chaque \omterm{def:b3:replication-and-consensus:quorum}{quorum de lecture} rencontre chaque \omterm{def:b3:replication-and-consensus:quorum}{quorum d'écriture} si et seulement si $R + W > N$.
+\end{theorem}
+
+\begin{proof}
+Si $R + W > N$, un \omterm{def:b3:replication-and-consensus:quorum}{quorum de lecture} et un \omterm{def:b3:replication-and-consensus:quorum}{quorum d'écriture} réunis comptent $R + W > N$ éléments comptés avec répétition, choisis parmi $N$ répliques, donc une réplique figure dans les deux. Si $R + W \le N$, prenons le \omterm{def:b3:replication-and-consensus:quorum}{quorum d'écriture} formé des $W$ premières répliques et le \omterm{def:b3:replication-and-consensus:quorum}{quorum de lecture} formé des $R$ dernières~: ils sont disjoints.
+\end{proof}
+
+Ainsi, lorsque $R + W > N$, une lecture qui commence après qu'une écriture a réussi atteint au moins une réplique portant cette écriture, et avec elle la version la plus élevée. Certaines lectures ne voient jamais une écriture encore en cours~: des \omterm{def:b3:replication-and-consensus:quorum}{quorums} qui se recouvrent ne suffisent pas, à eux seuls, à rendre un historique \omterm{def:b3:concurrency:linearisability}{linéarisable}.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small]
+  \foreach \k in {1,...,5} \node[gnode] (r\k) at ({90 - 72*(\k-1)}:1.6) {\k};
+  \begin{scope}[on background layer]
+    \fill[omDef!20, rounded corners=12pt] ($(r1)+(0,0.55)$) -- ($(r2)+(0.55,0.1)$) -- ($(r3)+(0.3,-0.55)$) -- ($(r3)+(-0.45,-0.2)$) -- ($(r1)+(-0.5,0)$) -- cycle;
+  \end{scope}
+  \draw[omThm, very thick, dashed, rounded corners=12pt] ($(r3)+(0.2,-0.6)$) -- ($(r4)+(-0.2,-0.6)$) -- ($(r5)+(-0.6,0.1)$) -- ($(r5)+(0,0.55)$) -- ($(r3)+(0.65,0.3)$) -- cycle;
+  \node[omDef, right=0.6cm of r2] {quorum d'écriture $\{1, 2, 3\}$};
+  \node[omThm, left=0.6cm of r5] {quorum de lecture $\{3, 4, 5\}$};
+\end{tikzpicture}
+\par\smallskip{\small Cinq répliques avec $R = W = 3$. L'écriture a atteint les répliques 1, 2 et 3~; tout ensemble de trois répliques qu'une lecture atteint en contient une, ici la réplique 3.}
+\end{omfigure}
+
+Le prix d'un \omterm{def:b3:replication-and-consensus:quorum}{quorum} est la disponibilité. Si chaque réplique est en panne avec la probabilité $p$, de façon indépendante, une écriture échoue lorsque moins de $W$ répliques sont en marche, c'est-à-dire lorsque au moins $N - W + 1$ sont en panne~:
+\[ P(\text{écriture indisponible}) = \sum_{d = N - W + 1}^{N} \binom{N}{d} p^d (1 - p)^{N - d}, \]
+et de même avec $R$ pour une lecture. Le programme le calcule à la fois par cette formule et en additionnant les probabilités des $2^N$ états en marche ou en panne.
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/quorum.py}{9}{28}{Intersection vérifiée sur chaque couple de \omterm{def:b3:replication-and-consensus:quorum}{quorums}, et indisponibilité calculée par énumération et par la queue de la loi binomiale.}\label{lst:b3:replication-and-consensus:quorum}
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/quorum.txt}{Le recouvrement a lieu exactement lorsque $R + W > N$. Avec $p = 0.01$, une écriture sur les cinq répliques échoue environ 5~\% du temps~; une écriture sur trois, environ une fois sur 100\,000.}\label{out:b3:replication-and-consensus:quorum}
+
+Augmenter $W$ rend les lectures moins coûteuses et les écritures fragiles, et l'inverse~: avec $N = 5$, $R = 1$ et $W = 5$, une lecture requiert une réplique quelconque, et une écriture échoue dès qu'une seule est en panne.
+
+\section{Consensus}\label{sec:b3:replication-and-consensus:consensus}
+
+\begin{definition}[Problème du consensus, synchronie partielle]\label{def:b3:replication-and-consensus:consensus}
+Dans le \emph{problème du consensus}\index{problème du consensus}, chacun des $n$ processus propose une valeur, et chacun doit décider d'une valeur de sorte que~: deux processus ne décident jamais différemment (accord)~; la valeur décidée a été proposée par un processus (validité)~; et tout processus qui ne tombe pas en panne finit par décider (terminaison). Un système présente une \emph{synchronie partielle}\index{synchronie partielle} si des bornes sur les délais de messages et sur les vitesses de traitement existent sans être connues, ou ne valent qu'après un temps inconnu.
+\end{definition}
+
+Le consensus est ce qu'exige la \omterm{def:b3:replication-and-consensus:replication}{réplication de machine à états}, une fois pour chaque position de la suite de commandes. Sans panne, il est facile~: chaque processus envoie sa valeur à tous et décide la plus petite qu'il reçoit. Avec une seule panne, il est impossible dans un \omterm{def:b3:distributed-systems:model}{système asynchrone}.
+
+\begin{theorem}[Impossibilité de FLP]\label{thm:b3:replication-and-consensus:flp}
+Dans un \omterm{def:b3:distributed-systems:model}{système asynchrone} où au plus un processus peut tomber en panne, aucun protocole déterministe ne résout le \omterm{def:b3:replication-and-consensus:consensus}{problème du consensus} dans toute exécution.\index{impossibilité de FLP}
+\end{theorem}
+
+\admitted
+
+Le théorème est dû à Fischer, Lynch et Paterson en 1985. % ledger: b3:flp-1985
+Sa démonstration montre que tout protocole possède un état initial à partir duquel les deux décisions restent possibles, et que, depuis un tel état, le réseau peut toujours livrer un message dont l'arrivée laisse les deux décisions possibles, de sorte qu'un ordonnancement adverse repousse la décision indéfiniment. Le théorème interdit une terminaison garantie, mais non l'accord. Les systèmes réels y échappent de deux façons. Ils conservent toujours l'accord et la validité, et ne garantissent la terminaison que lorsque le système se comporte de façon synchrone assez longtemps, ce que promet la \omterm{def:b3:replication-and-consensus:consensus}{synchronie partielle}~; ou bien ils utilisent le hasard, qui rend la non-terminaison de probabilité nulle. Le Paxos de Lamport, publié en 1998, et \omterm{def:b3:replication-and-consensus:raft}{Raft}, présenté ci-dessous, suivent la première voie. % ledger: b3:paxos-1998
+
+\section{Raft}\label{sec:b3:replication-and-consensus:raft}
+
+Ongaro et Ousterhout ont conçu \omterm{def:b3:replication-and-consensus:raft}{Raft} comme une alternative à Paxos, destinée à être plus facile à comprendre~; leur article a paru dans une conférence en 2014. % ledger: b3:raft-2014
+Il résout le consensus sur toute une suite de commandes, un journal, en élisant un seul chef qui décide seul de l'ordre.
+
+\begin{definition}[Raft, mandat, élection de chef, journal répliqué, propriété de correspondance des journaux, indice de validation]\label{def:b3:replication-and-consensus:raft}
+\emph{Raft}\index{Raft} est un protocole de \omterm{def:b3:replication-and-consensus:replication}{réplication de machine à états} entre $N$ serveurs, chacun étant un suiveur, un candidat ou un chef. Le temps est découpé en \emph{mandats}\index{mandat}, numérotés $1, 2, \ldots$~; chaque message porte le mandat de son émetteur, et un serveur qui en voit un plus grand l'adopte et devient suiveur. Lors d'une \emph{élection de chef}\index{election de chef@élection de chef}, un suiveur qui n'a reçu aucun message d'un chef depuis un délai d'expiration aléatoire ouvre un nouveau mandat, vote pour lui-même et demande aux autres leurs voix~; chaque serveur vote au plus une fois par mandat, seulement pour un candidat dont le journal est au moins aussi à jour que le sien (dernier mandat plus grand, ou égal et au moins aussi long), et un candidat qui obtient les voix d'une majorité devient chef. Le \emph{journal répliqué}\index{journal répliqué} est la suite des entrées de chaque serveur, chaque entrée étant une commande accompagnée du mandat dans lequel un chef l'a créée. Le chef ajoute les commandes des clients à son journal et envoie à chaque suiveur les entrées qui lui manquent, avec l'indice et le mandat de l'entrée qui les précède~; un suiveur n'accepte que si son propre journal contient cette entrée, et remplace les entrées en conflit. L'\emph{indice de validation}\index{indice de validation} est le plus grand indice connu comme validé~: le chef valide une entrée de son propre mandat dès qu'une majorité la stocke, et avec elle toutes les entrées qui la précèdent. La \emph{propriété de correspondance des journaux}\index{propriété de correspondance des journaux} affirme que si deux journaux ont une entrée de même indice et de même mandat, ils sont identiques jusqu'à cet indice.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, node distance=3.6cm, every state/.style={minimum size=1.7cm, draw, thick}, >={Stealth}]
+  \node[state, initial, initial text={start}] (f) {suiveur};
+  \node[state, right=of f] (c) {candidat};
+  \node[state, right=of c] (l) {chef};
+  \path[->, thick]
+    (f) edge[bend left=20] node[above, align=center] {délai d'expiration~:\\ nouveau mandat} (c)
+    (c) edge[loop above] node[above] {délai d'expiration~: nouveau mandat} (c)
+    (c) edge node[above] {majorité des voix} (l)
+    (c) edge[bend left=20] node[below, align=center, font=\footnotesize, pos=0.45] {apprend l'existence d'un chef ou\\ d'un mandat plus grand} (f)
+    (l) edge[bend left=62] node[below] {voit un mandat plus grand} (f);
+\end{tikzpicture}
+\par\smallskip{\small Les trois rôles d'un serveur \omterm{def:b3:replication-and-consensus:raft}{Raft}. Seul un suiveur ou un candidat passe d'un rôle à l'autre de lui-même, à l'expiration d'un délai~; tout autre passage, et tout passage du chef, est provoqué par un message.}
+\end{omfigure}
+
+Les délais d'expiration aléatoires rendent probable qu'un seul serveur expire seul et gagne avant que les autres ne démarrent, sans que cela soit certain. Cinq serveurs démarrent comme suiveurs~:
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/raft_election.txt}{S3 et S5 expirent au même tic, et S5 recueille trois voix en premier~: une majorité sur cinq. S3 cède dès que le premier signal de présence de S5 lui parvient.}\label{out:b3:replication-and-consensus:election}
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/raft.py}{79}{87}{Un vote~: accordé au plus une fois par \omterm{def:b3:replication-and-consensus:raft}{mandat}, et seulement à un candidat dont le journal est au moins aussi à jour.}\label{lst:b3:replication-and-consensus:vote}
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/raft.py}{122}{140}{Un suiveur qui reçoit des entrées~: il refuse, à moins que son journal ne contienne l'entrée qui les précède avec le bon \omterm{def:b3:replication-and-consensus:raft}{mandat}~; il coupe un suffixe en conflit, copie le reste et apprend l'\omterm{def:b3:replication-and-consensus:raft}{indice de validation}.}\label{lst:b3:replication-and-consensus:append}
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/raft.py}{142}{155}{Le chef compte les copies de chaque entrée et valide la plus haute de son propre \omterm{def:b3:replication-and-consensus:raft}{mandat} stockée par une majorité.}\label{lst:b3:replication-and-consensus:commit}
+
+\begin{theorem}[Correspondance des journaux]\label{thm:b3:replication-and-consensus:log-matching}
+Dans toute exécution de \omterm{def:b3:replication-and-consensus:raft}{Raft}, si deux journaux contiennent une entrée de même indice et de même \omterm{def:b3:replication-and-consensus:raft}{mandat}, les deux journaux sont identiques dans toutes leurs entrées jusqu'à cet indice.
+\end{theorem}
+
+\begin{proof}
+Faits utilisés~: au plus un chef par \omterm{def:b3:replication-and-consensus:raft}{mandat} (exercice~\ref{exo:b3:replication-and-consensus:10})~; un chef ne supprime ni ne modifie jamais les entrées de son propre journal. \emph{Même entrée.} Une entrée de \omterm{def:b3:replication-and-consensus:raft}{mandat} $t$ n'est créée que par le chef de $t$, qui crée au plus une entrée à chaque indice, et les suiveurs ne font que copier des entrées. Deux entrées de même indice et de même \omterm{def:b3:replication-and-consensus:raft}{mandat} portent donc la même commande. \emph{Même préfixe,} par récurrence sur le nombre de messages d'ajout acceptés dans l'exécution. La propriété est vraie pour les journaux vides. Le journal d'un suiveur ne change qu'en acceptant des entrées après l'indice $k$, envoyées avec le \omterm{def:b3:replication-and-consensus:raft}{mandat} $t_k$ de l'entrée du chef à $k$~; il n'accepte que si sa propre entrée à $k$ a le \omterm{def:b3:replication-and-consensus:raft}{mandat} $t_k$, donc, par l'hypothèse de récurrence, son journal est égal à celui du chef jusqu'à $k$~; il coupe ensuite ce qui est en conflit et copie les entrées du chef après $k$, de sorte que son journal, jusqu'à la dernière entrée copiée, est un préfixe de celui du chef, et que chaque paire de journaux satisfait toujours la propriété. Le journal d'un chef ne change qu'en ajoutant une entrée d'indice nouveau, qu'aucun autre journal n'a encore avec ce \omterm{def:b3:replication-and-consensus:raft}{mandat}.
+\end{proof}
+
+La condition de la règle de validation, à savoir une entrée du \omterm{def:b3:replication-and-consensus:raft}{mandat} propre au chef, n'est pas un détail. Un chef qui aurait validé une entrée plus ancienne du seul fait qu'une majorité la stocke pourrait voir cette entrée remplacée plus tard par un chef élu avec les voix de serveurs qui ne l'avaient jamais stockée~; l'exercice~\ref{exo:b3:replication-and-consensus:5} rejoue une telle exécution. Avec la règle, une entrée validée figure dans le journal de tout chef ultérieur, propriété appelée complétude du chef~: aucun serveur qui ne la possède pas ne peut réunir une majorité de voix, car toute majorité contient un serveur qui la stocke et qui refuse. L'exercice~\ref{exo:b3:replication-and-consensus:9} démontre la première étape, pour le \omterm{def:b3:replication-and-consensus:raft}{mandat} suivant.
+
+L'exécution suivante montre les journaux en action. Le chef S5 réplique cinq commandes pendant que S2 est en panne, puis est isolé des autres, ajoute une sixième commande qui n'atteint personne, et tombe en panne.
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/raft_replicate.txt}{La transcription de l'exécution. Pendant le \omterm{def:b3:replication-and-consensus:raft}{mandat} 2, trois candidats se partagent les voix~; S3 remporte le \omterm{def:b3:replication-and-consensus:raft}{mandat} 3 et reçoit les deux commandes en attente. L'exécution se termine en affichant chaque journal tel qu'il était à $t = 113$ et à $t = 300$.}\label{out:b3:replication-and-consensus:replicate}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, x=1.12cm, y=0.62cm, e/.style={draw, minimum width=1.05cm, minimum height=0.52cm, inner sep=0pt, fill=white}, e3/.style={e, fill=omDef!22}]
+  \node[anchor=west, font=\small] at (-0.6,6.1) {avant le changement ($t = 113$)};
+  \foreach \s/\y/\n in {S1/5/5, S2/4/2, S3/3/5, S4/2/5, S5/1/6} {
+    \node[left] at (0,\y) {\s};
+    \foreach \c [count=\i] in {x=1, y=2, x=3, z=4, y=5, x=6} { \ifnum\i>\n\else \node[e] at (\i,\y) {1:\,\c}; \fi }
+  }
+  \node[right, align=left] at (6.6,1) {en panne};
+  \node[anchor=west, font=\small] at (-0.6,-0.2) {après ($t = 300$)};
+  \foreach \s/\y in {S1/-1, S2/-2, S3/-3, S4/-4, S5/-5} {
+    \node[left] at (0,\y) {\s};
+    \foreach \c [count=\i] in {x=1, y=2, x=3, z=4, y=5} \node[e] at (\i,\y) {1:\,\c};
+    \node[e3] at (6,\y) {3:\,z=7}; \node[e3] at (7,\y) {3:\,y=8};
+  }
+  \node[right] at (7.6,-3) {chef};
+\end{tikzpicture}
+\par\smallskip{\small Les journaux de la \cref{out:b3:replication-and-consensus:replicate}, chaque entrée écrite sous la forme \omterm{def:b3:replication-and-consensus:raft}{mandat}~:commande. Avant le changement, la sixième entrée de S5 n'existe que dans son propre journal, et S2 a manqué trois entrées pendant sa panne. Après, les entrées de S3 du \omterm{def:b3:replication-and-consensus:raft}{mandat} 3 ont remplacé l'entrée non validée de S5, et S2 a rattrapé son retard.}
+\end{omfigure}
+
+S2 n'aurait pas pu gagner~: son journal s'achève à l'indice 2 avec le \omterm{def:b3:replication-and-consensus:raft}{mandat} 1, en retard sur les journaux de S1, S3 et S4, qui lui auraient tous refusé leur vote. Quand le serveur isolé est un chef qui continue de tourner, ses nouvelles entrées ne sont jamais validées, car il ne peut atteindre une majorité~:
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/raft_partition.txt}{S5 et S1 sont isolés de S2, S3 et S4. S5 accepte deux commandes et ne peut pas les valider~; la majorité élit S2, qui valide y=9. Quand la \omterm{def:b3:distributed-systems:cuts}{coupure} est résorbée, S5 renonce à son rôle de chef et ses deux entrées sont remplacées.}\label{out:b3:replication-and-consensus:partition}
+
+Les clients de S5 ont vu leurs deux commandes acceptées, mais jamais confirmées comme validées~; un client attend la validation avant de signaler un succès, et réessaie ailleurs après un délai d'expiration, avec les identifiants de requête du chapitre précédent. Le dernier programme exécute \omterm{def:b3:replication-and-consensus:raft}{Raft} 1\,000 fois, avec des pannes et des redémarrages aléatoires et 5~\% de messages perdus, et vérifie trois \omterm{def:b3:concurrency:properties}{propriétés de sûreté} dans chaque exécution.
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/raft_check.txt}{Mille exécutions à graine fixée~: aucun \omterm{def:b3:replication-and-consensus:raft}{mandat} n'avait deux chefs, aucune paire de journaux ne violait la \omterm{def:b3:replication-and-consensus:raft}{propriété de correspondance des journaux}, et aucun indice n'a jamais été validé avec deux entrées différentes.}\label{out:b3:replication-and-consensus:check}
+
+Mille exécutions aléatoires ne prouvent rien, mais elles trouvent des bogues~: la même vérification détecte la règle de validation défectueuse de l'exercice~\ref{exo:b3:replication-and-consensus:5} lorsque les pannes sont placées à la main. \omterm{def:b3:replication-and-consensus:raft}{Raft} modifie aussi l'ensemble de ses serveurs pendant son fonctionnement, en validant la nouvelle configuration comme une entrée du journal, d'une façon qui doit empêcher que deux majorités, l'une de l'ancienne configuration et l'autre de la nouvelle, décident en même temps~; les détails figurent dans l'article de \omterm{def:b3:replication-and-consensus:raft}{Raft}.
+
+\section{Validation atomique et compromis}\label{sec:b3:replication-and-consensus:commit}
+
+\omterm{def:b3:replication-and-consensus:raft}{Raft} copie un journal sur plusieurs serveurs. Une transaction qui modifie des données détenues par différents serveurs, un virement entre deux banques par exemple, exige un autre type d'accord~: chaque serveur valide sa part, ou aucun ne le fait.
+
+\begin{definition}[Validation à deux phases, coordinateur, protocole bloquant]\label{def:b3:replication-and-consensus:2pc}
+Dans la \emph{validation à deux phases}\index{validation à deux phases} (2PC), un \emph{coordinateur}\index{coordinateur} demande à chaque participant s'il peut valider sa part d'une transaction. Un participant qui le peut écrit sa part et son vote dans son journal et répond oui~; à partir de là, il ne peut ni valider ni annuler de sa propre initiative. Si tous les votes sont oui, le coordinateur consigne dans son journal la décision de valider, sinon celle d'annuler, et envoie la décision à tous. Un \emph{protocole bloquant}\index{protocole bloquant} est un protocole dans lequel la panne d'un processus peut empêcher d'autres processus corrects de finir jusqu'à son rétablissement.
+\end{definition}
+
+\omcode{code/bachelor-3/26-replication-and-consensus/listings/twopc.py}{49}{77}{Un participant~: il vote, et si son vote est oui, il attend la décision en interrogeant le \omterm{def:b3:replication-and-consensus:2pc}{coordinateur} et les autres participants toutes les 20 unités de temps.}\label{lst:b3:replication-and-consensus:twopc}
+
+\omoutput{code/bachelor-3/26-replication-and-consensus/outputs/twopc.txt}{Trois exécutions. Lorsque le \omterm{def:b3:replication-and-consensus:2pc}{coordinateur} tombe en panne après avoir consigné sa décision et avant de l'envoyer, les participants gardent leurs verrous pendant près de 300 unités de temps et interrogent quatorze fois chacun, jusqu'à ce qu'il redémarre.}\label{out:b3:replication-and-consensus:twopc}
+
+La \omterm{def:b3:replication-and-consensus:2pc}{validation à deux phases} est un \omterm{def:b3:replication-and-consensus:2pc}{protocole bloquant}~: un participant qui a voté oui attend la décision, et si le \omterm{def:b3:replication-and-consensus:2pc}{coordinateur} tombe en panne définitivement, certains participants ne résolvent jamais leurs transactions. % ledger: b3:2pc-blocking
+Les participants pourraient s'interroger mutuellement, comme ici~; cela n'aide que si l'un d'eux a reçu la décision ou a voté non. L'exercice~\ref{exo:b3:replication-and-consensus:11} démontre qu'aucune demande ne peut aider lorsque tous ont voté oui et qu'aucun n'a entendu la décision. Faire passer la décision du \omterm{def:b3:replication-and-consensus:2pc}{coordinateur} par un protocole de consensus répliqué sur plusieurs machines supprime le point de défaillance unique.
+
+Le dernier compromis concerne le réseau lui-même.
+
+\begin{definition}[Partition du réseau]\label{def:b3:replication-and-consensus:cap}
+Une \emph{partition du réseau}\index{partition du réseau} est une panne du réseau qui scinde les serveurs en groupes capables de communiquer à l'intérieur de chaque groupe mais pas entre les groupes~; tout message entre groupes est perdu.
+\end{definition}
+
+\begin{theorem}[Théorème CAP]\label{thm:b3:replication-and-consensus:cap}
+Aucun registre répliqué dans un réseau asynchrone ne peut être à la fois \omterm{def:b3:concurrency:linearisability}{linéarisable} et disponible, c'est-à-dire que toute requête adressée à un serveur non tombé en panne reçoive une réponse, dans toute exécution où surviennent des \omterm{def:b3:replication-and-consensus:cap}{partitions du réseau}.\index{théorème CAP}
+\end{theorem}
+
+\begin{proof}[Esquisse de la preuve]
+Supposons un registre répliqué sur des serveurs scindés, dès le départ par une partition, en deux groupes non vides $G_1$ et $G_2$, de valeur $v_0$. Un client écrit $v_1$ sur un serveur de $G_1$~; par disponibilité, l'écriture se termine, bien qu'aucun message n'atteigne $G_2$. Puis un client lit sur un serveur de $G_2$~; par disponibilité, la lecture renvoie une valeur, et comme $G_2$ n'a rien reçu, son état, donc sa réponse, est celui qu'il aurait eu si l'écriture n'avait jamais eu lieu~: $v_0$. L'écriture s'est terminée avant le début de la lecture, donc la \omterm{def:b3:concurrency:linearisability}{linéarisabilité} exigeait $v_1$.
+\end{proof}
+
+Brewer a énoncé ce compromis sous forme de conjecture lors d'une conférence plénière en 2000, et Gilbert et Lynch l'ont démontré en 2002. % ledger: b3:brewer-2000, b3:gilbert-lynch-2002
+Pendant une partition, un service doit choisir. \omterm{def:b3:replication-and-consensus:raft}{Raft} choisit la cohérence~: le camp minoritaire cesse d'accepter des commandes. Un système de stockage qui laisse chaque camp accepter des écritures et les fusionne ensuite choisit la disponibilité, et renonce à la \omterm{def:b3:concurrency:linearisability}{linéarisabilité}. Le PACELC d'Abadi ajoute que, même sans partition, un système répliqué arbitre entre cohérence et latence, puisque l'attente des autres répliques prend du temps. % ledger: b3:pacelc
+La banque de la ville a besoin de cohérence pour ses soldes, quelle que soit l'attente~; un compteur de pages vues sur son site peut être un CRDT et rester disponible~; le catalogue de la bibliothèque, dans le problème du week-end, se situe entre les deux.
+
+\section{Exercices}\label{sec:b3:replication-and-consensus:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:replication-and-consensus:1}
+Le client A écrit 1 dans $x$, de l'instant 0 à l'instant 1, puis lit $x$ de l'instant 2 à l'instant 3 et obtient 0. Lequel des quatre modèles de la \cref{out:b3:replication-and-consensus:consistency} cet historique satisfait-il~? Que ne fournit pas à ses clients un système de stockage qui l'autorise~?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:replication-and-consensus:2}
+Pour chacun de $(N, R, W) = (3, 1, 3)$, $(4, 2, 2)$, $(4, 2, 3)$, $(7, 4, 4)$ et $(6, 3, 3)$, dire si chaque \omterm{def:b3:replication-and-consensus:quorum}{quorum de lecture} rencontre chaque \omterm{def:b3:replication-and-consensus:quorum}{quorum d'écriture}, et combien de répliques peuvent être en panne tout en laissant les lectures et les écritures possibles.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:replication-and-consensus:3}
+Cinq serveurs ont ces journaux, écrits comme les \omterm{def:b3:replication-and-consensus:raft}{mandats} de leurs entrées~: S1~: 1 1 2~; S2~: 1 1 3 3~; S3~: 1 1~; S4~: 1 1 2 2~; S5~: 1 1 3. Tous sont au \omterm{def:b3:replication-and-consensus:raft}{mandat}~3 et aucun n'a voté au \omterm{def:b3:replication-and-consensus:raft}{mandat}~4. Quels serveurs peuvent gagner une élection pour le \omterm{def:b3:replication-and-consensus:raft}{mandat}~4 si les cinq sont en marche, et de qui chacun peut-il obtenir des votes~?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:replication-and-consensus:4}
+Dans la \cref{out:b3:replication-and-consensus:partition}, quel est l'\omterm{def:b3:replication-and-consensus:raft}{indice de validation} de chaque serveur à $t = 199$, et pourquoi celui de S5 n'est-il pas~3~? Que devient-il à $t = 260$~?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:5}
+\code{exercises/ex5_figure8.py} lance une exécution avec \code{buggy_commit=True}, où un chef valide toute entrée que la majorité stocke, quel que soit son \omterm{def:b3:replication-and-consensus:raft}{mandat}. La lancer, suivre pas à pas les journaux, et expliquer pourquoi une entrée est validée deux fois avec des commandes différentes à l'indice~2. Montrer que l'exécution avec la règle correcte ne valide rien à l'indice~2 avant le \omterm{def:b3:replication-and-consensus:raft}{mandat}~4.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:6}
+Un journal qui ne fait que croître remplit le disque. Écrire une classe \code{CompactLog} qui remplace les entrées jusqu'à un indice validé par l'état qu'elles ont produit, un dictionnaire, et le \omterm{def:b3:replication-and-consensus:raft}{mandat} de la dernière d'entre elles~: \code{last()}, \code{term_at(i)} pour chaque indice à partir de l'instantané, \code{append}, \code{matches(prev, prev_term)} pour la vérification du suiveur, \code{compact(upto)}, et \code{install(base, base_term, state)} pour un suiveur qui reçoit l'instantané d'un chef. La tester face à un journal non compacté.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:7}
+Dans un vote pondéré, la réplique $i$ dispose de $v_i$ voix, $V = \sum v_i$, une lecture doit recueillir $r$ voix et une écriture $w$. Démontrer que si $r + w > V$, chaque \omterm{def:b3:replication-and-consensus:quorum}{quorum de lecture} rencontre chaque \omterm{def:b3:replication-and-consensus:quorum}{quorum d'écriture}, et que si $2w > V$, deux \omterm{def:b3:replication-and-consensus:quorum}{quorums d'écriture} quelconques se rencontrent. Montrer par un exemple que, contrairement au \cref{thm:b3:replication-and-consensus:quorums}, la réciproque peut être fausse. Donner des poids pour trois répliques, dont l'une sur une machine nettement plus rapide, de sorte qu'elle seule puisse servir les lectures.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:8}
+Avec $N = 5$ et $p = 0.01$, calculer la probabilité qu'une lecture et qu'une écriture soient indisponibles pour $R = 2, W = 4$, et comparer avec $R = W = 3$. Quel choix convient à un catalogue lu mille fois pour chaque écriture~?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:replication-and-consensus:9}
+Un chef $L$ de \omterm{def:b3:replication-and-consensus:raft}{mandat} $t$ valide une entrée $e$ de \omterm{def:b3:replication-and-consensus:raft}{mandat} $t$ à l'indice $i$, stockée par une majorité. Démontrer qu'aucun serveur dont le journal ne contient pas $e$ ne peut être élu chef du \omterm{def:b3:replication-and-consensus:raft}{mandat} $t + 1$. Où la preuve utilise-t-elle que $e$ porte le \omterm{def:b3:replication-and-consensus:raft}{mandat} de $L$~?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:replication-and-consensus:10}
+Démontrer la sûreté de l'élection~: dans toute exécution de \omterm{def:b3:replication-and-consensus:raft}{Raft}, au plus un serveur devient chef à chaque \omterm{def:b3:replication-and-consensus:raft}{mandat}, même lorsque des serveurs tombent en panne puis redémarrent. Quel élément d'état doit survivre à une panne pour que la preuve tienne~?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:replication-and-consensus:11}
+Démontrer que, dans la \omterm{def:b3:replication-and-consensus:2pc}{validation à deux phases}, si le \omterm{def:b3:replication-and-consensus:2pc}{coordinateur} tombe en panne après que chaque participant a voté oui et avant que l'un d'eux ne reçoive la décision, aucun participant ne peut décider sans risquer une décision qui contredit celle du \omterm{def:b3:replication-and-consensus:2pc}{coordinateur}, quels que soient les messages échangés entre les participants. La validation à trois phases ajoute un tour au cours duquel les participants apprennent la décision avant que quiconque n'agisse en conséquence~; expliquer pourquoi elle repose sur une borne sur les délais de messages.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:replication-and-consensus:12}
+Trois répliques d'un compteur de pages vues n'acceptent que des incréments et fusionnent leurs états de temps à autre. Lancer \code{exercises/ex12_crdt.py}~: avec un registre à dernier écrivain gagnant, chaque réplique écrit sa valeur plus 1 avec un horodatage, et une fusion conserve l'horodatage le plus récent. Expliquer pourquoi 207 incréments apparaissent comme 85. Démontrer que la fusion du compteur à croissance seule est commutative, associative et idempotente, et qu'après que chaque réplique a fusionné avec toutes les autres, chacune affiche le nombre d'incréments effectués.
+\end{exercise}
+
+\section{Problème du week-end}\label{sec:b3:replication-and-consensus:problem}
+
+\begin{problem}[{Problème du week-end --- Une boutique dans trois villes}]\label{pb:b3:replication-and-consensus:1}
+La bibliothèque de Brenmoor partage son catalogue avec les bibliothèques de Kelsford et de Wenmouth, deux villes voisines. Le catalogue répertorie chaque livre et indique s'il est sur l'étagère~; les lecteurs le consultent et réservent des livres dans les trois villes. Il est conservé sur cinq répliques~: deux à Brenmoor, deux à Kelsford, une à Wenmouth. Chaque réplique est en panne avec une probabilité $p = 0.01$, indépendamment des autres.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie I --- Ce dont le catalogue a besoin.}
+\begin{enumerate}
+  \item Un lecteur recherche un titre. Quel \omterm{def:b3:replication-and-consensus:consistency}{modèle de cohérence} suffit pour une recherche, et pourquoi~?
+  \item Deux lecteurs dans deux villes réservent en même temps le dernier exemplaire d'un livre. Quel modèle la réservation doit-elle respecter pour qu'un seul réussisse~?
+  \item Un lecteur réserve un livre puis recharge la page. Que doit garantir au minimum la boutique pour que le lecteur voie la réservation~?
+  \item Une bibliothécaire ajoute un livre puis une note à son sujet. Quel modèle garantit que personne ne voit la note sans le livre~?
+  \item Le nombre de réservations d'un livre peut-il être un compteur CRDT~? Qu'en est-il de la réservation elle-même~?
+  \item Résumer en une phrase les besoins du catalogue pour la recherche, puis pour la réservation.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie II --- Quorums.}
+\begin{enumerate}[resume]
+  \item Avec $N = 5$, quelles paires $(R, W)$ font que chaque \omterm{def:b3:replication-and-consensus:quorum}{quorum de lecture} rencontre chaque \omterm{def:b3:replication-and-consensus:quorum}{quorum d'écriture}~?
+  \item Prendre $R = W = 3$. Une réservation peut-elle être lue périmée juste après sa confirmation~?
+  \item Pourquoi des \omterm{def:b3:replication-and-consensus:quorum}{quorums} qui se chevauchent ne suffisent-ils pas, à eux seuls, à empêcher deux lecteurs de réserver tous deux le dernier exemplaire~?
+  \item Où doivent se trouver les répliques qu'atteint la lecture d'un lecteur de Brenmoor, pour une lecture rapide, et cela suffit-il pour le chevauchement~?
+  \item Que donnent $R = 1$, $W = 5$ pour les recherches et pour les réservations~?
+  \item Quel choix faire pour le catalogue, et pourquoi~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie III --- Disponibilité.}
+\begin{enumerate}[resume]
+  \item Écrire la probabilité qu'une écriture soit indisponible pour $N = 5$, $W = 3$, sous forme de somme.
+  \item La calculer, et comparer avec $10p^3$.
+  \item La calculer pour $W = 5$, et comparer avec $5p$.
+  \item Le lien entre Kelsford et les autres villes tombe en panne, et les deux répliques de Kelsford sont coupées. Quel côté peut encore écrire avec $W = 3$~?
+  \item La panne du bâtiment de Brenmoor met simultanément hors service ses deux répliques. Pourquoi la formule de la question 13 ne s'applique-t-elle plus~?
+  \item Comment répartir les cinq répliques entre les trois villes pour que la perte d'une ville laisse une majorité~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie IV --- Raft ou quorums.}
+\begin{enumerate}[resume]
+  \item Avec le catalogue sous \omterm{def:b3:replication-and-consensus:raft}{Raft}, combien de serveurs doivent être en marche pour que les réservations continuent~?
+  \item Sous \omterm{def:b3:replication-and-consensus:raft}{Raft}, que devient une réservation faite auprès d'un chef coupé, comme les commandes de S5 dans la \cref{out:b3:replication-and-consensus:partition}~?
+  \item Qu'apportent les réservations de \omterm{def:b3:replication-and-consensus:raft}{Raft} que les écritures par \omterm{def:b3:replication-and-consensus:quorum}{quorum} avec numéros de version n'apportent pas~?
+  \item Que coûte \omterm{def:b3:replication-and-consensus:raft}{Raft} en messages et en attente pour chaque réservation~?
+  \item Pendant une partition, lesquelles de la recherche et de la réservation doivent rester disponibles, et lesquelles doivent s'arrêter~? Nommer le théorème qui impose ce choix.
+  \item Résumer~: donner la probabilité qu'une réservation soit refusée faute de répliques en marche en nombre suffisant, avec $W = 3$ et avec $W = 5$.
+\end{enumerate}
+\end{problem}

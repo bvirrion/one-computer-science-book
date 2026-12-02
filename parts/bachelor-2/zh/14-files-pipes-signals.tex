@@ -1,0 +1,506 @@
+% Book 4, Year 2, chapter 14 -- Files, pipes and signals.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 14.
+\chapter{文件、管道与信号}\label{ch:b2:files-pipes-signals}
+
+图书馆公告栏上哪些词用得最多？用一行 shell 命令即可回答：
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/hook.txt}{六个程序、五个\omterm{def:b2:files-pipes-signals:pipe}{管道}：一段短文中
+出现频率最高的六个词。}\label{out:b2:files-pipes-signals:hook}
+
+第一个 \code{tr} 把每一段连续的非字母字符换成换行符，第二个把字母统一为小写，\code{sort} 把
+相同的词排在一起，\code{uniq -c} 统计每组的个数，\code{sort -rn} 把个数最多的排在最前，\code{head}
+只保留六行。六个进程同时运行，每个进程读取前一个进程写出的内容。六个程序的代码中都没有一处提到
+\omterm{def:b2:files-pipes-signals:pipe}{管道}：每个程序读取自己的标准输入、写出自己的标准输出，而 shell
+在运行它们之前已安排好，它们的标准流正是\omterm{def:b2:files-pipes-signals:pipe}{管道}的两端。本章先讲解底层的文件、描述符与\omterm{def:b2:files-pipes-signals:pipe}{管道}，
+再用 C 语言构造同样的流水线，最后讲\omterm{def:b2:files-pipes-signals:signal}{信号}，即内核中断进程的方式。
+
+\begin{recall}
+第~1~册：文件有名字，放在文件夹中；路径通过各级文件夹指明一个文件。第~3~册第~6~章：C 语言
+通过 \code{FILE *} 流读写文件，程序开始时 \code{stdin}、\code{stdout} 和 \code{stderr} 即已打开。
+第~3~册第~8~章：shell 的重定向 \code{<} 和 \code{>}、\omterm{def:b2:files-pipes-signals:pipe}{管道} \code{|}、
+\code{ls -l} 的权限位、硬链接与符号链接。在\cref{ch:b2:processes-and-system-calls}中：\code{fork}、\code{exec}、
+\code{waitpid}、系统调用及其代价。
+\end{recall}
+
+\section{文件描述符}\label{sec:b2:files-pipes-signals:descriptors}
+
+\begin{definition}[文件描述符、打开文件描述、偏移量]\label{def:b2:files-pipes-signals:descriptor}
+\emph{文件描述符}\index{文件描述符}是进程用来指代所打开文件的一个较小的非负整数，
+它用作进程的\emph{描述符表}\index{描述符表}的下标，该表由内核维护。每一项
+指向一个\emph{打开文件描述}\index{打开文件描述}，它是内核对象，每次成功的
+\code{open} 都会创建一个，记录文件、访问模式以及\emph{文件偏移量}\index{文件偏移量}：
+即下一次 \code{read} 或 \code{write} 开始的位置。约定描述符 0、1 和 2 分别是标准输入、
+标准输出和标准错误。
+\end{definition}
+
+四个系统调用承担了大部分工作：\code{open(path, flags, mode)} 返回最小的空闲描述符；
+\code{read(fd, buf, n)} 从文件中至多复制 $n$ 个字节到 \code{buf}，推进偏移量，并返回
+已复制的字节数，到达文件末尾时返回 0；\code{write(fd, buf, n)} 作相反的操作；\code{close(fd)} 释放描述符。
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/fd_basics.c}{7}{24}{写入文件，然后
+每次读取 8 个字节}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/fd_basics.txt}{两次得到的描述符都是 3；读取的返回值依次为
+8、8、1，最后是 0。}\label{out:b2:files-pipes-signals:fd}
+
+\code{read} 可能返回少于请求字节数的结果：这里最后一次只剩下一个字节。每个读取文件的程序
+必须循环读取，直到 \code{read} 返回 0，并且要使用它返回的字节数，绝不能使用请求的长度。
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/offsets.c}{14}{28}{两次打开，以及一次
+\code{dup}}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/offsets.txt}{哪些描述符
+共享偏移量。}\label{out:b2:files-pipes-signals:offsets}
+
+\code{a} 和 \code{b} 来自两次 \code{open}：二者是两个\omterm{def:b2:files-pipes-signals:descriptor}{打开文件描述}、两个偏移量，因此 \code{b} 重新从
+\code{a} 的起点开始。\code{c = dup(a)} 是 \code{a} 所对应描述的第二个描述符：经 \code{c} 读取会移动
+\code{a} 的偏移量，最后一次经 \code{a} 的读取得到 \code{d}。\code{fork} 复制的是\omterm{def:b2:files-pipes-signals:descriptor}{描述符表}，而非
+\omterm{def:b2:files-pipes-signals:descriptor}{打开文件描述}，因此父进程与子进程也共享偏移量：
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/shared_offset.txt}{父进程接在子进程那一行之后写入，
+而不是覆盖它。}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, c/.style={draw, minimum width=8mm, minimum height=5mm, inner sep=1pt},
+  od/.style={draw, rounded corners=2pt, fill=omDef!10, align=left, inner sep=3pt, font=\scriptsize},
+  w/.style={-{Stealth[length=2mm]}}]
+\node[font=\scriptsize\bfseries] at (0,2.3) {描述符表};
+\foreach \i/\y in {0/1.8, 1/1.3, 2/0.8, 3/0.3, 4/-0.2, 5/-0.7} \node[c] (d\i) at (0,\y) {\i};
+\node[font=\scriptsize\bfseries] at (4.0,2.3) {打开文件描述};
+\node[od] (oa) at (4.0,0.9) {\code{abc.txt}，只读 \\ 偏移量 4};
+\node[od] (ob) at (4.0,-0.6) {\code{abc.txt}，只读 \\ 偏移量 1};
+\node[font=\scriptsize\bfseries] at (8.0,2.3) {文件};
+\node[draw, fill=omThm!10, align=center, font=\scriptsize, inner sep=4pt] (in) at (8.0,0.15) {inode：\\ 大小 6，
+模式、所有者，\\ 字节所在位置};
+\node[font=\scriptsize, anchor=east] at (-0.6,0.3) {\code{a}}; \node[font=\scriptsize, anchor=east] at (-0.6,-0.2)
+{\code{b}}; \node[font=\scriptsize, anchor=east] at (-0.6,-0.7) {\code{c}};
+\draw[w] (d3.east) -- (oa.west); \draw[w] (d5.east) -- (oa.south west); \draw[w] (d4.east) -- (ob.west);
+\draw[w] (oa.east) -- (in.west); \draw[w] (ob.east) -- (in.west);
+\node[font=\scriptsize, align=center] at (0,-1.25) {0、1、2：标准流};
+\end{tikzpicture}
+\par\smallskip{\small \code{offsets.c} 执行之后的三层结构：描述符 3 和 5 共享同一个\omterm{def:b2:files-pipes-signals:descriptor}{打开文件描述}，因此
+共享一个偏移量；描述符 4 有自己的偏移量。两个\omterm{def:b2:files-pipes-signals:descriptor}{打开文件描述}都指向同一个文件。}
+\end{omfigure}
+
+\section{缓冲}\label{sec:b2:files-pipes-signals:buffering}
+
+每次 \code{read} 和 \code{write} 都是系统调用，其代价已在
+\cref{ch:b2:processes-and-system-calls}中度量。逐字节复制文件，每个字节要做两次系统调用。
+
+\begin{definition}[缓冲输入输出、刷新]\label{def:b2:files-pipes-signals:buffering}
+\emph{缓冲输入输出}\index{缓冲输入输出}把程序的大量小规模读写合并为
+少量系统调用，所依靠的是进程中的一块内存，即缓冲区：C 标准库的 \code{FILE} 流正是这样做的。
+所谓\emph{刷新}\index{刷新}缓冲区，就是用一次系统调用把其中的内容写出。输出流是
+\emph{全缓冲}（写满时或程序退出时刷新）、\emph{行缓冲}（每遇换行也刷新，
+这是终端的默认方式），或无缓冲（\code{stderr}）。
+\end{definition}
+
+\code{copy.c} 用 \code{read} 与 \code{write} 复制文件，缓冲区大小为 $b$ 字节，由命令行给出。
+\code{strace -P} 只跟踪涉及给定文件的调用，因此它能准确统计输入文件的读取次数：
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/copy.c}{21}{28}{复制循环}
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/reads.sh}{2}{5}{统计七种缓冲区
+大小下的读取次数}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/count_calls.txt}{一个 100\,000 字节的文件，分别用
+七种缓冲区大小复制。}\label{out:b2:files-pipes-signals:counts}
+
+\begin{proposition}[复制的读取次数]\label{prop:b2:files-pipes-signals:calls}
+复制一个 $n$ 字节的文件、缓冲区为 $b$ 字节，并以循环读取直到 \code{read} 返回 0 的方式进行时，共需
+$\lceil n / b \rceil + 1$ 次读取，前提是每次读取返回 $\min(b, r)$ 字节，其中 $r$ 为剩余的字节数，
+正如普通文件的读取所表现的那样。
+\end{proposition}
+
+\begin{proof}
+设 $n = qb + r$，其中 $0 \le r < b$。前 $q$ 次读取各返回 $b$ 个字节。若 $r > 0$，
+再读取一次，返回最后的 $r$ 个字节。随后一次读取返回 0，循环停止。于是共 $q + 1 + 1$ 次读取（若 $r > 0$），$q + 1$ 次（若
+$r = 0$），两种情形下都是 $\lceil n/b \rceil + 1$ 次。
+\end{proof}
+
+取 $n = 100\,000$，则 $100\,001$ 次读取对应 $b = 1$，$\lceil 100\,000 / 4096 \rceil + 1 = 26$ 次对应 $b = 4096$，以及
+$2 + 1 = 3$ 次对应 $b = 65\,536$，与前面的计数一致。耗时与读取次数成正比。以 1 字节至 64 KiB 的缓冲区复制 4 MiB：
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/buffered_vs_raw.c}{29}{48}{计时循环，以及与之相同的复制
+由 \code{putc} 完成}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/buffered_vs_raw.txt}{作者笔记本上的一次运行：4 MiB
+以九种缓冲区大小复制，随后由 \code{putc} 写入。}\label{out:b2:files-pipes-signals:times}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[omrecord, width=0.85\linewidth, height=5.6cm, xmode=log, ymode=log, log basis x=2,
+    xlabel={缓冲区大小 $b$（字节）}, ylabel={复制 4 MiB 所需时间（ms）},
+    xtick={1,16,256,4096,65536}, xticklabels={1,16,256,4\,096,65\,536},
+    ytick={1,10,100,1000}, yticklabels={1,10,100,1\,000}]
+  \addplot[omDef, thick, mark=*, mark size=1.3pt] table[x=b, y=ms]
+    {code/bachelor-2/14-files-pipes-signals/figures/copy_times.dat};
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b2:files-pipes-signals:times}中的耗时。约 1 KiB 以内，曲线以斜率
+$-1$ 下降，耗时即系统调用的次数。超过此值后，搬运字节本身的代价占主导，
+此时增大缓冲区收益甚微。}
+\end{omfigure}
+
+只要系统调用占主导，$b$ 每增至四倍，耗时约减为原来的四分之一；超过数 KiB 后，曲线
+趋于平缓。\code{putc} 同样每次写入一个字节，但写入的是库的缓冲区，该缓冲区以
+4096 字节为一块送达内核，比每字节调用一次 \code{write} 快约两百倍。它仍比
+$b = 4096$ 的 \code{write} 慢，慢出的是四百万次 \code{putc} 调用本身的代价。
+
+缓冲区位于进程之中，而 \code{fork} 会复制整个进程。若某一行此时正等待在缓冲区中，
+则在 fork 发生的那一刻，它同时位于两个缓冲区中，两者都会被清空：
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/fork_buffer.c}{6}{13}{一行只打印
+一次}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/fork_buffer.txt}{该行出现两次，因为输出
+不是终端。}\label{out:b2:files-pipes-signals:twice}
+
+若在终端上，该行会在换行时被清空，即在 fork 之前，因而只出现一次。解决办法是
+调用 \code{fflush(stdout)}，且每次 \code{fork} 之前都要做，与 \code{minish} 所做的一致。
+
+\section{名称、inode 与链接}\label{sec:b2:files-pipes-signals:inodes}
+
+\begin{definition}[inode、链接计数]\label{def:b2:files-pipes-signals:inode}
+\emph{inode}\index{inode}是文件系统为每个文件保存的记录，包括其类型、大小、\omterm{def:b2:rust-ownership:ownership}{所有者}、权限位、
+时间，以及字节的存放位置，但不包括文件名。其\emph{链接计数}\index{链接计数}是
+命名它的\omterm{def:b2:files-pipes-signals:dirent}{目录项}个数。\code{stat(path, &st)} 将 inode 的各字段复制到 \code{struct stat} 中。
+\end{definition}
+
+\begin{definition}[目录项]\label{def:b2:files-pipes-signals:dirent}
+目录是一种文件，其内容是一张\emph{目录项}\index{目录项}表，每项是
+一个名称与一个 \omterm{def:b2:files-pipes-signals:inode}{inode} 编号的配对。硬链接是对已有 \omterm{def:b2:files-pipes-signals:inode}{inode} 的第二个目录项；符号链接是一个小文件，其内容为
+一个路径。
+\end{definition}
+
+因此文件本身没有名字，名字属于目录。删除一个名字（\code{unlink}，由 \code{rm} 调用）
+会删去一个\omterm{def:b2:files-pipes-signals:dirent}{目录项}并使\omterm{def:b2:files-pipes-signals:inode}{链接计数}减一；当计数降为 0 且
+没有进程打开它时，文件才会消失。
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/links.txt}{一个文件的两个名字，以及一个
+会失效的符号链接。}\label{out:b2:files-pipes-signals:links}
+
+\code{ls -l} 的第二列是\omterm{def:b2:files-pipes-signals:inode}{链接计数}：\code{hours.txt} 与 \code{opening.txt} 的计数均为 2，它们是同一 \omterm{def:b2:files-pipes-signals:inode}{inode} 下的
+两个名字。执行 \code{rm hours.txt} 后，\code{opening.txt} 仍能读出文本，而 \code{shortcut.txt}，
+它存储的路径是 \code{hours.txt}，已指向不存在的文件。下面用 C 语言做同样的检查，以 \code{stat} 比较 \omterm{def:b2:files-pipes-signals:inode}{inode} 号
+（程序从不打印它们）：
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/same_inode.c}{12}{24}{两个名字，同一 \omterm{def:b2:files-pipes-signals:inode}{inode}}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/same_inode.txt}{\omterm{def:b2:files-pipes-signals:inode}{链接计数}由 2 变为 1。}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, c/.style={draw, minimum height=5.5mm, inner sep=2pt},
+  w/.style={-{Stealth[length=2mm]}}]
+\node[font=\scriptsize\bfseries] at (1.4,1.55) {目录};
+\node[c, minimum width=2.6cm, anchor=west] (n1) at (0,1.0) {\code{hours.txt}};
+\node[c, minimum width=2.6cm, anchor=west] (n2) at (0,0.45) {\code{opening.txt}};
+\node[c, minimum width=2.6cm, anchor=west] (n3) at (0,-0.1) {\code{shortcut.txt}};
+\node[draw, fill=omThm!10, align=center, font=\scriptsize, inner sep=4pt] (i1) at (5.2,0.75) {inode A：普通
+文件 \\ 链接计数 2，大小 14};
+\node[draw, fill=omThm!10, align=center, font=\scriptsize, inner sep=4pt] (i2) at (5.2,-0.45) {inode B：符号
+链接 \\ 内容：\code{hours.txt}};
+\node[draw, fill=omDef!8, font=\scriptsize, inner sep=3pt] (b1) at (9.0,0.75) {\code{opens at nine}};
+\draw[w] (n1.east) -- (i1.west); \draw[w] (n2.east) -- (i1.west); \draw[w] (n3.east) -- (i2.west);
+\draw[w] (i1.east) -- (b1.west);
+\end{tikzpicture}
+\par\smallskip{\small 目录是名字的表。两个\omterm{def:b2:files-pipes-signals:dirent}{目录项}都指向 \omterm{def:b2:files-pipes-signals:inode}{inode} A；符号链接的 \omterm{def:b2:files-pipes-signals:inode}{inode} B
+保存着路径 \code{hours.txt}，每次使用时都按名字查找，因此删去名字 \code{hours.txt} 会使它失效，而不影响
+\code{opening.txt}。}
+\end{omfigure}
+
+\section{重定向与管道}\label{sec:b2:files-pipes-signals:pipes}
+
+\begin{definition}[描述符复制]\label{def:b2:files-pipes-signals:dup}
+\emph{描述符复制}\index{描述符复制}使第二个描述符指向同一个
+\omterm{def:b2:files-pipes-signals:descriptor}{打开文件描述}。\code{dup(fd)} 使用最小的空闲编号，\code{dup2(fd, target)} 使用 \code{target}，
+先关闭它原先指向的任何文件。
+\end{definition}
+
+这就是重定向的全部内容。对于 \code{echo hello > out.txt}，shell 调用 fork，子进程
+打开 \code{out.txt}，用 \code{dup2} 使描述符 1 指向它，关闭多余的描述符，再以 \omterm{def:b2:processes-and-system-calls:exec}{exec} 启动 \code{echo}，
+它照常写入描述符 1。由于 \omterm{def:b2:processes-and-system-calls:exec}{exec} 保留\omterm{def:b2:files-pipes-signals:descriptor}{描述符表}，\code{echo} 始终不知道此事。
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/redirect.c}{10}{17}{子进程一侧的
+\code{> out.txt}}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/redirect.txt}{\code{echo} 写入的内容。}
+
+% ledger: b2:pipe-capacity, b2:pipe-buf, b2:pipe-eof-sigpipe
+\begin{definition}[管道]\label{def:b2:files-pipes-signals:pipe}
+\emph{管道}\index{管道}是由 \code{pipe(fd)} 创建的、带有两端的内核缓冲区：写入写端 
+\code{fd[1]} 的字节，按相同顺序从读端 \code{fd[0]} 读出。空管道的读操作等待；写操作
+在管道已满时等待；在 Linux 上管道容量为 65\,536 字节，不超过 4096 字节的写入不会与其他写者的数据相互混杂。
+当管道为空且任何地方都没有打开的写端时，读操作返回 0，即文件结束。
+\end{definition}
+
+\begin{proposition}[管道的文件结束]\label{prop:b2:files-pipes-signals:eof}
+读取空\omterm{def:b2:files-pipes-signals:pipe}{管道}的进程，仅当所有进程中指向该\omterm{def:b2:files-pipes-signals:pipe}{管道}写端的每个描述符
+都已关闭时，读进程才会看到文件结束。只要仍有一个保持打开，即使是读进程自身的描述符，读操作也会等待。
+\end{proposition}
+
+证明见\cref{exo:b2:files-pipes-signals:8}。由此得出一条规则：fork 之后，每个进程都必须关闭
+自己不用的每个\omterm{def:b2:files-pipes-signals:pipe}{管道}端。忘记关闭写端副本的父进程，会使读进程永远等待：
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/forgot_close.c}{18}{25}{父进程保留了
+写端}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/forgot_close.txt}{\code{wc} 从不打印；捕获工具
+在 3 秒后终止了程序。}
+
+\begin{method}[搭建管道]\label{met:b2:files-pipes-signals:pipeline}
+为运行 $k$ 条由 $k - 1$ 个\omterm{def:b2:files-pipes-signals:pipe}{管道}连接的命令，依次对 $i = 1, \dots, k$ 执行：
+\begin{enumerate}
+\item 若 $i < k$，创建\omterm{def:b2:files-pipes-signals:pipe}{管道} $i$；
+\item 执行 fork。在子进程中，若 $i > 1$，用 \code{dup2} 把\omterm{def:b2:files-pipes-signals:pipe}{管道} $i - 1$ 的读端接到 0 上；若 $i < k$，则
+用 \code{dup2} 把\omterm{def:b2:files-pipes-signals:pipe}{管道} $i$ 的写端接到 1 上；关闭它仍持有的每个\omterm{def:b2:files-pipes-signals:pipe}{管道}描述符；以 \omterm{def:b2:processes-and-system-calls:exec}{exec} 执行命令 $i$；
+\item 在父进程中，关闭\omterm{def:b2:files-pipes-signals:pipe}{管道} $i - 1$ 的读端和\omterm{def:b2:files-pipes-signals:pipe}{管道} $i$ 的写端，仅保留\omterm{def:b2:files-pipes-signals:pipe}{管道} $i$
+的读端，供下一个子进程使用。
+\end{enumerate}
+然后等待 $k$ 个子进程；整条\omterm{def:b2:files-pipes-signals:pipe}{管道}的状态即最后一条命令的状态。
+\end{method}
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/pipeline_lib.c}{8}{44}{C 语言实现的方法：父进程在两次
+fork 之间至多保留一个\omterm{def:b2:files-pipes-signals:pipe}{管道}端}\label{lst:b2:files-pipes-signals:pipeline}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/pipeline.txt}{由 \code{pipeline.c} 连接的
+钩子的六个阶段。}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, p/.style={draw, rounded corners=2pt, fill=omDef!10, minimum width=2.2cm,
+  minimum height=12mm, align=center}, w/.style={-{Stealth[length=2mm]}}]
+\node[font=\scriptsize\bfseries] at (2.6,2.0) {\code{pipe} 和 \code{fork} 之后};
+\node[p] (a) at (0,0.6) {父进程};
+\node[p] (b) at (5.2,0.6) {子进程};
+\node[draw, fill=omThm!12, minimum width=1.6cm, minimum height=5mm] (pp) at (2.6,-0.7) {管道};
+\draw[w] (a.south) -- node[fill=white, inner sep=1pt, font=\scriptsize] {\code{fd[1]}} (pp.west);
+\draw[w] (pp.west) -- ++(-1.4,-0.5) -| node[pos=0.25, below=1pt, font=\scriptsize] {\code{fd[0]}} (a.south west);
+\draw[w] (b.south) -- node[fill=white, inner sep=1pt, font=\scriptsize] {\code{fd[1]}} (pp.east);
+\draw[w] (pp.east) -- ++(1.4,-0.5) -| node[pos=0.25, below=1pt, font=\scriptsize] {\code{fd[0]}} (b.south east);
+\begin{scope}[xshift=8.4cm]
+\node[font=\scriptsize\bfseries] at (2.6,2.0) {\code{dup2} 和 \code{close} 之后};
+\node[p] (a2) at (0,0.6) {\code{tr}\\ \scriptsize 写入 1};
+\node[p] (b2) at (5.2,0.6) {\code{sort}\\ \scriptsize 从 0 读取};
+\node[draw, fill=omThm!12, minimum width=1.6cm, minimum height=5mm] (pp2) at (2.6,-0.7) {管道};
+\draw[w] (a2.south) |- node[pos=0.25, left, font=\scriptsize] {1} (pp2.west);
+\draw[w] (pp2.east) -| node[pos=0.75, right, font=\scriptsize] {0} (b2.south);
+\end{scope}
+\end{tikzpicture}
+\par\smallskip{\small 连接前后的\omterm{def:b2:files-pipes-signals:pipe}{管道}。fork 之后，两个进程都持有两端。随后各
+保留一端：写者的描述符 1 与读者的描述符 0 成为端点，其余副本全部关闭，
+使读者在写者完成后看到文件结束。}
+\end{omfigure}
+
+\section{信号}\label{sec:b2:files-pipes-signals:signals}
+
+% ledger: b2:signal-numbers, b2:sigkill-sigstop
+\begin{definition}[信号、信号处理函数、处置]\label{def:b2:files-pipes-signals:signal}
+\emph{信号}\index{信号}是内核投递给进程的一种带编号的小型通知，会打断
+进程正在做的事：由按键产生（\code{SIGINT}，2，即 Ctrl-C）、由事件产生（\code{SIGCHLD}，17，子进程已结束；
+\code{SIGPIPE}，13，对无读者\omterm{def:b2:files-pipes-signals:pipe}{管道}的写入），或由另一进程调用 \code{kill(pid, sig)} 向其
+发送 \code{SIGTERM}（15，“请结束”）、\code{SIGKILL}（9，“立即结束”）。
+\emph{处置}\index{信号处置}规定某进程中该信号投递时的行为：默认动作（大多数信号为结束进程，
+对 \code{SIGCHLD} 则不做任何事）、忽略，或调用该进程的一个函数，即\emph{信号
+处理函数}\index{信号处理函数}，用 \code{sigaction} 安装。\code{SIGKILL} 和 \code{SIGSTOP} 不能被捕获
+或忽略。编号与 x86-64 上的 Linux 一致。
+\end{definition}
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/sigint_self.c}{10}{14}{处理函数只设置一个标志，
+此外别无他事}
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/sigint_self.c}{28}{33}{安装该处理函数}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/sigint_self.txt}{先是默认动作，然后是
+处理函数的输出。}
+
+处理函数在程序中间运行，插在 \code{main} 正在执行的两条指令之间，也许
+正在 \code{printf} 中，缓冲区只更新了一半。若处理函数也调用 \code{printf}，
+两次对同一缓冲区的使用就会混在一起。
+
+% ledger: b2:async-signal-safe
+\begin{definition}[异步信号安全函数]\label{def:b2:files-pipes-signals:async-safe}
+若某函数可以在
+\omterm{def:b2:files-pipes-signals:signal}{信号处理函数}内被安全调用，则称该函数为\emph{异步信号安全}\index{异步信号安全函数}。POSIX 列出了这类函数：\code{write}、\code{_exit}、\code{waitpid} 以及大多数普通系统调用都是；
+\code{printf}、\code{malloc}，以及任何需要加锁或访问共享缓冲区的函数，都不是。
+\end{definition}
+
+安全的做法就是上文的方式：处理函数设置一个 \code{volatile sig_atomic_t} 类型的变量，
+主程序则查看它。最常见的实际处理函数会回收子进程，使启动许多子进程的程序不会积累
+\omterm{def:b2:processes-and-system-calls:zombie}{僵尸进程}：
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/sigchld_reap.c}{11}{18}{处理函数中的回收：每个已结束的
+子进程都无需等待}
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/sigchld_reap.c}{28}{39}{等待\omterm{def:b2:files-pipes-signals:signal}{信号}而
+不遗漏任何一个}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/sigchld_reap.txt}{五个子进程，五个都已回收。}
+
+有两点值得注意。同一种\omterm{def:b2:files-pipes-signals:signal}{信号}不会排队：五个子进程同时结束时，可能只产生一个
+\code{SIGCHLD}，因此处理函数循环调用 \code{waitpid(-1, NULL, WNOHANG)}，每次调用回收一个已结束的子进程，
+没有剩余时返回 0。另外，在测试 \code{reaped < 5} 与进入睡眠之间，最后一个\omterm{def:b2:files-pipes-signals:signal}{信号}可能恰好到达
+而被遗漏：阻塞 \code{SIGCHLD}，再用 \code{sigsuspend} 睡眠，它在一步之内解除阻塞并睡眠，
+从而消除这个时间窗口。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, w/.style={-{Stealth[length=2mm]}}]
+\draw[w] (0,0) -- (11.6,0) node[right] {时间};
+\fill[omDef!30] (0,0.15) rectangle (3.0,0.55); \node at (1.5,0.35) {\code{main} 运行};
+\fill[omThm!35] (4.2,0.15) rectangle (6.4,0.55); \node at (5.3,0.35) {处理函数运行};
+\fill[omDef!30] (6.4,0.15) rectangle (11.2,0.55); \node at (8.8,0.35) {\code{main} 从中断处继续};
+\fill[omProp!25] (3.0,0.15) rectangle (4.2,0.55); \node at (3.6,0.35) {挂起};
+\draw[w, omThm] (3.0,1.2) node[above left=-1pt, align=right] {\code{kill} 或某事件：\\ 信号被发出} -- (3.0,0.6);
+\draw[w] (4.2,1.2) node[above right=-1pt, align=left] {在下一次 \\ 返回用户模式时投递} -- (4.2,0.6);
+\draw[w] (6.4,-0.6) node[below] {处理函数返回} -- (6.4,0.1);
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b2:files-pipes-signals:signal}{信号}的投递。\omterm{def:b2:files-pipes-signals:signal}{信号}发出后即为\emph{挂起}状态，直到内核下一次返回该进程的
+\omterm{def:b2:processes-and-system-calls:modes}{用户模式}；随后处理函数在该进程的栈上运行，处理函数返回时，程序继续执行，仿佛什么都没有发生，
+只是处理函数改变了的状态除外。}
+\end{omfigure}
+
+本章的最后一个\omterm{def:b2:files-pipes-signals:signal}{信号}会提前结束流水线。当 \code{head} 打印完所需的行并退出后，它前面的各阶段
+仍在向一个无人读取的\omterm{def:b2:files-pipes-signals:pipe}{管道}写入数据：
+
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/sigpipe.c}{10}{21}{写入读端
+已关闭的\omterm{def:b2:files-pipes-signals:pipe}{管道}}
+
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/sigpipe.txt}{默认情况下 \code{SIGPIPE} 会杀死写入者；
+若被忽略，则写操作变为出错。}\label{out:b2:files-pipes-signals:sigpipe}
+
+这就是 \code{yes | head -3} 会结束的原因：\code{yes} 本会无休止地写下去，但在 \code{head} 退出之后，它的第一次写操作
+会因 \code{SIGPIPE} 而无声地将它杀死。
+
+\begin{inpractice}[服务器中的描述符]
+每个长期运行的程序都潜伏着本章所述的各类程序错误。忘记关闭描述符的服务器，
+会在数千个连接之后耗尽描述符（一个进程能持有的数量是有限的）；派生子进程却不回收的程序，
+会让进程表充满\omterm{def:b2:processes-and-system-calls:zombie}{僵尸进程}；向已经离去的客户端写数据的程序，会因 \code{SIGPIPE} 而终止，
+除非它忽略该\omterm{def:b2:files-pipes-signals:signal}{信号}并检查每一次 \code{write}。通常的做法是：在服务器中忽略 \code{SIGPIPE}，
+检查每一次调用的结果，在每条路径上关闭每一个描述符，并回收每一个子进程。
+\end{inpractice}
+
+\section{练习}\label{sec:b2:files-pipes-signals:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:files-pipes-signals:1}
+一个文件包含 26 个字母 \code{a} 到 \code{z}。程序用 \code{read(fd, buf, 10)} 读取它，直到文件末尾。
+每次调用返回什么？在最后一次返回字节的调用之后，\code{buf} 中是什么？如果程序先
+调用 \code{lseek(fd, 20, SEEK_SET)}，结果有何变化？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:files-pipes-signals:2}
+在 \code{forgot_close.c} 中，父进程从未关闭 \code{fd[1]}。说明当 \code{wc} 读取时，哪些进程持有
+写端的描述符，并指出在何处补上\omterm{def:b2:caches:cache}{缺失}的 \code{close}。若在 \code{waitpid} 之后再关闭，行得通吗？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:files-pipes-signals:3}
+编写 \code{mycp src dst [b]}，它以大小为 $b$ 字节的缓冲区进行复制（默认 4096 字节），
+使副本具有与源文件相同的权限位，绝不覆盖已存在的文件，并能处理 \code{write}
+写入字节数少于请求数的情形。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:files-pipes-signals:4}
+对于 $n$ 字节、大小为 $b$ 的缓冲区，\code{write} 在 \code{copy.c} 中被调用多少次？共有多少次系统调用，
+计入 \code{open} 和 \code{close} 在内？当 $n = 10^6$ 时，哪个 $b$ 能使总数少于 300？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:files-pipes-signals:5}
+当该程序的输出为文件时，它打印什么？当输出为终端时呢？请说明理由。
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/exo_nonewline.c}{6}{14}{\code{printf} 不带
+换行符}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:files-pipes-signals:6}
+此重定向交换了 \code{dup2} 的参数。解释输出结果，并说明 \code{dup2(1, fd)} 做了什么。
+\omcode{code/bachelor-2/14-files-pipes-signals/listings/exo_swapped.c}{11}{21}{子进程一侧，然后是父进程的
+检查}
+\omoutput{code/bachelor-2/14-files-pipes-signals/outputs/exo_swapped.txt}{文本被送到了错误的地方。}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:files-pipes-signals:7}
+编写 \code{tee [-a] file...}，它将标准输入复制到标准输出以及每个指定的文件中，
+截断这些文件，使用 \code{-a} 时则改为追加。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:files-pipes-signals:8}
+根据\omterm{def:b2:files-pipes-signals:pipe}{管道}的定义证明 \cref{prop:b2:files-pipes-signals:eof}。由此推出：在
+\cref{met:b2:files-pipes-signals:pipeline}中，若每条命令都在退出前把输入读到末尾，则最后一条
+命令只有在其他所有命令都结束之后，才会遇到文件末尾。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:files-pipes-signals:9}
+编写 \code{capture(argv, input, &status)}，它以字符串 \code{input} 作为标准输入运行一条命令，
+并以新字符串的形式返回该命令打印的全部内容。为什么一个先写入全部输入、再读取输出的版本
+在输入为 300\,000 字节、命令为 \code{cat} 时会挂起？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:files-pipes-signals:10}
+为\cref{ch:b2:processes-and-system-calls}中的 shell 添加 \code{<}、\code{>} 和 \code{|}，作为独立的单词：
+\code{sort < in.txt > out.txt}、\code{echo 3 1 2 | wc -w}。子进程必须以何种顺序施加\omterm{def:b2:files-pipes-signals:pipe}{管道}和
+重定向，才能使 \code{a > f | b} 把 \code{a} 的输出送到 \code{f}？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:files-pipes-signals:11}
+将模型 $t = a \lceil n/b \rceil + c\,n$ 拟合到\cref{out:b2:files-pipes-signals:times}的测量数据上，
+其中 $a$ 为一次读取及其写入的代价，$c$ 为移动一个字节的代价。将 $a$ 与
+在\cref{ch:b2:processes-and-system-calls}中测得的一次系统调用的代价进行比较，并求出
+$b$ 的界限，超过该界限后，系统调用的代价便小于字节移动的代价。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:files-pipes-signals:12}
+为\cref{exo:b2:files-pipes-signals:10}中的 shell 添加后台作业：以单词 \code{&} 结尾的一行
+不等待其结束，\code{SIGCHLD} 处理函数回收结束的进程，下一个提示符报告有多少个进程已经结束。
+如何使处理函数不会在 shell 的 \code{waitpid} 之前回收前台进程？
+\end{exercise}
+
+\section{问题：C 语言中的词频管道}\label{sec:b2:files-pipes-signals:problem}
+
+\begin{problem}[{周末问题——C 语言中的词频管道}]\label{pb:b2:files-pipes-signals:1}
+本题沿着钩子程序的\omterm{def:b2:files-pipes-signals:pipe}{管道}深入内核：考察它的描述符、进程与\omterm{def:b2:files-pipes-signals:pipe}{管道}、
+缓冲区以及它的结束。
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——描述符。}\par\nopagebreak
+\begin{enumerate}
+\item 在 \code{pipeline.c} 中，\code{open("words.txt", ...)} 返回哪个描述符？为什么是它？
+\item 执行 \code{dup2(in, 0)} 和 \code{close(in)} 之后，描述符 0 指向什么？哪个进程将读取它？
+\item 在\cref{out:b2:files-pipes-signals:fd}中，第二次 \code{open} 为什么又返回 3？
+\item 利用\cref{out:b2:files-pipes-signals:offsets}，解释为什么父进程的那一行会排在子进程的那一行之后，
+在 \code{shared_offset.c} 的输出中。
+\item \code{shared_offset.c} 的输出会是什么，若子进程在 fork 之后自己打开 \code{log.txt}？
+\item \code{ls -l} 在\cref{out:b2:files-pipes-signals:links}中显示了哪些 \omterm{def:b2:files-pipes-signals:inode}{inode} 字段？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——六个进程与五个\omterm{def:b2:files-pipes-signals:pipe}{管道}。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 对 \code{pipeline.c} 的六个子进程中的每一个，列出其在 \omterm{def:b2:processes-and-system-calls:exec}{exec} 之前的描述符 0 和 1。
+\item 父进程在任意时刻最多持有多少个\omterm{def:b2:files-pipes-signals:pipe}{管道}描述符？请根据代码加以证明。
+\item 哪个子进程最先看到文件结束？何时看到？利用\cref{prop:b2:files-pipes-signals:eof}。
+\item 为什么 \code{sort} 在读完全部输入之前不能输出任何内容，而 \code{tr} 边读边输出？
+\item 假设父进程一直保留所有读端直到结束。那么哪个阶段将永远无法结束（如果有的话）？
+\item \omterm{def:b2:files-pipes-signals:pipe}{管道}的状态即 \code{head} 的状态。请给出一个\omterm{def:b2:files-pipes-signals:pipe}{管道}，其状态掩盖了某个失败，并说明 shell 如何
+报告这一失败。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——实测缓冲。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 陈述\cref{prop:b2:files-pipes-signals:calls}，并在
+\cref{out:b2:files-pipes-signals:counts}的每一行上加以检验。
+\item 当 $b = 3$、$b = 99\,999$ 时，各需要多少次读取？$b = 100\,000$ 呢？$b = 100\,001$ 呢？
+\item 利用\cref{out:b2:files-pipes-signals:times}，比较 $b = 1$ 与 $b = 4$ 时的时间之比，
+与读取次数之比。
+\item 为什么超过几 KiB 之后，时间便不再下降？
+\item \code{tr} 使用库的缓冲区读取输入。若缓冲区为 4096 字节，估计它在 \code{words.txt}（440
+字节）上的读取次数。
+\item 为什么逐字节的 \code{putc} 比 $b = 1$ 时的 \code{write} 快得多？为什么它仍然
+比 $b = 4096$ 时慢？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——提前结束。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item \code{head -6} 在输出六行后退出。若 \code{sort -rn} 还有内容要写，它接下来的写操作会怎样？
+\item 利用\cref{out:b2:files-pipes-signals:sigpipe}说明这种情况下 \code{sort} 如何结束，以及它的状态是什么。
+\item 为什么 shell 不为这种死亡输出错误信息？
+\item 某程序忽略 \code{SIGPIPE}，也不检查 \code{write} 的返回值。
+在 \code{head} 退出之后，它会怎样？
+\item 这里，对于 440 字节的文本，\code{sort -rn} 实际上会收到 \code{SIGPIPE} 吗？利用\omterm{def:b2:files-pipes-signals:pipe}{管道}的容量加以说明。
+\item 陈述缓冲区大小定律，并给出它从 $b = 1$ 到 $b = 65\,536$ 所预测的读取次数。
+\end{enumerate}
+\end{problem}

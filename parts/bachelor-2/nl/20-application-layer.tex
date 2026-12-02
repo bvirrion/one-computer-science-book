@@ -1,0 +1,481 @@
+% Book 4, Year 2, chapter 20 -- The application layer: DNS, HTTP and TLS.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 20.
+\chapter{De applicatielaag: DNS, HTTP en TLS}\label{ch:b2:application-layer}
+
+Een programma vraagt de pagina op \code{http://www.brenmoor.test/}, zoals een browser dat doet wanneer een adres wordt ingetypt:
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/visit.txt}{Een eerste bezoek: een naamopzoeking, een verbinding, een
+verzoek, een pagina.}\label{out:b2:application-layer:hook}
+
+Drie protocollen waren erbij betrokken. Het \emph{naamsysteem} zette de naam om in een adres, TCP opende er een verbinding mee, en
+HTTP droeg het verzoek en de pagina over. Alle drie de servers zijn de eigen programma's van dit hoofdstuk, die op deze machine draaien:
+de naamserver luistert op UDP-poort 44202 en de webserver op TCP-poort 44203. Dit hoofdstuk bouwt ze,
+zodat ze de echte formaten spreken, voegt daarna de laag toe die de uitwisseling privé maakt, TLS, en telt
+wat een eerste bezoek in round trips kost.
+
+\begin{recall}
+Boek~1: een naam zoals \code{library.brenmoor.example} wordt opgezocht in het naamsysteem, dat antwoordt met een
+adres. Boek~2: een HTTP-verzoek noemt een methode en een pad, en het antwoord bevat een statuscode, koppen en een body; een
+beveiligde verbinding gebruikt sleutels en een certificaat dat een vertrouwde autoriteit heeft ondertekend. Zie \cref{ch:b2:sockets}: \omterm{def:b2:sockets:socket}{sockets} en
+poorten. Zie \cref{ch:b2:transport-layer}: UDP-datagrammen, de handshake van TCP en de bytestroom.
+\end{recall}
+
+\section{Het naamsysteem}\label{sec:b2:application-layer:dns}
+
+% ledger: b2:test-tld
+% ledger: b2:dns-zone
+\begin{definition}[Domeinnaam, naamsysteem, zone]\label{def:b2:application-layer:dns}
+Een \emph{domeinnaam}\index{domeinnaam} is een opeenvolging van labels die van het meest specifieke naar het meest algemene worden geschreven,
+zoals \code{www.brenmoor.test}; de namen vormen een boom waarvan de wortel de lege naam heeft. Het \emph{domeinnaamsysteem}
+(DNS)\index{domeinnaamsysteem} is de gedistribueerde database die namen koppelt aan gegevens zoals adressen. Het wordt opgedeeld in
+\emph{zones}\index{zone (DNS)}: een zone is een deel van de boom waarvan één organisatie de gegevens beheert, en die kan
+\emph{delegeren} een deelboom aan een andere zone.
+\end{definition}
+
+De naam \code{.test} is gereserveerd voor tests, dus geen echte server antwoordt erop: de zone van Brenmoor,
+\code{brenmoor.test}, bestaat alleen in de programma's van dit hoofdstuk.
+
+\begin{definition}[Resolver, gezaghebbende server]\label{def:b2:application-layer:resolver}
+Een \emph{authoritative server}\index{authoritative server} van een zone antwoordt voor de namen van die zone, en voor de
+namen van een gedelegeerde deelboom antwoordt het met een \emph{referral}: de namen en adressen van de servers van die deelboom. Een
+\emph{resolver}\index{resolver} zoekt de gegevens voor een naam. Bij \emph{iterative resolution} vraagt hij de servers zelf,
+en volgt de referrals vanaf de wortel naar beneden; bij \emph{recursive resolution} laat hij een andere resolver het hele werk doen
+en stuurt alleen het eindantwoord terug.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, n/.style={draw, rounded corners=2pt, inner sep=2pt, fill=white},
+    q/.style={-{Stealth[length=1.6mm]}, omThm, thick}]
+\node[n] (root) at (4,3.3) {wortel (lege naam)};
+\node[n] (ex) at (2.4,2.2) {\code{example}}; \node[n] (test) at (5.2,2.2) {\code{test}};
+\node[n] (bren) at (5.2,1.1) {\code{brenmoor.test}};
+\node[n] (www) at (2.4,0) {\code{www}}; \node[n] (mail) at (4.0,0) {\code{mail}};
+\node[n] (library) at (5.6,0) {\code{library}}; \node[n] (ns) at (7.2,0) {\code{ns}};
+\draw (root) -- (test); \draw (root) -- (ex); \draw (test) -- (bren);
+\foreach \l in {www, mail, library, ns} {\draw (bren) -- (\l);}
+\draw[omDef, dashed, rounded corners=6pt] (1.7,-0.8) rectangle (7.9,1.45);
+\node[text=omDef, anchor=south east] at (7.85,-0.77) {zone \code{brenmoor.test}};
+\node[n, fill=omDef!12] (res) at (10,2.2) {resolver};
+\draw[q] (res) to[bend right=12] node[above, text=omThm] {1} (root.east);
+\draw[q] (res) -- node[above, text=omThm] {2} (test);
+\draw[q] (res) to[bend left=10] node[above, text=omThm] {3} (bren.east);
+\end{tikzpicture}
+\par\smallskip{\small Deel van de naamboom. De servers van de wortel verwijzen een \omterm{def:b2:application-layer:resolver}{resolver} naar die van \code{test} (query 1),
+die hem verder verwijst naar die van \code{brenmoor.test} (query 2), waarvan de zone het antwoord bevat (query 3).}
+\end{omfigure}
+
+\begin{definition}[Resource record, levensduur van een record]\label{def:b2:application-layer:record}
+% ledger: b2:dns-types
+% ledger: b2:dns-aaaa
+Een \emph{resource record}\index{resource record} is één feit over een naam: de naam, een type, een \emph{levensduur} (TTL,
+\omterm{def:b2:network-layer:ttl}{time to live}) en gegevens. De gangbare typen zijn A (een IPv4-adres, type 1), AAAA (een IPv6-adres, 28), NS (een
+naamserver van de zone, 2), CNAME (de naam is een alias van een andere, 5), MX (een mailserver, met een voorkeur, 15) en
+TXT (tekst, 16). Een \omterm{def:b2:application-layer:resolver}{resolver} mag een record in zijn cache bewaren gedurende de levensduur van het record, in seconden, en niet langer.
+\end{definition}
+
+\begin{method}[Iteratieve resolutie]\label{met:b2:application-layer:resolve}
+Om de records van type $t$ voor een naam te vinden: begin bij een rootserver. Vraag de huidige server naar de naam en $t$. Als
+het antwoord antwoorden bevat, geef ze terug (een alias, CNAME, komt met de records van zijn doel mee wanneer de zone die bevat).
+Als het zegt dat de naam niet bestaat, stop. Als het een referral is, neem één van de genoemde servers, met zijn adres uit
+de aanvullende records van het antwoord (de \emph{glue}), en vraag die op zijn beurt.
+\end{method}
+
+\omoutput[1-1,9-23]{code/bachelor-2/20-application-layer/outputs/resolve.txt}{Iterative resolution op een proefnetwerk van
+drie servers, in het draadformaat van de volgende paragraaf: een alias en een naam die niet bestaat.}\label{out:b2:application-layer:resolve}
+
+De servers van \code{zone.py} antwoorden uit een lijst met records; de referral komt uit een NS-record waarvan de naam
+onder de eigen zone van de server ligt. Elke vraag kost één round trip aan een server, dus een \omterm{def:b2:application-layer:resolver}{resolver} die niets onthoudt
+betaalt voor elke naam in Brenmoor drie round trips.
+
+\subsection{Het berichtformaat}
+
+% ledger: b2:dns-header
+% ledger: b2:dns-port
+% ledger: b2:dns-limits
+Queries en antwoorden delen één formaat. Een kop van 12 byte bevat een identificatie, die het antwoord overneemt zodat de client
+die kan koppelen aan zijn vraag, zestien bits vlaggen en vier tellers; daarna volgen de vraag en drie lijsten met
+records: de antwoorden, de autoriteit (NS-records van een referral) en de aanvullende records (glue). Een bericht reist in één
+UDP-datagram naar poort 53, of via TCP wanneer het groter is dan 512 byte.
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=1.55em]{16}
+\bitheader{0,1,4,5,6,7,8,9,11,12,15} \\
+\bitbox{16}{\scriptsize identificatie} \\
+\bitbox{1}{\tiny QR} & \bitbox{4}{\scriptsize opcode} & \bitbox{1}{\tiny AA} & \bitbox{1}{\tiny TC} &
+\bitbox{1}{\tiny RD} & \bitbox{1}{\tiny RA} & \bitbox{3}{\scriptsize Z} & \bitbox{4}{\scriptsize RCODE} \\
+\bitbox{16}{\scriptsize QDCOUNT: vragen} \\
+\bitbox{16}{\scriptsize ANCOUNT: antwoorden} \\
+\bitbox{16}{\scriptsize NSCOUNT: autoriteitsrecords} \\
+\bitbox{16}{\scriptsize ARCOUNT: aanvullende records}
+\end{bytefield}
+\par\smallskip{\small De DNS-kop, zes velden van 16 bit. QR is 1 in een antwoord; AA geeft aan dat de server authoritative is;
+TC dat het bericht is afgekapt; RD dat recursie gewenst is, RA dat ze beschikbaar is; RCODE 3 betekent dat de naam
+niet bestaat.}
+\end{omfigure}
+
+% ledger: b2:dns-compression
+Een naam wordt geschreven als zijn labels, elk voorafgegaan door zijn lengte (hooguit 63), en eindigt met een nulbyte, het lege label
+van de wortel. Omdat de namen van één antwoord dezelfde suffixen herhalen, kan een naam eindigen met een \emph{pointer}: twee bytes
+waarvan de eerste twee bits 1 zijn, terwijl de overige 14 de offset geven, vanaf het begin van het bericht, van een eerder
+geschreven suffix.
+
+\omcode{code/bachelor-2/20-application-layer/listings/dns_message.py}{10}{23}{Een naam schrijven, met
+compressie}\label{lst:b2:application-layer:encode}
+
+\omcode{code/bachelor-2/20-application-layer/listings/dns_message.py}{26}{41}{Een naam lezen: pointers moeten
+terug wijzen}\label{lst:b2:application-layer:read}
+
+Een pointer kan overal naartoe wijzen, ook naar zichzelf, en een onzorgvuldige lezer zou dan eeuwig in een lus blijven draaien op een
+bericht van 14 bytes van wie dan ook. De lezer hierboven weigert elke pointer die niet terugwijst.
+
+\begin{proposition}[Compressie eindigt]\label{prop:b2:application-layer:compression}
+Als elke pointer wijst naar een offset die strikt vóór het begin ligt van het stuk labels waarin hij voorkomt, eindigt het lezen van een
+naam uit een bericht van $n$ bytes na hooguit $n$ stappen.
+\end{proposition}
+
+\begin{proof}
+Het lezen verloopt in stukken: een stuk begint op de positie van de naam of op het doel van een pointer, en schuift
+label voor label vooruit tot een nulbyte of een pointer. Binnen een stuk beweegt elke stap vooruit, en een stuk eindigt vóór
+het einde van het bericht. Een pointer start een nieuw stuk op een offset die strikt kleiner is dan het begin van het huidige
+stuk, dus de beginpunten van de stukken dalen strikt. Elke gelezen byte ligt op of na het begin van zijn stuk en
+vóór het begin van het vorige stuk (of het einde van het bericht voor het eerste stuk), zodat de stukken disjuncte
+bereiken van bytes lezen, en het totale aantal stappen is hooguit $n$.
+\end{proof}
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/dns_message.txt}{Een vraag en een antwoord, gecodeerd en
+opnieuw gedecodeerd.}\label{out:b2:application-layer:message}
+
+Met compressie neemt het antwoord 84 bytes in plaats van 143. Op een echte \omterm{def:b2:sockets:socket}{socket} beantwoordt de server van de zone vragen over
+elk van zijn records; een naam die hij niet bezit krijgt RCODE 3, ``no such name'':
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/dns_demo.txt}{Vijf vragen aan de server brenmoor.test op
+127.0.0.1, UDP-poort 44200.}\label{out:b2:application-layer:demo}
+
+\subsection{Caching}
+
+\omterm{def:b2:application-layer:resolver}{Resolvers} bewaren antwoorden en referrals voor hun levensduur. Een machine vraagt recursief aan één nabijgelegen \omterm{def:b2:application-layer:resolver}{resolver}; die
+\omterm{def:b2:application-layer:resolver}{resolver} lost iteratief op, en zijn cache bedient elke machine erachter. De winst hangt af van hoe vaak naar een naam wordt gevraagd:
+als vragen naar een naam willekeurig binnenkomen met snelheid $r$ per seconde en het record van die naam $T$ seconden leeft, wordt
+de fractie die uit de cache wordt beantwoord, gegeven door $rT/(1 + rT)$ (\cref{exo:b2:application-layer:8}).
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/resolver_cache.txt}{De fractie vragen die een cache beantwoordt,
+gesimuleerd over 200\,000 vragen.}\label{out:b2:application-layer:cache}
+
+Een naam die eens per uur wordt opgevraagd, met een levensduur van een uur, bespaart nog steeds de helft van de vragen; een drukke
+naam wordt vrijwel nooit stroomopwaarts opgevraagd. De prijs is veroudering: een record dat bij zijn zone is gewijzigd, kan vanuit caches nog tot zijn oude levensduur worden geserveerd,
+en daarom verlagen \omterm{def:b2:application-layer:dns}{zones} de levensduur van een record enige tijd vóór ze het wijzigen.
+
+\section{HTTP}\label{sec:b2:application-layer:http}
+
+% ledger: b2:http-ports
+Een HTTP-verzoek bestaat uit regels tekst: een methode, een pad en een versie, dan headers, dan een lege regel, en een body voor
+methoden die er een meesturen. Het antwoord begint met een statusregel, dan headers en de body. De standaardpoort is 80, en
+443 voor HTTP over TLS. Een verzoek met de hand, dan twee manieren om twintig pagina's op te halen:
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/http_demo.txt}{Een met de hand getypt verzoek op een \omterm{def:b2:sockets:socket}{socket}, daarna twintig
+verzoeken via twee clientbibliotheken.}\label{out:b2:application-layer:http}
+
+\begin{definition}[Persistente verbinding, head-of-line blocking]\label{def:b2:application-layer:persistent}
+% ledger: b2:http-persistent
+Een \emph{persistente verbinding}\index{persistente verbinding} draagt meerdere verzoeken en hun antwoorden, de een na de ander,
+in plaats van één; het is de standaard van HTTP/1.1, en een \code{Connection: close}-header kondigt aan dat de
+verbinding na het antwoord wordt gesloten. \emph{Head-of-line blocking}\index{head-of-line blocking} is de vertraging die een
+antwoord oploopt doordat iets ervoor op dezelfde verbinding, of in dezelfde geordende stroom, nog niet klaar is.
+\end{definition}
+
+Op een \omterm{def:b2:application-layer:persistent}{persistente verbinding} moet de client weten waar elke body eindigt, dus stuurt de server ofwel een
+\code{Content-Length}-header of, als hij de lengte niet vooraf kent, een \emph{chunked} body: brokken, elk
+voorafgegaan door zijn grootte in hexadecimaal, en een laatste brok van grootte 0 (\cref{exo:b2:application-layer:5}). De server van het stadje
+leest verzoeken de een na de ander op elke verbinding:
+
+\omcode{code/bachelor-2/20-application-layer/listings/http_server.py}{11}{34}{Een verbinding van de webserver, vanaf het eerste
+verzoek tot de sluiting}\label{lst:b2:application-layer:server}
+
+\code{urllib} vroeg elke keer om een sluiting, dus betaalde het per pagina een TCP-handshake; \code{http.client} hield één
+verbinding voor alle twintig. Op een verbinding van HTTP/1.1 kan het tweede antwoord echter pas beginnen als het eerste
+volledig is. Browsers openen meerdere verbindingen tegelijk om de onderdelen van een pagina parallel op te halen.
+
+\begin{definition}[Stroommultiplexing]\label{def:b2:application-layer:streams}
+% ledger: b2:http2-frame
+In HTTP/2 draagt een verbinding genummerde \emph{stromen}\index{stroom (HTTP/2)}, één per verzoek en zijn antwoord,
+waarvan de gegevens reizen in \emph{frames}: elk frame begint met een header van 9 bytes die zijn lengte geeft, zijn type (zoals DATA 0
+en HEADERS 1), vlaggen en het nummer van zijn stroom. Frames van verschillende stromen mogen door elkaar worden verstuurd, zodat antwoorden
+samen op één verbinding vorderen: dit is \emph{stroommultiplexing}\index{stroommultiplexing}.
+\end{definition}
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=0.8em]{40}
+\bitheader{0,23,24,31,32,39} \\
+\bitbox{24}{\scriptsize lengte van de payload} & \bitbox{8}{\scriptsize type} & \bitbox{8}{\scriptsize vlaggen} \\
+\bitbox{1}{\tiny R} & \bitbox{31}{\scriptsize stroomidentificatie} & \bitbox[]{8}{}
+\end{bytefield}
+\par\smallskip{\small De header van 9 bytes van een HTTP/2-frame (72 bits, in twee rijen getekend). Daarna volgt de payload, standaard
+hooguit $2^{14}$ bytes.}
+\end{omfigure}
+
+\omterm{def:b2:transport-layer:demux}{Multiplexing} verwijdert \omterm{def:b2:application-layer:persistent}{head-of-line blocking} tussen antwoorden, maar niet eronder: de frames reizen nog steeds in één TCP-bytestroom,
+en een verloren TCP-segment houdt alles erna tegen tot het opnieuw is verzonden. Een model van vier pagina's van elk 8
+pakketten, met een round-trip time van 50 ms, en het vijfde pakket verloren:
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/hol_blocking.txt}{Wanneer elke pagina compleet is, in een model met
+één verloren pakket (\code{hol_blocking.py}).}\label{out:b2:application-layer:hol}
+
+HTTP/1.1 haalt de pagina's om de beurt op, en het verlies vertraagt ze allemaal. HTTP/2 haalt ze parallel binnen, maar het verlies
+vertraagt alle vier tot 107 ms, wanneer de kopie van het verloren pakket aankomt. Met HTTP/3 is elke stroom op zichzelf geordend, en
+wacht alleen de pagina die een pakket verloor (\cref{exo:b2:application-layer:10}).
+
+\begin{dated}{2026}
+% ledger: b2:http3
+HTTP/3, in juni 2022 gestandaardiseerd, draagt HTTP over QUIC (\cref{ch:b2:transport-layer}): zijn \omterm{def:b2:application-layer:streams}{stromen} zijn \omterm{def:b2:application-layer:streams}{QUIC-stromen},
+elk op zichzelf in volgorde afgeleverd, zodat een verlies op de ene stroom de andere niet tegenhoudt. Het wordt gebruikt naast HTTP/2 en HTTP/1.1,
+die nog wijd in gebruik zijn; een server kondigt aan dat hij HTTP/3 spreekt in zijn antwoorden op HTTP/1.1 of
+HTTP/2.
+\end{dated}
+
+\section{Elektronische post}\label{sec:b2:application-layer:mail}
+
+% ledger: b2:smtp
+Post beweegt tussen servers via SMTP, over TCP-poort 25, in een dialoog van tekstregels. Om een brief af te leveren
+aan \code{clerk@example.net}, zoekt een server de MX-records van \code{example.net} op, probeert eerst degene met de laagste
+voorkeurswaarde, maakt verbinding ermee, en de twee wisselen uit:
+
+\begin{center}\small
+\begin{tabular}{@{}l l l@{}}
+\textbf{client} & \textbf{server} & \textbf{betekenis} \\
+& \code{220 mail.example.net} & gereed \\
+\code{EHLO post.example.org} & \code{250} & begroeting \\
+\code{MAIL FROM:<ada@example.org>} & \code{250} & de afzender \\
+\code{RCPT TO:<clerk@example.net>} & \code{250} & één ontvanger (meerdere toegestaan) \\
+\code{DATA} & \code{354} & verstuur de brief \\
+de brief, dan een regel met alleen \code{.} & \code{250} & geaccepteerd \\
+\code{QUIT} & \code{221} & afsluiting \\
+\end{tabular}
+\end{center}
+
+De driecijferige codes zijn voor programma's, de tekst erna voor mensen; het eerste cijfer geeft aan of het commando is
+gelukt (2), meer nodig heeft (3), of is mislukt (4 tijdelijk, 5 definitief). De brief zelf, met zijn \code{From}-,
+\code{To}- en \code{Subject}-regels, is voor SMTP alleen data: niets in het protocol controleert of de \code{From}-regel
+waar is, en daarom hebben mailsystemen eigen handtekeningen en controles toegevoegd.
+
+\section{TLS}\label{sec:b2:application-layer:tls}
+
+Al het voorgaande liep onversleuteld over het netwerk: iedereen op het pad kon de pagina lezen of wijzigen. TLS voegt een
+laag toe tussen TCP en de toepassing.
+
+\begin{definition}[Transport Layer Security]\label{def:b2:application-layer:tls}
+% ledger: b2:tls13-record
+\emph{Transport Layer Security} (TLS)\index{Transport Layer Security} is een laag die bovenop een betrouwbare bytestroom draait, zoals TCP,
+en de toepassing erboven een bytestroom geeft die privé (versleuteld) is, beschermd tegen wijziging,
+en gekoppeld aan een geverifieerde naam. Het hakt de bytes van de toepassing in \emph{TLS
+records}\index{TLS record}, elk van hooguit $2^{14}$ bytes aan data, versleuteld verzonden na een kop van 5 bytes (een inhoudstype, een versie
+en een lengte).
+\end{definition}
+
+% ledger: b2:tls13-handshake
+Vóór elk record met data legt een \emph{handshake} de sleutels vast en bewijst de identiteit van de server. In TLS 1.3 kost dat één
+heen-en-terugreis:
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, w/.style={-{Stealth[length=1.8mm]}, thick}]
+\node[font=\small\bfseries] at (0,0.3) {client}; \node[font=\small\bfseries] at (9,0.3) {server};
+\draw[gray] (0,0) -- (0,-4.2); \draw[gray] (9,0) -- (9,-4.2);
+\draw[w, omDef] (0,-0.3) -- node[above, sloped] {ClientHello (versies, versleutelingen, een sleutelshare)} (9,-0.8);
+\draw[w, omDef] (9,-1.6) -- node[above, sloped, align=center] {ServerHello (een sleutelshare), dan versleuteld:\\
+EncryptedExtensions, Certificate, CertificateVerify, Finished} (0,-2.1);
+\draw[w, omDef] (0,-2.5) -- node[above, sloped] {Finished, dan het HTTP-verzoek (versleuteld)} (9,-3.0);
+\draw[w, omThm] (9,-3.4) -- node[above, sloped] {het antwoord (versleuteld)} (0,-3.9);
+\node[anchor=east, align=right] at (-0.1,-2.1) {sleutels bekend,\\ server geverifieerd};
+\end{tikzpicture}
+\par\smallskip{\small De TLS 1.3-handshake op een open TCP-verbinding. Na de eerste round trip hebben beide kanten de
+sleutels, en heeft de client het certificaat van de server en de handtekening ervan gecontroleerd; het verzoek gaat mee met de
+Finished van de client.}
+\end{omfigure}
+
+Het certificaat koppelt de publieke sleutel van de server aan zijn naam, en is ondertekend door een autoriteit die de client vertrouwt; de
+wiskunde van sleutels en handtekeningen hoort bij Boek~3. Python's \code{ssl}-module biedt TLS over een \omterm{def:b2:sockets:socket}{socket}. De
+sessie hieronder maakt een certificaat voor \code{www.brenmoor.test} met \code{openssl} (een zelfondertekend certificaat, dat de client opdracht krijgt te vertrouwen),
+en draait daarna een echo-paar en een client die om een andere naam vraagt:
+
+\omoutput[1-7]{code/bachelor-2/20-application-layer/outputs/tls_demo.txt}{TLS op 127.0.0.1: een geverifieerde verbinding,
+daarna een certificaat dat voor de verkeerde naam wordt aangeboden.}\label{out:b2:application-layer:tls}
+
+{\sloppy De tweede client weigert de verbinding: het certificaat is geldig, maar niet voor \code{mail.brenmoor.test}. De naam controleren
+is even belangrijk als de handtekening controleren; een client die dat oversloeg, zou elke server met elk certificaat
+accepteren.\par}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, b/.style={draw, minimum height=8mm, inner sep=2pt, align=center}]
+\node[b, minimum width=16mm, anchor=west] (ip) at (0,0) {IP-kop\\ adressen};
+\node[b, minimum width=16mm, anchor=west] (tcp) at (ip.east) {TCP-kop\\ poorten};
+\node[b, minimum width=16mm, anchor=west] (tls) at (tcp.east) {TLS-record\\ kop};
+\node[b, minimum width=50mm, anchor=west, fill=omDef!20] (data) at (tls.east) {HTTP-verzoek of antwoord,\\
+inhoudstype, authenticatietag};
+\draw[decorate, decoration={brace, amplitude=4pt, mirror}] (ip.south west) -- node[below=4pt] {zichtbaar voor elke router
+op het pad} (tls.south east);
+\draw[decorate, decoration={brace, amplitude=4pt}] (data.north west) -- node[above=4pt] {versleuteld: alleen de twee
+uiteinden lezen het} (data.north east);
+\end{tikzpicture}
+\par\smallskip{\small Een pakket van een TLS-verbinding. TLS verbergt de inhoud en beschermt die tegen wijziging, maar niet wie er
+met wie praat, wanneer, of hoeveel.}
+\end{omfigure}
+
+Wat TLS niet verbergt, telt ook. De adressen en poorten zijn zichtbaar voor elke \omterm{def:b2:network-layer:routing}{router}, en dat geldt ook voor de grootte en
+de tijdstippen van de records. De naamopzoeking vóór de verbinding gaat gewoonlijk onversleuteld, en de ClientHello
+draagt meestal de naam van de site onversleuteld, zodat een server met meerdere sites het juiste certificaat kan kiezen.
+
+\subsection{De kosten van een eerste bezoek}
+
+Elk protocol in dit hoofdstuk wacht op een antwoord voordat het volgende kan beginnen, dus een eerste bezoek is een keten van round
+heen-en-terugreizen.
+
+\begin{proposition}[Round trips van een bezoek]\label{prop:b2:application-layer:round-trips}
+Stel dat een pagina klein genoeg is om in één round trip aan te komen, en laat RTT de round-trip time naar de server zijn. Een eerste bezoek
+over HTTPS, met TCP en TLS 1.3, duurt de tijd van de naamopzoeking plus $3\,\mathrm{RTT}$. Een bezoek op een nieuwe verbinding
+met de naam al in de cache van de machine kost $3\,\mathrm{RTT}$, en een verzoek op een verbinding die al open staat
+kost $1\,\mathrm{RTT}$.
+\end{proposition}
+
+\begin{proof}
+De client kan niet verbinden voordat hij het adres kent. De handshake van TCP kost één round trip: de client kan pas sturen
+nadat de SYN+ACK is aangekomen (zijn laatste ACK reist mee met de ClientHello). De client kan het verzoek pas sturen nadat
+de Finished van de server is aangekomen, nog een round trip. Het antwoord komt één round trip nadat het verzoek is vertrokken. Elk van
+deze wachttijden is een volledige round trip en geen ervan kan overlappen met de volgende, wat $3\,\mathrm{RTT}$ oplevert; op een open
+verbinding blijft alleen de laatste over.
+\end{proof}
+
+\omoutput{code/bachelor-2/20-application-layer/outputs/budget.txt}{Het budget met een round trip van 80 ms naar de server,
+10 ms naar de \omterm{def:b2:application-layer:resolver}{resolver} en 40 ms van de \omterm{def:b2:application-layer:resolver}{resolver} naar elke nameserver.}\label{out:b2:application-layer:budget}
+
+Een koud eerste bezoek besteedt 130 ms van zijn 370 aan de naam, en daarom cachen \omterm{def:b2:application-layer:resolver}{resolvers}, en de rest aan handshakes,
+en daarom houden browsers verbindingen open en heeft TLS 1.3 de handshake teruggebracht tot één round trip.
+
+\begin{inpractice}
+Een pagina openen kost meestal meer dan dit: een pagina noemt tientallen andere bronnen (afbeeldingen, stijlbladen, scripts),
+vaak op andere servers, elk met een eigen naam om op te zoeken en een eigen verbinding. Het verkorten van de keten van
+round trips (\omterm{def:b2:application-layer:persistent}{persistente verbindingen}, caches dicht bij de gebruikers, minder servers per pagina) levert vaak meer tijd op dan
+een snellere link.
+\end{inpractice}
+
+\omimg{book4/ai/b2-application-layer-datacentre-aisle.jpg}{0.6\linewidth}{Een gang met servers in een datacenter. Drukke sites
+draaien veel kopieën van hun servers in meerdere van zulke gebouwen, en het naamsysteem kan elke gebruiker naar een
+nabijgelegen gebouw sturen. Door AI gegenereerde illustratie.}
+
+\section{Oefeningen}\label{sec:b2:application-layer:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:application-layer:1}
+Decodeer de DNS-kop \code{2a 17 85 83 00 01 00 00 00 00 00 00}: is het een vraag of een antwoord, welke vlaggen zijn gezet,
+en wat zegt de kop over de naam waarnaar gevraagd wordt?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:application-layer:2}
+Een bericht bevat vanaf offset 12 de bytes \code{03 77 77 77 c0 0c}. Wat doet een lezer die elke pointer volgt ermee?
+Begrens het aantal pointers dat een lezer moet volgen in een bericht van $n$ bytes, met of zonder de regel van
+\cref{prop:b2:application-layer:compression}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:application-layer:3}
+Schrijf, byte voor byte, een query met identifier \code{0b0e} die om de AAAA-records van \code{www.brenmoor.test} vraagt,
+met recursie gewenst.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:application-layer:4}
+Een machine vraagt zijn \omterm{def:b2:application-layer:resolver}{resolver} om \code{mail.brenmoor.test}. Hoeveel queries stuurt de \omterm{def:b2:application-layer:resolver}{resolver} als zijn cache
+leeg is, als hij de \omterm{def:b2:cpp-classes-raii:reference}{verwijzing} naar \code{brenmoor.test} bevat, en als hij het antwoord bevat? Hoeveel round trips wacht de
+machine in elk van deze gevallen?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:5}
+Schrijf \code{dechunk(data)}, die een chunked body decodeert en die hem teruggeeft samen met het aantal gebruikte bytes,
+en die een fout opwerpt als de codering voortijdig afbreekt.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:6}
+Deze server kondigt 12 bytes aan en stuurt er 10. Wat doet een client, en waarom?
+\omcode{code/bachelor-2/20-application-layer/listings/exo_content_length.py}{9}{13}{Een verkeerde lengte}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:7}
+Een eerste versie van de server beantwoordde één verzoek per verbinding en kende alleen \code{GET}. Schrijf de wijzigingen die
+de verbinding openhouden tenzij de client vraagt om te sluiten of HTTP/1.0 spreekt, en die \code{HEAD} beantwoorden, die
+de kopregels van \code{GET} stuurt zonder de body.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:8}
+Queries voor een naam komen aan als een Poisson-proces met snelheid $r$, en een \omterm{def:b2:application-layer:resolver}{resolver} cachet het antwoord gedurende $T$ seconden na
+elke query die hij stroomopwaarts stuurt. Toon aan dat het aandeel queries dat uit de cache wordt beantwoord gelijk is aan $rT/(1 + rT)$.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:application-layer:9}
+Schrijf een \omterm{def:b2:application-layer:resolver}{resolver} die iteratief oplost, antwoorden en \omterm{def:b2:cpp-classes-raii:reference}{verwijzingen} bewaart voor hun levensduur, en die elke naamopzoeking
+begint vanaf de dichtstbijzijnde zone waarvan hij de servers kent.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:application-layer:10}
+In het model van \cref{out:b2:application-layer:hol} verlaten pakketten één per milliseconde vanaf 25 ms, en de kopie van een verloren
+pakket komt aan $3 \times 25$ ms nadat het derde pakket erachter vertrekt. Bereken wanneer elke pagina compleet is met HTTP/2
+en met HTTP/3, en verklaar waarom HTTP/1.1 het langzaamst is.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:application-layer:11}
+Schrijf een TLS-echopaar op 127.0.0.1: de server gebruikt een certificaat en sleutel uit bestanden, en de client vertrouwt alleen dat
+certificaat en controleert de naam van de server.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:application-layer:12}
+Meet, na de handshake, hoeveel bytes TLS verstuurt voor berichten van 1 byte tot 100\,000 bytes, en verklaar de
+extra bytes per record. Welk aandeel van het verkeer is overhead voor berichten van 1, 100 en 16\,384 bytes?
+\end{exercise}
+
+\section{Probleem: Brenmoor gaat online}\label{sec:b2:application-layer:problem}
+
+\begin{problem}[{Weekendprobleem --- Brenmoor gaat online}]\label{pb:b2:application-layer:1}
+De stad zet haar naamserver, haar \omterm{def:b2:application-layer:resolver}{resolver} en haar website online, en wil weten wat een eerste bezoek kost.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel I --- De zone en haar server.}\par\nopagebreak
+\begin{enumerate}
+\item Geef de records van de stadszone van \code{zone.py} per type en zeg waarvoor elk dient.
+\item Waarom moet de zone \code{test} het adres van \code{ns.brenmoor.test} bevatten, hoewel de naam in
+\code{brenmoor.test} ligt?
+\item In \cref{out:b2:application-layer:demo}, waarom is het antwoord op de MX-query maar 21
+bytes langer dan de query?
+\item Een record van \code{library} is een CNAME. Wat stuurt de server voor het A-record, en waarom in één antwoord?
+\item Wat vertelt RCODE 3 een \omterm{def:b2:application-layer:resolver}{resolver} dat een leeg antwoord met RCODE 0 niet vertelt?
+\item Waarom weigert de server een naam waarvan de pointer niet terugwijst, in plaats van hem te volgen?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel II --- Een resolver met een cache.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Hoeveel queries stuurt een lege \omterm{def:b2:application-layer:resolver}{resolver} voor \code{www}, daarna voor \code{mail}, en daarna nogmaals voor \code{www}
+binnen het uur?
+\item Na drie dagen zonder queries, hoeveel stuurt hij voor \code{www}?
+\item De website van de stad wordt 1000 keer per dag opgevraagd. Met een levensduur van 3600 s, welk aandeel van de opzoekingen bereikt
+de server van de stad?
+\item De stad verhuist haar webserver. Hoe lang kunnen sommige gebruikers nog het oude adres bereiken, en hoe kan de stad
+dat verkorten?
+\item Waarom gebruikt een \omterm{def:b2:application-layer:resolver}{resolver} de kortste levensduur van een verzameling records voor de hele verzameling?
+\item Waarom vragen machines een \omterm{def:b2:application-layer:resolver}{resolver} recursief, in plaats van zelf iteratief op te lossen?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel III --- Een webserver met persistente verbindingen.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item In \cref{out:b2:application-layer:http}, hoeveel TCP-handshakes betaalde elke client?
+\item Met een round trip van 80 ms, hoeveel tijd bespaarde de \omterm{def:b2:application-layer:persistent}{persistente verbinding} over twintig pagina's?
+\item Hoe weet de server waar een verzoek eindigt, en de client waar een antwoord eindigt?
+\item Waarom kan de server het tweede verzoek op een verbinding niet beantwoorden vóór het eerste?
+\item In \cref{out:b2:application-layer:hol}, welke pagina's vertraagt het verlies bij HTTP/2, en met hoeveel?
+\item Waarom heeft HTTP/3 een ander transport dan TCP nodig om die vertraging te vermijden?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel IV --- De kosten van een eerste paginalading.}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Met \cref{prop:b2:application-layer:round-trips}, hoe lang duurt een koud eerste bezoek in
+\cref{out:b2:application-layer:budget}, en hoeveel daarvan is de naam?
+\item Hoe lang duurt een hernieuwd bezoek op een nieuwe verbinding, en een bezoek op een open verbinding?
+\item Hoeveel round trips zou een TLS-handshake van twee round trips toevoegen aan elke nieuwe verbinding?
+\item Een pagina heeft 30 bronnen nodig van 3 servers. Met één verbinding per server die openblijft, hoeveel handshakes betaalt de
+pagina?
+\item Wat verbergt TLS bij zo'n bezoek, en wat kan een waarnemer van het netwerk nog te weten komen?
+\item Geef het resultaat: het round-trip-budget van een eerste bezoek (naamopzoeking, verbinding, handshake, verzoek) en van een
+hernieuwd bezoek.
+\end{enumerate}
+\end{problem}

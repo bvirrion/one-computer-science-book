@@ -1,0 +1,353 @@
+% Provenance (never printed): NSI terminale "Architectures materielles, systemes d'exploitation et reseaux:
+% protocoles de routage (identifier, suivant le protocole de routage utilise, la route empruntee par un paquet);
+% RIP (distance vector, hop count) et OSPF (link state, cost from bandwidth)". See sources/book2/BRIEFS.md.
+\chapter{Enrutamiento}\label{ch:g12:routing}
+
+Una excavadora corta un cable entre dos enrutadores de una red. Los paquetes que lo usaban no desaparecen: en segundos o
+minutos, los enrutadores de ambos lados notan el silencio, avisan a sus vecinos, y los paquetes toman otra ruta.
+Nadie configuró a mano esa otra ruta. Los enrutadores la hallaron por sí mismos, hablando entre sí.
+
+Este capítulo muestra las dos maneras en que los enrutadores lo hacen. En la primera, cada enrutador conoce solo distancias y las aprende de
+sus vecinos; en la segunda, cada enrutador aprende el mapa completo y calcula sus propias rutas con el
+algoritmo de Dijkstra. Ambas se simulan sobre una red inventada de siete enrutadores, antes y después de que falle un enlace, y la primera
+muestra un fallo extraño que le es propio: la \omterm{def:g12:routing:convergence}{cuenta hasta el infinito}.
+
+\begin{recall}
+Un enrutador pasa cada paquete a un \emph{\omterm{def:g11:network-protocols:routing-table}{siguiente salto}} hallado en su \omterm{def:g11:network-protocols:routing-table}{tabla de enrutamiento}; la ruta completa es la cadena de estas
+decisiones locales (capítulo \ref{ch:g11:network-protocols}). Un \omterm{def:g10:graphs-first-look:directed}{grafo ponderado} tiene un número en cada arista
+(capítulo \ref{ch:g10:graphs-first-look}). El algoritmo de Dijkstra halla los caminos más cortos desde un vértice cuando los
+pesos no son negativos (capítulo \ref{ch:g12:graph-algorithms}).
+\end{recall}
+
+\section{Una red como grafo ponderado}\label{sec:g12:routing:graph}
+
+Los enrutadores de una red son los vértices de un \omterm{def:g10:graphs-first-look:graph}{grafo}, y los enlaces entre ellos, sus aristas. Cada enlace tiene una
+\emph{tasa}, el número de bits que transporta por segundo. Para elegir rutas, a cada enlace también se le asigna un número: su costo.
+
+\begin{definition}[Número de saltos, coste de la ruta]\label{def:g12:routing:metric}
+El \emph{número de saltos}\index{número de saltos} de una ruta es su número de enlaces. Cuando cada enlace tiene un costo, el \emph{coste de la
+ruta}\index{coste de la ruta} es la suma de los costos de sus enlaces. Un método de enrutamiento elige, para cada destino, una ruta
+cuyo número de saltos, o cuyo costo, sea el menor.
+\end{definition}
+
+El \omterm{def:g12:routing:metric}{número de saltos} trata todos los enlaces por igual. Un costo puede preferir los enlaces rápidos: este capítulo asigna a cada enlace el costo
+$10\,000$ dividido por su tasa en megabits por segundo, de modo que un enlace de $10\,000$ Mbit/s cuesta $1$, uno de $1000$ cuesta
+$10$, uno de $10$ cuesta $1000$. El protocolo que usa tales costos deja el costo de cada enlace en manos del
+administrador de la red; dividir una tasa de referencia entre la tasa del enlace es una forma de fijarlos.
+% ledger: g12:ospf-2328
+
+\omcode{code/grade-12/11-routing/listings/network.py}{1}{33}{La red del capítulo y las dos formas de fijar los costos de
+sus enlaces.}\label{lst:g12:routing:network}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, r/.style={circle, draw, thick, fill=omDef!12, minimum size=8mm},
+    l/.style={thick}, lab/.style={fill=white, inner sep=1.5pt, align=center, font=\scriptsize}]
+  \node[r] (A) at (0,0) {A};
+  \node[r] (B) at (3,1.5) {B};
+  \node[r] (C) at (3,-1.5) {C};
+  \node[r] (D) at (6.5,1.5) {D};
+  \node[r] (E) at (6.5,-1.5) {E};
+  \node[r] (F) at (10,1.5) {F};
+  \node[r] (G) at (10,-1.5) {G};
+  \foreach \u/\v/\rate/\cost/\w in {A/B/1000/10/very thick, A/C/100/100/thick, B/C/1000/10/very thick,
+      B/D/100/100/thick, C/E/10/1000/thin, D/E/1000/10/very thick, D/F/1000/10/very thick,
+      E/G/100/100/thick, F/G/1000/10/very thick}
+    \draw[\w] (\u) -- node[lab] {\rate\\[-1pt] costo \cost} (\v);
+\end{tikzpicture}
+
+{\small La red inventada: siete enrutadores, nueve enlaces, cada uno etiquetado con su tasa en Mbit/s y su costo. Las líneas más gruesas
+son enlaces más rápidos. Por \omterm{def:g12:routing:metric}{número de saltos}, la mejor ruta de A a E pasa por C, por el enlace más lento de todos.}
+\end{omfigure}
+
+\omcode{code/grade-12/11-routing/listings/ospf_costs.py}{1}{14}{El costo de cada enlace, y la ruta de A a E según
+cada medida.}\label{lst:g12:routing:costs}
+
+\omoutput{code/grade-12/11-routing/outputs/ospf_costs.txt}{Contar saltos envía el tráfico por un enlace de 10 Mbit/s;
+los costos calculados a partir de las tasas lo hacen pasar por un enlace más, pero diez veces más rápido en su
+tramo más lento.}\label{out:g12:routing:costs}
+
+\begin{definition}[Protocolo de enrutamiento, enrutamiento por vector de distancias, enrutamiento por estado de enlace]\label{def:g12:routing:routing-protocol}
+Un \emph{protocolo de enrutamiento}\index{protocolo de enrutamiento} es un conjunto de reglas mediante las cuales los enrutadores intercambian mensajes para que cada
+pueda construir su propia \omterm{def:g11:network-protocols:routing-table}{tabla de enrutamiento}. En el \emph{enrutamiento por vector de distancias}\index{enrutamiento por vector de distancias}, cada enrutador envía
+a sus vecinos su tabla de distancias, y calcula la suya a partir de las de ellos. En el \emph{enrutamiento por estado de
+enlace}\index{enrutamiento por estado de enlace}, cada enrutador envía a todos los demás enrutadores la lista de sus propios enlaces y sus costos;
+cada enrutador conoce entonces todo el \omterm{def:g10:graphs-first-look:graph}{grafo}, y calcula sus rutas a partir de él.
+\end{definition}
+
+\section{Vectores de distancia}\label{sec:g12:routing:dv}
+
+Al principio, un enrutador solo se conoce a sí mismo. En cada \emph{ronda}, todos los enrutadores reciben las tablas de sus vecinos. Si el vecino
+$n$, alcanzado con costo $c$, dice que llega al destino $d$ a distancia $x$, entonces el enrutador puede llegar a $d$ con $c + x$
+a través de $n$. Para cada destino conserva la menor de estas sumas, y $n$ pasa a ser el \omterm{def:g11:network-protocols:routing-table}{siguiente salto}. Esta es la
+actualización del algoritmo de Bellman--Ford, que cada enrutador ejecuta a la vez con sus propios datos.
+
+\omcode{code/grade-12/11-routing/listings/dv_rounds.py}{1}{37}{Vectores de distancia, ronda tras ronda, a partir de tablas que
+no saben nada.}\label{lst:g12:routing:dv}
+
+\omoutput{code/grade-12/11-routing/outputs/dv_rounds.txt}{Las distancias de A, ronda a ronda. La información viaja un enlace por
+ronda; una primera respuesta, como $1100$ para E, puede mejorarse después.}\label{out:g12:routing:dv}
+
+Tras la ronda $k$, un enrutador conoce la ruta más corta a cada destino entre las rutas de a lo sumo $k$ enlaces
+(ejercicio \ref{exo:g12:routing:12}). Las rutas de aquí tienen como máximo cuatro enlaces, así que bastan cuatro rondas; una quinta no cambia
+nada, y las tablas son estables.
+
+\begin{definition}[Convergencia, cuenta hasta el infinito]\label{def:g12:routing:convergence}
+Un \omterm{def:g12:routing:routing-protocol}{protocolo de enrutamiento} ha \emph{convergido}\index{convergencia} cuando ninguna tabla cambia ya y cada ruta es una
+más corta. \emph{Cuenta hasta el infinito}\index{cuenta hasta el infinito} es una convergencia lenta del \omterm{def:g12:routing:routing-protocol}{enrutamiento por vector de
+distancias} tras un fallo: los enrutadores aprenden unos de otros distancias que pasan por ellos mismos, y las elevan un
+poco en cada ronda hasta alcanzar el valor que significa «inalcanzable».
+\end{definition}
+
+\section{Las malas noticias viajan despacio}\label{sec:g12:routing:infinity}
+
+Se consideran tres enrutadores en línea, A -- B -- C, contando saltos. Las tablas estables indican que B llega a C en $1$ salto y a A en
+$2$, a través de B. Luego el enlace B -- C falla. B ya no recibe noticias de C; pero A sigue diciendo «llego a C en $2$». B no puede
+saber que la ruta de A pasa por el propio B, así que la cree: $3$, a través de A. Entonces A recibe $3$ de B, su \omterm{def:g11:network-protocols:routing-table}{siguiente salto},
+y debe actualizar su valor a $4$. Ambos suben la cuenta juntos.
+
+Para detener la cuenta, el protocolo de \omterm{def:g12:routing:metric}{número de saltos} fija un techo: una distancia de $16$ significa inalcanzable, y las rutas pueden tener como máximo
+$15$ saltos.
+% ledger: g12:rip-2453-metric
+
+\omcode{code/grade-12/11-routing/listings/count_to_infinity.py}{1}{39}{La línea A -- B -- C, antes y después de que falle el
+enlace B -- C.}\label{lst:g12:routing:infinity}
+
+\omoutput{code/grade-12/11-routing/outputs/count_to_infinity.txt}{En cada ronda, uno de los dos aumenta su distancia en
+dos, usando el valor anterior del otro.}\label{out:g12:routing:infinity}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, r/.style={circle, draw, thick, fill=omDef!12, minimum size=7mm}]
+  \node[r] (A) at (0,0) {A}; \node[r] (B) at (2,0) {B}; \node[r] (C) at (4,0) {C};
+  \draw[thick] (A) -- (B);
+  \draw[thick, dashed, omThm] (B) -- node[omThm] {$\times$} (C);
+  \draw[->, omMeth, thick] (A) to[bend left=35] node[above, font=\scriptsize] {«C a distancia 2»} (B);
+  \draw[->, omThm, thick] (B) to[bend left=35] node[below, font=\scriptsize] {«C a distancia 3»} (A);
+  \node[anchor=west] at (5.2,0) {
+    \begin{tabular}{l*{9}{c}}
+      ronda & 0 & 1 & 2 & 3 & 4 & \dots & 13 & 14 & 15 \\ \hline
+      A & 2 & 2 & 4 & 4 & 6 & \dots & 14 & 16 & 16 \\
+      B & 1 & 3 & 3 & 5 & 5 & \dots & 15 & 15 & 16
+    \end{tabular}};
+\end{tikzpicture}
+
+{\small \omterm{def:g12:routing:convergence}{Cuenta hasta el infinito}. Tras el fallo, cada enrutador toma como propia la distancia del otro, más uno; los
+valores suben de dos en dos cada dos rondas hasta que ambos alcanzan $16$, inalcanzable, en la ronda $15$.}
+\end{omfigure}
+
+La solución para este caso es impedir que A le diga a B una ruta que pasa por B. Con \emph{horizonte dividido}, un enrutador
+omite de la tabla que envía a una \omterm{def:g10:graphs-first-look:degree}{vecina} las rutas cuyo \omterm{def:g11:network-protocols:routing-table}{siguiente salto} es esa \omterm{def:g10:graphs-first-look:degree}{vecina}. Una variante, \emph{reversa
+envenenada}, envía esas rutas con la distancia $16$ en su lugar.
+% ledger: g12:rip-2453-split
+
+\omcode{code/grade-12/11-routing/listings/split_horizon.py}{1}{3}{El mismo fallo, con horizonte
+dividido.}\label{lst:g12:routing:split}
+
+\omoutput{code/grade-12/11-routing/outputs/split_horizon.txt}{B ya no aprende nada sobre C y la marca
+inalcanzable de inmediato; A la sigue una ronda más tarde.}\label{out:g12:routing:split}
+
+El horizonte dividido evita un bucle de dos enrutadores. Un bucle de tres o más todavía puede contar hasta el infinito; el techo de
+$16$ es lo que finalmente lo detiene.
+
+\section{Estado de enlace}\label{sec:g12:routing:link-state}
+
+En el \omterm{def:g12:routing:routing-protocol}{enrutamiento por estado de enlace}, cada enrutador envía a sus \omterm{def:g10:graphs-first-look:degree}{vecinas} su propia lista de enlaces, con sus costos. Un enrutador que
+recibe una lista que aún no ha visto guarda una copia y la reenvía a todas sus \omterm{def:g10:graphs-first-look:degree}{vecinas}, salvo a aquella de la que llegó;
+una lista que ya ha visto se descarta. Esto es \emph{inundación}: cada lista llega a cada enrutador. Entonces cada enrutador
+tiene el mismo mapa y ejecuta el algoritmo de Dijkstra desde sí mismo; el primer enrutador de cada camino más corto es el \omterm{def:g11:network-protocols:routing-table}{siguiente
+salto}.
+% ledger: g12:ospf-2328
+
+\omcode{code/grade-12/11-routing/listings/link_state.py}{1}{20}{Inundación de las listas de enlaces: cada enrutador reenvía
+las listas que aún no ha visto.}\label{lst:g12:routing:flood}
+
+\omcode{code/grade-12/11-routing/listings/link_state.py}{23}{44}{Dijkstra desde cada enrutador, conservando el primer enrutador
+de cada camino.}\label{lst:g12:routing:link-state}
+
+\omoutput{code/grade-12/11-routing/outputs/link_state.txt}{Las mismas distancias que hallaron los vectores de distancias, calculadas
+por cada enrutador por su cuenta.}\label{out:g12:routing:link-state}
+
+La inundación de una lista cuesta un mensaje en cada enlace y en cada sentido, salvo los enlaces por los que un enrutador recibió por primera vez
+la lista: aquí $2 \times 9 - 6 = 12$ mensajes por lista, $84$ para las siete. Es más tráfico que una ronda de
+vectores de distancias, pero solo se envía cuando cambia un enlace.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, r/.style={circle, draw, thick, fill=omDef!12, minimum size=8mm},
+    lab/.style={fill=white, inner sep=1pt, font=\scriptsize}]
+  \node[r, fill=omMeth!25] (A) at (0,0) {A};
+  \node[r] (B) at (3,1.5) {B};
+  \node[r] (C) at (3,-1.5) {C};
+  \node[r] (D) at (6.5,1.5) {D};
+  \node[r] (E) at (6.5,-1.5) {E};
+  \node[r] (F) at (10,1.5) {F};
+  \node[r] (G) at (10,-1.5) {G};
+  \foreach \u/\v/\c in {A/C/100, C/E/1000, E/G/100}
+    \draw[black!35, dashed] (\u) -- node[lab, text=black!50] {\c} (\v);
+  \foreach \u/\v/\c in {A/B/10, B/C/10, B/D/100, D/E/10, D/F/10, F/G/10}
+    \draw[->, ultra thick, omMeth] (\u) -- node[lab, text=black] {\c} (\v);
+  \foreach \v/\d in {B/10, D/110, F/120} \node[above=4mm, font=\scriptsize] at (\v) {\d};
+  \foreach \v/\d in {C/20, E/120, G/130} \node[below=4mm, font=\scriptsize] at (\v) {\d};
+\end{tikzpicture}
+
+{\small El árbol de caminos más cortos de A, con el costo de cada enlace y la distancia de A a cada enrutador. Toda ruta desde A sale
+por B, por eso B es el \omterm{def:g11:network-protocols:routing-table}{siguiente salto} para cada destino de la tabla de A. Los enlaces punteados no son usados por ningún
+camino más corto desde A.}
+\end{omfigure}
+
+\begin{omfigure}
+\small
+\begin{tabular}{lrc@{\hspace{3em}}lrc}
+  \multicolumn{3}{c}{\textbf{tabla de A}} & \multicolumn{3}{c}{\textbf{tabla de E}} \\
+  destino & costo & \omterm{def:g11:network-protocols:routing-table}{siguiente salto} & destino & costo & \omterm{def:g11:network-protocols:routing-table}{siguiente salto} \\ \hline
+  B & 10 & B & A & 120 & D \\
+  C & 20 & B & B & 110 & D \\
+  D & 110 & B & C & 120 & D \\
+  E & 120 & B & D & 10 & D \\
+  F & 120 & B & F & 20 & D \\
+  G & 130 & B & G & 30 & D
+\end{tabular}
+
+\medskip
+{\small Dos \omterm{def:g11:network-protocols:routing-table}{tablas de enrutamiento} una junto a la otra, a partir de la salida anterior. Un paquete de A a G va a B; la tabla de B lo envía
+a D, la de D a F, la de F a G. E envía incluso sus paquetes para C por D, evitando su propio enlace lento hacia C.}
+\end{omfigure}
+
+\section{Falla un enlace}\label{sec:g12:routing:failure}
+
+El programa siguiente corta el enlace D -- F y luego deja que ambos métodos hallen rutas nuevas. Los vectores de distancias parten de
+sus tablas estables de antes; los enrutadores de estado de enlace inundan el cambio y vuelven a ejecutar el algoritmo de Dijkstra.
+
+\omcode{code/grade-12/11-routing/listings/failure.py}{1}{17}{Falla el enlace D -- F.}\label{lst:g12:routing:failure}
+
+\omoutput{code/grade-12/11-routing/outputs/failure.txt}{Ambos métodos coinciden al final, en una ruta de costo
+$220$ por E. Los vectores de distancias necesitan $13$ rondas, subiendo $20$ en cada paso.}\label{out:g12:routing:failure}
+
+La lenta subida vuelve a ser una \omterm{def:g12:routing:convergence}{cuenta hasta el infinito}, detenida esta vez por una ruta real. Justo después del corte, D oye decir a E
+«F a $20$», una ruta que pasa por el propio D, y la toma: $30$, por E. E entonces oye $30$ de D, su \omterm{def:g11:network-protocols:routing-table}{siguiente salto}, y
+pasa a $40$. Durante nueve rondas, D y E se nombran cada uno como \omterm{def:g11:network-protocols:routing-table}{siguiente salto} hacia F, y un paquete para F rebotaría
+entre ellos. Solo cuando la cifra de E supera $110$, el costo de su ruta verdadera por G, E cambia a ella; la noticia
+necesita después algunas rondas más para llegar a A.
+
+Los enrutadores de estado de enlace no cuentan. Cada uno aprende que el enlace ya no existe, lo quita de su mapa y calcula el
+nuevo árbol de una sola vez. El precio es que cada enrutador almacena el mapa completo y ejecuta el algoritmo de Dijkstra, mientras que un
+enrutador de vector de distancias almacena una línea por destino y hace sumas. El protocolo de \omterm{def:g12:routing:metric}{número de saltos}, con su techo
+de $15$ saltos, estaba pensado solo para redes pequeñas.
+% ledger: g12:rip-2453-diameter
+
+\section{Ejercicios}\label{sec:g12:routing:exercises}
+
+\begin{exercise}[$\star$]\label{exo:g12:routing:1}
+Partiendo de tablas que solo conocen su propio enrutador, calcúlese la tabla de D tras una ronda de vectores de distancias en la red del capítulo,
+con los costos a partir de las velocidades.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:g12:routing:2}
+Encuéntrese la ruta de A a G que tiene menos saltos.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:g12:routing:3}
+Encuéntrese la ruta de A a G de menor costo, y su costo.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:g12:routing:4}
+Utilizando la tabla de E, y luego las tablas de los enrutadores del camino, indíquese la ruta de un paquete de E a A.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:g12:routing:5}
+Escríbase \code{dv_update(table, neighbour, neighbour_table, cost)}, que devuelva la tabla de un enrutador después de haber oído a una \omterm{def:g10:graphs-first-look:degree}{vecina}.
+Las tablas asocian cada destino con un par (distancia, \omterm{def:g11:network-protocols:routing-table}{siguiente salto}).
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:g12:routing:6}
+En \code{dv_round}, la comparación \code{<} se cambia por \code{>}. ¿Qué ocurre en la red del capítulo?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:g12:routing:7}
+¿Cuántas rondas necesita una línea de $n$ enrutadores, partiendo de tablas que no conocen nada,
+antes de que sus tablas dejen de cambiar?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:g12:routing:8}
+Escríbase \code{cost_from_rate(rate, ref)}. ¿Qué debería devolver para un enlace más rápido que la referencia, y por qué?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:g12:routing:9}
+Falla el enlace B -- D en lugar de D -- F. ¿Cuál es la nueva ruta de A a G, y su costo?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:g12:routing:10}
+Un cable puede fallar en una sola dirección: D sigue recibiendo de E, pero E ya no recibe de D. D sigue listando el enlace D -- E; E lo quita.
+Un enrutador de estado de enlace construye su mapa a partir de cada lista que recibe, conservando un enlace cuando cualquiera de sus extremos lo lista.
+¿Qué sale mal, y cuál es la solución?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:g12:routing:11}
+¿Cuántos mensajes envía la inundación de todas las listas de enlaces en un anillo de $n$ enrutadores?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:g12:routing:12}
+Demuéstrese que, tras $k$ rondas de \code{dv_round}, partiendo de tablas que solo conocen su propio enrutador,
+la distancia de cada enrutador a cada destino es el menor costo de una ruta de como máximo $k$ enlaces,
+y que los destinos sin tal ruta están ausentes.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:g12:routing:13}
+En la cuenta del capítulo, A empieza en $2$ y B en $1$. Muéstrese que ambos alcanzan el techo $M$ tras $M - 1$ rondas.
+¿Cuántas rondas tardaría un techo de $64$? Si cada ronda durara los $30$ segundos que hay entre dos actualizaciones periódicas
+del protocolo de \omterm{def:g12:routing:metric}{número de saltos}, ¿cuánto duraría la cuenta del capítulo?
+% ledger: g12:rip-2453-update
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:g12:routing:14}
+Modifíquese \code{dv_round} para usar el reverso envenenado, y cuéntense las rondas tras el fallo en la línea de tres enrutadores,
+y en una línea de cuatro, R1 -- R2 -- R3 -- R4, cuando falla R3 -- R4.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:g12:routing:15}
+Explíquese por qué el techo de $16$ limita las redes que el protocolo de \omterm{def:g12:routing:metric}{número de saltos} puede servir a rutas de como máximo $15$
+saltos, y por qué sus diseñadores no eligieron un techo mucho mayor.
+\end{exercise}
+
+\section{Problema: cuenta hasta el infinito}\label{sec:g12:routing:problem}
+
+\begin{problem}[{Problema de fin de semana --- ¿cuánto tarda la mala noticia?}]\label{pb:g12:routing:1}
+Este problema sigue la línea A -- B -- C de la sección \ref{sec:g12:routing:infinity}, con \omterm{def:g12:routing:metric}{números de saltos}, a través de un
+fallo, con y sin horizonte dividido, y después con estado de enlace. Las salidas
+\ref{out:g12:routing:infinity} y \ref{out:g12:routing:split} dan las rondas.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- La línea.}
+\begin{enumerate}
+  \item Escríbase la tabla de cada enrutador (destino, distancia, \omterm{def:g11:network-protocols:routing-table}{siguiente salto}) una vez que el protocolo ha \omterm{def:g12:routing:convergence}{convergido}.
+  \item ¿Cuántas rondas tarda en converger partiendo de tablas que no saben nada?
+  \item ¿Por qué necesita A que B sepa algo sobre C?
+  \item En la ronda $1$ tras el fallo, B oye de A «C a $2$». ¿Qué describe realmente ese $2$?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- Sin horizonte dividido.}
+\begin{enumerate}[resume]
+  \item Explíquese la primera ronda tras el fallo: ¿por qué pasa B a $3$, mientras que A se queda en $2$?
+  \item Explíquese la segunda ronda: ¿por qué pasa A a $4$, aunque $4$ es mayor que su antiguo $2$?
+  \item Durante la cuenta, ¿por dónde va un paquete de A a C?
+  \item ¿Por qué los valores suben de dos en dos cada dos rondas?
+  \item ¿En qué ronda alcanzan ambos $16$? Compruébese con la salida.
+  \item Con actualizaciones cada $30$ segundos, ¿cuánto dura la cuenta?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- Con horizonte dividido.}
+\begin{enumerate}[resume]
+  \item ¿Qué línea de su tabla omite A al escribir a B? ¿Por qué?
+  \item ¿Por qué marca B a C como inalcanzable en la ronda $1$?
+  \item ¿Por qué necesita A una segunda ronda?
+  \item Añádase un enrutador D enlazado a A y a B, formando un triángulo A -- B -- D con C colgando de B. Descríbase cómo puede B
+    aprender igualmente una ruta falsa a C a través de D tras el fallo.
+  \item ¿Cambia el reverso envenenado la respuesta de la línea? ¿Y la del triángulo?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Con estado de enlace.}
+\begin{enumerate}[resume]
+  \item Tras el fallo, ¿qué enrutadores envían una lista nueva, y qué dice?
+  \item ¿Cuántos mensajes requiere la inundación de esas listas en la línea?
+  \item ¿Por qué un enrutador de estado de enlace no puede contar hasta el infinito?
+  \item ¿Qué paga un enrutador de estado de enlace por ello, en memoria y en trabajo?
+  \item Enúnciese el resultado: ¿cuántas rondas necesita cada método antes de que A y B sepan que C es inalcanzable?
+\end{enumerate}
+\end{problem}

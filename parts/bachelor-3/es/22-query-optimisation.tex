@@ -1,0 +1,273 @@
+\chapter{Procesamiento y optimización de consultas}\label{ch:b3:query-optimisation}
+
+Una consulta SQL indica qué filas se desean, nunca cómo encontrarlas. Entre ambas cosas se sitúa el optimizador, que convierte la consulta en un árbol de algoritmos y, entre los muchos árboles equivalentes, elige uno que se espera que sea barato. Este capítulo construye ambas mitades sobre los archivos de páginas del \cref{ch:b3:database-storage}: un ejecutor cuyos operadores cuentan cada página que leen y escriben, las cinco formas de reunir dos tablas con sus costos exactos, las reescrituras algebraicas que conservan el significado de una consulta mientras reducen sus resultados intermedios, las estadísticas que estiman cuántas filas producirá cada paso, y la programación dinámica que busca los órdenes de reunión. El informe de préstamos atrasados de la biblioteca se planifica a mano, mediante el programa y mediante SQLite, y se comparan los tres.
+
+\begin{recall}
+El álgebra relacional construye consultas a partir de la selección $\sigma$, la proyección $\pi$, el renombramiento, el producto y la reunión $\bowtie$, cada una de las cuales lleva relaciones a una relación; una equirreunión $R \bowtie_{a = b} S$ conserva los pares de tuplas con $r.a = s.b$ (volumen del primer año). La ordenación por comparaciones necesita $\Omega(n \log n)$ comparaciones; una tabla de hash encuentra una clave en tiempo constante esperado; la programación dinámica resuelve un problema a partir de las soluciones de sus subproblemas, cada una calculada una sola vez (volumen del primer año). Un \omterm{def:b3:database-storage:bptree}{árbol B+} de altura $h$ encuentra una clave en $h$ lecturas de página (el \cref{thm:b3:database-storage:height}).
+\end{recall}
+
+\section{Operadores, ordenación y reuniones}\label{sec:b3:query-optimisation:operators}
+
+\begin{definition}[Plan de consulta, operador físico, camino de acceso]\label{def:b3:query-optimisation:plan}
+Un \emph{plan de consulta}\index{plan de consulta} es un árbol cuyas hojas leen relaciones almacenadas y cuyos nodos internos son \emph{operadores físicos}\index{operador físico}: algoritmos que implementan un operador relacional, como una \omterm{def:b3:query-optimisation:joins}{reunión por bucles anidados por bloques} o una ordenación externa, cada uno con un costo en lecturas y escrituras de páginas. Un \emph{camino de acceso}\index{camino de acceso} es una forma de leer las tuplas de una relación almacenada: un recorrido completo o una búsqueda a través de un índice.
+\end{definition}
+
+El ejecutor de este capítulo sigue el modelo de iteradores: cada operador es un generador de Python que extrae tuplas de sus hijos una a una, de modo que un plan se ejecuta sin almacenar lo que pasa entre operadores encadenados. Es el modelo del sistema Volcano de Goetz Graefe, de 1994, y su revisión de 1993 lo describe junto con las demás técnicas de evaluación de consultas. % ledger: b3:volcano-1994, b3:graefe-1993
+Una relación es una lista de páginas de diez tuplas, y cada página leída o escrita pasa por un \code{Disk} que la cuenta.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/exec.py}{29}{47}{Recorrido, selección y proyección como generadores; \code{materialise} escribe un flujo como páginas.}\label{lst:b3:query-optimisation:exec}
+
+Una relación más grande que la memoria no puede ordenarse con \code{sorted}. Con $B$ páginas de memoria, se ordena en pasadas sobre el archivo.
+
+\begin{definition}[Ordenación externa por mezcla]\label{def:b3:query-optimisation:sort}
+La \emph{ordenación externa por mezcla}\index{ordenación externa por mezcla} ordena un archivo de $N$ páginas con $B$ páginas de búfer. La pasada 0 lee $B$ páginas a la vez, las ordena en memoria y las escribe como un \emph{tramo} ordenado, lo que da $\lceil N/B \rceil$ tramos. Cada pasada posterior mezcla grupos de $B - 1$ tramos en uno, leyendo cada uno a través de una página de búfer y escribiendo por la última, hasta que queda un solo tramo.
+\end{definition}
+
+\begin{theorem}[Costo de la ordenación externa por mezcla]\label{thm:b3:query-optimisation:sort}
+La \omterm{def:b3:query-optimisation:sort}{ordenación externa por mezcla} de $N > B$ páginas realiza $1 + \lceil \log_{B-1} \lceil N/B \rceil \rceil$ pasadas y $2N(1 + \lceil \log_{B-1} \lceil N/B \rceil \rceil)$ lecturas y escrituras de páginas.
+\end{theorem}
+
+\begin{proof}
+La pasada 0 deja $r_0 = \lceil N/B \rceil$ tramos. Una pasada de mezcla convierte $r$ tramos en $\lceil r/(B-1) \rceil$, de modo que tras $k$ pasadas de mezcla quedan $\lceil r_0 / (B-1)^k \rceil$ tramos (las funciones techo se componen: $\lceil \lceil x \rceil / m \rceil = \lceil x/m \rceil$ para un entero $m$). Queda un solo tramo exactamente cuando $(B-1)^k \ge r_0$, así que el menor de tales $k$ es $\lceil \log_{B-1} r_0 \rceil$. Cada pasada lee cada página una vez y escribe cada página una vez: $2N$ por pasada.
+\end{proof}
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/sort_ext.py}{12}{28}{\omterm{def:b3:query-optimisation:sort}{Ordenación externa por mezcla}: tramos de $B$ páginas, y luego mezclas de $(B-1)$ vías con \code{heapq.merge}.}\label{lst:b3:query-optimisation:sort}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/sort_ext.txt}{La E/S contada coincide con la fórmula para cada tamaño. Con 100 páginas de búfer, 10\,000 páginas se ordenan en tres pasadas; con 3, en trece.}\label{out:b3:query-optimisation:sort}
+
+La base del logaritmo es lo que aporta la memoria: con $B = 100$, dos pasadas ordenan cualquier archivo de hasta $100 \times 99 = 9\,900$ páginas, y tres pasadas, casi un millón. La mayoría de las ordenaciones reales necesitan dos pasadas.
+
+\begin{definition}[Reuniones por bucles anidados, por bucles anidados por bloques, por bucles anidados indexada, por ordenación y mezcla y por hashing]\label{def:b3:query-optimisation:joins}
+Sea $R$ con $M$ páginas y $|R|$ tuplas, $S$ con $N$ páginas, y sean libres $B$ páginas de búfer. La \emph{reunión por bucles anidados}\index{reunión por bucles anidados} recorre $S$ una vez por cada tupla de $R$: $M + |R| N$ lecturas de página. La \emph{reunión por bucles anidados por bloques}\index{reunión por bucles anidados por bloques} carga $B - 2$ páginas de $R$ a la vez y recorre $S$ una vez por bloque: $M + \lceil M/(B-2) \rceil N$. La \emph{reunión por bucles anidados indexada}\index{reunión por bucles anidados indexada} busca en un índice sobre la columna de reunión de $S$ para cada tupla de $R$: $M + |R|(h + 1)$ para un índice de altura $h$ y una tupla coincidente. La \emph{reunión por ordenación y mezcla}\index{reunión por ordenación y mezcla} ordena ambas entradas por la columna de reunión y las mezcla: las dos ordenaciones más $M + N$. La \emph{reunión por hashing}\index{reunión por hashing} construye una tabla de hash sobre la entrada más pequeña y la sondea con la otra: $M + N$ si la más pequeña cabe en $B - 2$ páginas; en caso contrario, la variante de Grace primero particiona ambas entradas en $B - 1$ cubetas en disco mediante una función hash sobre la columna de reunión y reúne cubeta a cubeta: $3(M + N)$.
+\end{definition}
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/joins.py}{18}{33}{Los dos bucles anidados: una vez por tupla, o una vez por bloque de $B - 2$ páginas.}\label{lst:b3:query-optimisation:nested}
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/joins.py}{59}{94}{Reuniones por ordenación y mezcla y por hashing. La mezcla avanza solo en $S$, ya que la columna de $S$ es clave.}\label{lst:b3:query-optimisation:merge-hash}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/join_demo.txt}{Las cinco reuniones de 10\,000 préstamos con 1\,000 libros, con 12 páginas de búfer. Cada costo contado coincide con su fórmula, salvo el de la \omterm{def:b3:query-optimisation:joins}{reunión por hashing} de Grace, cuyos 22 archivos de cubetas terminan en páginas parcialmente llenas.}\label{out:b3:query-optimisation:joins}
+
+La versión de bucles anidados tupla a tupla cuesta un millón de lecturas de página, frente a las 3\,328 de la \omterm{def:b3:query-optimisation:joins}{reunión por hashing}: trescientas veces más para las mismas 10\,000 filas. La \omterm{def:b3:query-optimisation:joins}{reunión por bucles anidados por bloques} lo divide entre el número de tuplas por página y el tamaño del bloque. La \omterm{def:b3:query-optimisation:joins}{reunión por bucles anidados indexada} paga $h + 1 = 3$ lecturas por préstamo, lo que aquí pierde porque todos los préstamos coinciden; gana cuando participan pocas tuplas de $R$, tras aplicar una condición selectiva. La \omterm{def:b3:query-optimisation:joins}{reunión por ordenación y mezcla} paga por dos ordenaciones, pero deja su resultado ordenado por la columna de reunión, que un operador posterior puede aprovechar.
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.6\linewidth, height=6cm, xlabel={$M$, páginas de $R$}, ylabel={E/S de páginas}, ymode=log, xmin=100, xmax=1000, legend pos=outer north east, legend cell align=left, legend style={font=\small}]
+    \addplot[omThm, thick, mark=triangle*] table[x=M, y=inl] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{bucles anidados indexados}
+    \addplot[omDef, thick, mark=square*] table[x=M, y=bnl] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{bucles anidados por bloques}
+    \addplot[omThm, thick, dashed, mark=o] table[x=M, y=sm] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{ordenación-mezcla}
+    \addplot[omDef, thick, dashed, mark=*] table[x=M, y=hash] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{reunión hash (Grace)}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small\sloppy E/S de páginas contadas de cuatro reuniones a medida que $R$ crece de 100 a 1\,000 páginas, con $S$ fijo en 100 páginas y 12 páginas de búfer. La \omterm{def:b3:query-optimisation:joins}{reunión por bucles anidados} tupla a tupla queda fuera del gráfico: 100\,100 ya con $M = 100$.}
+\end{omfigure}
+
+\section{Reescritura algebraica}\label{sec:b3:query-optimisation:rewriting}
+
+Una misma consulta tiene muchos árboles de álgebra. Las leyes del volumen del primer año indican qué árboles son iguales: una conjunción de condiciones es una cascada de selecciones, $\sigma_{c_1 \wedge c_2}(E) = \sigma_{c_1}(\sigma_{c_2}(E))$; las reuniones son conmutativas y asociativas, salvo por el orden de las columnas; y una selección puede pasar a través de una reunión.
+
+\begin{theorem}[Desplazamiento de una selección a través de una reunión]\label{thm:b3:query-optimisation:push}
+Si la condición $c$ usa solo columnas de $E_1$, entonces $\sigma_c(E_1 \bowtie_\theta E_2) = \sigma_c(E_1) \bowtie_\theta E_2$.
+\end{theorem}
+
+\begin{proof}
+Una tupla del lado izquierdo es un par $(t_1, t_2)$ con $t_1 \in E_1$, $t_2 \in E_2$, $\theta(t_1, t_2)$ verdadera y $c(t_1, t_2)$ verdadera. Como $c$ lee solo columnas de $E_1$, $c(t_1, t_2) = c(t_1)$, así que las condiciones son $t_1 \in E_1$ y $c(t_1)$, es decir, $t_1 \in \sigma_c(E_1)$, junto con $t_2 \in E_2$ y $\theta(t_1, t_2)$: exactamente las tuplas del lado derecho.
+\end{proof}
+
+La reescritura nunca cambia el resultado y casi siempre lo reduce pronto: una selección empujada hacia abajo filtra antes de la reunión en lugar de después. \code{rewrite.py} empuja cada selección lo más abajo posible que permitan sus columnas y ejecuta ambos árboles sobre las tablas de Brenmoor.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/rewrite.py}{25}{39}{Empujar una selección hacia el lado de una reunión que contiene todas las columnas que lee.}\label{lst:b3:query-optimisation:push}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/rewrite.txt}{Préstamos atrasados y misteriosos, tal como se escribieron y reescribieron: las mismas 11 filas, con 1\,331 filas intermedias reducidas a 162.}\label{out:b3:query-optimisation:rewrite}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, level distance=0.95cm, every node/.style={inner sep=2pt}, sibling distance=1.9cm]
+  \node at (0, 0) {$\pi$}
+    child {node {$\sigma_{\mathit{myst}}$}
+      child {node {$\sigma_{\mathit{late}}$}
+        child {node {$\bowtie$}
+          child {node {$\bowtie$}
+            child {node {$\bowtie$}
+              child {node {préstamos}}
+              child {node {libros}}}
+            child {node {socios}}}
+          child {node {personas}}}}};
+  \draw[->, thick, omDef] (2.6, -2.6) -- node[above, font=\scriptsize] {empujar} (3.8, -2.6);
+  \begin{scope}[xshift=7.2cm, sibling distance=2.3cm]
+  \node at (0, 0) {$\pi$}
+    child {node {$\bowtie$}
+      child {node {$\bowtie$}
+        child {node {$\bowtie$}
+          child {node {$\sigma_{\mathit{late}}$} child {node {préstamos}}}
+          child {node {$\sigma_{\mathit{myst}}$} child {node {libros}}}}
+        child {node {socios}}}
+      child {node {personas}}};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Los dos árboles de la \cref{out:b3:query-optimisation:rewrite}. A la izquierda, cada reunión lleva los 400 préstamos y las condiciones eliminan 389 de ellos al final; a la derecha, la primera reunión ya tiene solo 11 filas.}
+\end{omfigure}
+
+Las proyecciones pueden empujarse hacia abajo de la misma manera, siempre que cada una conserve las columnas que las reuniones y selecciones posteriores necesitan. Un plan construido solo con estas reglas, con las selecciones y proyecciones lo más abajo posible, ya es bueno; lo que queda es elegir el orden de las reuniones y un algoritmo para cada una, y para eso el optimizador necesita números.
+
+\section{Estimación de tamaños}\label{sec:b3:query-optimisation:estimates}
+
+\begin{definition}[Selectividad, estimación de cardinalidad, histograma de profundidad equitativa]\label{def:b3:query-optimisation:estimates}
+La \emph{selectividad}\index{selectividad} de una condición sobre una relación es la fracción de sus tuplas que la cumplen. Una \emph{estimación de cardinalidad}\index{estimación de cardinalidad} es la predicción del optimizador sobre el número de tuplas que un operador producirá como salida, calculada a partir de estadísticas almacenadas. Un \emph{histograma de anchura equitativa} de una columna divide su rango en cubetas de igual anchura y almacena el recuento de cada cubeta; un \emph{histograma de profundidad equitativa}\index{histograma de profundidad equitativa} lo divide por cuantiles, de modo que cada cubeta contiene aproximadamente el mismo número de tuplas. Dentro de una cubeta se supone que los valores están repartidos uniformemente, y que cada valor distinto tiene la misma frecuencia.
+\end{definition}
+
+Sin estadísticas, un optimizador supone valores uniformes: una igualdad sobre una columna con $V$ valores distintos selecciona $1/V$ de las tuplas. Con histogramas lo hace mejor donde los valores están sesgados. La lluvia diaria del pueblo está muy sesgada: 447 de los 731 días están secos.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/histogram.py}{17}{37}{Un \omterm{def:b3:query-optimisation:estimates}{histograma de profundidad equitativa} y la estimación que cualquier histograma da para un rango o una igualdad.}\label{lst:b3:query-optimisation:histogram}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/histogram.txt}{Dos histogramas de 8 cubetas sobre los mismos 731 valores, tres condiciones y dos columnas correlacionadas de los préstamos.}\label{out:b3:query-optimisation:histogram}
+
+El histograma de anchura equitativa pone 568 días en su primera cubeta y los reparte sobre 2.5\,mm: estima 22 días secos en lugar de 447, y 358 días entre 1 y 3\,mm en lugar de 85. El \omterm{def:b3:query-optimisation:estimates}{histograma de profundidad equitativa} da cuatro cubetas a los días secos y se aproxima bien en ambos casos; solo es peor en la cola larga, donde su última cubeta reparte 92 días desde 4.6 hasta 20.1\,mm. Cada tipo de histograma es bueno allí donde asigna muchas cubetas.
+
+Las condiciones sobre varias columnas se combinan suponiendo independencia: la \omterm{def:b3:query-optimisation:estimates}{selectividad} de $c_1 \wedge c_2$ es el producto de las suyas. Para dos columnas de los préstamos esto falla con mucha fuerza: un préstamo vence 21 días después de salir, así que un préstamo que vence antes de marzo salió antes de marzo. El producto predice 6.4 de tales préstamos; hay 40. Para una reunión sobre columnas con $V(R, a)$ y $V(S, b)$ valores distintos, la estimación habitual supone que cada valor de la columna con menos valores aparece en la otra:
+\[ |R \bowtie_{a = b} S| \approx \frac{|R|\,|S|}{\max(V(R, a), V(S, b))}. \]
+En una reunión sobre una clave foránea es exacta; en las demás el error puede ser grande, y los errores se multiplican a lo largo de un plan, pues la estimación de cada reunión se construye sobre las estimaciones de las inferiores. Yannis Ioannidis y Stavros Christodoulakis estudiaron en 1991 esta propagación de errores a través de las reuniones. % ledger: b3:ioannidis-1991
+
+\section{Búsqueda de un plan}\label{sec:b3:query-optimisation:search}
+
+\begin{definition}[Plan de profundidad izquierda, orden interesante, optimizador basado en costos]\label{def:b3:query-optimisation:search}
+Un \emph{plan de profundidad izquierda}\index{plan de profundidad izquierda} une una relación almacenada cada vez: cada reunión tiene una relación almacenada como entrada derecha. Un \emph{optimizador basado en costos}\index{optimizador basado en costos} enumera planes, estima el costo de cada uno a partir de estadísticas y se queda con el más barato. Un \emph{orden interesante}\index{orden interesante} es un orden de ordenación de un resultado intermedio que un operador posterior puede aprovechar, como el orden sobre una columna de reunión que necesita una posterior \omterm{def:b3:query-optimisation:joins}{reunión por ordenación y mezcla}.
+\end{definition}
+
+Para $n$ relaciones hay $n!$ órdenes de profundidad izquierda y $(2n - 2)!/(n - 1)!$ árboles de reunión de cualquier forma (\cref{exo:b3:query-optimisation:8}): 720 y 30\,240 para seis relaciones. Patricia Selinger y sus colaboradores describieron en 1979 la programación dinámica que sigue. % ledger: b3:selinger-1979
+El \omterm{def:b3:query-optimisation:search}{plan de profundidad izquierda} más barato para un conjunto $S$ de relaciones termina uniendo algún $r \in S$ a un plan para $S \setminus \{r\}$, y ese plan puede ser perfectamente el más barato para $S \setminus \{r\}$: así, los mejores planes se calculan para conjuntos de tamaño creciente, cada uno a partir de los mejores planes de los conjuntos de un tamaño menos. Se omiten los planes que unirían dos relaciones sin ninguna condición entre ellas, un producto cartesiano.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/selinger.py}{17}{46}{Programación dinámica sobre conjuntos de relaciones; cada reunión se costea como una \omterm{def:b3:query-optimisation:joins}{reunión por hashing} y como una \omterm{def:b3:query-optimisation:joins}{reunión por ordenación y mezcla}.}\label{lst:b3:query-optimisation:selinger}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/selinger.txt}{Consultas en cadena y en estrella sobre relaciones generadas: unas pocas docenas de planes costeados en lugar de $n!$ órdenes.}\label{out:b3:query-optimisation:selinger}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1cm, y=1.1cm, on/.style={draw, fill=omDef!12, inner sep=2pt, rounded corners=2pt}, off/.style={draw=black!35, text=black!45, inner sep=2pt, rounded corners=2pt}]
+  \foreach \s/\x in {1/1.5, 2/3.5, 3/5.5, 4/7.5} { \node[on] (n\s) at (\x, 0) {\s}; }
+  \node[on] (n12) at (2.5, 1.2) {12}; \node[on] (n23) at (4.5, 1.2) {23}; \node[on] (n34) at (6.5, 1.2) {34};
+  \node[on] (n123) at (3.5, 2.4) {123}; \node[on] (n234) at (5.5, 2.4) {234};
+  \node[on] (n1234) at (4.5, 3.6) {1234};
+  \foreach \a/\b in {1/12, 2/12, 2/23, 3/23, 3/34, 4/34, 12/123, 23/123, 23/234, 34/234, 123/1234, 234/1234} { \draw[omDef] (n\a) -- (n\b); }
+  \draw[black!30, dashed] (8.4, -0.3) -- (8.4, 3.9);
+  \node[off] at (9.2, 1.2) {13}; \node[off] at (10.1, 1.2) {14}; \node[off] at (11.0, 1.2) {24};
+  \node[off] at (9.6, 2.4) {124}; \node[off] at (10.7, 2.4) {134};
+  \node[font=\scriptsize, black!55] at (10.1, 3.6) {omitido};
+\end{tikzpicture}
+\par\smallskip{\small Los conjuntos de relaciones de una consulta en cadena $R_1 - R_2 - R_3 - R_4$. La programación dinámica rellena los conjuntos sombreados de abajo arriba; los grises, a la derecha, necesitarían un producto cartesiano y se omiten. Cada línea es una reunión que se costea.}
+\end{omfigure}
+
+El programa guarda un plan por conjunto. Ahí entran los órdenes interesantes: un plan para $\{R_1, R_2\}$ que cuesta un poco más pero deja su resultado ordenado por la siguiente columna de reunión puede abaratar el plan completo. Un optimizador puede guardar, para cada conjunto, el plan más barato para cada \omterm{def:b3:query-optimisation:search}{orden interesante} además del más barato en total; el \cref{exo:b3:query-optimisation:12} añade esto y encuentra una consulta en la que resulta rentable. Los optimizadores para muchas relaciones, donde incluso los subconjuntos son demasiados, recurren a heurísticas voraces: unir a continuación la relación que da el resultado intermedio más pequeño.
+
+\section{Lectura de los planes de SQLite}\label{sec:b3:query-optimisation:sqlite}
+
+SQLite implementa cada reunión como exploraciones anidadas, y \code{EXPLAIN QUERY PLAN} imprime una línea por bucle, empezando por el más externo. % ledger: b3:sqlite-nested
+Su optimizador elige el orden de los bucles y el \omterm{def:b3:query-optimisation:plan}{camino de acceso} de cada uno: una exploración, una búsqueda por rowid o una búsqueda a través de un índice. \code{ANALYZE} reúne estadísticas de las tablas e índices en tablas internas que el planificador lee; nunca es obligatorio, pero puede cambiar los planes. % ledger: b3:sqlite-analyze
+La tabla \code{sqlite_stat1} tiene una fila por índice: el número aproximado de filas y, después, el número medio de filas que comparten un valor de la primera columna; una fila sin índice guarda el recuento de filas de la tabla. % ledger: b3:sqlite-stat1
+
+\omoutput[1-31]{code/bachelor-3/22-query-optimisation/outputs/plans.txt}{El informe de préstamos vencidos y un recuento de préstamos por persona en la biblioteca del pueblo: cada reunión es un bucle, y cada bucle interno busca por rowid.}\label{out:b3:query-optimisation:plans}
+
+\omoutput[33-77]{code/bachelor-3/22-query-optimisation/outputs/plans.txt}{El mismo recuento tras un índice sobre \code{loans.member_id}, y luego tras \code{ANALYZE}: con las estadísticas, el bucle externo pasa a los 60 socios, y cada uno busca unos 7 préstamos en el índice.}\label{out:b3:query-optimisation:analyze}
+
+Sin estadísticas, SQLite explora los préstamos y busca el socio y la persona de cada préstamo por rowid: los bucles internos son reuniones por bucles anidados indexadas sobre claves primarias. El índice sobre \code{member_id} solo cambia, al principio, la exploración de los préstamos por una exploración del índice, más pequeño, que cubre la consulta. Una vez que \code{ANALYZE} ha registrado que el índice contiene 400 filas, unas 7 por socio, el planificador invierte los bucles: 60 socios en el exterior, cada uno con una búsqueda en el índice. Las estadísticas cambian el plan, no el resultado.
+
+\section{Ejercicios}\label{sec:b3:query-optimisation:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:1}
+$R$ tiene 2\,000 páginas y $S$ 300 páginas. Con 52 páginas de búfer, ¿cuánto cuesta una \omterm{def:b3:query-optimisation:joins}{reunión por bucles anidados por bloques} con $R$ en el exterior, y cuánto con $S$ en el exterior? ¿Cuál debería ser, en general, la relación externa?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:2}
+Calcúlense las pasadas y las E/S de página que necesita la \omterm{def:b3:query-optimisation:sort}{ordenación externa por mezcla} para 5\,000 páginas con 11 páginas de búfer, y con 101. ¿Cuál es el archivo más grande que se ordena en dos pasadas con 11 páginas?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:3}
+A partir de los histogramas de la \cref{out:b3:query-optimisation:histogram}, calcúlense a mano las dos estimaciones del número de días secos. ¿Qué suposición de la \cref{def:b3:query-optimisation:estimates} hace que la estimación del histograma de anchura equitativa sea tan baja?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:4}
+\code{exercises/ex4_plan.sql} lista los libros de misterio con sus préstamos, antes y después de un índice sobre \code{loans.book_id}. Prevéanse los dos planes de SQLite y luego ejecútese.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:5}
+\code{exercises/ex5_hash.py} construye siempre su tabla de hash sobre su primera entrada. Sus resultados son correctos. Únase una relación de 20 páginas con una de 5, con 8 páginas de búfer, y cuéntense sus E/S frente a una reunión que construya sobre la entrada más pequeña. Explíquese la diferencia y corríjase.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:6}
+Escríbase \code{sort_merge_dup}, una \omterm{def:b3:query-optimisation:joins}{reunión por ordenación y mezcla} para columnas de reunión con duplicados en ambos lados, de modo que cada tupla de un grupo de claves iguales en $R$ se encuentre con cada tupla del grupo correspondiente en $S$. Se prueba contra el bucle anidado sobre relaciones aleatorias.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:7}
+Demuéstrese que una proyección puede empujarse a través de una reunión, $\pi_L(E_1 \bowtie_\theta E_2) = \pi_L(\pi_{L_1}(E_1) \bowtie_\theta \pi_{L_2}(E_2))$, donde $L_i$ es el conjunto de columnas de $E_i$ que aparecen en $L$ o en $\theta$. ¿Por qué $L_i$ debe contener las columnas de $\theta$?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:8}
+Muéstrese que hay $n!$ órdenes de reunión de profundidad izquierda de $n$ relaciones y $(2n - 2)!/(n - 1)!$ árboles de reunión de cualquier forma, considerando ordenadas las dos entradas de cada reunión. ¿Cuántos órdenes de profundidad izquierda evitan productos cartesianos en una consulta en cadena de $n$ relaciones?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:9}
+Estímese el número de pares de préstamos hechos por el mismo socio, una reunión de los préstamos consigo mismos sobre \code{member_id}, a partir de los 400 préstamos y los 60 socios, y luego cuéntese con los datos del pueblo. Demuéstrese que, para una reunión de una relación consigo misma sobre una columna, la estimación de la \cref{sec:b3:query-optimisation:estimates} nunca es demasiado alta.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:query-optimisation:10}
+Demuéstrese que la \omterm{def:b3:query-optimisation:joins}{reunión por hashing} de Grace lee y escribe $3(M + N)$ páginas cuando cada cubeta de la entrada más pequeña cabe en $B - 2$ páginas, y que, con un hash uniforme, esto se cumple cuando $\min(M, N) \le (B-1)(B-2)$. ¿Cuánto cuesta una ronda más de particionado cuando no se cumple?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:query-optimisation:11}
+En \code{exercises/ex11_twocol.py}, compárese, para cuatro pares de meses, el número real de préstamos salidos antes de un mes y que vencen antes de otro con la estimación bajo independencia; después, constrúyase un estadístico de dos columnas que cuente los préstamos por (mes de salida, mes de vencimiento) y estímese de nuevo. ¿Cuándo es exacta la estimación de dos columnas, y cuánto cuesta almacenarla?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:query-optimisation:12}
+Amplíese \code{best_plan} para guardar, para cada conjunto de relaciones, el plan más barato para cada orden de su salida. Encuéntrese, para cuatro relaciones de 50 tuplas unidas en cadena por una columna, el plan que ahora elige y el que elegía antes. Demuéstrese que la búsqueda ampliada encuentra el \omterm{def:b3:query-optimisation:search}{plan de profundidad izquierda} más barato bajo el modelo de costos.
+\end{exercise}
+
+\section{Problema de fin de semana}\label{sec:b3:query-optimisation:problem}
+
+\begin{problem}[{Problema de fin de semana --- El informe de préstamos vencidos}]\label{pb:b3:query-optimisation:1}
+Cada semana la biblioteca imprime sus préstamos atrasados, con el título de cada libro y el nombre del prestatario: una reunión de cuatro tablas y una condición, \emph{atrasado}, verdadera cuando un libro se devolvió después de su fecha de vencimiento o sigue fuera. Con diez tuplas por página, las tablas ocupan 40, 8, 6 y 12 páginas, y hay 5 páginas de búfer libres. Este problema planifica el informe de tres maneras, calcula los costos de los planes mediante fórmulas, los ejecuta y compara el resultado con la elección de Selinger y con la de SQLite.
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/overdue.py}{21}{43}{Tres planes físicos; cada resultado intermedio se escribe y luego se vuelve a leer.}\label{lst:b3:query-optimisation:overdue}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/overdue.txt}{Los tres planes contados y el plan elegido por \code{selinger.py} con su costo en su propio modelo.}\label{out:b3:query-optimisation:overdue}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- La consulta.}
+\begin{enumerate}
+  \item Escríbase el informe en álgebra relacional, con la selección al final.
+  \item ¿A qué tabla puede bajarse \emph{atrasado}, y por qué teorema?
+  \item ¿Por qué no puede bajarse a los libros, a los socios o a las personas?
+  \item Dibújese el grafo de la consulta, un nodo por tabla y una arista por condición de reunión. ¿Qué forma tiene?
+  \item ¿Cuántos órdenes de profundidad izquierda tienen cuatro relaciones, y cuántos evitan aquí un producto cartesiano?
+  \item ¿Por qué la proyección sobre título, nombre y fecha de vencimiento no baja por debajo de las reuniones completa?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- Costos mediante fórmulas.}
+\begin{enumerate}[resume]
+  \item El plan A une con bucles anidados por bloques en el orden de la consulta y selecciona al final. Calcúlense sus lecturas y escrituras, teniendo cada resultado de reunión 400 tuplas.
+  \item El plan C selecciona primero, escribiendo 109 tuplas, y después une mediante reuniones por bucles anidados indexadas sobre las tres claves primarias, cuyos índices tienen altura 1. Calcúlense sus lecturas y escrituras.
+  \item El plan B selecciona primero y después une personas con socios, el resultado con los préstamos atrasados y el de estos con los libros, todo mediante reuniones por hashing de Grace. Calcúlese su costo mediante la fórmula, teniendo los resultados intermedios 60 y 109 tuplas.
+  \item ¿Por qué el plan C, el plan con índices, es aquí el más caro?
+  \item ¿Cuánto costaría el plan C si las tres tablas pequeñas y sus índices permanecieran en el \omterm{def:b3:database-storage:buffer}{grupo de búferes}?
+  \item ¿Qué plan elegiría para esta base de datos, y cuál si los préstamos tuvieran un millón de filas y el 1\,\% estuviera atrasado?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- Medidos.}
+\begin{enumerate}[resume]
+  \item Compárense las lecturas y escrituras contadas del plan A con la pregunta~7.
+  \item Compárense las del plan C con la pregunta~8.
+  \item El plan B cuenta 244 E/S de páginas frente a la fórmula de la pregunta~9. ¿De dónde salen las páginas adicionales?
+  \item Los tres planes devuelven las mismas 109 filas. ¿Qué teoremas lo garantizan?
+  \item ¿Cuántas lecturas de páginas gasta el plan A en reunir préstamos que no están atrasados?
+  \item ¿Cómo cambiaría la canalización, pasando las tuplas de reunión en reunión sin escribirlas, los planes A y B?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Los optimizadores.}
+\begin{enumerate}[resume]
+  \item \code{selinger.py} elige el orden del plan B. ¿Por qué su costo según el modelo, de 162, difiere de las 244 contadas?
+  \item ¿Por qué parte de las personas y los socios y no de los préstamos atrasados?
+  \item ¿Cuál de los tres planes es el de SQLite, en la \cref{out:b3:query-optimisation:plans}?
+  \item ¿Por qué ese plan es una buena elección para SQLite, aunque sea el peor en el recuento de este capítulo?
+  \item ¿Qué le dijo \code{ANALYZE} a SQLite en la \cref{out:b3:query-optimisation:analyze}, y por qué cambió el plan?
+  \item En resumen: ¿cuánto cuesta el plan elegido frente al plan tal como está escrito, y cuántos planes examinó el optimizador?
+\end{enumerate}
+\end{problem}

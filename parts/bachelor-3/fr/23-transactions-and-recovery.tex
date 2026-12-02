@@ -1,0 +1,329 @@
+\chapter{Contrôle de concurrence et reprise sur panne}\label{ch:b3:transactions-and-recovery}
+
+Une base de données promet à chaque transaction deux choses qu'elle ne peut pas constater~: que les autres transactions exécutées en même temps ne la perturbent pas, et qu'une panne survenant à n'importe quel instant ne fait perdre aucun de ses commits et ne conserve rien de ce qu'elle n'a pas validé. Ce chapitre construit ces deux promesses. Un ordonnancement de lectures et d'écritures entrelacées est jugé à l'aide d'un graphe~; le \omterm{def:b3:transactions-and-recovery:2pl}{verrouillage à deux phases} fait réussir le test à tout ordonnancement, au prix d'attentes et d'\omterm{def:b3:concurrency:deadlock}{interblocages}~; le \omterm{def:b3:transactions-and-recovery:mvcc}{contrôle de concurrence multiversion} évite la plupart des attentes et laisse passer une anomalie, que les deux médecins de la clinique de Brenmoor rencontrent à la fin du chapitre. On observe ensuite SQLite accomplir tout cela avec deux connexions, puis une mini base de données dotée d'un \omterm{def:b3:transactions-and-recovery:wal}{journal à écriture anticipée} est plantée après chacune des écritures qu'elle effectue sur son disque, et récupérée à chaque fois.
+
+\begin{recall}
+Une transaction est une suite de lectures et d'écritures que la base de données exécute comme une unité~: elle se termine par un commit, qui rend ses modifications permanentes, ou par une annulation, qui les défait. ACID désigne ses quatre garanties~: atomicité, cohérence, isolation et durabilité. Un ordonnancement entrelace les opérations de plusieurs transactions. Les anomalies qu'un entrelacement peut faire apparaître sont la lecture sale, la lecture non reproductible, la lecture fantôme, la mise à jour perdue et l'anomalie d'écriture biaisée~; un niveau d'isolation désigne les anomalies qu'une base de données exclut (livre~2). Un ensemble de threads est en \omterm{def:b3:concurrency:deadlock}{interblocage} lorsque chacun attend quelque chose que seul un autre thread de cet ensemble peut fournir (voir la \cref{def:b3:concurrency:deadlock}). Un graphe orienté admet un ordre topologique, qui place l'extrémité de départ de chaque arête avant son extrémité d'arrivée, exactement lorsqu'il ne contient aucun cycle (livre~1).
+\end{recall}
+
+\section{Ordonnancements et sérialisabilité}\label{sec:b3:transactions-and-recovery:schedules}
+
+Un ordonnancement s'écrit comme une liste d'opérations~: $R_1(A)$ est une lecture de la donnée $A$ par la transaction $T_1$, $W_2(A)$ une écriture de celle-ci par $T_2$. Un ordonnancement est en série lorsque les transactions s'exécutent l'une après l'autre, sans entrelacement. Les \omterm{def:b3:transactions-and-recovery:schedule}{ordonnancements en série} sont corrects par définition, puisque chaque transaction seule maintient la base de données cohérente~; la question est de savoir quels ordonnancements entrelacés valent un \omterm{def:b3:transactions-and-recovery:schedule}{ordonnancement en série}.
+
+\begin{definition}[Opérations en conflit, sérialisabilité par conflits, graphe de précédence, sérialisabilité par vues, ordonnancement en série]\label{def:b3:transactions-and-recovery:schedule}
+Un \emph{ordonnancement en série}\index{ordonnancement en série} est un ordonnancement dans lequel les opérations de chaque transaction sont consécutives. Deux opérations sont des \emph{opérations en conflit}\index{opérations en conflit} lorsqu'elles appartiennent à des transactions différentes, portent sur une même donnée et qu'au moins l'une d'elles est une écriture. Deux ordonnancements des mêmes opérations sont équivalents par conflits lorsque chaque couple d'opérations en conflit apparaît dans le même ordre dans les deux. Un ordonnancement possède la \emph{sérialisabilité par conflits}\index{sérialisabilité par conflits} lorsqu'il est équivalent par conflits à un ordonnancement en série. Son \emph{graphe de précédence}\index{graphe de précédence} possède un sommet par transaction et une arête $T_i \to T_j$ chaque fois qu'une opération de $T_i$ est en conflit avec une opération ultérieure de $T_j$. La \emph{sérialisabilité par vues}\index{sérialisabilité par vues} est la propriété, plus faible, d'être équivalent par vues à un ordonnancement en série~: chaque lecture lit la valeur écrite par la même écriture dans les deux ordonnancements, et chaque donnée a la même dernière écriture.
+\end{definition}
+
+Échanger deux opérations voisines qui ne sont pas en conflit ne modifie rien de ce qu'une transaction peut observer~: deux lectures voient les mêmes valeurs dans l'un ou l'autre ordre, et des opérations sur des données différentes sont indépendantes. Les ordonnancements équivalents par conflits sont exactement ceux que de tels échanges permettent de transformer les uns en les autres, ce qui explique qu'ils laissent la base de données dans le même état.
+
+\begin{theorem}[Le test du graphe de précédence]\label{thm:b3:transactions-and-recovery:precedence}
+Un ordonnancement possède la \omterm{def:b3:transactions-and-recovery:schedule}{sérialisabilité par conflits} si et seulement si son \omterm{def:b3:transactions-and-recovery:schedule}{graphe de précédence} ne contient aucun cycle. Lorsqu'il n'en contient aucun, tout ordre topologique du graphe est l'ordre d'un \omterm{def:b3:transactions-and-recovery:schedule}{ordonnancement en série} équivalent par conflits à lui.
+\end{theorem}
+
+\begin{proof}
+Supposons que l'ordonnancement $S$ soit équivalent par conflits à l'\omterm{def:b3:transactions-and-recovery:schedule}{ordonnancement en série} $S'$. Une arête $T_i \to T_j$ provient d'\omterm{def:b3:transactions-and-recovery:schedule}{opérations en conflit} $p$ de $T_i$ et $q$ de $T_j$, avec $p$ avant $q$ dans $S$, donc dans $S'$, où toutes les opérations de $T_i$ précèdent alors toutes les opérations de $T_j$. Ainsi toute arête va vers l'avant dans l'ordre de $S'$, et un cycle $T_{i_1} \to \cdots \to T_{i_1}$ placerait $T_{i_1}$ avant lui-même.
+
+Réciproquement, supposons le graphe sans cycle et prenons un ordre topologique de celui-ci~; soit $S'$ l'ordonnancement qui exécute les transactions en série dans cet ordre, chacune avec ses opérations dans leur ordre de $S$. Les deux ordonnancements ont les mêmes opérations. Soient $p$ de $T_i$ et $q$ de $T_j$ en conflit, avec $p$ avant $q$ dans $S$. Alors $T_i \to T_j$ est une arête, $T_i$ vient avant $T_j$ dans l'ordre topologique, et $p$ précède $q$ dans $S'$. Chaque paire en conflit est donc ordonnée de la même manière, et $S'$ est équivalent par conflits à $S$.
+\end{proof}
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/schedules.py}{16}{42}{Le test de conflit, le \omterm{def:b3:transactions-and-recovery:schedule}{graphe de précédence}, et un ordre en série obtenu en retirant à répétition une transaction qui n'a plus de prédécesseur.}\label{lst:b3:transactions-and-recovery:schedules}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/schedules.txt}{Six ordonnancements jugés par leurs graphes, et les 70 entrelacements de deux transactions qui lisent et écrivent chacune $A$, puis $B$~: seuls 12 réussissent.}\label{out:b3:transactions-and-recovery:schedules}
+
+L'ordonnancement \emph{entrelacé} réussit~: $T_2$ ne touche à $A$ qu'après que $T_1$ en a fini avec elle, et il en va de même pour $B$. L'ordonnancement de la \emph{mise à jour perdue} échoue~: les deux lisent $A$ avant que l'une ou l'autre n'écrive, si bien que chaque écriture efface le travail de l'autre, et le graphe montre les deux arêtes. L'ordonnancement \emph{à trois} échoue avec un cycle passant par les trois transactions, représenté ci-dessous, bien qu'aucune paire de transactions ne soit seule dans un cycle.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, node distance=2.6cm, tx/.style={draw, circle, minimum size=0.9cm, fill=omDef!12}]
+  \node[tx] (t1) at (90:1.6) {$T_1$};
+  \node[tx] (t2) at (330:1.6) {$T_2$};
+  \node[tx] (t3) at (210:1.6) {$T_3$};
+  \draw[-{Stealth}, thick] (t1) to[bend left=18] node[right, align=left] {$R_1(A)$ puis $W_2(A)$} (t2);
+  \draw[-{Stealth}, thick] (t2) to[bend left=18] node[below=3pt] {$R_2(B)$ puis $W_3(B)$} (t3);
+  \draw[-{Stealth}, thick] (t3) to[bend left=18] node[left, align=right] {$R_3(C)$ puis $W_1(C)$} (t1);
+\end{tikzpicture}
+\par\smallskip{\small Le \omterm{def:b3:transactions-and-recovery:schedule}{graphe de précédence} de l'ordonnancement $R_1(A)\,W_2(A)\,R_2(B)\,W_3(B)\,R_3(C)\,W_1(C)$. Chaque arête est étiquetée par le conflit qui la crée. Le cycle signifie qu'aucun ordre en série ne présente les mêmes conflits~: $T_1$ devrait précéder $T_2$, $T_2$ précéder $T_3$ et $T_3$ précéder $T_1$.}
+\end{omfigure}
+
+Le dernier ordonnancement, \emph{écritures aveugles}, échoue aussi au test, mais il possède la \omterm{def:b3:transactions-and-recovery:schedule}{sérialisabilité par vues}~: aucune transaction ne lit, et $T_3$ écrit en dernier les deux données, comme dans l'ordre en série $T_1, T_2, T_3$. La \omterm{def:b3:transactions-and-recovery:schedule}{sérialisabilité par vues} accepte davantage d'ordonnancements, celui-ci compris~; le chapitre ne fait que le signaler, et l'exercice~\ref{exo:b3:transactions-and-recovery:7} traite cet exemple.
+
+\section{Verrouillage à deux phases}\label{sec:b3:transactions-and-recovery:2pl}
+
+Un ordonnanceur ne doit produire que des ordonnancements sérialisables, sans connaître à l'avance ce que fera chaque transaction. Les verrous lui en donnent les moyens~: une lecture prend un verrou partagé sur sa donnée, que d'autres lecteurs peuvent partager~; une écriture prend un verrou exclusif, que personne d'autre ne peut détenir~; une transaction qui demande un verrou en conflit avec un verrou détenu attend.
+
+\begin{definition}[Verrouillage à deux phases, verrouillage à deux phases strict, annulation en cascade, exécution recouvrable]\label{def:b3:transactions-and-recovery:2pl}
+Une transaction suit le \emph{verrouillage à deux phases}\index{verrouillage à deux phases} lorsqu'elle acquiert tous ses verrous avant d'en libérer un seul~: une phase de croissance, puis une phase de décroissance. Le moment de sa dernière acquisition est son \emph{point de verrouillage}. Avec le \emph{verrouillage à deux phases strict}\index{verrouillage à deux phases strict}, elle conserve aussi ses verrous exclusifs jusqu'à son commit ou son annulation~; l'ordonnanceur de ce chapitre conserve tous ses verrous jusque-là. Une \emph{annulation en cascade}\index{annulation en cascade} est l'annulation imposée d'une transaction parce qu'elle a lu une valeur écrite par une transaction annulée par la suite. Une \emph{exécution recouvrable}\index{exécution recouvrable} est un ordonnancement dans lequel chaque transaction ne fait son commit qu'après que toutes les transactions dont elle a lu les écritures ont été validées.
+\end{definition}
+
+La règle remonte à Eswaran, Gray, Lorie et Traiger en 1976~: leur article définit la transaction et l'ordonnancement, et montre que la cohérence exige qu'une transaction ne demande plus aucun verrou après en avoir libéré un. % ledger: b3:eswaran-1976, b3:eswaran-2pl
+
+\begin{theorem}[Le verrouillage à deux phases donne la sérialisabilité par conflits]\label{thm:b3:transactions-and-recovery:2pl}
+Si chaque transaction suit le \omterm{def:b3:transactions-and-recovery:2pl}{verrouillage à deux phases}, l'ordonnancement des transactions validées possède la \omterm{def:b3:transactions-and-recovery:schedule}{sérialisabilité par conflits}, et l'ordre de leurs points de verrouillage est un ordre en série équivalent par conflits.
+\end{theorem}
+
+\begin{proof}
+Soit $T_i \to T_j$ une arête du \omterm{def:b3:transactions-and-recovery:schedule}{graphe de précédence}~: une opération $p$ de $T_i$ sur une donnée $x$ est en conflit avec une opération ultérieure $q$ de $T_j$ sur $x$. Au moins l'une des deux est une écriture, donc les deux verrous sur $x$ sont incompatibles, et $T_j$ n'obtient son verrou qu'après que $T_i$ a libéré le sien (un verrou partagé promu en verrou exclusif compte comme une acquisition). Notons $\ell_i$ et $\ell_j$ les points de verrouillage. Par le \omterm{def:b3:transactions-and-recovery:2pl}{verrouillage à deux phases}, $T_i$ ne libère rien avant $\ell_i$, donc $\ell_i \le$ la libération du verrou de $T_i$ sur $x$ $<$ l'acquisition du verrou de $T_j$ sur $x \le \ell_j$. Toute arête va ainsi d'un point de verrouillage vers un point de verrouillage strictement postérieur, donc le graphe n'a pas de cycle, et lister les transactions selon leur point de verrouillage est un ordre topologique. Le \Cref{thm:b3:transactions-and-recovery:precedence} conclut.
+\end{proof}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=0.55cm, y=0.45cm]
+  \draw[-{Stealth}] (0,0) -- (11,0) node[below left] {temps};
+  \draw[-{Stealth}] (0,0) -- (0,5.2) node[above] {verrous détenus};
+  \node[above] at (5.5,6.0) {verrouillage à deux phases};
+  \begin{scope}[xshift=7.15cm]
+    \draw[-{Stealth}] (0,0) -- (11,0) node[below left] {temps};
+    \draw[-{Stealth}] (0,0) -- (0,5.2) node[above] {verrous détenus};
+    \node[above] at (5.5,6.0) {verrouillage à deux phases strict};
+  \end{scope}
+  \draw[omDef, very thick] (0,0) -- (1,0) -- (1,1) -- (2.5,1) -- (2.5,2) -- (4,2) -- (4,3) -- (5,3) -- (5,4) -- (6,4) -- (6,3) -- (7.2,3) -- (7.2,2) -- (8.3,2) -- (8.3,1) -- (9.2,1) -- (9.2,0) -- (10,0);
+  \draw[dashed] (6,0) -- (6,4.6) node[above, font=\scriptsize] {point de verrouillage};
+  \node[font=\scriptsize] at (3,4.4) {croissance};
+  \node[font=\scriptsize] at (8.6,3.4) {décroissance};
+  \begin{scope}[xshift=7.15cm]
+    \draw[omThm, very thick] (0,0) -- (1,0) -- (1,1) -- (2.5,1) -- (2.5,2) -- (4,2) -- (4,3) -- (5,3) -- (5,4) -- (9.2,4) -- (9.2,0) -- (10,0);
+    \draw[dashed] (9.2,0) -- (9.2,4.6) node[above, font=\scriptsize] {commit};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Verrous détenus par une transaction au fil du temps. Avec le \omterm{def:b3:transactions-and-recovery:2pl}{verrouillage à deux phases}, leur nombre ne fait que croître jusqu'au point de verrouillage, puis que décroître. Le \omterm{def:b3:transactions-and-recovery:2pl}{verrouillage à deux phases strict} conserve chaque verrou jusqu'au commit et les relâche tous d'un coup, si bien qu'aucune autre transaction ne lit jamais une valeur qui pourrait encore être annulée.}
+\end{omfigure}
+
+Libérer les verrous tôt, comme à gauche, permet à une autre transaction de lire une écriture de $T_i$ avant que $T_i$ ne fasse son commit~; si $T_i$ est ensuite annulée, le lecteur doit aussi être annulé, c'est une \omterm{def:b3:transactions-and-recovery:2pl}{annulation en cascade}, et si le lecteur a déjà fait son commit, l'ordonnancement n'est même pas recouvrable. Le \omterm{def:b3:transactions-and-recovery:2pl}{verrouillage à deux phases strict} exclut ces deux situations (l'exercice~\ref{exo:b3:transactions-and-recovery:9}), et c'est pourquoi les bases de données l'utilisent. L'ordonnanceur ci-dessous exécute des transactions écrites sous forme de programmes, dans un ordre donné pas à pas, et affiche ce que fait chaque demande de verrou.
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/twopl.py}{20}{52}{Les deux décisions du gestionnaire de verrous~: qui bloque une demande, et ce que fait une étape. Un commit libère tout d'un coup~: le \omterm{def:b3:transactions-and-recovery:2pl}{verrouillage à deux phases strict}.}\label{lst:b3:transactions-and-recovery:twopl}
+
+L'attente fait naître le danger du \cref{ch:b3:concurrency}~: deux transactions détiennent chacune un verrou que l'autre veut.
+
+\begin{definition}[Graphe d'attente, blesser--attendre, attendre--mourir]\label{def:b3:transactions-and-recovery:deadlock}
+Le \emph{graphe d'attente}\index{graphe d'attente} possède un sommet par transaction active et une arête $T_i \to T_j$ lorsque $T_i$ attend un verrou que $T_j$ détient~; avec un verrou par demande, les transactions sont en \omterm{def:b3:concurrency:deadlock}{interblocage} exactement lorsque le graphe contient un cycle. Deux schémas empêchent au contraire les cycles, en donnant à chaque transaction une estampille temporelle à son démarrage, d'autant plus petite qu'elle est ancienne, conservée lorsqu'elle redémarre. Sous \emph{attendre--mourir}\index{attendre--mourir}, une transaction plus ancienne qui demande un verrou détenu par une plus jeune attend, et une plus jeune qui demande un verrou détenu par une plus ancienne est annulée (elle meurt). Sous \emph{blesser--attendre}\index{blesser--attendre}, une transaction plus ancienne qui demande un verrou détenu par une plus jeune annule cette dernière (elle la blesse), et une plus jeune qui demande attend.
+\end{definition}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/twopl.txt}{Trois exécutions. Sans données partagées, rien n'attend~; quand $T_2$ veut $A$, elle attend le commit de $T_1$~; quand chacune détient ce dont l'autre a besoin, le cycle est trouvé et la transaction la plus jeune est annulée.}\label{out:b3:transactions-and-recovery:twopl}
+
+L'ordonnanceur cherche un cycle à chaque fois qu'une transaction commence à attendre, en suivant les arêtes à partir d'elle, et annule la transaction la plus jeune du cycle~; un système réel la relancerait. Un délai d'expiration est l'autre réponse~: il ne demande pas de graphe, mais il annule aussi les transactions qui n'étaient que lentes.
+
+\section{Contrôle de concurrence multiversion}\label{sec:b3:transactions-and-recovery:mvcc}
+
+Avec le verrouillage, un lecteur attend un écrivain, et un écrivain attend un lecteur. Si la base de données conserve l'ancienne valeur lorsqu'elle en écrit une nouvelle, un lecteur peut lire l'ancienne valeur et personne n'attend.
+
+\begin{definition}[Contrôle de concurrence multiversion, isolation par instantané, isolation par instantané sérialisable]\label{def:b3:transactions-and-recovery:mvcc}
+Dans le cadre du \emph{contrôle de concurrence multiversion}\index{contrôle de concurrence multiversion}, chaque donnée conserve plusieurs versions, chacune étiquetée par l'estampille de commit de la transaction qui l'a écrite. Avec l'\emph{isolation par instantané}\index{isolation par instantané}, une transaction lit, pour chaque donnée, la version la plus récente validée avant son démarrage, ainsi que ses propres écritures~; deux transactions sont concurrentes lorsque chacune démarre avant que l'autre ne fasse son commit, et parmi deux transactions concurrentes qui écrivent la même donnée, c'est la seconde à faire son commit qui est annulée (le premier à faire son commit l'emporte). L'\emph{isolation par instantané sérialisable}\index{isolation par instantané sérialisable} ajoute, au moment du commit, une vérification qui annule une transaction placée dans une structure dangereuse~: une structure où elle a lu une donnée qu'une transaction concurrente écrit, et où elle a écrit une donnée qu'une transaction concurrente a lue.
+\end{definition}
+
+Une lecture par $T_i$ d'une version plus ancienne que celle qu'écrit une transaction concurrente $T_j$ est une \emph{antidépendance lecture--écriture} $T_i \to T_j$~: dans tout ordre série équivalent, $T_i$ doit passer en premier, puisqu'elle n'a pas vu l'écriture de $T_j$. L'\omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané} a été décrite pour la première fois par Berenson et ses coauteurs en 1995, puis implémentée par Oracle et Microsoft SQL Server. % ledger: b3:fekete-si-first, b3:berenson-1995
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/mvcc.py}{46}{61}{Commit sous l'\omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané}~: le premier à faire son commit l'emporte, puis, avec \code{ssi}, la vérification de structure dangereuse, puis les nouvelles versions.}\label{lst:b3:transactions-and-recovery:mvcc}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/mvcc.txt}{Deux transactions prennent chacune un exemplaire d'un livre~: le second commit est annulé. Deux médecins quittent chacun la garde parce qu'ils ont vu l'autre y rester~: les deux commits passent, et personne n'est plus de garde. L'\omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané sérialisable} en annule une.}\label{out:b3:transactions-and-recovery:mvcc}
+
+Les deux médecins illustrent une anomalie d'écriture biaisée. Chaque transaction lit les deux lignes, en écrit une autre, puis fait son commit~; aucune donnée n'est écrite par les deux, si bien que la règle du premier à faire son commit ne s'applique pas, et aucune transaction n'a vu une valeur qu'une autre n'avait pas encore validée. Le résultat est celui qu'aucun ordre série ne donne~: dans un ordre série, le second médecin aurait vu le premier quitter la garde.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1cm, y=1cm]
+  \draw[thick] (0,1.6) node[left] {$T_1$ (Alice)} -- (9.4,1.6);
+  \draw[thick] (0,0) node[left] {$T_2$ (Bob)} -- (9.4,0);
+  \foreach \y in {0,1.6} \fill[omDef] (0.3,\y) circle (2.5pt);
+  \node[above, font=\scriptsize] at (0.3,1.7) {instantané};
+  \node[below, font=\scriptsize] at (0.3,-0.1) {instantané};
+  \node[above, align=center, font=\scriptsize] at (2.2,1.7) {lit $A$, $B$~:\\ les deux de garde};
+  \node[below, align=center, font=\scriptsize] at (3.2,-0.1) {lit $A$, $B$~:\\ les deux de garde};
+  \node[above, font=\scriptsize] at (4.8,1.7) {écrit $A$ = off};
+  \node[below, font=\scriptsize] at (5.8,-0.1) {écrit $B$ = off};
+  \fill[omThm] (6.8,1.6) circle (2.5pt) node[above, font=\scriptsize] {commit};
+  \fill[omThm] (8.3,0) circle (2.5pt) node[below, font=\scriptsize] {commit};
+  \draw[-{Stealth}, dashed, omThm] (2.4,1.45) -- (5.7,0.15);
+  \draw[-{Stealth}, dashed, omThm] (3.2,0.15) -- (4.8,1.45);
+\end{tikzpicture}
+\par\smallskip{\small Anomalie d'écriture biaisée sous l'\omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané}. Chaque transaction lit l'instantané pris à son démarrage, donc aucune ne voit l'écriture de l'autre~; les données écrites sont différentes, donc les deux font leur commit. Les flèches en pointillés sont les deux antidépendances lecture--écriture, de la lecture par $T_1$ de $B$ vers l'écriture par $T_2$ de cette donnée, et de la lecture par $T_2$ de $A$ vers l'écriture par $T_1$~; une dans chaque sens, elles forment le cycle que l'\omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané sérialisable} recherche.}
+\end{omfigure}
+
+L'\omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané} exclut la mise à jour perdue, mais autorise l'anomalie d'écriture biaisée (l'\cref{exo:b3:transactions-and-recovery:12}). Fekete et ses coauteurs ont proposé en 2005 une théorie permettant de dire quand un programme peut s'exécuter de façon non sérialisable sous l'\omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané}, ainsi que des façons de modifier un programme pour qu'il ne le puisse pas~; Cahill, Röhm et Fekete ont montré en 2008 que l'écriture biaisée est empêchée en détectant et en annulant les triplets dangereux de transactions concurrentes, et leur méthode est devenue le niveau Serializable de PostgreSQL~9.1. % ledger: b3:fekete-2005, b3:fekete-theory, b3:cahill-2008, b3:cahill-dangerous, b3:ssi-postgres
+Le contrôle de \code{mvcc.py} est la forme la plus simple de l'idée~: au moment de son propre commit, une transaction qui a des antidépendances entrantes et sortantes parmi les transactions concurrentes est annulée. Cela annule plus souvent qu'il ne faut, et cela empêche l'écriture biaisée, mais ce n'est pas complet, puisqu'une transaction n'est vérifiée qu'une seule fois, au moment où elle fait son commit. L'anomalie en lecture seule de Fekete lui échappe. $T_2$ lit deux comptes, $X = 0$ et $Y = 0$~; $T_1$ dépose 20 sur $Y$ et fait son commit~; $T_3$ démarre~; $T_2$, qui n'a pas vu le dépôt, retire 10 de $X$ avec une pénalité de 1 et fait son commit, puisque personne n'a encore lu $X$~; $T_3$ lit $X = 0$ et $Y = 20$ et fait son commit. Le cycle $T_2 \to T_1 \to T_3 \to T_2$ comporte une arête écriture--lecture, et $T_2$, son pivot, avait fait son commit avant que son antidépendance entrante n'apparaisse~; aucun ordre série ne donne à $T_3$ la vue qu'elle a. La méthode de Cahill conserve les indicateurs des transactions validées et annule ici $T_3$. Un test du chapitre fait passer cette exécution dans \code{mvcc.py} et constate que les trois ont été validées.
+
+\section{Niveaux d'isolation en pratique}\label{sec:b3:transactions-and-recovery:isolation}
+
+Un niveau d'isolation désigne les anomalies qu'une base de données exclut (livre~2). Les niveaux correspondent aux mécanismes de ce chapitre. Le niveau read uncommitted ne prend aucun verrou de lecture. Le niveau read committed ne prend un verrou de lecture que pendant chaque lecture, ou lit un instantané pris à chaque instruction. Le niveau repeatable read garde ses verrous de lecture et d'écriture jusqu'à la fin de la transaction, mais ne verrouille pas les plages, si bien qu'une requête répétée peut rencontrer une ligne fantôme insérée entre-temps. % ledger: b3:repeatable-read-phantom
+Le niveau serializable exige davantage~: un verrou sur chaque ligne que peut couvrir une condition, y compris les lignes qui n'existent pas encore.
+
+\begin{definition}[Verrou de prédicat]\label{def:b3:transactions-and-recovery:isolation}
+Un \emph{verrou de prédicat}\index{verrou de prédicat} verrouille l'ensemble des lignes qui satisfont une condition, comme \code{member_id = 41}, plutôt que des lignes désignées par leur nom~: une insertion ou une mise à jour qui produit une ligne satisfaisant la condition entre en conflit avec le verrou. Verrouiller la plage de clés d'un index qui couvre la condition en est une forme moins coûteuse et plus grossière.
+\end{definition}
+
+Berenson et ses coauteurs ont critiqué les définitions de la norme SQL de 1992 à propos de l'\omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané}~: elle ne présente aucune des anomalies que la norme interdit, et pourtant elle n'est pas sérialisable. % ledger: b3:berenson-si
+Un niveau défini par une liste d'anomalies interdites est donc plus faible que ne le laisse penser son nom.
+
+SQLite exécute chaque transaction de façon sérialisable~: ce qu'une connexion modifie reste invisible aux autres tant qu'elle n'a pas fait son commit. % ledger: b3:sqlite-serializable
+Dans son mode par défaut rollback-journal, elle verrouille tout le fichier. Les lecteurs détiennent des verrous SHARED, en nombre quelconque à la fois~; un écrivain en devenir détient l'unique verrou RESERVED pendant qu'il prépare ses modifications en mémoire~; pour écrire le fichier au moment du commit, il a besoin du verrou EXCLUSIVE, et attend en PENDING que les lecteurs aient terminé. % ledger: b3:sqlite-locks
+Un simple \code{BEGIN} ne démarre rien avant le premier accès, alors que \code{BEGIN IMMEDIATE} démarre aussitôt une transaction d'écriture et échoue avec \code{SQLITE_BUSY} si une autre est active. % ledger: b3:sqlite-begin
+En mode WAL, un lecteur voit en revanche un instantané de la base de données telle qu'elle était au début de sa lecture~; les lecteurs ne bloquent pas l'écrivain, ni l'écrivain les lecteurs, mais il n'y a qu'un seul écrivain à la fois. % ledger: b3:sqlite-wal-snapshot
+Le script ci-dessous pilote deux connexions à un même fichier depuis un seul programme Python, pas à pas, avec un délai d'expiration de zéro~: une étape qui devrait attendre échoue aussitôt, et l'exécution est la même à chaque fois.
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/sqlite_isolation.py}{30}{44}{Les mêmes étapes dans les deux modes de journal~: A met à jour, B tente d'écrire puis lit, A fait son commit pendant que B lit.}\label{lst:b3:transactions-and-recovery:sqlite}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/sqlite_isolation.txt}{En mode rollback-journal, A ne peut pas faire son commit tant que B détient son verrou SHARED, et ne le fait qu'après la fin de B~; en mode WAL, A fait son commit aussitôt, et B continue de lire 3 dans son instantané jusqu'à sa fin.}\label{out:b3:transactions-and-recovery:sqlite}
+
+Certains invariants portent sur plusieurs lignes~: la bibliothèque autorise un membre à avoir au plus cinq livres empruntés en même temps. Chaque programme qui prête des livres pourrait le vérifier, mais la vérification est plus sûre dans la base de données, où aucun programme ne peut l'oublier.
+
+\begin{definition}[Déclencheur]\label{def:b3:transactions-and-recovery:trigger}
+Un \emph{déclencheur}\index{déclencheur} est une instruction stockée dans la base de données et exécutée automatiquement avant ou après chaque insertion, mise à jour ou suppression sur une table donnée, pour chaque ligne concernée~; il peut lire la ligne grâce à \code{NEW} et \code{OLD}, et annuler l'instruction qui l'a déclenché.
+\end{definition}
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/trigger.sql}{4}{9}{Un \omterm{def:b3:transactions-and-recovery:trigger}{déclencheur} qui refuse un sixième emprunt au même membre.}\label{lst:b3:transactions-and-recovery:trigger}
+
+\omoutput[1,18-40]{code/bachelor-3/23-transactions-and-recovery/outputs/trigger.txt}{Le membre 41 emprunte quatre livres, puis un cinquième~; le sixième est refusé, et le compte reste à cinq.}\label{out:b3:transactions-and-recovery:trigger}
+
+\code{RAISE(ABORT, ...)} termine l'instruction par une erreur, et la sixième ligne n'est pas insérée. % ledger: b3:sqlite-raise
+Le \omterm{def:b3:transactions-and-recovery:trigger}{déclencheur} ne préserve son invariant face aux emprunts concurrents que parce que SQLite est sérialisable~; sous l'\omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané}, deux emprunts comptés à partir du même instantané pourraient passer tous deux la vérification, soit de nouveau une anomalie d'écriture biaisée.
+
+\section{Journalisation à écriture anticipée et reprise sur panne}\label{sec:b3:transactions-and-recovery:recovery}
+
+La réserve de tampons du \cref{ch:b3:database-storage} écrit des pages lorsqu'elle a besoin de cadres, et non lorsque les transactions se terminent. Une page peut donc atteindre le disque avec des modifications d'une transaction qui n'a pas fait son commit (\emph{steal}), et les pages d'une transaction validée peuvent encore n'être qu'en mémoire (\emph{no force}). Après une panne, le disque contient un mélange, et un journal doit indiquer comment le réparer.
+
+\begin{definition}[Journal à écriture anticipée, enregistrement d'annulation, enregistrement de rétablissement, numéro de séquence du journal, point de contrôle]\label{def:b3:transactions-and-recovery:wal}
+Un \emph{journal à écriture anticipée}\index{journal à écriture anticipée} est un fichier en ajout seul d'enregistrements décrivant chaque modification, dont les enregistrements atteignent le disque avant les pages qu'ils décrivent. Chaque enregistrement possède un \emph{numéro de séquence du journal}\index{numéro de séquence du journal} (LSN), croissant le long du journal, et chaque page porte le LSN du dernier enregistrement qui lui a été appliqué, son LSN de page. Un enregistrement de mise à jour contient une partie \emph{enregistrement de rétablissement}\index{enregistrement de rétablissement}, la nouvelle valeur, pour répéter la modification, et une partie \emph{enregistrement d'annulation}\index{enregistrement d'annulation}, l'ancienne valeur, pour l'annuler~; un enregistrement de compensation, ou CLR, consigne une annulation déjà effectuée. Un \emph{point de contrôle}\index{point de contrôle} est un enregistrement des transactions actives avec leurs derniers LSN, et des \omterm{def:b3:database-storage:buffer}{pages modifiées} avec, pour chacune, le LSN de sa première modification pas encore sur le disque (son recLSN), à partir duquel la reprise peut commencer à lire.
+\end{definition}
+
+Deux règles rendent le journal suffisant. La règle WAL~: une page n'est écrite sur le disque qu'après chaque enregistrement de journal qui la décrit. La règle de commit~: une transaction est validée dès que son enregistrement de commit est sur le disque, si bien que le journal est vidé jusqu'à cet enregistrement avant que le commit ne rende la main. La reprise suit ensuite les trois passes d'ARIES, l'algorithme de Mohan, Haderle, Lindsay, Pirahesh et Schwarz publié en 1992, conçu pour steal et no force, et utilisé par IBM Db2 et Microsoft SQL Server. % ledger: b3:mohan-1992, b3:aries-principles
+
+\begin{definition}[Reprise ARIES]\label{def:b3:transactions-and-recovery:aries}
+\emph{Analyse} lit le journal à partir du dernier \omterm{def:b3:transactions-and-recovery:wal}{point de contrôle} et reconstruit la table des transactions actives au moment de la panne, les \emph{perdantes}, et la \omterm{def:b3:virtual-memory:paging}{table des pages} modifiées. \emph{Rétablissement} répète l'historique~: à partir du plus petit recLSN, il réapplique chaque mise à jour et chaque CLR dont le LSN de page montre qu'elle n'est pas encore sur sa page, y compris les enregistrements des perdantes. \emph{Annulation} annule les perdantes, du plus récent enregistrement au plus ancien, en écrivant un CLR pour chaque mise à jour qu'elle annule~; le \code{undo_next} du CLR désigne le prochain enregistrement à annuler, de sorte qu'un CLR rencontré plus tard ne soit jamais annulé deux fois.
+\end{definition}
+
+La mini-base de données de \code{minidb.py} compte huit données réparties sur quatre pages, une réserve de tampons qui fait steal et ne fait pas force, un journal vidé selon la règle WAL et au commit, une annulation avec des CLR, et des \omterm{def:b3:transactions-and-recovery:wal}{points de contrôle}. Chaque écriture sur son disque simulé, qu'il s'agisse d'un enregistrement de journal ou d'une page, est un événement après lequel le disque est copié~: une panne après cet événement laisse exactement cette copie.
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/minidb.py}{132}{166}{Annulation~: les enregistrements des perdantes, du plus récent au plus ancien, chaque mise à jour annulée et consignée comme CLR~; une panne pendant la reprise est injectée avant un CLR.}\label{lst:b3:transactions-and-recovery:undo}
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/crash_all.py}{10}{33}{La charge de travail~: cinq transactions, deux pages écrites par steal, un \omterm{def:b3:transactions-and-recovery:wal}{point de contrôle}, une annulation, deux commits~; $T_4$ et $T_5$ ne font jamais leur commit.}\label{lst:b3:transactions-and-recovery:workload}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/crash_all.txt}{Une panne après chacune des 23 écritures sur le disque, reprise à chaque fois~: toujours les écritures des transactions validées, et aucune autre. Avant la reprise, seuls les deux premiers disques étaient corrects. Une seconde panne pendant l'annulation, à chacun des 59 points, est elle aussi correctement reprise.}\label{out:b3:transactions-and-recovery:crash}
+
+\begin{theorem}[La reprise est correcte]\label{thm:b3:transactions-and-recovery:recovery}
+Supposons que les transactions gardent leurs verrous exclusifs jusqu'à la fin, comme sous \omterm{def:b3:transactions-and-recovery:2pl}{verrouillage à deux phases strict}, et que les règles WAL et de commit soient respectées. Après une panne à un instant quelconque, l'analyse, le rétablissement et l'annulation laissent chaque donnée avec la valeur de la dernière écriture qui lui a été faite par une transaction dont l'enregistrement de commit est sur le disque, ou sa valeur initiale s'il n'y en a aucune.
+\end{theorem}
+
+\begin{proof}
+\emph{Après le rétablissement, chaque page contient l'effet de chaque mise à jour durable et de chaque CLR durable, dans l'ordre du journal.} Une page sur le disque contient l'effet des enregistrements de LSN au plus égal à son LSN de page, tous durables par la règle WAL. Un enregistrement durable $r$ de la page $P$ qui n'est pas sur le disque a $\mathit{lsn}(r)$ au-dessus du LSN de page de $P$, donc $P$ était modifiée à partir de $r$~: soit $P$ figurait dans la \omterm{def:b3:virtual-memory:paging}{table des pages} modifiées du \omterm{def:b3:transactions-and-recovery:wal}{point de contrôle} avec un recLSN au plus égal à $\mathit{lsn}(r)$, soit elle était propre au moment du \omterm{def:b3:transactions-and-recovery:wal}{point de contrôle}, $r$ est postérieur, et l'analyse ajoute $P$ avec un recLSN au plus égal à $\mathit{lsn}(r)$. Le rétablissement part du plus petit recLSN, rencontre $r$ et l'applique, puisque le LSN de page de $P$ est inférieur à $\mathit{lsn}(r)$~; les enregistrements déjà présents sur la page sont ignorés par le même test. Les enregistrements qui n'étaient pas sur le disque lors de la panne n'ont atteint aucune page non plus, par la règle WAL.
+
+\emph{Les perdantes sont exactement les transactions ayant des mises à jour durables et aucun enregistrement durable de commit ou de fin.} C'est ce que l'analyse calcule à partir de la table du \omterm{def:b3:transactions-and-recovery:wal}{point de contrôle} et des enregistrements qui le suivent.
+
+\emph{Après l'annulation, chaque donnée a la bonne valeur.} Prenons une donnée $x$. Comme les verrous exclusifs sont tenus jusqu'à la fin, les écritures sur $x$ viennent par blocs, une transaction à la fois, chaque bloc se terminant par le commit de cette transaction ou par son annulation complète au moyen de CLR, avant que quiconque n'écrive $x$. Après le rétablissement, $x$ contient la dernière écriture durable qui lui a été faite. Si cette écriture appartient à une transaction validée, ou à une annulation déjà achevée, $x$ a la bonne valeur~: une annulation achevée a restauré la valeur d'avant son bloc. Sinon, le dernier bloc appartient à une perdante $L$, peut-être déjà partiellement annulée. L'annulation suit la chaîne de $L$ depuis son dernier enregistrement~; le \code{undo_next} d'un CLR saute les mises à jour déjà annulées, et chaque mise à jour restante de $x$ est annulée par ordre décroissant de LSN, ce qui aboutit à la valeur d'avant la première écriture de $L$ sur $x$~: la valeur que laissait le bloc précédent, correcte par le même raisonnement. Annuler plusieurs perdantes, en commençant par l'enregistrement le plus récent, ne mêle jamais les choses à tort, car leurs écritures portent sur des données disjointes tant qu'elles sont actives.
+\end{proof}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/recovery_trace.txt}{Le journal durable à la panne 22, après l'écriture de la page 3, les quatre pages sur le disque, et les trois passes. Le rétablissement réapplique le seul enregistrement absent du disque, l'écriture validée par $T_2$ de $d$~; l'annulation annule $T_4$ et $T_5$.}\label{out:b3:transactions-and-recovery:trace}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=0.78cm, y=1cm, rec/.style={draw, minimum width=0.7cm, minimum height=0.55cm, inner sep=0pt}]
+  \foreach \i/\k in {1/u1,2/u2,3/u1,4/c1,5/e1,6/u3,7/u2,8/ck,9/u4,10/u3,11/clr,12/clr,13/e3,14/c2,15/e2,16/u5,17/u4} {
+    \node[rec] (r\i) at (\i,0) {\i};
+    \node[below=1pt of r\i] {\k};
+  }
+  \node[rec, fill=omDef!25] at (8,0) {8};
+  \draw[very thick, omThm] (17.55,-0.6) -- (17.55,0.6) node[above] {panne};
+  \draw[-{Stealth}, thick] (8,0.45) -- node[above] {analyse} (17,0.45);
+  \draw[-{Stealth}, thick, omDef] (1,1.3) -- node[above] {rétablissement à partir du plus petit recLSN, 1~: seul l'enregistrement 7 est réappliqué} (17,1.3);
+  \draw[omDef] (1,1.3) -- (1,0.3);
+  \draw[-{Stealth}, thick, omThm] (17,-0.75) to[bend left=40] (16,-0.75);
+  \draw[-{Stealth}, thick, omThm] (16,-0.75) to[bend left=12] node[below] {annulation~: enregistrements 17 ($T_4$), 16 ($T_5$), 9 ($T_4$)} (9,-0.75);
+\end{tikzpicture}
+\par\smallskip{\small Le journal de la trace de reprise, enregistrement par enregistrement~: $u_i$ une mise à jour de $T_i$, $c_i$ un commit, $e_i$ une fin, \textit{ck} le \omterm{def:b3:transactions-and-recovery:wal}{point de contrôle} (en grisé), \textit{clr} les enregistrements de compensation de l'annulation de $T_3$. L'analyse lit à partir du \omterm{def:b3:transactions-and-recovery:wal}{point de contrôle}, le rétablissement à partir du LSN 1, et l'annulation remonte les mises à jour des perdantes 17, 16 et 9.}
+\end{omfigure}
+
+La trace montre pourquoi le rétablissement rejoue aussi l'histoire des perdantes. L'enregistrement 9, l'écriture par $T_4$ de $g$, est déjà sur le disque, de même que l'enregistrement 16~; si l'un des deux avait manqué, le rétablissement l'aurait réappliqué, de sorte que l'annulation, qui écrit les anciennes valeurs journalisées par $T_4$ et $T_5$, part de l'état que décrit le journal. Un rétablissement qui les sauterait serait correct ici, mais l'exercice~\ref{exo:b3:transactions-and-recovery:5} trouve le seul plantage où sauter un CLR d'une perdante laisse une valeur fausse.
+
+\section{Exercices}\label{sec:b3:transactions-and-recovery:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:1}
+Dessiner le \omterm{def:b3:transactions-and-recovery:schedule}{graphe de précédence} de chaque exécution et dire si elle est sérialisable par conflits~; si c'est le cas, donner un ordre en série équivalent.\newline (a)~$R_1(A)\,R_2(B)\,W_1(B)\,W_2(A)$.\newline (b)~$R_1(A)\,W_1(A)\,R_2(A)\,R_1(B)\,W_1(B)\,W_2(B)$.\newline (c)~$R_2(A)\,R_1(B)\,W_2(A)\,R_3(A)\,W_1(B)\,W_3(B)\,R_2(B)$.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:2}
+Lesquelles de ces exécutions l'ordonnanceur à \omterm{def:b3:transactions-and-recovery:2pl}{verrouillage à deux phases strict} du \cref{lst:b3:transactions-and-recovery:twopl} peut-il exécuter exactement telles qu'elles sont écrites, $C_i$ étant le commit de $T_i$~? (a)~$R_1(A)\,R_2(A)\,W_1(B)\,W_2(C)\,C_1\,C_2$. (b)~$R_1(A)\,W_2(A)\,C_1\,C_2$. (c)~$W_1(A)\,C_1\,R_2(A)\,W_2(A)\,C_2$. (d)~l'exécution \emph{entrelacée} de la \cref{out:b3:transactions-and-recovery:schedules} suivie de $C_1\,C_2$. Que montre (d) sur le théorème du \omterm{def:b3:transactions-and-recovery:2pl}{verrouillage à deux phases}~?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:3}
+Nommer l'anomalie que montre chaque trace, $x$ et $y$ valant 10 au départ. (a)~$T_1$ écrit $x = 20$~; $T_2$ lit $x = 20$~; $T_1$ est annulée. (b)~$T_1$ lit $x = 10$~; $T_2$ écrit $x = 20$ et valide~; $T_1$ lit $x = 20$. (c)~$T_1$ compte les lignes avec \code{copies > 0}~: 3~; $T_2$ insère une telle ligne et valide~; $T_1$ recompte~: 4. (d)~$T_1$ et $T_2$ lisent chacune $x + y = 20$, somme qui doit rester d'au moins 10, et diminuent chacune une donnée différente de 10~; toutes deux valident.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:transactions-and-recovery:4}
+Sans regarder la \cref{out:b3:transactions-and-recovery:sqlite}, prédire pour chaque mode de \omterm{def:b3:file-systems:consistency}{journalisation} quelles étapes du \cref{lst:b3:transactions-and-recovery:sqlite} échouent, et ce que renvoient les trois lectures de B. Expliquer chaque échec par les verrous de SQLite, et pourquoi le commit de A n'est relancé que dans un seul mode.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:5}
+\code{ex5_redo.py} effectue la reprise avec une passe de rétablissement qui ne réapplique que les enregistrements des transactions validées, puisque les autres seront de toute façon annulées. L'exécuter sur chaque point de plantage du \cref{lst:b3:transactions-and-recovery:workload}. À quel plantage se trompe-t-il, quelle donnée est fausse, et pourquoi~? Pourquoi ce raccourci serait-il correct si les pages n'avaient jamais été volées~?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:6}
+Écrire \code{WaitDie}, une sous-classe de l'ordonnanceur du \cref{lst:b3:transactions-and-recovery:twopl} dont \code{on_wait} applique \omterm{def:b3:transactions-and-recovery:deadlock}{attendre--mourir}, le numéro d'une transaction étant son horodatage. Tester que chaque attente qu'il autorise est celle d'une transaction plus ancienne attendant une plus jeune, sur des programmes aléatoires, et compter les ordres du problème des médecins dans lesquels il annule une transaction.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:7}
+Montrer que l'exécution \emph{à écritures aveugles} de la \cref{out:b3:transactions-and-recovery:schedules} est sérialisable par vues mais pas sérialisable par conflits. Prouver ensuite que toute exécution sérialisable par conflits est sérialisable par vues.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:8}
+Deux transactions lisent puis écrivent chacune les données $x_1, \ldots, x_k$ dans cet ordre. Compter à la main leurs entrelacements sérialisables pour $k = 1$. Prouver qu'un entrelacement est sérialisable par conflits exactement lorsque, pour chaque donnée, les deux opérations d'une transaction précèdent toutes deux celles de l'autre, et que la même transaction passe en premier sur chaque donnée. Compter à l'aide d'un programme pour $k \le 4$.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:transactions-and-recovery:9}
+Prouver que toute exécution produite par le \omterm{def:b3:transactions-and-recovery:2pl}{verrouillage à deux phases strict} est recouvrable et ne comporte pas d'\omterm{def:b3:transactions-and-recovery:2pl}{annulation en cascade}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:transactions-and-recovery:10}
+Prouver que la règle \omterm{def:b3:transactions-and-recovery:deadlock}{attendre--mourir} ne laisse jamais se former d'\omterm{def:b3:concurrency:deadlock}{interblocage}, et que si une transaction annulée redémarre avec son horodatage d'origine, chaque transaction finit par valider, sous l'hypothèse que chaque transaction, une fois qu'elle détient tous ses verrous, se termine en un temps fini. La même chose vaut-elle pour \omterm{def:b3:transactions-and-recovery:deadlock}{blesser--attendre}~?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:transactions-and-recovery:11}
+Prouver que la reprise est idempotente face aux plantages survenant pendant la reprise~: si la reprise elle-même plante après avoir écrit certains CLR, une nouvelle reprise à partir du journal étendu donne le même résultat qu'une reprise sans \omterm{def:b3:kernel-and-scheduling:interrupt}{interruption}. \code{crash_all.py} le vérifie en 59 points.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:transactions-and-recovery:12}
+Prouver que l'\omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané} n'autorise jamais de mise à jour perdue~: deux transactions concurrentes qui lisent toutes deux une donnée et l'écrivent ne peuvent pas valider toutes deux. Montrer, à l'aide de l'exécution des médecins, qu'elle autorise l'anomalie d'écriture biaisée. Prouver ensuite la condition sous-jacente à l'\omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané sérialisable}~: si une exécution sous \omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané} n'est pas sérialisable, une transaction possède une antidépendance lecture--écriture entrante et une sortante, toutes deux entre des transactions concurrentes.
+\end{exercise}
+
+\section{Problème du week-end}\label{sec:b3:transactions-and-recovery:problem}
+
+\begin{problem}[{Problème du week-end --- Deux médecins de garde à la clinique de Brenmoor}]\label{pb:b3:transactions-and-recovery:1}
+La règle de la clinique de Brenmoor est qu'au moins l'un de ses deux médecins, Alice et Bob, soit de garde la nuit. Le planning est une table ayant une ligne par médecin~; un médecin qui quitte la garde exécute une transaction en quatre étapes~: lire la ligne d'Alice, lire la ligne de Bob, retirer sa propre ligne de la garde si les deux étaient de garde, valider. Un soir, les deux médecins demandent à quitter la garde au même instant. Ce problème exécute tous les entrelacements de leurs deux transactions selon plusieurs protocoles et compte les nuits où la règle est violée.
+
+\omcode{code/bachelor-3/23-transactions-and-recovery/listings/doctors.py}{18}{37}{Un entrelacement sous \omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané}~; avec \code{materialise}, les deux transactions écrivent aussi une ligne commune.}\label{lst:b3:transactions-and-recovery:doctors}
+
+\omoutput{code/bachelor-3/23-transactions-and-recovery/outputs/doctors.txt}{Tous les entrelacements des deux transactions selon quatre protocoles~: combien de fois il ne reste personne de garde, et combien de fois une transaction est annulée.}\label{out:b3:transactions-and-recovery:doctors}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie I --- L'invariant.}
+\begin{enumerate}
+  \item Écrire les deux transactions sous forme d'exécutions de lectures et d'écritures, $T_1$ pour Alice et $T_2$ pour Bob, l'écriture étant conditionnelle.
+  \item Montrer que chaque transaction, prise seule, respecte la règle.
+  \item Montrer que les deux ordres en série respectent la règle, et dire ce que chaque médecin constate dans chacun.
+  \item Combien existe-t-il d'entrelacements des deux transactions, comptés comme des ordres de leurs huit étapes~?
+  \item Combien d'entre eux sont en série~?
+  \item Dessiner le \omterm{def:b3:transactions-and-recovery:schedule}{graphe de précédence} de l'entrelacement $R_1(A)\,R_2(A)\,R_1(B)\,R_2(B)\,W_1(A)\,W_2(B)$. Est-il sérialisable~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie II --- Tous les entrelacements.}
+\begin{enumerate}[resume]
+  \item Sous \omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané}, dans quels entrelacements chaque médecin voit-il les deux de garde~?
+  \item Pourquoi la règle «~le premier à valider gagne~» ne se déclenche-t-elle jamais ici~?
+  \item Combien d'entrelacements violent la règle sous \omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané}, d'après la \cref{out:b3:transactions-and-recovery:doctors}~? Expliquer ce nombre.
+  \item Sous \omterm{def:b3:transactions-and-recovery:2pl}{verrouillage à deux phases strict}, pourquoi aucun entrelacement ne viole-t-il la règle~?
+  \item Dans quels entrelacements survient un \omterm{def:b3:concurrency:deadlock}{interblocage}, et combien y en a-t-il~?
+  \item Pourquoi les autres entrelacements s'exécutent-ils sans \omterm{def:b3:concurrency:deadlock}{interblocage}~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie III --- L'anomalie.}
+\begin{enumerate}[resume]
+  \item Nommer l'anomalie, et donner les deux antidépendances lecture--écriture d'une nuit violée.
+  \item Pourquoi le contrôle des lectures sales, des lectures non reproductibles et des lectures fantômes, d'un niveau d'isolation, ne la voit-il pas~?
+  \item SQLite en mode WAL l'autoriserait-il, chaque transaction étant démarrée par un simple \code{BEGIN}~? Avec \code{BEGIN IMMEDIATE}~?
+  \item Comment un \omterm{def:b3:transactions-and-recovery:trigger}{déclencheur} comme celui du \cref{lst:b3:transactions-and-recovery:trigger} se comporterait-il face à cette anomalie sous \omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané}~?
+  \item Supposons que la règle soit vérifiée par une requête \code{count(*) WHERE on_call} et qu'un troisième médecin puisse être inséré. Quelle anomalie un verrou sur les deux lignes existantes manquerait-il~?
+  \item Quel verrou l'empêcherait~?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Partie IV --- Les correctifs.}
+\begin{enumerate}[resume]
+  \item Matérialiser le conflit~: les deux transactions écrivent aussi une ligne commune du planning. Pourquoi l'\omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané} annule-t-elle maintenant 68 entrelacements et n'en viole-t-elle aucun~?
+  \item L'\omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané sérialisable} annule les mêmes 68 sans la ligne supplémentaire. Quelle transaction \code{mvcc.py} annule-t-il, et pourquoi~?
+  \item Comparer avec le \omterm{def:b3:transactions-and-recovery:2pl}{verrouillage à deux phases}~: 48 annulations. Pourquoi moins~?
+  \item Sous \omterm{def:b3:transactions-and-recovery:deadlock}{attendre--mourir}, l'exercice~\ref{exo:b3:transactions-and-recovery:6} en compte 52. Pourquoi plus que 48~?
+  \item Quelle correction retenir pour la clinique, qui exécute cette transaction deux fois par nuit~?
+  \item Résumer~: sur les 70 entrelacements, combien l'\omterm{def:b3:transactions-and-recovery:mvcc}{isolation par instantané} viole-t-elle, combien les correctifs violent-ils, et quel est leur coût en annulations~?
+\end{enumerate}
+\end{problem}

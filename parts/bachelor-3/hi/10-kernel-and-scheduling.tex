@@ -1,0 +1,316 @@
+\chapter{कर्नल और CPU शेड्यूलिंग}\label{ch:b3:kernel-and-scheduling}
+
+लैपटॉप में प्रोसेसर-कोर की संख्या से कहीं अधिक प्रोसेस चलते हैं, और हर प्रोसेस ऐसा बर्ताव करती है मानो उसका अपना एक प्रोसेसर हो। पुस्तक~2 ने इस भ्रम को बाहर से, सिस्टम कॉल के माध्यम से, इस्तेमाल किया था। यह अध्याय इसे भीतर से बनाता है: नियंत्रण \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} में कैसे पहुँचता है और वहाँ से कैसे लौटता है, \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} एक प्रोग्राम को कैसे रोकता है और दूसरे को ठीक वहीं से कैसे आगे चलाता है जहाँ वह रुका था, और यह कैसे तय करता है कि अगला कौन-सा चलेगा। स्विचिंग RISC-V असेंबली में लिखी गई है और \code{rv} पर गिनी जाती है; निर्णय का अध्ययन एक सिम्युलेटर से किया जाता है, और क्लासिक नीतियों की तुलना की जाती है तथा उनमें से कुछ को इष्टतम या न्यायसंगत सिद्ध किया गया है।
+
+\begin{recall}
+पुस्तक~2 में प्रोसेस अपनी मेमोरी वाला एक चालू प्रोग्राम है; वह सिस्टम कॉल के साथ ऑपरेटिंग सिस्टम से कोई सेवा माँगती है, और प्रोसेसर ऑपरेटिंग सिस्टम का कोड \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} मोड में चलाता है, जहाँ विशेषाधिकृत अनुदेशों की अनुमति होती है, फिर यूज़र मोड में लौट आता है।
+\end{recall}
+
+\section{कर्नल}\label{sec:b3:kernel-and-scheduling:kernel}
+
+\begin{definition}[कर्नल, एकाश्म कर्नल, माइक्रोकर्नल]\label{def:b3:kernel-and-scheduling:kernel}
+\emph{कर्नल}\index{कर्नल} ऑपरेटिंग सिस्टम का वह भाग है जो कर्नल मोड में चलता है: केवल वही डिवाइसों, मेमोरी मैप और प्रोसेसर की विशेषाधिकृत स्थिति को छूता है, और हर प्रोसेस इन तक उसी के माध्यम से पहुँचती है। \emph{एकाश्म कर्नल}\index{एकाश्म कर्नल} अपनी सभी सेवाएँ (फ़ाइल सिस्टम, डिवाइस ड्राइवर, नेटवर्क स्टैक, शेड्यूलर) एक ही एड्रेस स्पेस में, कर्नल मोड में चलाता है। \emph{माइक्रोकर्नल}\index{माइक्रोकर्नल} कर्नल मोड में केवल वही रखता है जिसे विशेषाधिकार चाहिए: एड्रेस स्पेस, थ्रेड और उनके बीच के संदेश, और बाकी सेवाएँ सामान्य प्रोसेस के रूप में चलाता है जो संदेशों का आदान-प्रदान करती हैं।
+\end{definition}
+
+इसमें व्यापार गति और अलगाव के बीच है। \omterm{def:b3:kernel-and-scheduling:kernel}{एकाश्म कर्नल} में फ़ाइल सिस्टम से डिस्क ड्राइवर तक की कॉल एक फ़ंक्शन कॉल होती है; \omterm{def:b3:kernel-and-scheduling:kernel}{माइक्रोकर्नल} में यह दो संदेश होते हैं, जिनमें से हर एक \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} में जाता है और बाहर आता है। इसके बदले, \omterm{def:b3:kernel-and-scheduling:kernel}{माइक्रोकर्नल} में खराब ड्राइवर केवल एक प्रोसेस को क्रैश करता है, जिसे फिर से चालू किया जा सकता है, जबकि \omterm{def:b3:kernel-and-scheduling:kernel}{एकाश्म कर्नल} में वह कुछ भी भ्रष्ट कर सकता है। सिस्टम-कॉल इंटरफ़ेस दोनों में एक-सा है: \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} के फ़ंक्शनों की एक तालिका, जिसे उस संख्या से अनुक्रमित किया जाता है जिसे प्रोग्राम एक रजिस्टर में रखता है। \code{rv} में ऐसी एक तालिका है (\code{Machine.ecalls}), जिसमें प्रिंट, रीड, \code{sbrk} और एग्ज़िट हैं।
+
+\section{अंतरावरोध और ट्रैप}\label{sec:b3:kernel-and-scheduling:traps}
+
+\begin{definition}[अंतरावरोध, ट्रैप, हार्डवेयर अपवाद, अंतरावरोध सदिश, टाइमर अंतरावरोध]\label{def:b3:kernel-and-scheduling:interrupt}
+\emph{ट्रैप}\index{ट्रैप} वह स्थानांतरण है जिसमें नियंत्रण चालू प्रोग्राम से \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} के पास जाता है, और यह प्रोसेसर स्वयं एक अनुदेश स्ट्रीम के बीच में करता है। यह या तो उस अनुदेश के कारण होता है जो एक्ज़ीक्यूट हो रहा है, एक \emph{हार्डवेयर अपवाद}\index{हार्डवेयर अपवाद} (एक अवैध अनुदेश, विफल होने वाले पते से लोड, एक सिस्टम कॉल), या प्रोग्राम के बाहर की किसी घटना से, एक \emph{अंतरावरोध}\index{अंतरावरोध} (किसी डिवाइस के पास डेटा है, किसी टाइमर की अवधि पूरी हो गई है)। \emph{अंतरावरोध सदिश}\index{अंतरावरोध सदिश} वह पता, या पतों की तालिका, है जिस पर ट्रैप होने पर प्रोसेसर कूदता है। \emph{टाइमर अंतरावरोध}\index{टाइमर अंतरावरोध} ऐसा अंतरावरोध है जो तब उठता है जब कोई घड़ी \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} द्वारा निर्धारित मान तक पहुँच जाती है।
+\end{definition}
+
+RISC-V पर मशीन मोड में \omterm{def:b3:kernel-and-scheduling:interrupt}{ट्रैप} होने पर, बाधित अनुदेश का पता, या वह अनुदेश जिसने अपवाद उत्पन्न किया, रजिस्टर \code{mepc} में लिखा जाता है, और कारण का कोड \code{mcause} में, जिसका सबसे ऊँचा बिट बताता है कि वह \omterm{def:b3:kernel-and-scheduling:interrupt}{अंतरावरोध} था या नहीं; फिर प्रोसेसर \code{mtvec} में विन्यस्त पते पर कूदता है। अनुदेश \code{mret} \code{mepc} के पते पर लौटा देता है। % ledger: b3:rv-mepc, b3:rv-mcause, b3:rv-mtvec
+मशीन \omterm{def:b3:kernel-and-scheduling:interrupt}{टाइमर अंतरावरोध} तब लंबित हो जाता है जब स्वतंत्र रूप से चलने वाला काउंटर \code{mtime} उस मान तक पहुँचता है जो \code{mtimecmp} में है, और इसे \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} अगला टिक चुनने के लिए लिखता है। % ledger: b3:rv-mtimecmp
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, x=10mm, y=10mm,
+  b/.style={draw, rounded corners=2pt, align=center, inner sep=3pt, minimum height=8mm}]
+  \draw[densely dashed, black!50] (-0.5, 0.9) -- (12.5, 0.9);
+  \node[anchor=west, font=\scriptsize, black!60] at (-0.5, 1.15) {यूज़र मोड};
+  \node[anchor=west, font=\scriptsize, black!60] at (-0.5, 0.6) {कर्नल मोड};
+  \node[b, fill=omDef!10] (p) at (1.2, 2) {प्रोग्राम\\चालू};
+  \node[b, fill=omThm!12, font=\scriptsize] (hw) at (4.1, 2) {प्रोसेसर:\\\code{mepc} = pc\\\code{mcause} = कारण\\pc = \code{mtvec}};
+  \node[b, fill=black!6] (save) at (4.1, -0.4) {रजिस्टर\\सहेजना};
+  \node[b, fill=black!6] (h) at (7, -0.4) {संभालना: सिस्टम कॉल,\\फ़ॉल्ट, डिवाइस, टाइमर};
+  \node[b, fill=black!6] (rest) at (10, -0.4) {रजिस्टर\\पुनर्स्थापित};
+  \node[b, fill=omDef!10, font=\scriptsize] (back) at (10, 2) {\code{mret}: pc = \code{mepc}\\(\code{ecall} के बाद +4)};
+  \draw[->] (p) -- node[above, font=\scriptsize] {ट्रैप} (hw);
+  \draw[->] (hw) -- (save);
+  \draw[->] (save) -- (h);
+  \draw[->] (h) -- (rest);
+  \draw[->] (rest) -- (back);
+  \draw[->] (back.east) -- ++(1.2, 0) node[right, font=\scriptsize, align=left] {वही प्रोग्राम,\\या कोई और};
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b3:kernel-and-scheduling:interrupt}{ट्रैप}। प्रोसेसर स्वयं तीन काम करता है, सब एक ही चरण में: वह दर्ज करता है कि प्रोग्राम कहाँ था और क्यों रुका, और \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} के प्रवेश बिंदु पर कूदता है। \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} उन रजिस्टरों को सहेजता है जिन्हें हैंडलर उपयोग करेगा, घटना को संभालता है, रजिस्टर पुनर्स्थापित करता है (संभवतः किसी दूसरी प्रोसेस के), और लौट आता है। सिस्टम कॉल के लिए \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} सहेजे गए पते में 4 जोड़ता है, ताकि प्रोग्राम अपने \code{ecall} के बाद से आगे बढ़े।}
+\end{omfigure}
+
+\begin{definition}[प्रीएम्प्शन, संदर्भ स्विचिंग, प्रोसेस नियंत्रण ब्लॉक]\label{def:b3:kernel-and-scheduling:switch}
+\emph{प्रीएम्प्शन}\index{प्रीएम्प्शन} वह स्थिति है जिसमें \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} चालू प्रोसेस से प्रोसेसर छीन लेता है, जिसने ऐसा करने का अनुरोध नहीं किया था। \emph{संदर्भ स्विचिंग}\index{संदर्भ स्विचिंग} चालू प्रोसेस की स्थिति (उसके रजिस्टर और प्रोग्राम काउंटर) सहेजती है और किसी दूसरी प्रोसेस की सहेजी गई स्थिति लोड करती है, जो फिर वहीं से आगे बढ़ती है जहाँ वह रुकी थी। \emph{प्रोसेस नियंत्रण ब्लॉक}\index{प्रोसेस नियंत्रण ब्लॉक} \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} का प्रोसेस का रिकॉर्ड है: उसकी सहेजी गई स्थिति, उसका मेमोरी मैप, उसकी खुली फ़ाइलें, उसकी शेड्यूलिंग जानकारी।
+\end{definition}
+
+टाइमर के बिना, ऐसा प्रोग्राम जो कभी सिस्टम कॉल नहीं करता और कभी फ़ॉल्ट नहीं करता, प्रोसेसर को सदा के लिए अपने पास रखता है। टाइमर के साथ, \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} हर टिक पर नियंत्रण वापस पाता है, चाहे प्रोग्राम कुछ भी करे। \code{rv} में कोई टाइमर नहीं है, लेकिन उसके चारों ओर Python में लिखा एक \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} अनुदेशों की गिनती कर सकता है और हर 50 अनुदेशों पर नियंत्रण ले सकता है (\cref{lst:b3:kernel-and-scheduling:timer} देखिए)। वे दो प्रोग्राम जिन्हें वह बारी-बारी से चलाता है, ऐसे लूप हैं जो प्रोसेसर को कभी नहीं छोड़ते (\code{two_loops.S})।
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/timer.py}{1}{40}{Python में \code{rv} के चारों ओर एक प्रीएम्प्टिव \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल}: हर प्रोग्राम के लिए एक \omterm{def:b3:kernel-and-scheduling:switch}{प्रोसेस नियंत्रण ब्लॉक}, हर 50 अनुदेशों पर एक टाइमर, और एक \omterm{def:b3:kernel-and-scheduling:switch}{संदर्भ स्विचिंग} जो सभी 32 रजिस्टरों और प्रोग्राम काउंटर को सहेजती और पुनर्स्थापित करती है।}\label{lst:b3:kernel-and-scheduling:timer}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/timer.txt}{दो लूप, जिनमें से हर एक अपना अक्षर 12 बार प्रिंट करता है, टाइमर द्वारा आपस में गुंथे हुए: दोनों में से किसी प्रोग्राम में एक भी ऐसा अनुदेश नहीं है जो नियंत्रण दूसरे को सौंपता हो।}\label{out:b3:kernel-and-scheduling:timer}
+
+\section{संदर्भ स्विचिंग}\label{sec:b3:kernel-and-scheduling:switch}
+
+\omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} का स्विच, जैसा \cref{lst:b3:kernel-and-scheduling:timer} करता है, सभी रजिस्टर सहेजता है, क्योंकि प्रोग्राम किन्हीं भी दो अनुदेशों के बीच रोका गया था। जो स्विच प्रोग्राम किसी फ़ंक्शन को कॉल करके माँगता है, उसे कम चाहिए: कॉलिंग कन्वेंशन के अनुसार, कॉलर ने उन रजिस्टरों में से जो कॉल बदल सकती है, जो भी उसे चाहिए, पहले ही सहेज लिया होता है। केवल वे रजिस्टर जिन्हें कॉली को सुरक्षित रखना होता है, यानी \code{s0}--\code{s11}, \code{ra} और \code{sp}, बचे रहने चाहिए। % ledger: b3:rv-preserved
+यही वह स्विच है जो अधिकांश कर्नलों के केंद्र में है और \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} के अपने कोड द्वारा कॉल होता है: \omterm{def:b3:kernel-and-scheduling:interrupt}{ट्रैप} प्रवेश बाधित प्रोग्राम के रजिस्टर उस प्रोसेस के \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} स्टैक पर सहेजता है, और फिर स्विच को केवल एक \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} स्टैक से दूसरे पर जाना होता है।
+
+\begin{recall}
+पुस्तक~2 के RISC-V कॉलिंग कन्वेंशन में \code{a0}--\code{a7} आर्गुमेंट और परिणाम रखते हैं, \code{ra} रिटर्न पता होता है और \code{sp} स्टैक पॉइंटर; कोई फ़ंक्शन \code{t0}--\code{t6} और \code{a0}--\code{a7} बदल सकता है, और \code{s0}--\code{s11} तथा \code{sp} को वैसा ही छोड़ना होता है जैसा उसने पाया था।
+\end{recall}
+
+\Cref{lst:b3:kernel-and-scheduling:coroutines} में दो कोरूटीन चलते हैं, हर एक अपने स्टैक पर और हर एक \code{s1} में गिनती करता हुआ; \cref{lst:b3:kernel-and-scheduling:switch} वह स्विच है, जिसमें 28 स्टोर और लोड तथा एक \code{ret} है। \code{ret} उस \emph{लोड किए गए} \code{ra} के पते पर लौटता है: दूसरे कोरूटीन में, ठीक उस कॉल के बाद जिससे उसने प्रोसेसर छोड़ा था।
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/switch.S}{30}{50}{दो कोरूटीन जो प्रोसेसर एक-दूसरे को सौंपते हैं; हर एक \code{s1} में गिनती करता है।}\label{lst:b3:kernel-and-scheduling:coroutines}
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/switch.S}{62}{91}{स्विच: एक संदर्भ के कॉलली-सेव्ड रजिस्टर, \code{ra} और \code{sp} सहेजता है, दूसरे संदर्भ के लोड करता है, और उसी में लौटता है।}\label{lst:b3:kernel-and-scheduling:switch}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=5mm, >=Stealth,
+  w/.style={draw, minimum width=22mm, minimum height=5mm, inner sep=0pt}]
+  \foreach \ctx/\x/\ra/\sp/\sone in {ctx\_a/0/\texttt{loop\_a} में/stack\_a/1, ctx\_b/4.6/\texttt{task\_b}/stack\_b/0} {
+    \node[font=\small] at (\x + 1.1, 1.2) {\texttt{\ctx}};
+    \node[w, anchor=west] at (\x, 0) {\ra};
+    \node[w, anchor=west] at (\x, -1) {\sp};
+    \node[w, anchor=west] at (\x, -2) {s0: 0};
+    \node[w, anchor=west] at (\x, -3) {s1: \sone};
+    \node[w, anchor=west] at (\x, -4) {s2 \dots s11};
+  }
+  \foreach \y/\f in {0/ra, -1/sp, -2/s0, -3/s1, -4/s2\dots} \node[anchor=east] at (-0.1, \y) {\f};
+  \draw[->, thick, omThm] (3.3, -1.5) -- node[above, font=\scriptsize] {सहेजना} (2.3, -1.5);
+  \draw[->, thick, omMeth] (3.5, -1.5) -- node[above, font=\scriptsize] {लोड} (4.5, -1.5);
+  \node[draw, rounded corners, fill=omThm!8, align=center] at (3.4, -5.8) {\code{switch(ctx_a, ctx_b)}\\जबकि A चलता है};
+\end{tikzpicture}
+\par\smallskip{\small \cref{lst:b3:kernel-and-scheduling:coroutines} में A से B तक का पहला स्विच। A के रजिस्टर \code{ctx_a} में जाते हैं: उसका \code{ra} वह अनुदेश है जो \code{switch} की उसकी कॉल के बाद आता है, उसका \code{s1} 1 है। B का संदर्भ \code{main} द्वारा तैयार किया गया था: \code{ra} = \code{task_b}, \code{sp} = B के स्टैक का शीर्ष, बाकी 0। स्विच के अंत में आने वाला \code{ret} इसलिए B को आरंभ करता है।}
+\end{omfigure}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/switch_count.txt}{कोरूटीन बारी-बारी से चलते हैं। 8 स्विचों में से हर एक 29 अनुदेश एक्ज़ीक्यूट करता है, 14 स्टोर और 14 लोड: रन के सभी 112 लोड स्विच में ही हैं।}\label{out:b3:kernel-and-scheduling:switchcount}
+
+रन के 371 अनुदेशों में से 232 इन 8 स्विचों में हैं। एक वास्तविक \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} का स्विच, जब दोनों प्रोसेस अलग हों, मेमोरी मैप भी बदलता है, जिसकी अप्रत्यक्ष लागत उसके अनुदेशों से कहीं अधिक होती है, क्योंकि पुरानी प्रोसेस के कैश और पता अनुवाद नई प्रोसेस के लिए किसी काम के नहीं रहते: अध्याय~\ref{ch:b3:virtual-memory} इस पर लौटता है। C लाइब्रेरी प्रोग्रामों को वही तंत्र \code{ucontext} के रूप में देती है: \code{getcontext} वर्तमान संदर्भ कैप्चर करता है, \code{makecontext} एक ऐसा संदर्भ तैयार करता है जो दिए गए स्टैक पर एक फ़ंक्शन चलाएगा, और \code{swapcontext} एक को सहेजता है और दूसरे को आगे बढ़ाता है (\cref{lst:b3:kernel-and-scheduling:ucontext} देखिए)। POSIX ने 2004 में इन फ़ंक्शनों को अप्रचलित चिह्नित किया और बाद में इन्हें हटा दिया, थ्रेड अपनाने की सलाह देते हुए; GNU C लाइब्रेरी अब भी इन्हें उपलब्ध कराती है। % ledger: b3:ucontext-obsolescent, b3:ucontext-removed
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/ucontext_switch.c}{9}{41}{\code{ucontext} से वही पिंग-पोंग। जब \code{task_a} लौटता है, तो \code{uc_link} में रखा संदर्भ, जो \code{main} का है, फिर से आगे बढ़ता है।}\label{lst:b3:kernel-and-scheduling:ucontext}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/ucontext_switch.txt}{C में पिंग-पोंग।}\label{out:b3:kernel-and-scheduling:ucontext}
+
+\section{शेड्यूलिंग नीतियाँ}\label{sec:b3:kernel-and-scheduling:policies}
+
+\begin{definition}[टर्नअराउंड समय, प्रतीक्षा समय और प्रतिक्रिया समय]\label{def:b3:kernel-and-scheduling:metrics}
+जो कार्य समय $a$ पर आता है और जिसे प्रोसेसर-समय की $b$ इकाइयाँ चाहिए (उसका \emph{बर्स्ट}), वह समय $f$ पर पहली बार चलता है और समय $c$ पर समाप्त होता है: उसका \emph{टर्नअराउंड समय}\index{टर्नअराउंड समय} $c - a$ है, उसका \emph{प्रतीक्षा समय}\index{प्रतीक्षा समय} $c - a - b$, यानी वह समय जो तैयार रहकर भी न चलते हुए बीता, और उसका \emph{प्रतिक्रिया समय}\index{प्रतिक्रिया समय} $f - a$ है।
+\end{definition}
+
+\begin{definition}[शेड्यूलिंग नीतियाँ]\label{def:b3:kernel-and-scheduling:policies}
+\emph{शेड्यूलिंग नीति}\index{शेड्यूलिंग नीति} तय करती है कि कौन-सा तैयार कार्य अगला चलेगा, और कितनी देर तक। \emph{पहले आओ पहले पाओ}\index{पहले आओ पहले पाओ} कार्यों को उनके आगमन के क्रम में पूरा होने तक चलाती है। \emph{सबसे छोटा कार्य पहले}\index{सबसे छोटा कार्य पहले} सबसे छोटे बर्स्ट वाले तैयार कार्य को पूरा होने तक चलाती है। \emph{सबसे कम शेष समय पहले}\index{सबसे कम शेष समय पहले} उसका प्रीएम्प्टिव रूप है: जब भी कोई कार्य आता है, जिस कार्य पर सबसे कम शेष काम है वह चलता है। \emph{राउंड रॉबिन} तैयार कार्यों को बारी-बारी से चलाता है, हर एक को अधिकतम एक \emph{टाइम स्लाइस}\index{टाइम स्लाइस} $q$ (\emph{क्वांटम}) के लिए, फिर उसे क्यू के पीछे रख देता है।
+\end{definition}
+
+\code{sched.py} इन्हें सिम्युलेट करता है (\cref{lst:b3:kernel-and-scheduling:sim} देखिए): समय एक निर्णय से अगले निर्णय तक बढ़ता है, जो कार्य किसी बारी के दौरान आता है वह चल रहे कार्य से पहले क्यू में जुड़ता है, और कार्य बदलने में \code{switch} इकाई समय लग सकता है।
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/sched.py}{38}{75}{सिम्युलेटर। नीति \code{pick} फ़ंक्शन है, साथ में एक क्वांटम और यह कि आगमन प्रीएम्प्ट करते हैं या नहीं।}\label{lst:b3:kernel-and-scheduling:sim}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/fcfs_sjf.txt}{पाँच कार्य, A से E, समय 0, 1, 2, 3, 6 पर आते हुए, बर्स्ट 8, 4, 9, 5, 2 के साथ, चार नीतियों के अंतर्गत: पहले औसत, फिर हर समयरेखा \code{job[start,end)} के रूप में।}\label{out:b3:kernel-and-scheduling:policies}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=4.2mm, y=6mm]
+  \tikzset{seg/.style={draw, minimum height=5mm, inner sep=0pt, anchor=south west}}
+  \newcommand{\row}[3]{% y, label, list of start/end/name
+    \node[anchor=east] at (-0.4, #1 + 0.4) {#2};
+    \foreach \s/\e/\n in {#3} {
+      \pgfmathsetmacro{\w}{(\e - \s) * 4.2}
+      \node[seg, minimum width=\w mm, fill=black!6] at (\s, #1) {\n};
+    }}
+  \row{3}{FCFS}{0/8/A, 8/12/B, 12/21/C, 21/26/D, 26/28/E}
+  \row{2}{SJF}{0/8/A, 8/10/E, 10/14/B, 14/19/D, 19/28/C}
+  \row{1}{SRTF}{0/1/A, 1/5/B, 5/6/D, 6/8/E, 8/12/D, 12/19/A, 19/28/C}
+  \row{0}{RR $q = 3$}{0/3/A, 3/6/B, 6/9/C, 9/12/D, 12/15/A, 15/17/E, 17/18/B, 18/21/C, 21/23/D, 23/25/A, 25/28/C}
+  \foreach \t in {0, 4, ..., 28} {
+    \draw (\t, -0.2) -- (\t, -0.35);
+    \node[below] at (\t, -0.3) {\t};
+  }
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b3:kernel-and-scheduling:policies} की समयरेखाएँ। \omterm{def:b3:kernel-and-scheduling:policies}{सबसे छोटा कार्य पहले} E को, जो सबसे छोटा है, B, D और C से पहले चलाता है; \omterm{def:b3:kernel-and-scheduling:policies}{सबसे कम शेष समय पहले} समय 1 पर A को और समय 6 पर D को भी बाधित करता है। राउंड रॉबिन हर कार्य को उसके आगमन के 9 इकाइयों के भीतर प्रोसेसर देता है, इसकी कीमत है A, B और C को \omterm{def:b3:kernel-and-scheduling:policies}{पहले आओ पहले पाओ} की तुलना में बाद में पूरा करना।}
+\end{omfigure}
+
+\omterm{def:b3:kernel-and-scheduling:policies}{सबसे कम शेष समय पहले} का औसत सबसे अच्छा है, और राउंड रॉबिन का टर्नअराउंड सबसे खराब है, पर उसका \omterm{def:b3:kernel-and-scheduling:metrics}{प्रतिक्रिया समय} सबसे अच्छे के निकट है। नीति इस बात का चुनाव है कि किसे अनुकूलित करना है। \omterm{def:b3:kernel-and-scheduling:metrics}{प्रतीक्षा समय} के लिए, जब सभी कार्य एक साथ उपस्थित हों, \omterm{def:b3:kernel-and-scheduling:policies}{सबसे छोटा कार्य पहले} सबसे अच्छा संभव क्रम है।
+
+\begin{recall}
+वर्ष~1 की पुस्तक ने विनिमय द्वारा लोभी एल्गोरिदम का इष्टतम होना सिद्ध किया: मान लीजिए कोई इष्टतम हल है जो लोभी हल से भिन्न है; उसके दो तत्वों की अदला-बदली करके उसे लोभी हल के निकट लाते हैं, और दिखाते हैं कि अदला-बदली से वह बदतर नहीं होता।
+\end{recall}
+
+\begin{theorem}[सबसे छोटा कार्य पहले इष्टतम है]\label{thm:b3:kernel-and-scheduling:sjf}
+समय 0 पर उपस्थित सभी कार्यों को बर्स्ट के बढ़ते क्रम में पूरा होने तक चलाने से सभी क्रमों में औसत \omterm{def:b3:kernel-and-scheduling:metrics}{प्रतीक्षा समय} न्यूनतम होता है।
+\end{theorem}
+
+\begin{proof}
+क्रम $b_1, b_2, \dots, b_n$ में $k$-वाँ कार्य $b_1 + \dots + b_{k-1}$ प्रतीक्षा करता है, इसलिए कुल \omterm{def:b3:kernel-and-scheduling:metrics}{प्रतीक्षा समय} $\sum_{k} (n - k)\, b_k$ है: स्थिति $k$ का कार्य अपने बाद के $n - k$ कार्यों को विलंबित करता है। मान लीजिए एक ऐसा क्रम है जिसमें दो पड़ोसी क्रम से बाहर हैं, $b_k > b_{k+1}$। इन्हें बदलने से कुल में परिवर्तन $(n - k) b_{k+1} + (n - k - 1) b_k - (n - k) b_k - (n - k - 1) b_{k+1} = b_{k+1} - b_k < 0$ होता है। अतः इष्टतम क्रम में ऐसा कोई युग्म नहीं हो सकता: वह क्रमबद्ध है। प्रोसेसर को कार्यों के बीच बाँटना भी सहायक नहीं होता, क्योंकि इससे केवल वह कार्य विलंबित होता है जो पहले पूरा हो जाता।
+\end{proof}
+
+\code{test_sched.py} 200 यादृच्छिक कार्य-समुच्चयों पर हर क्रम के विरुद्ध प्रमेय की जाँच करता है। अलग-अलग समय पर आगमन होने पर \omterm{def:b3:kernel-and-scheduling:policies}{सबसे कम शेष समय पहले} उसका प्रीएम्प्टिव समकक्ष है, और \cref{out:b3:kernel-and-scheduling:policies} में वह आगे दिखता है। दोनों को बर्स्ट पहले से ज्ञात होने चाहिए, जो \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} नहीं जानता; वह हर प्रोसेस के अगले बर्स्ट का अनुमान केवल उसके पिछले बर्स्टों से लगा सकता है, उदाहरण के लिए घातीय औसत द्वारा। और दोनों किसी लंबे कार्य को तब तक भूखा रख सकते हैं जब तक छोटे कार्य आते रहें (अभ्यास~\ref{exo:b3:kernel-and-scheduling:12} देखिए)। राउंड रॉबिन किसी को भूखा नहीं रख सकता, और वह \omterm{def:b3:kernel-and-scheduling:metrics}{प्रतिक्रिया समय} को सीमित करता है।
+
+\begin{theorem}[राउंड रॉबिन का प्रतिक्रिया समय]\label{thm:b3:kernel-and-scheduling:rr}
+समय 0 पर $n$ कार्य तैयार हों, क्वांटम $q$ हो और कार्य बदलने की लागत न हो, तो हर कार्य समय $(n - 1)q$ तक पहली बार चल चुका होता है।
+\end{theorem}
+
+इसकी उपपत्ति अभ्यास~\ref{exo:b3:kernel-and-scheduling:8} है। क्वांटम प्रतिक्रिया और थ्रूपुट के बीच व्यापार करता है: हर स्विच में समय लगता है, और सप्ताहांत समस्या मापती है कि कितना।
+
+\begin{definition}[बहुस्तरीय फ़ीडबैक कतार]\label{def:b3:kernel-and-scheduling:mlfq}
+\emph{बहुस्तरीय फ़ीडबैक कतार}\index{बहुस्तरीय फ़ीडबैक कतार} घटती प्राथमिकता वाली कई राउंड-रॉबिन क्यू रखती है, जिनमें नीचे की ओर अधिक लंबे क्वांटम होते हैं। नया कार्य सबसे ऊपर की क्यू में प्रवेश करता है; जो कार्य अपना पूरा क्वांटम उपयोग कर लेता है वह एक स्तर नीचे चला जाता है; जो कार्य इनपुट की प्रतीक्षा के लिए उससे पहले प्रोसेसर छोड़ देता है, वह अपना स्तर बनाए रखता है। सबसे ऊँची गैर-रिक्त क्यू चलती है, और ऊँची क्यू में आया कार्य निचली क्यू के कार्य को प्रीएम्प्ट करता है।
+\end{definition}
+
+नीति वह सीखती है जो उसे बताया नहीं जा सकता: जो कार्य लगातार गणना करता रहता है, वह स्वयं को लंबे कार्य के रूप में प्रकट कर देता है और नीचे चला जाता है, और अंतरक्रियात्मक कार्य, जो इनपुट के बीच थोड़ी देर गणना करता है, ऊपर बना रहता है और तुरंत प्रतिक्रिया देता है (\cref{out:b3:kernel-and-scheduling:mlfq} देखिए)। दो कमज़ोरियाँ बताई गई हैं, सिम्युलेट नहीं की गईं: बहुत-से अंतरक्रियात्मक कार्य सबसे निचली क्यू को भूखा रख सकते हैं, इसका उपाय यह है कि हर कार्य को कभी-कभी फिर सबसे ऊपर लौटा दिया जाए; और वह कार्य जो अपना क्वांटम समाप्त होने से ठीक पहले प्रोसेसर छोड़ देता है, सदा ऊपर बना रहता है, जब तक शेड्यूलर प्रति बारी के बजाय किसी स्तर पर उपयोग किए गए प्रोसेसर-समय को न गिने।
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/mlfq.py}{13}{42}{तीन स्तर, क्वांटम 2, 4 और 8, हर बार एक समय-इकाई करके सिम्युलेट किए गए।}\label{lst:b3:kernel-and-scheduling:mlfq}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/mlfq.txt}{एक लंबी गणना, \code{render}, और एक संपादक, \code{edit}, जिसे हर कुंजी दबाने के बाद एक इकाई चाहिए। \code{render} दो बारियों में सबसे निचले स्तर पर चला जाता है; \code{edit} ऊपर बना रहता है और पहली कुंजी के बाद तुरंत चलता है।}\label{out:b3:kernel-and-scheduling:mlfq}
+
+\begin{definition}[फेयर-शेयर शेड्यूलिंग: लॉटरी और स्ट्राइड]\label{def:b3:kernel-and-scheduling:share}
+\emph{फेयर-शेयर शेड्यूलिंग}\index{फेयर-शेयर शेड्यूलिंग} हर क्लाइंट को प्रोसेसर का वह भाग देती है जो उसके पास रखे टिकटों की संख्या के अनुपात में हो। \emph{लॉटरी शेड्यूलिंग}\index{लॉटरी शेड्यूलिंग} हर क्वांटम पर यादृच्छिक रूप से एक टिकट निकालती है, और उसका धारक चलता है। \emph{स्ट्राइड शेड्यूलिंग}\index{स्ट्राइड शेड्यूलिंग} हर क्लाइंट को एक \emph{स्ट्राइड} देती है, जो एक बड़ा स्थिरांक है जिसे उसके टिकटों से भाग दिया जाता है, और एक \emph{पास}, जो आरंभ में उसका स्ट्राइड होता है; हर क्वांटम पर सबसे कम पास वाला क्लाइंट चलता है और उसका पास उसके स्ट्राइड जितना बढ़ जाता है।
+\end{definition}
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/stride.py}{11}{27}{एक लॉटरी और एक स्ट्राइड शेड्यूलर, उन्हीं तीन क्लाइंटों के लिए।}\label{lst:b3:kernel-and-scheduling:stride}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/stride.txt}{A, B और C को मिले क्वांटम, जिनके पास क्रमशः 100, 50 और 250 टिकट हैं। लॉटरी औसतन सही है; स्ट्राइड हर चेकपॉइंट पर एक क्वांटम के भीतर है।}\label{out:b3:kernel-and-scheduling:stride}
+
+\begin{theorem}[स्ट्राइड शेड्यूलिंग लगभग सटीक है]\label{thm:b3:kernel-and-scheduling:stride}
+मान लीजिए $k$ क्लाइंटों के पास $t_1, \dots, t_k$ टिकट हैं, $T = \sum_i t_i$, सटीक स्ट्राइड $s_i = L/t_i$ और आरंभिक पास $s_i$ के साथ। $N$ क्वांटम के बाद क्लाइंट $i$ को $n_i$ क्वांटम मिल चुके होते हैं, इस प्रकार कि
+\[ -1 < n_i - N\frac{t_i}{T} \le (k - 1)\frac{t_i}{T}. \]
+विशेष रूप से, दो क्लाइंटों के लिए त्रुटि एक क्वांटम से कम है, और किसी भी संख्या के क्लाइंटों के लिए $k - 1$ से कम है।
+\end{theorem}
+
+इसकी उपपत्ति अभ्यास~\ref{exo:b3:kernel-and-scheduling:10} है। $t$ क्वांटम के बाद लॉटरी की त्रुटि $\sqrt{t}$ की तरह बढ़ती है: 1\,000 क्वांटम पर इसकी सबसे बड़ी त्रुटि 27.6 क्वांटम थी, और स्ट्राइड शेड्यूलर की 0.88 थी।
+
+\begin{definition}[रियल-टाइम शेड्यूलिंग, समय-सीमा, दर-मोनोटोनिक, सबसे निकट समय-सीमा पहले]\label{def:b3:kernel-and-scheduling:realtime}
+\emph{रियल-टाइम शेड्यूलिंग}\index{रियल-टाइम शेड्यूलिंग} हर कार्य को उसकी \emph{समय-सीमा}\index{समय-सीमा} तक पूरा करना आवश्यक बनाती है, जो पहले से तय समय होता है। आवर्ती कार्य $i$ हर $T_i$ इकाइयों पर एक कार्य मुक्त करता है, जिसे $C_i$ इकाइयाँ चाहिए, और अगली मुक्ति से पहले उसकी समय-सीमा होती है। \emph{दर-मोनोटोनिक शेड्यूलिंग}\index{दर-मोनोटोनिक शेड्यूलिंग} हर कार्य को एक स्थिर प्राथमिकता देती है, जो छोटे आवर्तकाल वाले कार्य के लिए ऊँची होती है। \emph{सबसे निकट समय-सीमा पहले}\index{सबसे निकट समय-सीमा पहले} हर क्षण वह तैयार कार्य चलाता है जिसकी समय-सीमा सबसे निकट है।
+\end{definition}
+
+यहाँ लियू और लेलैंड के दो परिणाम उपयोग $U = \sum_i C_i / T_i$ के साथ कहे गए हैं, जो प्रोसेसर का वह अंश है जो कार्यों को चाहिए। \omterm{def:b3:kernel-and-scheduling:realtime}{दर-मोनोटोनिक शेड्यूलिंग} हर \omterm{def:b3:kernel-and-scheduling:realtime}{समय-सीमा} पूरी करती है यदि $U \le n(2^{1/n} - 1)$ हो, जहाँ $n$ कार्य हैं; यह सीमा $\ln 2 \approx 0.69$ की ओर घटती है; \omterm{def:b3:kernel-and-scheduling:realtime}{सबसे निकट समय-सीमा पहले} हर \omterm{def:b3:kernel-and-scheduling:realtime}{समय-सीमा} तब पूरी करती है जब $U \le 1$ हो, जिसमें कोई नीति सुधार नहीं कर सकती। % ledger: b3:liu-layland-1973
+अभ्यास~\ref{exo:b3:kernel-and-scheduling:11} दो कार्यों के लिए पहली सीमा सिद्ध करता है।
+
+\begin{history}[शेड्यूलर]
+फ़र्नांडो कॉरबैटो, मार्जरी मर्विन-डैगेट और रॉबर्ट डेली ने मई 1962 में एक प्रायोगिक टाइम-शेयरिंग प्रणाली का वर्णन किया। % ledger: b3:corbato-1962
+सी.~एल.~लियू और जेम्स लेलैंड ने कठोर-रियल-टाइम मल्टीप्रोग्रामिंग के लिए अपने शेड्यूलिंग एल्गोरिदम जनवरी 1973 में प्रकाशित किए। % ledger: b3:liu-layland-1973
+कार्ल वाल्डस्पर्गर और विलियम वेइल ने 1994 में \omterm{def:b3:kernel-and-scheduling:share}{लॉटरी शेड्यूलिंग} प्रस्तुत की। % ledger: b3:waldspurger-weihl-1994
+\end{history}
+
+\section{अभ्यास}\label{sec:b3:kernel-and-scheduling:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:1}
+$q = 2$ के साथ राउंड-रॉबिन समयरेखा बनाइए: P (समय 0 पर आता है, बर्स्ट 5), Q (1, 3) और R (2, 1)। हर कार्य कब समाप्त होता है?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:2}
+समय 0 पर उपस्थित चार कार्यों के बर्स्ट 6, 2, 8 और 3 हैं। \omterm{def:b3:kernel-and-scheduling:policies}{पहले आओ पहले पाओ} के अंतर्गत उसी क्रम में, और \omterm{def:b3:kernel-and-scheduling:policies}{सबसे छोटा कार्य पहले} के अंतर्गत औसत \omterm{def:b3:kernel-and-scheduling:metrics}{प्रतीक्षा समय} ज्ञात कीजिए।
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:3}
+इनमें से कौन-से \omterm{def:b3:kernel-and-scheduling:interrupt}{ट्रैप} द्वारा RISC-V \omterm{def:b3:kernel-and-scheduling:kernel}{कर्नल} को नियंत्रण सौंपते हैं, और किस प्रकार के: एक \code{ecall}; शून्य से पूर्णांक विभाजन; पता 0 से लोड; टाइमर का \code{mtimecmp} तक पहुँचना; कुंजी दबाया जाना; एक अवैध अनुदेश; एक \code{ret}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:4}
+\code{switch.S} में \code{main} \code{ctx_b} पर स्विच करता है, न कि \code{ctx_a} पर। आउटपुट का अनुमान लगाइए।
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:5}
+\code{switch_bug.S}, \code{switch.S} का वह रूप है जिसमें एक ऐसा स्विच है जो \code{s1} को न सहेजता है न लोड करता है। यह केवल दो पंक्तियाँ छापता है। उन्हें समझाइए, और यह भी समझाइए कि प्रोग्राम फिर \omterm{def:b3:lambda-calculus:beta}{सामान्य रूप} से क्यों रुकता है।
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/switch_bug.txt}{\code{s1} के बिना स्विच।}\label{out:b3:kernel-and-scheduling:switchbug}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:6}
+बिना \omterm{def:b3:kernel-and-scheduling:switch}{प्रीएम्प्शन} के प्राथमिकता शेड्यूलिंग को एजिंग के साथ लिखिए: कम संख्या पहले चलती है, और किसी कार्य की प्राथमिकता हर \code{age} इकाई प्रतीक्षा करने पर 1 से सुधरती है। इसे समय 0 पर आने वाले 3 इकाई के एक निम्न-प्राथमिकता कार्य और हर 3 इकाई पर आने वाले 3 इकाई के दस उच्च-प्राथमिकता कार्यों पर परखिए: एजिंग के बिना, निम्न वाला कब समाप्त होता है?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:7}
+सभी कार्यों के समय 0 पर उपस्थित होने पर दिखाइए कि \omterm{def:b3:kernel-and-scheduling:policies}{पहले आओ पहले पाओ} के अंतर्गत औसत \omterm{def:b3:kernel-and-scheduling:metrics}{प्रतीक्षा समय} और \omterm{def:b3:kernel-and-scheduling:policies}{सबसे छोटा कार्य पहले} के अंतर्गत उसी का अनुपात मनमाने ढंग से बड़ा हो सकता है।
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:8}
+\cref{thm:b3:kernel-and-scheduling:rr} सिद्ध कीजिए।
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:9}
+\cref{lst:b3:kernel-and-scheduling:switch} से गिनिए कि एक स्विच कितने अनुदेश निष्पादित करता है, जिनमें वे भी शामिल हैं जो कॉल तैयार करते और करवाते हैं, और कुल संख्या को \cref{out:b3:kernel-and-scheduling:switchcount} से मिलाइए।
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:kernel-and-scheduling:10}
+\cref{thm:b3:kernel-and-scheduling:stride} सिद्ध कीजिए। (पहले दिखाइए कि पास हमेशा न्यूनतम पास से एक स्ट्राइड के भीतर रहते हैं।) सीमा की \cref{out:b3:kernel-and-scheduling:stride} से जाँच कीजिए।
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:kernel-and-scheduling:11}
+दो आवर्ती कार्यों के आवर्तकाल $T_1 < T_2$ हैं और वे \omterm{def:b3:kernel-and-scheduling:realtime}{दर-मोनोटोनिक शेड्यूलिंग} के अंतर्गत चलते हैं। सिद्ध कीजिए कि जब $C_1/T_1 + C_2/T_2 \le 2(\sqrt{2} - 1) \approx 0.828$ हो, तब हर \omterm{def:b3:kernel-and-scheduling:realtime}{समय-सीमा} पूरी होती है।
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:kernel-and-scheduling:12}
+ऐसा कार्यभार बनाइए जिसमें \omterm{def:b3:kernel-and-scheduling:policies}{सबसे कम शेष समय पहले}, 20 इकाई का एक कार्य जितनी देर चाहें उतना प्रतीक्षा करे, फिर एजिंग से उसे ठीक कीजिए: कुंजी बन जाती है शेष कार्य घटा प्रतीक्षित समय का \code{age} से भाग। 2 इकाई के 100 छोटे कार्यों के साथ वह लंबा कार्य कितना समय लेता है, एजिंग के साथ और उसके बिना, $\mathit{age} = 2$ पर?
+\end{exercise}
+
+\section{सप्ताहांत समस्या}\label{sec:b3:kernel-and-scheduling:problem}
+
+\begin{problem}[{सप्ताहांत समस्या --- प्रिंट दुकान की कतार}]\label{pb:b3:kernel-and-scheduling:1}
+शहर की प्रिंट दुकान में एक मशीन और एक कतार है। साठ कार्य यादृच्छिक रूप से आते हैं, औसतन हर 45 इकाई समय पर एक; पाँच में से चार छोटे (2 से 12 इकाई) हैं, और पाँच में से एक लंबा (40 से 120)। एक कार्य से दूसरे पर बदलने की लागत $s = 1$ इकाई है। \Cref{out:b3:kernel-and-scheduling:pb} में \omterm{def:b3:kernel-and-scheduling:policies}{पहले आओ पहले पाओ}, \omterm{def:b3:kernel-and-scheduling:policies}{सबसे छोटा कार्य पहले}, और 1 से 20 तक हर क्वांटम के लिए राउंड रॉबिन चलाया गया है; उसके बाद का चित्र औसत का आलेख बनाता है।
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/rr_quantum.py}{1}{29}{प्रिंट दुकान का कार्यभार और क्वांटम के सभी मानों पर चलाना।}\label{lst:b3:kernel-and-scheduling:pb}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/rr_quantum.txt}{हर नीति के औसत; राउंड रॉबिन के लिए, स्विचों की संख्या, मशीन के व्यस्त समय का वह भाग जो स्विचिंग में जाता है, मॉडल $s/(q + s)$, और स्विचिंग का भुगतान होने के बाद का भार।}\label{out:b3:kernel-and-scheduling:pb}
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.8\linewidth, height=5.6cm, ymode=log, xmin=0.5, xmax=20.5,
+      xlabel={क्वांटम $q$}, ylabel={समय इकाई}, legend pos=north east, legend cell align=left,
+      ytick={5, 10, 20, 50, 100, 200, 400}, yticklabels={5, 10, 20, 50, 100, 200, 400}]
+    \addplot[omThm, thick, mark=*, mark size=1.2pt] table[x=q, y=turnaround]
+      {code/bachelor-3/10-kernel-and-scheduling/figures/quantum.dat};
+    \addlegendentry{RR टर्नअराउंड}
+    \addplot[omDef, thick, mark=square*, mark size=1.2pt] table[x=q, y=response]
+      {code/bachelor-3/10-kernel-and-scheduling/figures/quantum.dat};
+    \addlegendentry{RR प्रतिक्रिया}
+    \addplot[black!60, dashed, domain=0.5:20.5] {51.6};
+    \addlegendentry{FCFS टर्नअराउंड}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small प्रिंट दुकान के कार्यों पर राउंड रॉबिन, लघुगणकीय पैमाने पर। $q = 3$ से नीचे स्विच मशीन का एक चौथाई या उससे अधिक खा जाते हैं और टर्नअराउंड बहुत बढ़ जाता है; $q = 9$ से 20 तक यह समतल है, और \omterm{def:b3:kernel-and-scheduling:policies}{पहले आओ पहले पाओ} से नीचे है; \omterm{def:b3:kernel-and-scheduling:metrics}{प्रतिक्रिया समय} $q = 5$ के निकट सबसे कम है और उसके बाद असमान रूप से बढ़ता है।}
+\end{omfigure}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{भाग I --- बिना प्रीएम्प्शन के}
+\begin{enumerate}
+\item स्विच किए बिना मशीन जितने समय व्यस्त रहती, उसका भाग, यानी भार क्या है? वह 1 से कम क्यों रहना चाहिए?
+\item \omterm{def:b3:kernel-and-scheduling:policies}{पहले आओ पहले पाओ} का औसत टर्नअराउंड 51.6 इकाई है, फिर भी जब अधिकांश कार्य छोटे हैं, औसत \omterm{def:b3:kernel-and-scheduling:metrics}{प्रतिक्रिया समय} 20.7 इतना बड़ा क्यों है?
+\item \omterm{def:b3:kernel-and-scheduling:policies}{सबसे छोटा कार्य पहले} दोनों औसतों को क्यों सुधारता है, और कितना?
+\item \omterm{def:b3:kernel-and-scheduling:policies}{सबसे छोटा कार्य पहले} लंबे कार्यों के प्रति न्यायसंगत क्यों नहीं है? वह स्थिति बताइए जिसमें एक लंबा कार्य सबसे अधिक प्रतीक्षा करता है।
+\item \omterm{def:b3:kernel-and-scheduling:policies}{पहले आओ पहले पाओ} के अंतर्गत अधिकतम कितने स्विच होते हैं? वे व्यस्त समय का कितना भाग खर्च करते हैं?
+\item 3 इकाई के कार्य वाले ग्राहक को टर्नअराउंड की चिंता होती है या प्रतिक्रिया की? और दुकान को?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{भाग II --- स्विच लागत के साथ राउंड रॉबिन।}
+\begin{enumerate}[resume]
+\item यदि हर बारी पूरा क्वांटम लेती है, तो दिखाइए कि व्यस्त समय का जो भाग स्विचिंग में जाता है, वह $s/(q + s)$ है।
+\item मापा गया ऊपरी भार $s/(q + s)$ से कम क्यों है, हर $q \ge 2$ के लिए?
+\item भार $\rho$ के साथ, और हर बारी पूरा क्वांटम लेने पर, दिखाइए कि स्विच का भुगतान होने के बाद मशीन का भार $\rho (q + s)/q$ है। यहाँ किन $q$ के लिए यह 1 से कम है?
+\item अंतिम स्तंभ से $q = 1$ पर 402.7 के टर्नअराउंड की व्याख्या कीजिए।
+\item राउंड रॉबिन की \omterm{def:b3:kernel-and-scheduling:metrics}{प्रतिक्रिया समय} $q$ के साथ क्यों बढ़ता है? $q$ बढ़ने पर वह किस मान की ओर जाता है?
+\item जब $q$ हर बर्स्ट से अधिक हो जाए, तो राउंड रॉबिन क्या बन जाता है?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{भाग III --- मापन।}
+\begin{enumerate}[resume]
+\item वह क्वांटम $q^*$ पढ़िए जिसका औसत टर्नअराउंड सबसे कम है, और उसका मान बताइए। वह \omterm{def:b3:kernel-and-scheduling:policies}{पहले आओ पहले पाओ} और \omterm{def:b3:kernel-and-scheduling:policies}{सबसे छोटा कार्य पहले} से कितना बेहतर है?
+\item $q$ की किस सीमा में टर्नअराउंड अपने न्यूनतम के 3~\% के भीतर रहता है?
+\item $q = 2$ पर ऊपरी भार की मॉडल से तुलना कीजिए, और उनकी सहमति की व्याख्या कीजिए।
+\item $q = 5$ पर ऊपरी भार 8.2~\% है, जो मॉडल के 16.7~\% का लगभग आधा है। पूरे क्वांटम लेने पर कितने स्विच चाहिए होते, मापे गए 166 के मुकाबले, और कम क्यों हैं?
+\item $q = 1$ पर \omterm{def:b3:kernel-and-scheduling:metrics}{प्रतिक्रिया समय} (11.9) $q = 5$ (3.4) से बड़ा क्यों है, जबकि छोटे क्वांटम पर पहली बारी जल्दी मिलनी चाहिए?
+\item $q = 20$ पर स्विच गिनिए: वे लगभग उतने क्यों हैं जितनी बारियाँ \omterm{def:b3:kernel-and-scheduling:policies}{पहले आओ पहले पाओ} को चाहिए होतीं?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{भाग IV --- क्वांटम चुनना।}
+\begin{enumerate}[resume]
+\item एक व्यावहारिक नियम क्वांटम को ऐसा रखता है कि अधिकांश कार्य एक के भीतर समाप्त हों। यहाँ वह कौन सा $q$ सुझाता है, और वह कैसा करता है?
+\item यदि स्विच की लागत दोगुनी होकर $s = 2$ हो जाए, तो कौन से क्वांटम मशीन को अधिभारित कर देंगे?
+\item यदि छोटे कार्य इंटरैक्टिव हों और उन्हें तेज़ पहली प्रतिक्रिया चाहिए, तो क्या बदलेगा?
+\item \omterm{def:b3:kernel-and-scheduling:mlfq}{बहुस्तरीय फ़ीडबैक कतार} इस दुकान के लिए क्यों उपयुक्त होगी?
+\item 120 इकाई का एक लंबा कार्य $q = 17$ पर एक खाली दुकान में आता है। यदि और कुछ न आए, तो वह कितने स्विच पैदा करता है?
+\item सार प्रस्तुत कीजिए: आप कौन सा क्वांटम चुनते हैं, स्विचिंग में उसकी क्या लागत है, और \omterm{def:b3:kernel-and-scheduling:policies}{पहले आओ पहले पाओ} से उसे क्या लाभ मिलता है?
+\end{enumerate}
+\end{problem}

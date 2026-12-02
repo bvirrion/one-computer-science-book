@@ -1,0 +1,369 @@
+\chapter{词法分析}\label{ch:b3:lexical-analysis}
+
+把 \code{if n<=0} 输入编译器，它看到的是七个字符：\code{i}、\code{f}、一个空格、\code{n}、\code{<}、\code{=}、\code{0}。它尚不知道 \code{if} 是关键字，\code{<=} 是一个运算符而非两个，也不知道那个空格之所以重要，是因为它使 \code{if} 与 \code{n} 分开：\code{ifn<=0} 将是一个名字，后面跟一个运算符和一个数。编译器的第一项工作是把字符切分为单词。本章构建完成这项工作的部分，分两种方式：一种是手写，这是生产环境编译器通常的写法；另一种由正则表达式得出，即\omterm{def:b3:lexical-analysis:generator}{扫描器生成器}的做法；并检验两者在上千个输入上结果一致。途中我们会遇到决定单词何处结束的规则，一个\omterm{def:b3:lexical-analysis:token}{词法单元}集合（在该集合上此规则使\omterm{def:b3:lexical-analysis:scanner}{扫描器}读取二次方数量的字符），以及对它的修复。
+
+整个第一部分构建一个编译器，服务于一种名为 Moor 的小型语言（得名于 Brenmoor 镇），用 Rust 实现。每一章增加一个模块，且从不修改前面各章的模块：本章的文件被之后的每一章原样包含。
+
+\section{编译器的各个阶段}\label{sec:b3:lexical-analysis:phases}
+
+\begin{recall}
+编译一个 C 文件要依次运行预处理器、编译器本体、汇编器与链接器，它们各自是独立的程序，有各自的输入与输出（第一学年卷，\emph{From Source Code to a Running Program}）。正则表达式表示一个字符串集合；汤普森构造法把它转为带自发转移的自动机，子集构造法使该自动机确定化，摩尔算法则将其极小化（第二学年卷，\emph{Finite Automata} 与 \emph{Regular Expressions and the Limits of Regular Languages}）。
+\end{recall}
+
+编译器本体本身也是一条流水线。每个阶段读取前一阶段的输出，检查一类正确性，并交给下一阶段一种程序形式，这种形式离原始文本稍远一些，离机器稍近一些。
+
+\begin{definition}[编译器阶段]\label{def:b3:lexical-analysis:phases}
+\emph{编译器阶段}\index{编译器阶段}是编译器的一个阶段：一个函数，把程序从一种表示变为下一种表示，它可以因程序出错而拒绝该程序。依赖源语言而不依赖目标机器的那些阶段（切分为\omterm{def:b3:lexical-analysis:token}{词法单元}、语法分析、检查名字与类型）构成\emph{前端}\index{前端}；依赖目标机器而不依赖源语言的那些阶段（选择指令、分配寄存器、布置栈帧）构成\emph{后端}\index{后端}。
+\end{definition}
+
+多数编译器之间还有一个中间部分：各阶段改写一种既不属于语言也不属于机器的中间形式，以使程序更快。只要有两种语言或两种机器，这种划分便立即显出价值：$m$ 个\omterm{def:b3:lexical-analysis:phases}{前端}与 $n$ 个\omterm{def:b3:lexical-analysis:phases}{后端}共享同一种中间形式，由此 $m n$ 个编译器只需 $m + n$ 个部件。下图沿本书所写的各阶段追踪 Moor 的一条语句，并标明写出每个阶段的章节。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,
+  ph/.style={draw, rounded corners=2pt, fill=omDef!8, minimum width=36mm, minimum height=6.5mm, align=center},
+  fm/.style={font=\ttfamily\scriptsize, anchor=west},
+  ar/.style={-{Stealth[length=2mm]}, thick}]
+  \node[fm, anchor=center] (src) at (0,0) {total = price + rate * 60;};
+  \foreach \k/\name in {1/词法分析器 (ch.~1), 2/语法分析器 (ch.~2--3), 3/语义分析 (ch.~4),
+                        4/IR 生成 (ch.~7), 5/优化 (ch.~8), 6/代码生成器 (ch.~7--8)}
+    \node[ph] (p\k) at (0,-1.25*\k) {\name};
+  \draw[ar] (src) -- (p1);
+  \foreach \a/\b in {1/2,2/3,3/4,4/5,5/6} \draw[ar] (p\a) -- (p\b);
+  \draw[ar] (p6) -- ++(0,-0.9) node[below, font=\ttfamily\scriptsize] {装入 t0, 60 \quad 相乘 t0, a1, t0 \quad 相加 a2, a0, t0};
+  \node[fm] at (0.25,-1.875) {ID(total) = ID(price) + ID(rate) * NUM(60) ;};
+  \node[fm] at (0.25,-3.125) {赋值(total, 加(price, 乘(rate, 60)))};
+  \node[fm] at (0.25,-4.375) {同一棵树，名字已解析，结点均标注为 int 类型};
+  \node[fm] at (0.25,-5.625) {t1 = rate * 60 \quad t2 = price + t1 \quad total = t2};
+  \node[fm] at (0.25,-6.875) {t1 = rate * 60 \quad total = price + t1};
+  \draw[decorate, decoration={brace, amplitude=4pt, mirror}, thick]
+    (-2.1,-0.95) -- node[left=5pt, align=right] {前 \\端} (-2.1,-3.95);
+  \draw[decorate, decoration={brace, amplitude=4pt, mirror}, thick]
+    (-2.1,-4.55) -- node[left=5pt, align=right] {中间} (-2.1,-6.55);
+  \draw[decorate, decoration={brace, amplitude=4pt, mirror}, thick]
+    (-2.1,-7.15) -- node[left=5pt, align=right] {后 \\端} (-2.1,-7.85);
+\end{tikzpicture}
+\par\smallskip{\small Moor 编译器的各阶段，以及相邻两阶段之间语句的形式（\code{ID} 与 \code{NUM} 分别表示标识符与数字词元）。中间阶段处理三地址码，它不属于任何一种语言；这里优化器删去了一次无用的复制，代码生成器则把 \code{price}、\code{rate} 与 \code{total} 保留在寄存器中。}
+\end{omfigure}
+
+每个阶段都可能拒绝程序，错误的种类说明是哪个阶段发现了它。\omterm{def:b3:lexical-analysis:scanner}{扫描器}拒绝任何不能开始一个单词的字符（Moor 中的 \texttt{\#}）。语法分析器拒绝顺序不可能的单词（\code{total = = 3}）。语义分析拒绝结构正确却毫无意义的句子（\code{total = true + 1}，或一个根本未声明的名字）。到达那里的程序，其后的阶段都不应再拒绝它：\omterm{def:b3:lexical-analysis:phases}{后端}也许慢，也许很巧妙，但不能失败。
+
+Moor 刻意保持小巧：每一项特性的存在都是因为某一章需要它。下面的程序是本部分的运行示例；语言的其余部分见编译它的各章。
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/hello.moor}{1}{9}{运行示例：一个函数、一个变量、一个 \texttt{if}，以及单字符和双字符运算符。}\label{lst:b3:lexical-analysis:hello}
+
+\section{词法单元、词素与跨度}\label{sec:b3:lexical-analysis:tokens}
+
+\omterm{def:b3:lexical-analysis:scanner}{扫描器}的输出是一个\omterm{def:b3:lexical-analysis:token}{词法单元}序列。这些词需要小心，因为三种不同的东西常常都被叫作“token”。
+
+\begin{definition}[词法单元、词素、词法类别]\label{def:b3:lexical-analysis:token}
+\emph{词法类别}\index{词法类别}是由一个模式（实际中为正则表达式）给出的一组字符串，语法分析器对它们一视同仁：\emph{标识符}、\emph{数字}、关键字 \code{while}、运算符 \code{<=}。\emph{词素}\index{词素}是源程序中属于某一词法类别的一个子串。\emph{词法单元}\index{词法单元}是一个词法类别与后续阶段所需的关于该词素的信息组成的组合：对数字是它的值，对标识符是它的拼写，对关键字或运算符则无需其他信息。
+\end{definition}
+
+在 \code{var n = 7;} 中，\omterm{def:b3:lexical-analysis:token}{词素}为 \code{var}、\code{n}、\code{=}、\code{7} 与 \code{;}；\omterm{def:b3:lexical-analysis:token}{词法单元}则是关键字 \code{var}、拼写为 \code{n} 的标识符、运算符 \code{=}、数字 7 以及分号。语法分析器从不看到空格。关键字是一个独立的\omterm{def:b3:lexical-analysis:token}{词法类别}，而不是拼写特殊的标识符：下一章的文法说“\code{while}，然后是一个表达式，然后是一个代码块”，只有当 \code{while} 作为它自己种类的\omterm{def:b3:lexical-analysis:token}{词法单元}到来时，这才容易处理。
+
+\Cref{lst:b3:lexical-analysis:token} 是 Moor 的\omterm{def:b3:lexical-analysis:token}{词法单元}类型。\code{TokenKind} 的每个变体对应一个\omterm{def:b3:lexical-analysis:token}{词法类别}；其中两个带有数据。一个\omterm{def:b3:lexical-analysis:token}{词法单元}还携带它来自何处的信息。
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/token.rs}{5}{37}{Moor 的\omterm{def:b3:lexical-analysis:token}{词法单元}。已定稿：之后每一章都引用本文件。}\label{lst:b3:lexical-analysis:token}
+
+\begin{definition}[扫描器、跨度]\label{def:b3:lexical-analysis:scanner}
+\emph{扫描器}\index{扫描器}（或称词法分析器）是把源文件的字符转换为\omterm{def:b3:lexical-analysis:token}{词法单元}序列、同时丢弃空白与注释的阶段。\omterm{def:b3:lexical-analysis:token}{词法单元}的\emph{跨度}\index{跨度}是其\omterm{def:b3:lexical-analysis:token}{词素}在源程序中的位置：其首字节的偏移量与末尾之后位置的偏移量，以及其首字符所在的行与列，行与列均从 1 开始计数。
+\end{definition}
+
+\omterm{def:b3:lexical-analysis:scanner}{跨度}会贯穿此后每一个阶段，以便第~4~章发现的类型错误仍能指向源程序的某一列。字节偏移量使某一阶段能在常数时间内从源程序中截出\omterm{def:b3:lexical-analysis:token}{词素}；行与列则是为人准备的。它们在\omterm{def:b3:lexical-analysis:scanner}{扫描器}前进时一次算出，而不是由偏移量重新算出：后者意味着每次出错时都要从文件开头数换行符。
+
+\section{从正则表达式到扫描器}\label{sec:b3:lexical-analysis:regex}
+
+Moor 的每个\omterm{def:b3:lexical-analysis:token}{词法类别}都是一个正则语言。标识符为 \code{[A-Za-z_][A-Za-z0-9_]*}，数字为 \code{[0-9]+}，每个关键字和每个运算符都是一个固定字符串。因此\omterm{def:b3:lexical-analysis:scanner}{扫描器}可以被生成：为每个类别写一个正则表达式，构造一个自动机，运行它即可。
+
+\begin{definition}[扫描器生成器]\label{def:b3:lexical-analysis:generator}
+\emph{扫描器生成器}\index{扫描器生成器}是这样一种程序：它读入有序的规则列表（每条规则为一个正则表达式及其所表示的\omterm{def:b3:lexical-analysis:token}{词法类别}），并为这些规则写出一个\omterm{def:b3:lexical-analysis:scanner}{扫描器}：一个以表格形式存储的确定有限自动机，以及运行它的代码。
+\end{definition}
+
+\Cref{lst:b3:lexical-analysis:thompson} 是对已解析正则表达式的汤普森构造法（解析器即该文件的前九十行，是一种小型递归下降解析器，下一章将研究这类解析器）。每种情形都构造一个只有一个入口和一个出口的片段。
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/regex_nfa.rs}{150}{189}{汤普森构造法。连接以自发转移把两个片段相连；其余每种情形各增加两个状态。}\label{lst:b3:lexical-analysis:thompson}
+
+\begin{proposition}[汤普森自动机的大小]\label{prop:b3:lexical-analysis:thompson-size}
+对于一个含有 $s$ 个字符集、$o$ 个运算符（取自 \code{|}、\code{*}、\code{+}、\code{?}）的正则表达式，\cref{lst:b3:lexical-analysis:thompson} 中的片段恰好有 $2(s + o)$ 个状态。
+\end{proposition}
+
+\begin{proof}
+对表达式作归纳。一个字符集（以及空词）构成两个状态。选择、克林闭包、正闭包与可选运算各在其运算对象的状态之上新增两个状态。连接不增加状态：它以一个自发转移把左片段的出口与右片段的入口相连。因此，除连接以外，每个字符集和每个运算符都恰好贡献两个状态。
+\end{proof}
+
+\omterm{def:b3:lexical-analysis:scanner}{扫描器}有许多规则，并且必须能说明是哪一条规则匹配成功。构造法在一个新的开始状态下把它们连接起来。
+
+\begin{method}[规则列表的扫描器自动机]\label{met:b3:lexical-analysis:union}
+给定依次排列的规则 $r_0, r_1, \dots, r_{k-1}$：为每条规则构造一个片段；加一个开始状态，以自发转移连到每个片段的入口；把第 $i$ 个片段的出口标记为规则 $i$ 的接受状态。然后应用子集构造法，并将每个确定状态标注为其所含接受状态中\emph{最小的}规则下标（若有的话）。
+\end{method}
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/regex_nfa.rs}{191}{202}{规则的并，每个出口上带有标注。}\label{lst:b3:lexical-analysis:union}
+
+下图是两条规则的自动机：关键字 \code{if}（规则 0）与标识符 \code{[a-z][a-z0-9]*}（规则 1）。读入 \code{if} 之后，自动机同时处于状态 4 与状态 8：两条规则都已匹配。按最小下标标注，使关键字胜出。
+
+\begin{omfigure}
+\begin{tikzpicture}[shorten >=1pt, node distance=15mm, on grid, font=\small,
+  every state/.style={minimum size=6.5mm, inner sep=0pt, fill=omDef!6}, >={Stealth[length=2mm]},
+  lab/.style={font=\scriptsize\ttfamily}]
+  \node[state, initial, initial text=] (0) {0};
+  \node[state] (1) [above right=11mm and 16mm of 0] {1};
+  \node[state] (2) [right=of 1] {2};
+  \node[state] (3) [right=of 2] {3};
+  \node[state, accepting, label={[font=\scriptsize]right:接受规则 0 (\code{if})}] (4) [right=of 3] {4};
+  \node[state] (5) [below right=11mm and 16mm of 0] {5};
+  \node[state] (6) [right=of 5] {6};
+  \node[state] (7) [right=of 6] {7};
+  \node[state] (9) [right=of 7] {9};
+  \node[state] (10) [right=20mm of 9] {10};
+  \node[state, accepting, label={[font=\scriptsize]right:接受规则 1 (identifier)}] (8) [right=of 10] {8};
+  \path[->]
+    (0) edge node[above left] {$\varepsilon$} (1)
+    (0) edge node[below left] {$\varepsilon$} (5)
+    (1) edge node[above, lab] {i} (2)
+    (2) edge node[above] {$\varepsilon$} (3)
+    (3) edge node[above, lab] {f} (4)
+    (5) edge node[above, lab] {a-z} (6)
+    (6) edge node[above] {$\varepsilon$} (7)
+    (7) edge node[above] {$\varepsilon$} (9)
+    (9) edge node[below, lab] {a-z0-9} (10)
+    (10) edge node[above] {$\varepsilon$} (8)
+    (7) edge[bend right=35] node[below] {$\varepsilon$} (8)
+    (10) edge[bend right=45] node[above] {$\varepsilon$} (9);
+\end{tikzpicture}
+\par\smallskip{\small 规则 \code{if} 与 \code{[a-z][a-z0-9]*} 的汤普森自动机，在新的开始状态~0 下连接；状态编号即 \cref{lst:b3:lexical-analysis:thompson} 创建它们的顺序。共十一个状态：并的一个状态，\code{if} 占 $2 \times 2$，标识符规则占 $2 \times 3$。}
+\end{omfigure}
+
+\Cref{lst:b3:lexical-analysis:subset}是带有这一标号的子集构造法。它是二年级的构造法，只多加了一行，即计算 \code{rule} 的那一行。
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/scanner_dfa.rs}{27}{64}{针对 128 个 ASCII 字符的子集构造法；状态的标号是它接受的第一条规则。}\label{lst:b3:lexical-analysis:subset}
+
+最小化同样需要小心。摩尔算法从接受状态与非接受状态的划分出发，并对其进行细化。对\omterm{def:b3:lexical-analysis:scanner}{扫描器}而言，第一次划分只有当两个状态接受的是\emph{同一条规则}时，才能把它们放在一起：接受 \code{if} 的状态与接受标识符的状态识别相同的后续串，但若将它们合并，就会丢失所找到的是哪一类\omterm{def:b3:lexical-analysis:token}{词法单元}。同一文件中的函数 \code{minimise} 从这一划分出发，其余部分与摩尔算法完全相同。
+
+\Cref{lst:b3:lexical-analysis:table}针对四条规则构造\omterm{def:b3:lexical-analysis:scanner}{扫描器}，并打印其极小表：表中每一行附有离开该状态的字符，并按区间分组。
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/dfa_table.rs}{8}{9}{表中的四条规则（文件其余部分负责打印该表）。}\label{lst:b3:lexical-analysis:table}
+\omoutput{code/bachelor-3/01-lexical-analysis/outputs/dfa_table.txt}{四条规则的\omterm{def:b3:lexical-analysis:scanner}{扫描器} DFA：19 个 NFA 状态，7 个子集状态，极小化后 6 个。}\label{out:b3:lexical-analysis:table}
+
+极小化合并了两个状态：一个是读入一个非 \code{i} 的字母后到达的状态，另一个是读入标识符的两个或更多字符后到达的状态。两者都接受标识符，并且读入任意字母或数字后仍是标识符。由 \code{i} 到达的状态 4 则不同：从那里读入 \code{f} 会到达关键字。下图画出了同一张表。
+
+\begin{omfigure}
+\begin{tikzpicture}[shorten >=1pt, font=\small,
+  every state/.style={minimum size=7mm, inner sep=0pt, fill=omDef!6}, >={Stealth[length=2mm]},
+  lab/.style={font=\scriptsize\ttfamily}, cls/.style={font=\scriptsize, text=omDef!80!black}]
+  \node[state, initial, initial text=] (0) at (0,0) {0};
+  \node[state, accepting, label={[cls]above:ident}] (4) at (3.2,0) {4};
+  \node[state, accepting, label={[cls]right:\code{if}}] (5) at (6.4,0) {5};
+  \node[state, accepting, label={[cls]below:ident}] (3) at (3.2,-2.4) {3};
+  \node[state, accepting, label={[cls]above:number}] (2) at (3.2,2.1) {2};
+  \node[state, accepting, label={[cls]left:space}] (1) at (0,-2.4) {1};
+  \path[->]
+    (0) edge node[above, lab] {i} (4)
+    (4) edge node[above, lab] {f} (5)
+    (0) edge node[below left, lab, pos=.55] {a-h j-z} (3)
+    (4) edge node[right, font=\scriptsize] {其他} (3)
+    (5) edge node[below right, lab] {a-z0-9} (3)
+    (0) edge node[above left, lab] {0-9} (2)
+    (0) edge node[left, lab] {\textvisiblespace\ \textbackslash n} (1)
+    (1) edge[loop right] node[right, lab] {\textvisiblespace\ \textbackslash n} ()
+    (2) edge[loop right] node[right, lab] {0-9} ()
+    (3) edge[loop right] node[right, lab] {a-z0-9} ();
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b3:lexical-analysis:table}对应的极小\omterm{def:b3:lexical-analysis:scanner}{扫描器}自动机。每个接受状态都标以其\omterm{def:b3:lexical-analysis:token}{词法类别}；从状态 4 出发的边上的“其他”即 \code{0-9}、\code{a-e} 和 \code{g-z}，\textvisiblespace{} 表示空格。}
+\end{omfigure}
+
+\begin{history}[汤普森、Lex 与最早的编译器]
+第一个 Fortran 编译器于 1957 年为 IBM 704 交付；其作者全部手工编写，包括把语句切分成词的那部分。 % ledger: b3:fortran-1957, b3:nasa-704-photo
+Ken Thompson 于 1968 年 6 月发表了他的构造法，这是一个正则表达式搜索程序，它把表达式编译成 IBM 7094 的机器码。 % ledger: b3:thompson-1968
+Lex 由迈克·莱斯克与埃里克·施密特在贝尔实验室为 Unix 编写，它把规则表变成确定性\omterm{def:b3:lexical-analysis:scanner}{扫描器}，并确定了本章所用的两条规则：优先取\omterm{def:b3:lexical-analysis:munch}{最长匹配}；在长度相同的匹配中，取先给出的规则。 % ledger: b3:lex-rules
+\end{history}
+
+\omimg{images/book5/b3-01-ibm704.jpg}{0.72\linewidth}{1957 年 3 月，某研究实验室中的 IBM 704：中央为控制台，左侧为敞开的布线柜，前方为读卡机。}
+
+\section{最长匹配}\label{sec:b3:lexical-analysis:munch}
+
+表只能回答“这个字符串属于哪一类？”。\omterm{def:b3:lexical-analysis:scanner}{扫描器}面对的问题更难：下一个\omterm{def:b3:lexical-analysis:token}{词法单元}在哪里\emph{结束}？在 \code{<=} 中，前缀 \code{<} 已经是一个\omterm{def:b3:lexical-analysis:token}{词法单元}；在 \code{iffy} 中，前缀 \code{if} 已经是关键字。两次正确的答案都是更长的那一个。
+
+\begin{definition}[最长匹配、优先规则]\label{def:b3:lexical-analysis:munch}
+称\emph{最长匹配}\index{最长匹配}（即最长的那个匹配）为这样一条规则：下一个\omterm{def:b3:lexical-analysis:token}{词法单元}是剩余输入中属于某个\omterm{def:b3:lexical-analysis:token}{词法类别}的最长前缀。\emph{优先规则}\index{优先规则}用于打破剩余的平局：当该最长前缀属于若干个类别时，先写出的规则所对应的类别获胜。
+\end{definition}
+
+因此 \code{iffy} 是标识符（四个字符胜过两个字符），\code{if} 是关键字（两个字符的平局，由规则顺序打破），\code{<=} 是一个运算符。规则顺序只在平局时才有影响：若\omterm{def:b3:lexical-analysis:generator}{扫描器生成器}把标识符规则列在关键字之前，它将永远不会产生关键字（一般性的结论见练习~\ref{exo:b3:lexical-analysis:7}）。
+
+\begin{method}[用表实现最长匹配]\label{met:b3:lexical-analysis:munch}
+从当前位置开始，逐个字符地运行自动机，记住它最后一次处于接受状态的位置及其标号。当自动机无法转移或输入结束时停止。若曾见到接受状态，则\omterm{def:b3:lexical-analysis:token}{词法单元}结束于所记住的位置，其类别即所记住的类别；然后从该处继续。若从未见到接受状态，则在当前位置报告错误。
+\end{method}
+
+对于输入 \code{12:3x}，若有时间规则 \code{[0-9][0-9]:[0-9][0-9]}，自动机会读入五个字符，期望得到一个时间，然后回退到 \code{12}。\Cref{lst:b3:lexical-analysis:longest}给出该方法，并附有已读字符的计数器，其中包括回退的字符。
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/scanner_dfa.rs}{103}{132}{\omterm{def:b3:lexical-analysis:munch}{最长匹配}：从一个位置出发的\omterm{def:b3:lexical-analysis:munch}{最长匹配}，以及对整个输入的扫描。}\label{lst:b3:lexical-analysis:longest}
+
+回退通常代价不大：\omterm{def:b3:lexical-analysis:scanner}{扫描器}多读一两个字符后再回退。对某些\omterm{def:b3:lexical-analysis:token}{词法单元}集合，情况并非如此。
+
+\begin{proposition}[最长匹配可以是二次的]\label{prop:b3:lexical-analysis:quadratic}
+在规则 \code{a} 与 \code{a*b} 下，\omterm{def:b3:lexical-analysis:munch}{最长匹配}要读入 $n(n+1)/2$ 个字符，才能把 $a^n$ 切分为 $n$ 个\omterm{def:b3:lexical-analysis:token}{词法单元}。对任意\omterm{def:b3:lexical-analysis:token}{词法单元}集合，它至多读入 $n(n+1)/2$ 个字符，其输入长度为 $n$；因此第一个例子是最坏情况。
+\end{proposition}
+
+\begin{proof}
+从位置 $i$ 出发，自动机仍能到达 \code{a*b} 的接受状态，因此它从不提前停止：它读入其余的 $n - i$ 个字符，没有找到 \code{b}，于是返回它先前接受的单字符\omterm{def:b3:lexical-analysis:token}{词法单元} \code{a}。随后扫描从 $i + 1$ 重新开始。总共读入 $n + (n-1) + \dots + 1 = n(n+1)/2$ 个字符。关于上界：每次扫描都返回至少一个字符的\omterm{def:b3:lexical-analysis:token}{词法单元}，因此各次扫描的起点 $i$ 两两不同，而从 $i$ 出发的扫描至多读入其余的 $n - i$ 个字符，其中包括使自动机无法转移的那个字符。于是总数至多为 $\sum_{i=0}^{n-1}(n - i) = n(n+1)/2$。
+\end{proof}
+
+\Cref{lst:b3:lexical-analysis:munch}对其进行了测量；输出之后的图给出了 $a^4$ 的前几次扫描。
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/munch.rs}{8}{21}{统计\omterm{def:b3:lexical-analysis:munch}{最长匹配}在 $a^n$ 上读入的字符数。}\label{lst:b3:lexical-analysis:munch}
+\omoutput{code/bachelor-3/01-lexical-analysis/outputs/munch.txt}{恰好读入 $n(n+1)/2$ 个字符，输入为 $a^n$；末尾一个 \code{b} 使其变为线性。}\label{out:b3:lexical-analysis:munch}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=9mm, y=7mm]
+  \foreach \i in {0,...,3} \node[draw, minimum size=6mm] at (\i+0.5, 0.9) {\code{a}};
+  \foreach \i in {0,...,4} \node[font=\scriptsize, text=black!60] at (\i, 1.55) {\i};
+  \foreach \st in {0,1,2,3} {
+    \pgfmathsetmacro{\yy}{-\st}
+    \pgfmathtruncatemacro{\rd}{4-\st}
+    \fill[omDef!20] (\st, \yy-0.25) rectangle (\st+1, \yy+0.25);
+    \draw[-{Stealth[length=2mm]}, thick] (\st, \yy) -- (4, \yy);
+    \ifnum\st<3 \draw[-{Stealth[length=2mm]}, omExo, thick] (4, \yy-0.15) to[bend left=20] (\st+1, \yy-0.15);\fi
+    \node[anchor=west, font=\scriptsize] at (4.3, \yy) {从 \st 开始扫描：读入 \rd 个，保留 \code{a}};
+  }
+  \node[anchor=west, font=\scriptsize] at (4.3, -4) {合计 $4+3+2+1 = 10 = 4 \cdot 5/2$};
+\end{tikzpicture}
+\par\smallskip{\small 在规则 \code{a} 与 \code{a*b} 下对 $a^4$ 做\omterm{def:b3:lexical-analysis:munch}{最长匹配}。每次扫描都读到输入末尾，希望找到一个 \code{b}（黑色箭头），然后回退到它此前已接受的单字符\omterm{def:b3:lexical-analysis:token}{词法单元}的末尾（红色箭头，阴影\omterm{def:b3:lexical-analysis:token}{词法单元}）。}
+\end{omfigure}
+
+办法是记住失败。一次在位置 $e$ 结束的扫描，已访问过 $e$ 之后的若干对（状态，位置），而从这些对出发从未到达接受状态；再次遇到同一对时，只会以同样的方式失败。托马斯·雷普斯于 1998 年证明，对这些对建立一张表，可使\omterm{def:b3:lexical-analysis:munch}{最长匹配}对任意\omterm{def:b3:lexical-analysis:token}{词法单元}集合都是线性的；练习~\ref{exo:b3:lexical-analysis:12}给出了构造方法，周末问题则对它进行测量。 % ledger: b3:reps-1998
+
+实际的\omterm{def:b3:lexical-analysis:scanner}{扫描器}以另一种方式避开这一问题。手写的\omterm{def:b3:lexical-analysis:scanner}{扫描器}清楚自己的\omterm{def:b3:lexical-analysis:token}{词法单元}集合，并以固定的量向前读：\cref{lst:b3:lexical-analysis:next}在一个循环中读入标识符或数字，并通过向前看一个字符来确定两字符运算符。
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/lexer.rs}{53}{79}{手写\omterm{def:b3:lexical-analysis:scanner}{扫描器}的主函数：标识符或关键字、数字，或符号。}\label{lst:b3:lexical-analysis:next}
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/lexer.rs}{81}{98}{符号：先尝试两字符运算符，这对于本\omterm{def:b3:lexical-analysis:token}{词法单元}集合即是\omterm{def:b3:lexical-analysis:munch}{最长匹配}。}\label{lst:b3:lexical-analysis:symbol}
+
+在\cref{lst:b3:lexical-analysis:next}中，关键字并不是各自独立的规则。循环读入最长的标识符，再在关键字列表中查找（\cref{lst:b3:lexical-analysis:token}中的 \code{keyword}），从而把 \code{while} 转为关键字，而 \code{whilst} 仍是标识符。这仍是\omterm{def:b3:lexical-analysis:munch}{最长匹配}与\omterm{def:b3:lexical-analysis:munch}{优先规则}，只是决策的顺序不同；它也使自动机保持较小（练习~\ref{exo:b3:lexical-analysis:9}要算出它能小到什么程度）。
+
+\begin{remark}[两个扫描器，一个测试]\label{rem:b3:lexical-analysis:agree}
+本章的测试由 Moor 的 40 条规则生成一个\omterm{def:b3:lexical-analysis:scanner}{扫描器}（先列出十一个关键字，然后是标识符、数字、二十五个运算符、空白与注释），并在 2\,000 行生成的文本上，将其\omterm{def:b3:lexical-analysis:token}{词法单元}与手写\omterm{def:b3:lexical-analysis:scanner}{扫描器}的\omterm{def:b3:lexical-analysis:token}{词法单元}进行比较。两者一致。手写\omterm{def:b3:lexical-analysis:scanner}{扫描器}运行更快，也更容易给出良好的错误信息；生成的\omterm{def:b3:lexical-analysis:scanner}{扫描器}则是用来对照检验的规约。
+\end{remark}
+
+\Cref{out:b3:lexical-analysis:demo}在手写\omterm{def:b3:lexical-analysis:scanner}{扫描器}上运行\cref{lst:b3:lexical-analysis:hello}，逐个打印每个\omterm{def:b3:lexical-analysis:token}{词法单元}的行、列、类别与\omterm{def:b3:lexical-analysis:token}{词素}。
+
+\omoutput[1-17,47-51]{code/bachelor-3/01-lexical-analysis/outputs/lex_demo.txt}{\texttt{hello.moor}的\omterm{def:b3:lexical-analysis:token}{词法单元}流：注释与空白已去掉，\code{->}是一个\omterm{def:b3:lexical-analysis:token}{词法单元}。}\label{out:b3:lexical-analysis:demo}
+
+\section{错误及其位置}\label{sec:b3:lexical-analysis:errors}
+
+\omterm{def:b3:lexical-analysis:scanner}{扫描器}在 Moor 中会遇到三类错误：不开始任何\omterm{def:b3:lexical-analysis:token}{词法单元}的字符（\texttt{\#}、\code{é}），只有在缺少某个伙伴时才开始\omterm{def:b3:lexical-analysis:token}{词法单元}的字符（单独的\texttt{\&}），以及模式匹配但类别拒绝的\omterm{def:b3:lexical-analysis:token}{词素}（超出 $2^{31} - 1$ 的数字）。每个错误都在出错\omterm{def:b3:lexical-analysis:token}{词素}的\omterm{def:b3:lexical-analysis:scanner}{跨度}处报告，报告中显示该行，并在对应列下方画出插入符。
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/lexer.rs}{160}{170}{错误信息、所在行以及插入符。列之前的制表符被照原样复制，因此无论读者终端把制表符显示为多宽，插入符都能对齐。}\label{lst:b3:lexical-analysis:show}
+
+列数按字符计，既不按字节，也不按屏幕位置：\code{é}占两个字节却只占一列，制表符占一列，而在屏幕上则占四个或八个位置。把制表符复制到插入符所在的行，正是让二者一致、又无需知道制表符宽度的技巧。下面文件的第 2 行以制表符开头，它位于第~1 列。
+
+\begin{method}[跳过字符恢复法]\label{met:b3:lexical-analysis:recover}
+出错后，跳过出错的字符（即它的全部字节），继续扫描，并把错误收集到一个列表中；最后一次性报告全部错误。出错之后产生的\omterm{def:b3:lexical-analysis:token}{词法单元}仍予保留，以便后续阶段仍能查找它们自己的错误。
+\end{method}
+
+跳过一个字符是最简单、且总能推进的恢复方法，对\omterm{def:b3:lexical-analysis:scanner}{扫描器}而言通常已经足够：一个多余的字符很少会干扰其后的内容。语法分析器需要更强的恢复方法（第~2~章）。
+
+\omcode{code/bachelor-3/01-lexical-analysis/listings/lex_error.rs}{8}{16}{带恢复的扫描，然后显示每一个错误。}\label{lst:b3:lexical-analysis:errors}
+\omoutput{code/bachelor-3/01-lexical-analysis/outputs/lex_error.txt}{\texttt{bad.moor}中的三个错误，每类一个；第一个错误的插入符位于数字之下，尽管该行以制表符开头。}\label{out:b3:lexical-analysis:errors}
+
+\begin{inpractice}[扫描器留给语法分析器的事]
+\omterm{def:b3:lexical-analysis:scanner}{扫描器}只检查正则语言能够检查的内容。它会接受 \code{) ) (}、\code{var var} 和 \code{x = = 1}：每个\omterm{def:b3:lexical-analysis:token}{词素}都没有问题，但顺序是错的，而顺序是语法分析器的事。它无法匹配括号，因为平衡的括号并非正则语言（第~2~册中的泵引理）。若某种语言的注释可以嵌套，\omterm{def:b3:lexical-analysis:scanner}{扫描器}就需要一个计数器，而它已不再是有限自动机（练习~\ref{exo:b3:lexical-analysis:11}）。
+\end{inpractice}
+
+\section{练习}\label{sec:b3:lexical-analysis:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:lexical-analysis:1}
+对于行 \code{while i<=n{i=i+1;}//done}，写出本章\omterm{def:b3:lexical-analysis:scanner}{扫描器}对它产生的\omterm{def:b3:lexical-analysis:token}{词法单元}流，以类别与\omterm{def:b3:lexical-analysis:token}{词素}列表的形式给出。包括文件结束\omterm{def:b3:lexical-analysis:token}{词法单元}在内，共有多少个\omterm{def:b3:lexical-analysis:token}{词法单元}？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:lexical-analysis:2}
+对于每个输入，说明\omterm{def:b3:lexical-analysis:scanner}{扫描器}返回哪些\omterm{def:b3:lexical-analysis:token}{词法单元}，以及由哪条规则决定：\code{iffy}、\code{if}、\code{if2}、\code{<=}、\code{<==}、\code{1x}、\code{->-}、\code{a--b}。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:lexical-analysis:3}
+按\cref{lst:b3:lexical-analysis:thompson}的语法分析器所用的语法，写出 Moor 注释的正则表达式：从 \code{//} 到行尾。注释是否应包含换行符？按 Thompson 构造法，你的表达式会得到多少个状态？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:lexical-analysis:4}
+按\cref{lst:b3:lexical-analysis:thompson}中的 Thompson 构造法，\code{(a|b)*abb} 会构造出多少个状态？\texttt{[0-9]+(\textbackslash.[0-9]+)?} 呢？请用本章的测试检验第一个结果。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:lexical-analysis:5}
+\Cref{lst:b3:lexical-analysis:wordsbug}是一个用于单词与数字的\omterm{def:b3:lexical-analysis:scanner}{扫描器}初稿，\cref{out:b3:lexical-analysis:wordsbug}是它打印出的结果。找出其中的错误，解释为何第一次调用掩盖了它，并加以修正。
+\omcode{code/bachelor-3/01-lexical-analysis/listings/words_bug.rs}{2}{19}{一个有错误的\omterm{def:b3:lexical-analysis:scanner}{扫描器}。}\label{lst:b3:lexical-analysis:wordsbug}
+\omoutput{code/bachelor-3/01-lexical-analysis/outputs/words_bug.txt}{同一行，分别包含与不包含其最后两个字符时的输出。}\label{out:b3:lexical-analysis:wordsbug}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:lexical-analysis:6}
+为 Moor 的数字增加十六进制字面量：\code{0xff} 与 \code{0XFF} 都是 255。编写一个函数，读取字节切片开头的数字字面量，并返回其值与长度；对于单独的 \code{0x}、数字后紧跟字母（\code{0x1g}、\code{12ab}）以及放不下的值，应报错。在 32 位机器上，十六进制字面量应接受哪些十进制字面量不接受的值？为什么？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:lexical-analysis:7}
+证明\cref{met:b3:lexical-analysis:union}中的标号是正确的：对于每个字符串 $w$，在 $w$ 上到达的确定性状态被标为 $i$，当且仅当 $w$ 匹配规则 $i$ 且不匹配其之前的任何规则。由此推出：语言包含于某条较早规则语言的规则 $r_j$ 永远不会标记任何状态。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:lexical-analysis:8}
+Moor 文件的一行由一个制表符，接着是 \texttt{var x = 3 \# 4;} 组成。\omterm{def:b3:lexical-analysis:scanner}{扫描器}在哪一行、哪一列报告错误？若编辑器把制表符显示为八个空格，则 \texttt{\#} 出现在哪一屏幕列？若全由空格组成的插入符行在那里会是什么样子？为什么\cref{lst:b3:lexical-analysis:show}没有这个问题？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:lexical-analysis:9}
+用\cref{lst:b3:lexical-analysis:subset}与 \code{minimise}，为 Moor 的标识符单独构造最小\omterm{def:b3:lexical-analysis:scanner}{扫描器}自动机；再把十一个关键字作为先于标识符规则的规则，构造一个。二者各有多少个状态？这对“在读入标识符之后再将关键字作为查找处理”的做法说明了什么？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:lexical-analysis:10}
+证明对每个\omterm{def:b3:lexical-analysis:token}{词法单元}集合，\omterm{def:b3:lexical-analysis:munch}{最长匹配}读取的字符数为 $O(n^2)$，此处 $n$ 为输入长度；并且只有当其自动机能够在它返回的\omterm{def:b3:lexical-analysis:token}{词法单元}末尾之后任意远地继续读取时，才会达到该界。请用最小自动机精确地陈述这一条件，并判定 Moor 的\omterm{def:b3:lexical-analysis:token}{词法单元}集合，以及规则 \code{-} 与 \code{-+>} 是否满足该条件。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:lexical-analysis:11}
+有些语言的注释可以嵌套：\code{/* a /* b */ c */} 是一个注释。用 Myhill--Nerode 定理（第~2~册）证明嵌套注释的集合不是正则的，因此\omterm{def:b3:lexical-analysis:generator}{扫描器生成器}的任何规则都无法描述它。然后编写一个函数，用深度计数器跳过一个嵌套注释并返回其长度，并加以测试。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:lexical-analysis:12}
+用一张失败对（状态，位置）表实现\omterm{def:b3:lexical-analysis:munch}{最长匹配}：在一次返回以 $e$ 结束的\omterm{def:b3:lexical-analysis:token}{词法单元}的扫描之后，标记每个在位置超过 $e$ 处访问过的对；一旦后续扫描到达已标记的对，即停止。证明它返回的\omterm{def:b3:lexical-analysis:token}{词法单元}与\cref{lst:b3:lexical-analysis:longest}相同；它读取的字符至多为 $(|Q| + 2)\,n$ 个（自动机有 $|Q|$ 个状态）；并且在规则 \code{a} 与 \code{a*b} 的情形下，对 $a^n$ 它恰好读取 $3n - 3$ 个字符（$n \ge 2$）。
+\end{exercise}
+
+\section{周末问题}\label{sec:b3:lexical-analysis:problem}
+
+\begin{problem}[{周末问题——市政厅的时间表阅读器}]\label{pb:b3:lexical-analysis:1}
+Brenmoor 镇的市政厅以纯文本文件公布开放时间。一行形如 \code{Library 09:45-12:30 room 3}，一排短横线分隔各天，一个箭头 \texttt{-{}-{}>} 从某个地点指向某个时间。镇里的程序员用以下七条规则，按此顺序为这些文件编写\omterm{def:b3:lexical-analysis:scanner}{扫描器}：
+\code{time} \code{[0-9][0-9]:[0-9][0-9]}，\code{number} \code{[0-9]+}，\code{name} \code{[A-Z][a-z]*}，\code{word} \code{[a-z]+}，\code{arrow} \code{-+>}，\code{dash} \code{-}，\code{space} \texttt{[\textvisiblespace\textbackslash n]+}。
+文件 \code{exercises/pb_timetable.rs} 用本章的模块构造了这个\omterm{def:b3:lexical-analysis:scanner}{扫描器}；每个答案都要先独立推理，再进行检验。
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——规则与冲突。}
+\begin{enumerate}
+\item 写出 \code{Library 09:45-12:30 room 3} 的\omterm{def:b3:lexical-analysis:token}{词法单元}，并注明各自的类别。
+\item 哪些规则匹配 \code{09:45} 的前缀？\omterm{def:b3:lexical-analysis:munch}{最长匹配}返回哪个\omterm{def:b3:lexical-analysis:token}{词法单元}？对于 \code{0945} 又返回哪个？
+\item 证明本列表中没有任何\omterm{def:b3:lexical-analysis:token}{词素}同时匹配两条规则。由此对规则的顺序能得出什么结论？
+\item 程序员把 \code{number} 移到 \code{time} 之前。是否有\omterm{def:b3:lexical-analysis:token}{词法单元}改变？若把 \code{dash} 移到 \code{arrow} 之前呢？
+\item 对于 \code{12:3x}，自动机在返回第一个\omterm{def:b3:lexical-analysis:token}{词法单元}之前读取了多少个字符？它是哪个\omterm{def:b3:lexical-analysis:token}{词法单元}？错误报告在哪里？
+\item 一位职员写下 \code{9:45}。\omterm{def:b3:lexical-analysis:scanner}{扫描器}会怎样处理？请提出对某一条规则的一处修改，使其能接受这种写法，并说明这对 \code{number} 的代价是什么。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——手工与程序中的自动机。}
+\begin{enumerate}[resume]
+\item 用\cref{prop:b3:lexical-analysis:thompson-size}统计每条规则的 Thompson 片段的状态数，以及整个自动机的状态数。
+\item 从起始状态出发，对数字做子集构造：\code{09:45} 访问了哪些确定性状态？其中哪些是接受状态？
+\item 该构造得到 14 个确定性状态，极小化后为 13 个。哪两个状态合并？为什么其他任何一对都不能合并？
+\item 13 个状态中有多少个是接受状态？哪些状态接受 \code{number}？为什么不止一个？
+\item 为什么极小化必须从按类划分开始？请给出该自动机中的两个状态，若按“接受”与“不接受”划分，它们会被错误地合并。
+\item 若两个字符在每个状态上都转移到同一位置，则称它们等价。极小表有多少类字符？请将它们列出。
+\item 该表为每个状态与每个字符存储一个 4 字节条目。若有 128 列，它占多少字节？若每类一列，再加上一个从字符到类的 128 字节映射，又占多少字节？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——\omterm{def:b3:lexical-analysis:munch}{最长匹配}的代价。}
+\begin{enumerate}[resume]
+\item \omterm{def:b3:lexical-analysis:scanner}{扫描器}在 \texttt{-{}-{}-{}>} 上读取了多少个字符？它返回了多少个\omterm{def:b3:lexical-analysis:token}{词法单元}？
+\item 每一天都以由 $n$ 个短横线组成的分隔线结束。证明\omterm{def:b3:lexical-analysis:scanner}{扫描器}返回 $n$ 个 \code{dash} \omterm{def:b3:lexical-analysis:token}{词法单元}，并读取 $n(n+1)/2$ 个字符。
+\item 对于由 80 个短横线组成的分隔线，它读取多少个字符？文件中有 365 条这样的分隔线，以及 2\,000 行每行 30 个字符的其他行：分隔线所引起的读取占全部读取的比例是多少？
+\item 证明无论输入为何，\code{time} 规则都至多使\omterm{def:b3:lexical-analysis:scanner}{扫描器}在其返回的\omterm{def:b3:lexical-analysis:token}{词法单元}末尾之后多读 3 个字符，其中包括导致失败的那个字符。
+\item 由此推出，对于长度为 $n$ 的任意输入，只含规则 \code{time}、\code{number}、\code{name}、\code{word} 与 \code{space} 的\omterm{def:b3:lexical-analysis:scanner}{扫描器}，其读取字符数的界。
+\item 改写\omterm{def:b3:lexical-analysis:token}{词法单元}集合，使得在不用备忘表的情况下，任何分隔线的代价都不超过线性时间；并说明此时语法分析器为识别箭头必须做什么。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——带备忘的\omterm{def:b3:lexical-analysis:scanner}{扫描器}。}
+\begin{enumerate}[resume]
+\item 手工在五个短横线上运行练习~\ref{exo:b3:lexical-analysis:12}中的带备忘\omterm{def:b3:lexical-analysis:scanner}{扫描器}：列出它标记的对，以及每次扫描读取的字符。
+\item 证明对于 $n \ge 2$ 个短横线，它恰好读取 $3n - 3$ 个字符。
+\item 对于 $n$ 个短横线，它标记了多少个对？请与其表能容纳的 $13n$ 个条目作比较。
+\item 用程序检验：对于由短横线、箭头、时间、数字与名字构成的 500 行随机文本，两个\omterm{def:b3:lexical-analysis:scanner}{扫描器}返回相同的\omterm{def:b3:lexical-analysis:token}{词法单元}；并且带备忘的\omterm{def:b3:lexical-analysis:scanner}{扫描器}读取的字符永远不超过 $(|Q| + 2)n$ 个。
+\item 给出 80 个短横线的分隔线的结果：两个\omterm{def:b3:lexical-analysis:scanner}{扫描器}各读取多少个字符，以及二者之比。
+\end{enumerate}
+\end{problem}

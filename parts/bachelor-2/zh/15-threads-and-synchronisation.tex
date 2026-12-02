@@ -1,0 +1,611 @@
+% Book 4, Year 2, chapter 15 -- Threads and synchronisation.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 15.
+\chapter{线程与同步}\label{ch:b2:threads-and-synchronisation}
+
+一辆公交车只剩一个座位。一位顾客来到窗口~A，十毫秒后另一位顾客来到窗口~B。
+两个售票员运行的是同一个程序：
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/last_seat.c}{21}{32}{单个窗口的
+售票}\label{lst:b2:threads-and-synchronisation:sell}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/last_seat.txt}{座位
+1 的两张车票。}\label{out:b2:threads-and-synchronisation:hook}
+
+两个窗口各自检查时，都看到还剩一个座位，而且在检查的那一刻确实如此。从检查到售出之间，
+另一个窗口也做了检查。程序的每一行都没有错，错的是它们的\omterm{def:b2:threads-and-synchronisation:interleaving}{交错执行}。本章让一个程序同时运行多个\omterm{def:b2:threads-and-synchronisation:thread}{线程}，
+计算它们的步骤可能有多少种交错方式，用一个小型检验器把所有交错方式都试一遍，
+并构造工具排除其中的错误情形：锁、\omterm{def:b2:threads-and-synchronisation:condvar}{条件变量}和\omterm{def:b2:threads-and-synchronisation:semaphore}{信号量}，分别用 C、C++ 和 Rust 实现。
+
+\begin{recall}
+第~2~册：两个共享资源的进程可能产生\emph{竞争条件}，即结果取决于它们步骤的先后顺序；
+\emph{临界区}使用共享数据，\emph{互斥}允许每次只有一个进程处于其中，
+\emph{锁}提供这种互斥；\emph{死锁}是一组进程，每个进程都在等待另一个进程持有的资源，
+它需要四个条件（互斥、占有并等待、不可抢占、循环等待）。
+见\cref{ch:b2:processes-and-system-calls}：每个进程都有自己的内存。见\cref{ch:b2:rust-ownership}：
+独占\omterm{def:b2:rust-ownership:borrow}{借用}排斥其他所有\omterm{def:b2:rust-ownership:borrow}{借用}，因此两个\omterm{def:b2:threads-and-synchronisation:thread}{线程}不能同时修改同一个值。
+\end{recall}
+
+\section{线程}\label{sec:b2:threads-and-synchronisation:threads}
+
+\begin{definition}[线程]\label{def:b2:threads-and-synchronisation:thread}
+\emph{线程}\index{线程}是进程内部的一个执行序列：它有自己的寄存器、程序计数器
+和栈，而进程的其他线程共享其余的一切，包括内存、打开的文件、
+\omterm{def:b2:files-pipes-signals:signal}{信号处理函数}。\code{pthread_create(&t, NULL, f, arg)} 启动一个线程，运行 \code{f(arg)}；
+\code{pthread_join(t, NULL)} 等待该线程结束。
+\end{definition}
+
+由 \code{fork} 创建的两个进程，除非特意安排共享，否则不共享任何东西；两个\omterm{def:b2:threads-and-synchronisation:thread}{线程}则共享全部全局变量
+和堆。这正是\omterm{def:b2:threads-and-synchronisation:thread}{线程}之间通信快的原因，也是 \code{seats_left} 成为两个窗口共同看到的同一个变量的原因。
+在多核机器上，\omterm{def:b2:threads-and-synchronisation:thread}{线程}同时运行；在单核上，调度程序在它们之间切换。
+无论哪种情况，同一\omterm{def:b2:threads-and-synchronisation:thread}{线程}的步骤按它自己的顺序依次进行，
+而不同\omterm{def:b2:threads-and-synchronisation:thread}{线程}的步骤则以无人选择的顺序相互交错。
+
+\begin{definition}[交错执行]\label{def:b2:threads-and-synchronisation:interleaving}
+一组\omterm{def:b2:threads-and-synchronisation:thread}{线程}的\emph{交错执行}\index{交错执行}（或称\emph{调度}）是它们全部步骤的一个序列，
+且保持每个\omterm{def:b2:threads-and-synchronisation:thread}{线程}自己的步骤顺序不变。
+\end{definition}
+
+\begin{proposition}[交错执行的个数]\label{prop:b2:threads-and-synchronisation:interleavings}
+两个分别有 $m$ 步和 $n$ 步、且从不等待的\omterm{def:b2:threads-and-synchronisation:thread}{线程}，有 $\binom{m+n}{m}$ 种\omterm{def:b2:threads-and-synchronisation:interleaving}{交错执行}。
+\end{proposition}
+
+\begin{proof}
+一种\omterm{def:b2:threads-and-synchronisation:interleaving}{交错执行}是 $m + n$ 个位置的一个序列。选定哪 $m$ 个位置放第一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}的步骤，
+就完全确定了这种\omterm{def:b2:threads-and-synchronisation:interleaving}{交错执行}，因为每个\omterm{def:b2:threads-and-synchronisation:thread}{线程}的步骤按其自身顺序填入各自的位置；每种选法都给出一种
+\omterm{def:b2:threads-and-synchronisation:interleaving}{交错执行}。共有 $\binom{m+n}{m}$ 种选法。
+\end{proof}
+
+两个各有 10 步的\omterm{def:b2:threads-and-synchronisation:thread}{线程}有 $\binom{20}{10} = 184\,756$ 种\omterm{def:b2:threads-and-synchronisation:interleaving}{交错执行}；各有 20 步时，约为 $1.4 \times 10^{11}$ 种。一
+个程序可以运行成千上万次，却只遇到其中少数几种：测试无法证明并发程序是
+正确的，而开头那个错误可能一年才出现一次。但对于程序的一个小型模型，所有\omterm{def:b2:threads-and-synchronisation:interleaving}{交错执行}都可以逐一尝试。
+
+\section{数据竞争}\label{sec:b2:threads-and-synchronisation:races}
+
+\code{counter++} 不是一步。处理器先把计数器装入寄存器，加 1，再把结果存回。
+\code{race.c} 明确写出了这三步（使用下文定义的 C11 原子读写，使编译器保留这些操作，
+程序的行为也因此有定义），运行 $k$ 个\omterm{def:b2:threads-and-synchronisation:thread}{线程}，每个\omterm{def:b2:threads-and-synchronisation:thread}{线程}加 1 一百万次，并进行比较：
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/race.c}{14}{22}{装入、加、存回：一次可能
+丢失更新的递增}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/race.txt}{作者笔记本上的一次运行：竞争结果、
+丢失递增的比例，以及三个版本的耗时。}\label{out:b2:threads-and-synchronisation:race}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, s/.style={draw, rounded corners=2pt, minimum height=6mm, inner sep=3pt,
+  font=\scriptsize}]
+\node[anchor=east] at (-0.2,0.8) {线程 A};
+\node[anchor=east] at (-0.2,-0.2) {线程 B};
+\node[s, fill=omDef!12] (a1) at (1.0,0.8) {\code{r = x}\quad（读到 5）};
+\node[s, fill=omThm!12] (b1) at (3.4,-0.2) {\code{r = x}\quad（读到 5）};
+\node[s, fill=omDef!12] (a2) at (5.8,0.8) {\code{x = r + 1}\quad（写入 6）};
+\node[s, fill=omThm!12] (b2) at (8.4,-0.2) {\code{x = r + 1}\quad（写入 6）};
+\draw[-{Stealth[length=2mm]}, gray] (-0.1,-0.85) -- (10.2,-0.85) node[right, font=\scriptsize] {时间};
+\node[font=\scriptsize, align=center] at (5.0,-1.4) {\code{x} 原为 5；两次递增之后变为 6：A 的更新
+被 B 覆盖而丢失};
+\end{tikzpicture}
+\par\smallskip{\small 丢失更新。两个\omterm{def:b2:threads-and-synchronisation:thread}{线程}在任一方写入之前都读到了旧值；第二次写入
+覆盖了第一次。}
+\end{omfigure}
+
+单独一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}不会丢失任何更新。有两个\omterm{def:b2:threads-and-synchronisation:thread}{线程}时，将近一半的递增会消失：只要两个\omterm{def:b2:threads-and-synchronisation:thread}{线程}重叠，
+彼此就会覆盖对方的工作。具体数字每次运行都不同，但丢失的现象不会消失。
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[omrecord, width=0.7\linewidth, height=5cm, ybar, bar width=14pt,
+    xlabel={线程数}, ylabel={丢失的递增（\%）}, ymin=0, ymax=100, xtick=data,
+    symbolic x coords={1,2,4,8}, xticklabels={1, 2, 4, 8}, enlarge x limits=0.18, nodes near coords,
+    nodes near coords style={font=\scriptsize}]
+  \addplot[fill=omDef!40, draw=omDef] table[x=threads, y=lost]
+    {code/bachelor-2/15-threads-and-synchronisation/figures/lost.dat};
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b2:threads-and-synchronisation:race} 中丢失的递增。\omterm{def:b2:threads-and-synchronisation:thread}{线程}重叠得越多，
+一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}覆盖的递增所占的比例就越大。}
+\end{omfigure}
+
+\begin{remark}[线程间的竞争条件]\label{def:b2:threads-and-synchronisation:race}\index{竞争条件}
+第~2~册的竞争条件是进程之间的，它与\omterm{def:b2:threads-and-synchronisation:thread}{线程}之间的竞争条件是同一种错误：结果取决于它们
+步骤交错的先后顺序，其中某些顺序会给出错误的结果。\code{race.c} 中丢失的递增就是其中之一。
+\end{remark}
+
+\begin{definition}[数据竞争]\label{def:b2:threads-and-synchronisation:data-race}
+对同一内存位置的两次访问，若来自不同的\omterm{def:b2:threads-and-synchronisation:thread}{线程}，
+其中至少一次是写，至少一次不是原子的，且二者之间不存在任何先后次序约束，则这两次访问构成一个\emph{数据竞争}\index{数据竞争}。在 C 和 C++ 中，
+含有数据竞争的程序具有未定义行为。
+\end{definition}
+
+\begin{definition}[原子操作]\label{def:b2:threads-and-synchronisation:atomic}
+若一个操作在执行过程中，其他\omterm{def:b2:threads-and-synchronisation:thread}{线程}都无法观察到它只完成了一半，则称它为\emph{原子操作}\index{原子操作}：它在每一种\omterm{def:b2:threads-and-synchronisation:interleaving}{交错执行}中
+都作为一个不可分割的步骤生效。\code{atomic_fetch_add(&x, 1)} 将读取、相加和\omterm{def:b2:caches:write}{写回}合为一个步骤。
+\end{definition}
+
+读取与写入逐个而言都是原子的，因此 \code{race.c} 没有\omterm{def:b2:threads-and-synchronisation:data-race}{数据竞争}；但它仍会丢失更新，原因是
+三个步骤合在一起并不是原子的。钩子例子中的 \code{seats_left}（一个普通的 \code{int}）确实存在\omterm{def:b2:threads-and-synchronisation:data-race}{数据竞争}，而
+一个工具能发现它：用 ThreadSanitizer 编译后，程序会报告所观察到的每一对无序访问。
+（在本机上，该工具需要关闭地址随机化，\code{setarch -R} 即可做到；\code{trim.sh} 保留
+那些提及该竞争的行。）
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/tsan.txt}{竞争在发生
+时被发现。}
+
+这类工具只报告实际运行的那一种\omterm{def:b2:threads-and-synchronisation:interleaving}{交错执行}中的竞争。要看到全部竞争，可以进行穷举探索。
+一个程序的\emph{模型}列出每个\omterm{def:b2:threads-and-synchronisation:thread}{线程}的步骤；\code{interleavings.py} 将递归地运行其中的每一种\omterm{def:b2:threads-and-synchronisation:interleaving}{交错执行}，
+并统计以错误结局告终的那些。若两个状态相同（即每个\omterm{def:b2:threads-and-synchronisation:thread}{线程}处于相同位置、变量取值也相同），
+则它们之后的执行情况相同，因此每个状态的计数只算一次并被记下：
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/interleavings.py}{30}{62}{从一个状态出发，穷举
+每一种调度}\label{lst:b2:threads-and-synchronisation:explore}
+
+一个步骤由一个\omterm{def:b2:assembly-and-calling-convention:directive}{标号}、一个\emph{守卫}（仅当守卫成立时该步骤才能运行，如等待的情形）和一个动作组成。
+\cref{out:b2:threads-and-synchronisation:race} 中的计数器每个\omterm{def:b2:threads-and-synchronisation:thread}{线程}变为两个步骤：
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/interleavings.py}{82}{87}{计数器的模型}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/interleavings.txt}{四个小模型的
+全部调度。}\label{out:b2:threads-and-synchronisation:explorer}
+
+两个\omterm{def:b2:threads-and-synchronisation:thread}{线程}分别为 3 步和 4 步时，有 $\binom{7}{3} = 35$ 种调度，与命题所述相符。在计数器的 6 种
+调度中，有 4 种丢失更新，探索器打印出其中一种。另外两个模型留待下一节讨论。
+
+\section{互斥}\label{sec:b2:threads-and-synchronisation:mutex}
+
+\begin{remark}[线程间的临界区与互斥]\label{def:b2:threads-and-synchronisation:mutex-property}\index{临界区}\index{互斥}
+第~2~册在进程之间定义了这些术语，在\omterm{def:b2:threads-and-synchronisation:thread}{线程}之间它们含义相同。临界区是\omterm{def:b2:threads-and-synchronisation:thread}{线程}代码中的一段，
+它不得在另一\omterm{def:b2:threads-and-synchronisation:thread}{线程}正对同一数据运行临界区时执行；若任一时刻至多只有一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}处于任一临界区内，
+则称这些临界区是互斥的。
+\end{remark}
+
+\begin{remark}[线程间的锁]\label{def:b2:threads-and-synchronisation:lock}\index{锁}\index{互斥锁}
+第~2~册中提供互斥的锁，对\omterm{def:b2:threads-and-synchronisation:thread}{线程}而言是一种称为\emph{互斥锁}的对象，它有两个围绕临界区的操作，
+\emph{加锁}和\emph{解锁}：任一时刻至多只有一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}处于其调用加锁与解锁之间，
+而若某\omterm{def:b2:threads-and-synchronisation:thread}{线程}调用加锁时锁已被另一\omterm{def:b2:threads-and-synchronisation:thread}{线程}持有，则该\omterm{def:b2:threads-and-synchronisation:thread}{线程}等待。
+\end{remark}
+
+朴素的锁是一个先测试后设置的共享标志，因钩子例子中的原因而失败：两个\omterm{def:b2:threads-and-synchronisation:thread}{线程}都可能在
+任一方设置标志之前先测试标志。探索器在 42 种调度中找到 24 种出错的调度（见\cref{out:b2:threads-and-synchronisation:explorer}）。
+测试与设置不能彼此分离，否则必须另有机制来打破这一僵局。彼得森算法借助一个额外的变量
+\code{turn}，且只用读取与写入操作：
+
+% ledger: b2:peterson-1981
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/locks.c}{8}{23}{供\omterm{def:b2:threads-and-synchronisation:thread}{线程} 0 和
+\omterm{def:b2:threads-and-synchronisation:thread}{线程} 1 使用的彼得森锁}\label{lst:b2:threads-and-synchronisation:peterson}
+
+\omterm{def:b2:threads-and-synchronisation:thread}{线程}先声明它想进入，然后把轮次让给另一方，并在另一方想进入时
+且轮次在对方手中时等待。探索器对它的模型中没有出错的调度。该证明对任意多轮循环都成立：
+
+\begin{theorem}[彼得森算法]\label{thm:b2:threads-and-synchronisation:peterson}
+假设对 \code{flag} 与 \code{turn} 的每次读写，都是两个\omterm{def:b2:threads-and-synchronisation:thread}{线程}的某一种\omterm{def:b2:threads-and-synchronisation:interleaving}{交错执行}中的一步
+\omterm{def:b2:threads-and-synchronisation:thread}{线程}（顺序一致性）。于是：（1）两个\omterm{def:b2:threads-and-synchronisation:thread}{线程}绝不会同时处于各自的临界区内；（2）等待中的\omterm{def:b2:threads-and-synchronisation:thread}{线程}
+在另一\omterm{def:b2:threads-and-synchronisation:thread}{线程}再进入两次之前便能进入。
+\end{theorem}
+
+\begin{proof}
+（1）假设某一时刻两者都处于各自的临界区内。二者在进入时都写过 \code{turn}；设
+\omterm{def:b2:threads-and-synchronisation:thread}{线程} 0 最后写入，即 \code{turn = 1}，因此 \code{turn} 仍为 1（\omterm{def:b2:threads-and-synchronisation:thread}{线程}只在进入时写 \code{turn}）。看
+\omterm{def:b2:threads-and-synchronisation:thread}{线程} 0 最后一次测试等待条件，它位于其写 \code{turn} 之后。\omterm{def:b2:threads-and-synchronisation:thread}{线程} 1 早已
+设置了 \code{flag[1]}，且这一步早于它写 \code{turn}，而该写入又早于\omterm{def:b2:threads-and-synchronisation:thread}{线程} 0 的写入；此后它一直未清除该标志，
+因为它仍在临界区内。于是测试发现 \code{flag[1]} 为真，且 \code{turn == 1}，\omterm{def:b2:threads-and-synchronisation:thread}{线程} 0 继续等待：
+矛盾。\omterm{def:b2:threads-and-synchronisation:thread}{线程} 1 最后写入的情况与此对称。
+
+（2）设\omterm{def:b2:threads-and-synchronisation:thread}{线程} 0 处于等待中。若\omterm{def:b2:threads-and-synchronisation:thread}{线程} 1 不想进入，则 \code{flag[1]} 为假，\omterm{def:b2:threads-and-synchronisation:thread}{线程} 0 的下一次测试便让它
+进入。否则\omterm{def:b2:threads-and-synchronisation:thread}{线程} 1 至多再进入一次，它通过清除 \code{flag[1]} 离开；若要再次进入，它须写入
+\code{turn = 0}。自该次写入起，\omterm{def:b2:threads-and-synchronisation:thread}{线程} 0 的等待条件（\code{flag[1]} 且 \code{turn == 1}）不再成立，因此
+\omterm{def:b2:threads-and-synchronisation:thread}{线程} 0 在其下一次测试时便进入；\omterm{def:b2:threads-and-synchronisation:thread}{线程} 1 则等待，因为 \code{flag[0]} 保持为真，且 \code{turn} 保持为 0，
+直到\omterm{def:b2:threads-and-synchronisation:thread}{线程} 0 进入并离开为止。
+\end{proof}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, b/.style={draw, rounded corners=2pt, fill=omDef!10, align=left, inner sep=3pt,
+  text width=3.6cm}, v/.style={draw, fill=omThm!12, minimum width=1.3cm, minimum height=5mm},
+  w/.style={-{Stealth[length=1.8mm]}}]
+\node[b] (t0) at (0,0) {\textbf{线程 0}\\ 1. \code{flag[0] = true}\\ 2. \code{turn = 1}\\ 3. 当
+\code{flag[1]} 且 \code{turn == 1} 时等待 \\ 4. 临界区 \\ 5. \code{flag[0] = false}};
+\node[b] (t1) at (8.2,0) {\textbf{线程 1}\\ 1. \code{flag[1] = true}\\ 2. \code{turn = 0}\\ 3. 当
+\code{flag[0]} 且 \code{turn == 0} 时等待 \\ 4. 临界区 \\ 5. \code{flag[1] = false}};
+\node[v] (f0) at (4.1,0.8) {\code{flag[0]}}; \node[v] (tu) at (4.1,0) {\code{turn}};
+\node[v] (f1) at (4.1,-0.8) {\code{flag[1]}};
+\draw[w] (t0.east |- f0) -- node[above, pos=0.5] {写入} (f0.west);
+\draw[w, dashed] (f0.east) -- node[above, pos=0.5] {读取} (t1.west |- f0);
+\draw[w] (t1.west |- f1) -- node[below, pos=0.5] {写入} (f1.east);
+\draw[w, dashed] (f1.west) -- node[below, pos=0.5] {读取} (t0.east |- f1);
+\draw[{Stealth[length=1.8mm]}-{Stealth[length=1.8mm]}] (t0.east) -- (tu.west);
+\draw[{Stealth[length=1.8mm]}-{Stealth[length=1.8mm]}] (t1.west) -- (tu.east);
+\end{tikzpicture}
+\par\smallskip{\small 彼得森协议。每个\omterm{def:b2:threads-and-synchronisation:thread}{线程}写入自己的标志、读取对方的标志，二者都对共享的
+\code{turn} 进行读写。谁最后写入 \code{turn}，若另一方也想进入，谁就等待。}
+\end{omfigure}
+
+对于 $n$ 个\omterm{def:b2:threads-and-synchronisation:thread}{线程}，兰伯特面包店算法的做法类似柜台上的取号机：每个\omterm{def:b2:threads-and-synchronisation:thread}{线程}取一个
+比它所见的一切号码都大的号码，号码最小者先接受服务；平局之所以可能出现，是因为两个\omterm{def:b2:threads-and-synchronisation:thread}{线程}可能
+读到相同号码，此时按\omterm{def:b2:threads-and-synchronisation:thread}{线程}索引较小者优先。
+
+% ledger: b2:lamport-bakery-1974
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/locks.c}{34}{53}{面包店算法：先取号，再
+等待所有编号更小的\omterm{def:b2:threads-and-synchronisation:thread}{线程}}\label{lst:b2:threads-and-synchronisation:bakery}
+
+\begin{theorem}[面包店算法]\label{thm:b2:threads-and-synchronisation:bakery}
+在顺序一致性下，任何时刻都不会有两个\omterm{def:b2:threads-and-synchronisation:thread}{线程}同时处于临界区内。此外，若\omterm{def:b2:threads-and-synchronisation:thread}{线程} $i$
+在\omterm{def:b2:threads-and-synchronisation:thread}{线程} $k$ 开始取号之前已取完号，则 $i$ 先于 $k$ 进入临界区
+（先到先服务）。
+\end{theorem}
+
+\begin{proof}
+记 $(a, i) < (b, k)$ 为数对的次序：$a < b$，或 $a = b$ 且 $i < k$。我们证明：若 $i$ 位于其
+临界区内而 $k$ 持有号码 $n_k \ne 0$，则 $(n_i, i) < (n_k, k)$。若两者都如此，则各自都排在对方之前，
+这是不可能的。
+
+当 $i$ 通过对 $k$ 的循环时，它先在某一时刻 $t$ 看到 \code{choosing[k]} 为假，随后读取
+\code{number[k]}。若它读到的号码满足 $(n_k, k) > (n_i, i)$，则该号码仍属于 $k$，除非 $k$ 已离开
+并此后重新取了号；新号码是在 $n_i$ 写入之后取得的，因此大于 $n_i$。若它读到 0，则读取时 $k$
+尚未持有号码；由于 $k$ 在 $t$ 时刻并未取号，其现有号码是由一次
+在 $t$ 之后开始的取号所取得的，该取号发生在 $i$ 写入 $n_i$ 之后，因此 $k$ 读到了 $n_i$，并取了更大的号码。无论何种情况，都有 $(n_i, i) < (n_k, k)$。
+
+对于第二个结论：$k$ 在 $n_i$ 写入之后才开始取号，于是读到 $n_i$，并取得 $n_k > n_i$；在 $i$
+等待期间，$k$ 对 $i$ 的循环也要等待，因为 \code{number[i]} 非零且更小。
+\end{proof}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/locks_demo.txt}{在每把锁下执行普通的 \code{counter++}，
+没有任何更新丢失。}
+
+\code{choosing} 看似不必要，实则不然：没有它，\omterm{def:b2:threads-and-synchronisation:thread}{线程}可能在 $k$ 仍在计算号码时读到 \code{number[k]} 为 0，
+随即进入临界区，而之后会被 $k$ 的小号码超越（见\cref{exo:b2:threads-and-synchronisation:11}）。
+两种算法都是自旋的，即在循环中反复测试，且都依赖顺序一致性；而实际的处理器只对
+最强次序的\omterm{def:b2:threads-and-synchronisation:atomic}{原子操作}才提供这一性质，较弱的次序见第三年的教材。实践中
+通常使用系统提供的锁 \code{pthread_mutex_t}，若临界区只是一次操作，则使用单条原子指令：
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/race.c}{24}{41}{用互斥锁保护的计数器，以及
+用一条原子指令实现的计数器}
+
+两者都是精确的（见\cref{out:b2:threads-and-synchronisation:race}），但都要付出时间代价：有竞争的循环之所以快，是因为
+\omterm{def:b2:threads-and-synchronisation:thread}{线程}之间不相互配合。互斥锁的代价最大，因为发现锁已被占用的\omterm{def:b2:threads-and-synchronisation:thread}{线程}会被内核挂起，
+之后再被唤醒。
+
+\section{等待条件}\label{sec:b2:threads-and-synchronisation:conditions}
+
+锁使\omterm{def:b2:threads-and-synchronisation:thread}{线程}彼此分开。但很多时候，一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}还必须等待另一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}将要做的事：消费者等待
+元素，生产者等待一个空闲槽位。
+
+\begin{definition}[条件变量]\label{def:b2:threads-and-synchronisation:condvar}
+称\emph{条件变量}\index{条件变量}为这样一种机制：持有锁的\omterm{def:b2:threads-and-synchronisation:thread}{线程}借助它，等待被该锁保护的数据
+满足某个条件。\code{pthread_cond_wait(&c, &m)} 在一步之内释放 \code{m} 并使\omterm{def:b2:threads-and-synchronisation:thread}{线程}挂起；当
+另一\omterm{def:b2:threads-and-synchronisation:thread}{线程}调用 \code{pthread_cond_signal(&c)}（唤醒一个等待者）或 \code{pthread_cond_broadcast(&c)}（唤醒全部），
+被挂起的\omterm{def:b2:threads-and-synchronisation:thread}{线程}醒来，并在返回之前重新获取 \code{m}。
+\end{definition}
+
+\begin{definition}[有界缓冲区]\label{def:b2:threads-and-synchronisation:bounded-buffer}
+称\emph{有界缓冲区}\index{有界缓冲区}为一个至多含 $N$ 个元素的队列，由\emph{生产者}\omterm{def:b2:threads-and-synchronisation:thread}{线程}与\emph{消费者}\omterm{def:b2:threads-and-synchronisation:thread}{线程}共享：
+生产者\omterm{def:b2:threads-and-synchronisation:thread}{线程}添加元素，消费者\omterm{def:b2:threads-and-synchronisation:thread}{线程}取出元素；缓冲区满时生产者等待，
+缓冲区空时消费者等待。
+\end{definition}
+
+这是等待条件的标准情形。此处缓冲区是一个含 $N$ 个槽位的环。
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/bounded_buffer.c}{14}{38}{在同一把锁下放入与取出，
+并使用两个条件}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/bounded_buffer.txt}{两个生产者、两个消费者，
+共 200\,000 个元素经过 8 个槽位传递。}
+
+条件应放在 \code{while} 中检验，而不是 \code{if} 中：在发出信号与被唤醒的\omterm{def:b2:threads-and-synchronisation:thread}{线程}重新取得锁之间，
+另一\omterm{def:b2:threads-and-synchronisation:thread}{线程}可能已取走了该元素。探测程序能找到这样的调度（见\cref{exo:b2:threads-and-synchronisation:6}）。
+(\cref{exo:b2:threads-and-synchronisation:6}).
+
+% ledger: b2:ewd123-semaphores
+\begin{definition}[信号量]\label{def:b2:threads-and-synchronisation:semaphore}
+称\emph{信号量}\index{信号量}为一个非负整数，并带有两种\omterm{def:b2:threads-and-synchronisation:atomic}{原子操作}：$P$（\code{sem_wait}）等待，
+直至其值为正，然后将其减 1；$V$（\code{sem_post}）将其加 1，若有等待者，则唤醒其中一个。
+初值为 $N$ 的信号量表示 $N$ 个可用资源。
+\end{definition}
+
+使用两个\omterm{def:b2:threads-and-synchronisation:semaphore}{信号量}，环便无需任何\omterm{def:b2:threads-and-synchronisation:condvar}{条件变量}：\code{empty} 计数空闲槽位，\code{full} 计数已填充的
+槽位，互斥锁只保护索引。
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/semaphores.c}{15}{34}{用\omterm{def:b2:threads-and-synchronisation:semaphore}{信号量}实现的环：等待
+一个槽位、填入它，然后通知}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/semaphores.txt}{每个元素都被送达，并且
+\omterm{def:b2:threads-and-synchronisation:semaphore}{信号量}的最终值与初值相同。}
+
+\begin{proposition}[缓冲区的不变式]\label{prop:b2:threads-and-synchronisation:semaphore}
+设\emph{已写入数}为写入环中的元素个数，\emph{已读出数}为从环中读出的元素个数。在任一时刻，
+$0 \le \text{已写入数} - \text{已读出数} \le N$；因此，槽位在被读出之前不会被覆盖，也不会在
+被写入之前就被读出。
+\end{proposition}
+
+\begin{proof}
+\omterm{def:b2:threads-and-synchronisation:semaphore}{信号量}的值等于其初值加上 $V$ 操作的次数，减去已完成的 $P$ 操作次数，且永不为负。每个被读出的元素
+之前都有一次已完成的对 \code{full} 的 $P$ 操作，而每次对 \code{full} 的 $V$ 操作都跟在一次写入之后：
+$\text{已读出数} \le P(\text{full}) \le V(\text{full}) \le \text{已写入数}$。每个被写入的元素之前，都有一次对
+\code{empty} 的 $P$ 操作，而每次对 \code{empty} 的 $V$ 操作都跟在一次读出之后：$\text{已写入数} \le P(\text{empty}) \le N +
+V(\text{empty}) \le N + \text{已读出数}$。由于索引按 $N$ 取模前进，写者领先读者不超过 $N$
+个槽位，也不会落后于读者。
+\end{proof}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize]
+\foreach \k in {0,...,7} {
+  \pgfmathsetmacro{\a}{90 - 45*\k}
+  \ifnum\k<3 \def\fillc{omDef!35}\else\ifnum\k>5 \def\fillc{omDef!35}\else\def\fillc{white}\fi\fi
+  \fill[\fillc, draw=black] (\a-21:1.1) arc (\a-21:\a+21:1.1) -- (\a+21:1.9) arc (\a+21:\a-21:1.9) -- cycle;
+  \node at (\a:1.5) {\k};
+}
+\draw[-{Stealth[length=2mm]}, omThm, thick] (90-45*3:2.7) node[right] {\code{in}：下一个待填} -- (90-45*3:2.0);
+\draw[-{Stealth[length=2mm]}, omThm, thick] (90-45*6:2.7) node[left] {\code{out}：下一个待取} -- (90-45*6:2.0);
+\node[align=left, anchor=west] at (3.6,0.4) {已填槽位：6、7、0、1、2\quad \code{full} = 5};
+\node[align=left, anchor=west] at (3.6,-0.3) {空闲槽位：3、4、5\quad \code{empty} = 3};
+\node[align=left, anchor=west] at (3.6,-1.0) {\code{empty} + \code{full} = 8（两次操作之间）};
+\end{tikzpicture}
+\par\smallskip{\small 含 8 个槽位的环。生产者取一个空闲槽位（对 \code{empty} 作 P），
+填入 \code{in} 所指的槽位，并通知（对 \code{full} 作 V）；消费者则从 \code{out} 处做相反的操作。}
+\end{omfigure}
+
+另外两种模式同样使用这些工具。
+
+\begin{definition}[屏障]\label{def:b2:threads-and-synchronisation:barrier}
+对 $k$ 个\omterm{def:b2:threads-and-synchronisation:thread}{线程}，\emph{屏障}\index{屏障}有一个操作\emph{等待}，该操作在任何\omterm{def:b2:threads-and-synchronisation:thread}{线程}中都
+不会返回，直到 $k$ 个\omterm{def:b2:threads-and-synchronisation:thread}{线程}全部调用它为止；此后屏障为下一轮做好准备。
+\end{definition}
+
+\omterm{def:b2:threads-and-synchronisation:barrier}{屏障}用于分隔按轮次进行的工作；\code{pthread_barrier_wait} 会
+在 $k$ 个\omterm{def:b2:threads-and-synchronisation:thread}{线程}中恰好向一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}返回一个特殊值：
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/barrier.c}{12}{27}{由两个
+\omterm{def:b2:threads-and-synchronisation:barrier}{屏障}分隔的各轮}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/barrier.txt}{每一轮的报告
+只看到该轮的四个部分。}
+
+\begin{definition}[读者-写者锁]\label{def:b2:threads-and-synchronisation:rwlock}
+\emph{读者-写者锁}\index{读者-写者锁}有两种持有方式：任意多个\omterm{def:b2:threads-and-synchronisation:thread}{线程}可同时以
+读的方式持有，或由一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}单独以写的方式持有，两者绝不并存。
+\end{definition}
+
+它可用一把统计读者人数的锁实现。若读者源源不断地到来，写者可能永远等待下去。
+
+\begin{definition}[饥饿]\label{def:b2:threads-and-synchronisation:starvation}
+若一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}永远等待某一资源，而其他\omterm{def:b2:threads-and-synchronisation:thread}{线程}不断获得该资源，则称该\omterm{def:b2:threads-and-synchronisation:thread}{线程}\emph{饥饿}\index{饥饿}，
+尽管程序整体仍在继续运行。
+\end{definition}
+
+写者优先的锁一旦有写者在等待，便停止接纳读者（见\cref{exo:b2:threads-and-synchronisation:9}）；
+这时它反而可能使读者\omterm{def:b2:threads-and-synchronisation:starvation}{饥饿}。\omterm{def:b2:threads-and-synchronisation:starvation}{饥饿}不同于死锁，死锁中没有任何\omterm{def:b2:threads-and-synchronisation:thread}{线程}能继续前进。
+
+% ledger: b2:ewd310-philosophers
+五位哲学家围坐在圆桌旁，每两个餐盘之间放一把叉子；进餐时，每位哲学家需要
+左右两侧的叉子。若每人都先拿左边的叉子、再拿右边的，且五人同时入座，则每人各持一把叉子，并等待下一把叉子：这就是死锁。
+使用带时限的锁时，程序会报告死锁而不是挂起：
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/philosophers.c}{20}{37}{先取左叉、再取右叉，
+并设时限}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/philosophers.txt}{等待关系构成的
+环。}\label{out:b2:threads-and-synchronisation:deadlock}
+
+\begin{proposition}[锁的顺序]\label{prop:b2:threads-and-synchronisation:order}
+若为锁编号，且每个同时持有多把锁的\omterm{def:b2:threads-and-synchronisation:thread}{线程}都按编号递增的次序获取锁，则不存在任何\omterm{def:b2:threads-and-synchronisation:thread}{线程}集合
+彼此形成循环等待。
+\end{proposition}
+
+证明见\cref{exo:b2:threads-and-synchronisation:12}。对于圆桌，将叉子编号为 0 至 4：每位哲学家
+总是先拿两把叉子中编号较小的那把。只有位于叉子 4 和 0 之间的哲学家 4 需要改变：先拿叉子 0。
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/philosophers_ordered.txt}{按序执行：每位哲学家都
+进餐，各 100\,000 次。}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize]
+\draw[fill=omDef!6] (0,0) circle (1.9);
+\foreach \i in {0,...,4} {
+  \pgfmathsetmacro{\a}{90 - 72*\i}
+  \pgfmathsetmacro{\f}{90 - 72*\i + 36}
+  \draw[fill=white] (\a:1.25) circle (0.32); \node at (\a:1.25) {P\i};
+  \node[draw, fill=omThm!20, rounded corners=1pt, inner sep=1.5pt] at (\f:1.45) {\i};
+  \node at (\a:2.3) {};
+}
+\node[align=left, anchor=west, font=\scriptsize] at (2.6,0.9) {P$i$ 位于叉子 $i$ 与 $i + 1 \bmod 5$ 之间。};
+\node[align=left, anchor=west, font=\scriptsize] at (2.6,0.2) {先取左叉：P0 持有 0 并等待 1，P1 持有 1
+并等待 2，\\ \dots，P4 持有 4 并等待 0：形成一个环。};
+\node[align=left, anchor=west, font=\scriptsize] at (2.6,-0.85) {编号较小者优先：P4 先取叉子 0，于是它
+在未持有任何叉子时等待 0\\，而 P3 可以拿到叉子 4：环被打破了。};
+\end{tikzpicture}
+\par\smallskip{\small 哲学家的圆桌，叉子编号位于餐盘之间。保证
+\cref{prop:b2:threads-and-synchronisation:order}所述次序成立，只需一位哲学家改变拿叉的手。}
+\end{omfigure}
+
+\begin{history}
+% ledger: b2:ewd123-semaphores, b2:ewd123-period, b2:ewd310-period, b2:lamport-bakery-1974, b2:peterson-1981
+迪杰斯特拉在 1960 年代中期写成的笔记\emph{Cooperating sequential processes}，给出了德克尔
+针对两个进程的互斥问题的解法，这是第一个正确的解法，并引入了\omterm{def:b2:threads-and-synchronisation:semaphore}{信号量}及其
+操作 $P$ 和 $V$。数年之后，他的笔记\emph{Hierarchical ordering of sequential processes}提出了
+五位哲学家进餐问题。莱斯利·兰波特于 1974 年发表面包店算法，它除读写一个数之外，无需
+任何\omterm{def:b2:threads-and-synchronisation:atomic}{原子操作}。加里·彼得森的双\omterm{def:b2:threads-and-synchronisation:thread}{线程}算法比德克尔的短得多，于 1981 年发表在
+一篇两页的短文中，题为\emph{Myths about the mutual exclusion problem}。
+\end{history}
+
+\section{C++ 与 Rust 中的同一程序}\label{sec:b2:threads-and-synchronisation:languages}
+
+C++ 用类来封装同样的对象。\code{std::lock_guard} 在其\omterm{def:b2:cpp-classes-raii:constructor}{构造函数}中加锁，并在其
+\omterm{def:b2:cpp-classes-raii:constructor}{析构函数}中解锁，因此无论经由哪条路径离开代码块（\code{return} 或\omterm{def:b2:cpp-classes-raii:exception}{异常}），都不会一直持有该锁（见\cref{ch:b2:cpp-classes-raii}）：
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/counter_threads.cpp}{14}{27}{四个
+\code{std::thread}，一个受锁保护的计数器和一个原子计数器}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/counter_threads.txt}{两者结果均精确。}
+
+% ledger: b2:cpp-counting-semaphore
+\code{std::counting_semaphore} 以\omterm{def:b2:cpp-templates:template}{类模板}的形式给出\omterm{def:b2:threads-and-synchronisation:semaphore}{信号量}环：
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/bounded_queue.hpp}{13}{35}{C++20 中的有界队列}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/pc_cpp.txt}{两个生产者和两个消费者在
+\code{BoundedQueue<long, 8>}上运行。}
+
+C 与 C++ 接受\omterm{def:b2:threads-and-synchronisation:data-race}{数据竞争}，并使其行为未定义。Rust 则在编译时拒绝它。由
+\code{thread::spawn} 启动的\omterm{def:b2:threads-and-synchronisation:thread}{线程}可能比启动它的函数存活得更久，因此不得\omterm{def:b2:rust-ownership:borrow}{借用}该函数的变量：
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/race_refused.rs}{5}{14}{\omterm{def:b2:rust-ownership:borrow}{借用}
+\code{count}的\omterm{def:b2:threads-and-synchronisation:thread}{线程}}
+
+\omoutput[1-12]{code/bachelor-2/15-threads-and-synchronisation/outputs/race_refused.txt}{两个错误中的第一个：
+该\omterm{def:b2:threads-and-synchronisation:thread}{线程}可能比 \code{count} 存活得更久。}
+
+编译器建议加 \code{move}；对于 \code{i32}，这会让\omterm{def:b2:threads-and-synchronisation:thread}{线程}拥有自己的副本，\code{main} 将
+打印 0。这样是安全的，但并非我们的本意。要共享一个计数器，就需要\omterm{def:b2:cpp-copy-move:shared-ptr}{共享所有权}，即 \code{Arc}，它所管理的值
+只能通过锁来修改，这把锁就是 \code{Mutex}：
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/arc_mutex.rs}{5}{20}{\code{Arc<Mutex<u64>>}：
+唯一的入口是 \code{lock()}}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/arc_mutex.txt}{结果正确。}
+
+数据位于互斥锁之内，没有锁就无法访问；\code{lock()} 返回的守卫在
+被销毁时解锁。Rust 还提供通道，即\omterm{def:b2:threads-and-synchronisation:thread}{线程}之间的队列；\code{sync_channel(8)} 即\omterm{def:b2:threads-and-synchronisation:bounded-buffer}{有界缓冲区}，
+其接收端在所有发送端都被销毁后看到流的结束，与\omterm{def:b2:files-pipes-signals:pipe}{管道}的读端相同
+（见\cref{ch:b2:files-pipes-signals}）：
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/channel_pc.rs}{5}{18}{两个生产者与一个消费者
+通过通道连接}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/channel_pc.txt}{共 200\,000 个元素。}
+
+\begin{inpractice}[售票处、银行与共享计数器]
+每个订票系统都会遇到挂钩式竞争：两个代理争抢同一个座位。数据库通过事务
+（\cref{ch:b2:database-design}）解决它，服务器则用锁，或用一个\omterm{def:b2:threads-and-synchronisation:atomic}{原子操作}，例如“若大于零则减一”。
+工作规则很简单：用同一把锁保护每个共享变量，且始终是同一把；持锁时间要短；按
+全局统一的顺序获取多把锁；在 \code{while} 中等待条件；并优先选用能为你查找
+\omterm{def:b2:threads-and-synchronisation:data-race}{数据竞争}的语言或工具。
+\end{inpractice}
+
+\omimg{book4/ai/b2-threads-and-synchronisation-ticket-office.jpg}{0.62\linewidth}{三个窗口的售票处：
+三名售票员从同一批座位中出售。}
+
+\section{练习}\label{sec:b2:threads-and-synchronisation:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:threads-and-synchronisation:1}
+两个\omterm{def:b2:threads-and-synchronisation:thread}{线程}各运行两次 \code{r = x; x = r + 1;}，其中 \code{x} 为共享变量，初值为 0。
+\code{x} 可能取哪些最终值？为每种情形给出一个调度，并说明共有多少个调度。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:threads-and-synchronisation:2}
+该程序在第二行之后就停止了。找出程序错误，并用两种方法修复。
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/exo_early_return.c}{9}{17}{一次可能被
+拒绝的取款}
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/exo_early_return.txt}{第三次调用
+永远不会返回。}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:threads-and-synchronisation:3}
+编写 C++ 类 \code{SafeCounter}，提供 \code{add(d)}、\code{take(d)}（减去 $d$，仅当计数器的值不小于
+$d$ 时，并说明是否减去）和 \code{get()}，使用 \code{std::lock_guard}，可被多个\omterm{def:b2:threads-and-synchronisation:thread}{线程}安全调用。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:threads-and-synchronisation:4}
+两个各有 5 步的\omterm{def:b2:threads-and-synchronisation:thread}{线程}有多少种\omterm{def:b2:threads-and-synchronisation:interleaving}{交错执行}？三个各有 2 步的\omterm{def:b2:threads-and-synchronisation:thread}{线程}呢？将该命题推广到
+$k$ 个\omterm{def:b2:threads-and-synchronisation:thread}{线程}，各有 $n_1, \dots, n_k$ 步的情形。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:threads-and-synchronisation:5}
+\code{s} 和 \code{t} 是初值为 0 的\omterm{def:b2:threads-and-synchronisation:semaphore}{信号量}。该程序可能输出什么？列出所有输出。
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/exo_sem.c}{9}{28}{两个\omterm{def:b2:threads-and-synchronisation:thread}{线程}、
+两个\omterm{def:b2:threads-and-synchronisation:semaphore}{信号量}}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:threads-and-synchronisation:6}
+在 \code{bounded_buffer.c} 中，将 \code{while (count == 0)} 替换为 \code{if (count == 0)}。为一个生产者（生产两个元素）和两个消费者（各消费一个元素）建模，用一把锁和一个条件，
+并让探索器找出一个调度，使消费者从
+空缓冲区中取数。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:threads-and-synchronisation:7}
+用一个互斥锁和一个\omterm{def:b2:threads-and-synchronisation:condvar}{条件变量}，为 $n$ 个\omterm{def:b2:threads-and-synchronisation:thread}{线程}编写一个\omterm{def:b2:threads-and-synchronisation:barrier}{屏障} \code{barrier2_wait(b)}，它可以反复使用，
+并且每次使用时恰好向一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}返回 1。为什么 \code{while (waiting < n)} 这一判断是错误的？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:threads-and-synchronisation:8}
+再次证明 \cref{thm:b2:threads-and-synchronisation:peterson} 的(1)，这一次假设进入区的两行
+互换：先执行 \code{turn = j}，再执行 \code{flag[i] = true}。如果证明失败，给出一个破坏
+互斥的调度。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:threads-and-synchronisation:9}
+用 Rust 编写一个写者优先的\omterm{def:b2:threads-and-synchronisation:rwlock}{读者-写者锁} \code{RwLockW}，提供 \code{read_lock}、
+\code{read_unlock}、\code{write_lock} 和 \code{write_unlock}，用 \code{Mutex} 和 \code{Condvar} 实现。哪些\omterm{def:b2:threads-and-synchronisation:thread}{线程}
+可能发生\omterm{def:b2:threads-and-synchronisation:starvation}{饥饿}？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:threads-and-synchronisation:10}
+朴素的标志锁先等待 \code{flag == 0}，再置 \code{flag = 1}。用手工方式给出一个调度，使两个\omterm{def:b2:threads-and-synchronisation:thread}{线程}
+同时处于临界区；然后解释探索器为何在 42 个调度中找出 24 个坏调度，
+方法是统计每个\omterm{def:b2:threads-and-synchronisation:thread}{线程}在另一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}置位标志之前通过等待的调度数。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:threads-and-synchronisation:11}
+为三个\omterm{def:b2:threads-and-synchronisation:thread}{线程}建立面包店算法的模型，每次逐一读取其他\omterm{def:b2:threads-and-synchronisation:thread}{线程}的号牌，并对每个
+调度检验互斥性，分别考虑每个\omterm{def:b2:threads-and-synchronisation:thread}{线程}执行一遍和两遍的情形。然后去掉 \code{choosing}，找出一个违反互斥的情形。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:threads-and-synchronisation:12}
+证明 \cref{prop:b2:threads-and-synchronisation:order}。然后证明：哲学家环只要有一位哲学家
+以相反的顺序拿起叉子，无论是哪一位，环就被打破。
+\end{exercise}
+
+\section{问题：三个窗口的汽车票售票处}\label{sec:b2:threads-and-synchronisation:problem}
+
+\begin{problem}[{周末问题——三个窗口的汽车票售票处}]\label{pb:b2:threads-and-synchronisation:1}
+一家客运公司通过三个窗口出售座位，三个窗口共享同一个剩余座位数。本题
+借助 \code{office_model.py}，将该挂钩式竞争从其成因出发，直至一个在所有\omterm{def:b2:threads-and-synchronisation:interleaving}{交错执行}下都经过检验的协议：
+
+\omcode{code/bachelor-2/15-threads-and-synchronisation/listings/office_model.py}{10}{40}{一位顾客
+购票的三种协议}
+
+\omoutput{code/bachelor-2/15-threads-and-synchronisation/outputs/office_model.txt}{两个窗口下
+每种协议的所有调度。}\label{out:b2:threads-and-synchronisation:office}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——竞争。}\par\nopagebreak
+\begin{enumerate}
+\item 在\cref{lst:b2:threads-and-synchronisation:sell}中，哪些行构成检查，哪些行构成售票？
+\code{pause_ms(50)} 代表什么？
+\item 窗口 B 的顾客晚于窗口 A 的顾客 10 ms 到达。逐步解释
+\cref{out:b2:threads-and-synchronisation:hook}的输出。为什么 \code{seats_left} 为 0 而不是 $-1$？
+\item 若 B 比 A 晚 60 ms 到达，程序将输出什么？
+\item 模型 \code{naive} 中每位顾客有 3 个步骤。验证：每个窗口各一位顾客时，两个窗口共有 20
+个调度。
+\item 在这 20 个中，有 12 个调度会两次售出座位 1。请直接数出其中 8 个正确的调度。
+\item 为什么 ThreadSanitizer 即使在某次运行中恰好只售出一次座位，仍报告竞争？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——锁。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item \code{locked} 中，加锁步骤带有守卫。它模拟什么，为什么它是一个步骤？
+\item 解释为什么每个窗口一位顾客的加锁版本只有 2 个调度。
+\item 每个窗口有 4 位顾客、共 6 个座位时，共有 70 个调度：解释 $\binom{8}{4}$。
+\item 改写 \code{sell}（位于 \code{last_seat.c} 中），使用 \code{pthread_mutex_t}。哪些行应放在锁内？
+\item 若有三个窗口，能否使用 Peterson 锁？若不能，你会改用什么？
+\item 一名职员持锁打印车票（50 ms）。这使三个窗口付出什么代价，以及
+应如何缩短临界区？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——有界队列。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 顾客现在在一个可容纳 8 人的大厅中排队；一扇门仅当有空位时才让人进入。哪个
+\omterm{def:b2:threads-and-synchronisation:semaphore}{信号量}是这扇门，其初值为多少？
+\item 三个窗口从大厅中接走顾客。它们等待哪个\omterm{def:b2:threads-and-synchronisation:semaphore}{信号量}？
+\item 利用\cref{prop:b2:threads-and-synchronisation:semaphore}证明：大厅中的人数永远不超过 8 人。
+\item 当两个窗口同时取人时，为什么环形队列的索引仍需要互斥锁保护？
+\item 一个窗口须先持锁 $a$ 再持锁 $b$ 去调用两位职员的主管，而另一个窗口先持 $b$ 后持 $a$。会
+发生什么，以及\cref{prop:b2:threads-and-synchronisation:order}如何防止它？
+\item 在 \code{semaphores.c} 中，若 \code{put} 先获取互斥锁，再执行 \code{sem_wait(&empty)}，会发生什么？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——每个\omterm{def:b2:threads-and-synchronisation:interleaving}{交错执行}均已检查。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 在协议 \code{atomic} 中，座位由一个不可分割的步骤取得。哪个 C 函数可以实现它？
+\item 每个窗口服务 4 位顾客，每位顾客各 2 个步骤。为什么没有任何守卫能减少调度的数量？
+\item 由\cref{prop:b2:threads-and-synchronisation:interleavings}，共有多少个调度？
+\item 检查 \code{correct} 要求什么？为什么它对该公司已经足够？
+\item 为什么探索器可以记住某个状态的结果并重复使用？这是否改变计数？
+\item 写出\cref{out:b2:threads-and-synchronisation:office}最后一行的结果。
+\end{enumerate}
+\end{problem}

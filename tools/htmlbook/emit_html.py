@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 
 from . import siunitx
+from .langstrings import FAILURE_WORDS
 from .lexer import ASIDE_BOXES, STATEMENT_KINDS, ParseError
 from .model import anchor_for
 
@@ -40,6 +41,8 @@ LISTING_LEXERS = {
     ".Makefile": "make",
     ".css": "text", ".S": "text", ".toy": "text", ".moor": "text",
     ".grammar": "text", ".y": "text", ".lam": "text",
+    # AI books: CUDA kernels, a Kubernetes manifest, a paper's LaTeX
+    ".cu": "cuda", ".yaml": "yaml", ".tex": "latex",
 }
 # Pygments short token classes kept in the HTML, coarsened to what the
 # reader CSS colours (keywords, strings, comments, numbers, a few names).
@@ -196,15 +199,77 @@ def plaintext(inlines, refs=None, math=tex_to_alt, phrases=None):
         elif t == "math":
             out.append(math(siunitx.expand(node["tex"], phrases)))
         elif t in ("emph", "bold", "sup", "sub", "code", "span", "u", "ltr",
-                   "kbd", "menu"):
+                   "kbd", "menu", "link"):
             out.append(plaintext(node["inl"], refs, math, phrases))
         elif t == "term":
             out.append(plaintext(node["inl"], refs, math, phrases))
         elif t == "field":
             out.append(plaintext(node["inl"], refs, math, phrases) + ".")
-        elif t in ("cref", "eqref", "ref", "pageref") and refs is not None:
+        elif t in ("cref", "eqref", "ref", "pageref", "crefrange") \
+                and refs is not None:
             out.append(refs(node))
     return "".join(out)
+
+
+# what may precede a picture command in its source: the chemfig settings of
+# the chapter, a sub-figure's width, \noindent
+PICTURE_SETUP = re.compile(r"(?:\\setchemfig\{(?:[^{}]|\{[^{}]*\})*\}"
+                           r"|\\setlength\{[^{}]*\}\{[^{}]*\}|\\noindent\b"
+                           r"|\s)*")
+
+
+def chemfig_text(arg):
+    """A \\chemfig structure written out ("CH₃–CH(CH₃)–CH₃") when every atom
+    is spelled in the source; None for skeletal formulas (bare zigzags,
+    rings) and anything else that has no faithful one-line reading."""
+    s = re.sub(r"@\{[^{}]*\}", "", arg)                  # node names
+    s = re.sub(r"\?(\[[^\]]*\])?", "", s)                # ring closures
+    s = re.sub(r"\[[^\]]*\]", "", s)                     # bond options
+    s = re.sub(r"\\charge\{(?:[^{}]|\{[^{}]*\})*\}\{([^{}]*)\}", r"\1", s)
+    s = re.sub(r"\\chemabove\{([^{}]*)\}\{(?:[^{}]|\{[^{}]*\})*\}", r"\1", s)
+    # (braced: the whole group; bare: one character, as in TeX)
+    s = re.sub(r"_(?:\{([0-9+-]+)\}|([0-9+-]))", lambda m: "".join(
+        SUBSCRIPTS[c] for c in m.group(1) or m.group(2)), s)
+    s = re.sub(r"\^(?:\{([0-9+-]+)\}|([0-9+-]))", lambda m: "".join(
+        SUPERSCRIPTS[c] for c in m.group(1) or m.group(2)), s)
+    s = re.sub(r"<:|>:|<\||>\||<|>", "-", s)            # wedge bonds
+    if not s or re.search(r"[^A-Za-z0-9'()₀-₉₊₋⁰-⁹⁺⁻=~-]", s):
+        return None
+    # every bond joins two atoms; a branch opens with its bond
+    if re.search(r"^[-=~(]|[-=~]$|[-=~][-=~()]|\([^-=~]|\)[^-=~()]", s) \
+            or s.count("(") != s.count(")"):
+        return None
+    s = re.sub(r"\(-", "(", s)
+    return s.replace("-", "–").replace("~", "≡")
+
+
+def picture_alt(src, words):
+    """Alt text of a picture without a caption, from its TeX source: the
+    GHS hazard, the structure, the orbital boxes, the weather symbol; the
+    edition's word for a photo or a drawing otherwise (never more: an
+    exercise's figure must not give its answer away)."""
+    body = src[PICTURE_SETUP.match(src).end():]
+    m = re.fullmatch(r"\\ghs(?:\[[^\]]*\])?\{GHS0([1-9])\}\s*", body)
+    if m:
+        return (f"GHS0{m.group(1)}{words['colon']}"
+                f"{words['ghs'][int(m.group(1)) - 1]}")
+    m = re.fullmatch(r"\\omwx(?:\[[^\]]*\])?\{(\w+)\}\s*", body)
+    if m and m.group(1) in words["weather"]:
+        return words["weather"][m.group(1)]
+    m = re.fullmatch(r"\\omorbs(?:\[[^\]]*\])?\{([ud, ]*)\}\s*", body)
+    if m:
+        boxes = " ".join(
+            "[" + (b.strip().replace("u", "↑").replace("d", "↓") or " ") + "]"
+            for b in m.group(1).split(","))
+        return f"{words['orbitals']}{words['colon']}{boxes}"
+    m = re.fullmatch(r"\\chemfig(?:\[[^\]]*\])?\{(.*)\}\s*", body, re.S)
+    if m and "\\chemfig" not in m.group(1):
+        text = chemfig_text(m.group(1))
+        return (f"{words['structure']}{words['colon']}{text}" if text
+                else words["structure"])
+    if "\\includegraphics" in body and "tikzpicture" not in body:
+        return words["picture"]
+    return words["diagram"]
 
 
 PRINTED_PAGES = {}
@@ -291,6 +356,11 @@ class Emitter:
             return self.resolve(node["label"], "\\ref")["number"]
         if node["t"] == "pageref":
             return printed_page(node["label"], self.lang.lang)
+        if node["t"] == "crefrange":
+            first = self.resolve(node["label"].strip(), "\\crefrange")
+            last = self.resolve(node["last"].strip(), "\\crefrange")
+            return (f"{self.lang.cref_plurals[first['kind']]} "
+                    f"{first['number']} to {last['number']}")
         labels = [re.sub(r"\s+", "", part) for part in node["label"].split(",")]
         infos = [self.resolve(lbl, "\\cref") for lbl in labels]
         if len(infos) == 1:
@@ -353,6 +423,11 @@ class Emitter:
                            f'style="width:{node["em"]:g}em"></span>')
             elif t == "u":
                 out.append(f"<u>{self.inlines(node['inl'])}</u>")
+            elif t == "link":
+                # \href (AI books' further reading): an outside page
+                out.append(f'<a class="om-link" href="{html.escape(node["url"])}"'
+                           f' rel="nofollow noopener">'
+                           f"{self.inlines(node['inl'])}</a>")
             elif t == "span":
                 # a \\multicolumn outside a table cell: just its text
                 out.append(self.inlines(node["inl"]))
@@ -411,6 +486,17 @@ class Emitter:
                 # \sfield / \bfield lead-in
                 out.append(f'<strong class="om-field">'
                            f"{self.inlines(node['inl'])}.</strong>")
+            elif t == "crefrange":
+                # \crefrange{a}{b} (AI books): "Listings 4.2 to 4.5"
+                first = self.resolve(node["label"].strip(), "\\crefrange")
+                last = self.resolve(node["last"].strip(), "\\crefrange")
+                name = self.lang.cref_plurals.get(first["kind"])
+                if not name or last["kind"] != first["kind"]:
+                    raise ParseError("\\crefrange needs two labels of one "
+                                     "kind with a plural name")
+                out.append(f'{name} <a class="om-cref" href="{first["href"]}">'
+                           f'{first["number"]}</a> to <a class="om-cref" '
+                           f'href="{last["href"]}">{last["number"]}</a>')
             elif t == "cref":
                 # labels may be line-wrapped in the source
                 labels = [re.sub(r"\s+", "", part)
@@ -528,6 +614,11 @@ class Emitter:
                 out.append(self.listing(node))
             elif t == "output":
                 out.append(self.output(node))
+            elif t == "verbatim":
+                # AI books: a verbatim block (a robots.txt, shell lines)
+                out.append(f'<pre class="om-out om-verbatim"><code>'
+                           f'{html.escape(node["text"], quote=False)}'
+                           "</code></pre>")
             elif t == "quote":
                 css = "om-quote om-quote-it" if node.get("italic") \
                     else "om-quote"
@@ -567,7 +658,7 @@ class Emitter:
         if kind in ("interviewq", "question"):
             return self.exercise(node, css="om-exercise om-iq")
         if kind in ("dated", "strategyfile", "predictorcard",
-                    "tutorial", "build"):
+                    "tutorial", "build", "paperfile", "failure"):
             return self.quant_box(node)
         if kind in ASIDE_BOXES or kind == "model":
             return self.aside(node)
@@ -612,9 +703,15 @@ class Emitter:
 
     def inline_pic(self, node):
         """A picture inside the text (chemfig structure, orbital boxes,
-        hazard pictogram): an SVG image at its printed size."""
+        hazard pictogram): an SVG image at its printed size. Its alt text:
+        the caption of a photo beside the text, else what the source says
+        it is."""
         fig = self.figures[node["src"]]
-        return (f'<img class="om-inline-pic" src="{fig["url"]}" alt="" '
+        alt = self.caption_alt(node["caption"]) if node.get("caption") \
+            else ""
+        alt = html.escape(alt or picture_alt(node["src"], self.lang.pic_words),
+                          quote=True)
+        return (f'<img class="om-inline-pic" src="{fig["url"]}" alt="{alt}" '
                 f'width="{fig["width"]}" height="{fig["height"]}" '
                 f'loading="lazy">')
 
@@ -634,6 +731,9 @@ class Emitter:
         elif kind == "dated":
             year, month = node["asof"].split("-")
             lead = self.lang.dated_lead(int(month), year)
+        elif kind == "failure":
+            # AI books: the marker word stands for the kind, as in print
+            lead = f"{FAILURE_WORDS[node['marker']]} {node['number']}"
         else:
             lead = f"{self.lang.names[kind]} {node['number']}"
         note = ""
@@ -642,7 +742,10 @@ class Emitter:
                     f"{self.inlines(node['title'])}</span>")
         head = (f'<p class="om-box-head"><span class="om-box-kind">{lead}'
                 f"</span>{note}</p>")
-        return (f'<section class="om-box om-{kind}"{anchor}>\n{head}\n'
+        css = f"om-{kind}"
+        if kind == "failure":
+            css += f" om-failure--{node['marker']}"
+        return (f'<section class="om-box {css}"{anchor}>\n{head}\n'
                 f"{body}\n</section>")
 
     def listing(self, node):
@@ -891,16 +994,19 @@ class Emitter:
                    f"{self.lang.sources_head}</p>\n{out}\n</div>")
         return out
 
+    def caption_alt(self, inlines):
+        """A caption as alt text, readable as for the meta descriptions:
+        formulas through tex_to_text (tex_to_alt, kept for the slugs, leaves
+        "23\\, k m" and drops what it cannot spell), references spelled out,
+        the edition's own range words; the bidi isolates of those words are
+        for the math island and have no place in an attribute."""
+        return re.sub("[\u2066-\u2069]", "", plaintext(
+            inlines, self.plain_ref, tex_to_text,
+            self.lang.si_phrases)).strip()
+
     def figure(self, node):
         caption = self.inlines(node["caption"])
-        # readable text, as for the meta descriptions: formulas through
-        # tex_to_text (tex_to_alt, kept for the slugs, leaves "23\, k m"
-        # and drops what it cannot spell), references spelled out, the
-        # edition's own range words; the bidi isolates of those words are
-        # for the math island and have no place in an attribute
-        alt = re.sub("[\u2066-\u2069]", "", plaintext(
-            node["caption"], self.plain_ref, tex_to_text,
-            self.lang.si_phrases)).strip()
+        alt = self.caption_alt(node["caption"])
         sublabels = node.get("sublabels") or {}
         widths = node.get("widths") or {}
         parts = []
@@ -909,7 +1015,10 @@ class Emitter:
             if i in widths:
                 # minipage sub-figure: its share of the row, no phone floor
                 fig = dict(fig, rel_width=widths[i], sub=True)
-            img = self.img_tag(fig, alt)
+            # no caption: the sub-caption, else what the source says it is
+            img = self.img_tag(fig, alt or (
+                self.caption_alt(sublabels[i]) if i in sublabels else "")
+                or picture_alt(src, self.lang.pic_words))
             if i in sublabels or i in widths:
                 # a picture with its own sub-caption (leading picture of a
                 # grid, or a minipage sub-figure)
@@ -931,13 +1040,17 @@ class Emitter:
         if node.get("math") is not None:
             # a figure that is a display formula (a reaction mechanism)
             imgs = self.math_ph(node["math"], display=True)
+        if node.get("textbox") is not None:
+            # AI books: a framed text set as a figure (an invented paper)
+            imgs = (f'<div class="om-figure-text">\n'
+                    f'{self.blocks(node["textbox"])}\n</div>')
         grid = ""
         if node.get("grid"):
             rows = []
             for row in node["grid"]:
                 cells = "".join(
                     f'<figure class="om-subfig">'
-                    f'{self.img_tag(self.figures[c["src"]], plaintext(c["label"]).strip() or alt)}'
+                    f'{self.img_tag(self.figures[c["src"]], plaintext(c["label"]).strip() or alt or picture_alt(c["src"], self.lang.pic_words))}'
                     f'<figcaption>{self.inlines(c["label"])}</figcaption>'
                     "</figure>"
                     for c in row)

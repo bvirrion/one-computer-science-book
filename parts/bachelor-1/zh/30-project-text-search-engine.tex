@@ -1,0 +1,483 @@
+% Book 3, Year 1, chapter 30 -- project: a search engine for a folder of texts, in C.
+% Provenance (never printed): sources/book3/BRIEFS.md, chapter 30.
+% ledger: b1:tfidf, b1:zipf
+\chapter{项目：文件夹文本的搜索引擎}\label{ch:b1:project-text-search-engine}
+
+一个文件夹里有四百个文本，共 1.9 兆字节，有人想知道其中哪些提到了
+\emph{石英岩}。逐个读完每个文件，几毫秒内就能给出答案。同一个人接着又问第二个问题，
+再问一百个，再问一千个，每次程序都要把整个文件夹重新读一遍，尽管文本并未改变。
+搜索引擎只需读取一次，记下每个词出现的位置，此后每个问题都从这份记录中作答。
+本章用 C 语言，分六个里程碑构建一个搜索引擎，从\omterm{def:b1:program-correctness:specification}{规约}一直做到测量。其中没有任何新东西，
+它把 \cref{ch:b1:c-strings-structs-files} 的文件、
+\cref{ch:b1:c-modules-make-tests} 的模块与测试、\cref{ch:b1:version-control} 的版本历史、
+\cref{ch:b1:dynamic-arrays} 的\omterm{def:b1:dynamic-arrays:dynamic-array}{动态数组}、\cref{ch:b1:hash-tables} 的\omterm{def:b1:hash-tables:hash-table}{哈希表}和 \cref{ch:b1:heaps} 的堆。这里真正新的是
+让它们协同工作，并证明它们确实能够工作。
+
+\begin{recall}
+文件通过流读取，在每个字节都重要时使用二进制模式，而健壮的读取程序会检查每一次调用
+（\cref{sec:b1:c-strings-structs-files:robust}）。模块由\omterm{def:b1:c-modules-make-tests:header}{头文件}（即其接口）和\omterm{def:b1:compilation-pipeline:source-file}{源文件}组成；\omterm{def:b1:c-modules-make-tests:makefile}{Makefile}
+会重新构建已过时的部分（\cref{def:b1:c-modules-make-tests:makefile}）。\omterm{def:b1:dynamic-arrays:dynamic-array}{动态数组}的容量在装满时加倍，
+每次入栈的\omterm{def:b1:dynamic-arrays:amortised}{摊还代价}为常数（\cref{def:b1:dynamic-arrays:amortised}）。采用\omterm{def:b1:hash-tables:collisions}{分离链接法}的\omterm{def:b1:hash-tables:hash-table}{哈希表}，
+平均可在常数时间内找到键，只要其\omterm{def:b1:hash-tables:load-factor}{装填因子}保持有界
+（\cref{def:b1:hash-tables:load-factor}）。流中最大的 $k$ 个元素保存在大小为 $k$ 的最小堆中，
+（\cref{lst:b1:heaps:topk}）。
+\end{recall}
+
+\section{规约与语料}\label{sec:b1:project-text-search-engine:spec}
+
+程序名为 \code{search}。以 \code{search DIR WORD...} 方式运行时，它读取文件夹 \code{DIR} 中所有
+文件名以 \code{.txt} 结尾的文件，并打印其中包含查询中\emph{每一个}词的文档数，然后
+按得分从高到低打印前十名文档及各自的得分；词的大小写不影响匹配。只给出文件夹而不给词时，它打印
+所建索引的规模。其\omterm{def:b1:the-shell:exit-status}{退出状态}表明发生了什么：0 表示有文档匹配，1 表示无文档匹配，2 表示
+命令使用有误、文件夹无法读取或内存耗尽，从而脚本能够区分“没有找到”与“出了故障”。
+它由 \omterm{def:b1:c-modules-make-tests:makefile}{Makefile} 构建，经\omterm{def:b1:c-modules-make-tests:unit-test}{单元测试}以及与一个更\omterm{def:b1:graph-traversals:path}{简单}程序的比对来检验，保存在 Git \omterm{def:b1:version-control:repository}{仓库}中，
+并以那个更\omterm{def:b1:graph-traversals:path}{简单}的程序作为度量基准；该程序对每个查询都要读取所有文件。
+
+\omimg{book3/ai/b1-project-text-search-engine-desk.jpg}{0.5\linewidth}{四百个文本就是满满一桌的文件夹：
+每次通读一遍来搜索一次尚可；搜索一千次则不行。}
+
+\paragraph{语料。} 文本由脚本生成，而非下载；脚本设有固定种子，使每次运行写出的
+完全相同的 400 个文件。每篇文档包含 200 到 2000 个词，这些词取自由音节构成的
+5000 个虚构词汇。排名为 $r$ 的词以与 $1/r$ 成正比的概率被抽取，因此少数几个短词占满
+每篇文本的大部分，大多数词则很罕见，与真实文章一样。无法由词汇表生成的三个词（其
+音节中没有 \emph{q}、\emph{x}、\emph{y} 或 \emph{z}），这三个词被预先植入特定文档，以便测试事先
+知道答案：\emph{quixotic} 在两篇文档中出现，\emph{xylograph} 在一篇中出现，\emph{quartzite} 在四篇中出现。每五十篇
+文档中有一篇以 \emph{Café} 开头，其最后一个字母不是 ASCII 字符；每四十篇中有一篇没有结尾换行符。
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/make_corpus.py}{22}{39}{一篇文档：按权重 $1/r$ 抽取的词、
+植入的词、陷阱，以及每行十个词}\label{lst:b1:project-text-search-engine:corpus}
+
+\omoutput{code/bachelor-1/30-project-text-search-engine/outputs/make_corpus.txt}{语料：排名为 $r$ 的词
+约出现 $47\,500 / r$ 次，因此排名乘以次数几乎为常数。}\label{out:b1:project-text-search-engine:corpus}
+
+最后一列中的乘积，就是乔治·金斯利·齐普夫在 1949 年著作中为真实文本的词所阐明、并使之闻名的规律：
+在较长的文本中，\omterm{def:b1:project-text-search-engine:tfidf}{词频}大致与其排名成反比。脚本在此有意施加这一规律
+；这对搜索引擎很重要，因为它说明少数几个词出现在每篇文档中，
+而大多数词只出现在极少数文档中。
+
+\paragraph{第一个版本。} 在任何索引之前，\omterm{def:b1:program-correctness:specification}{规约}先由能满足它的最\omterm{def:b1:graph-traversals:path}{简单}程序来满足，
+即 \code{naive}：对每个查询，读取每个文件，统计其中每个查询词的出现次数，并给包含全部查询词的文件打分。
+它很慢，但足够短，可以通过阅读来检查，并且它将充当测试的\emph{预言机}：快速程序
+对每个查询打印的内容，必须与慢速程序打印的内容完全一致。
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/scan.c}{11}{47}{朴素扫描：对每个文件、每个词，
+并与每个查询词比较}\label{lst:b1:project-text-search-engine:scan}
+
+两个程序共用切分文本为词的代码、计分与打印的代码，使二者之间的差异
+只能来自索引。整个设计可以用一张图来概括。
+
+\begin{omfigure}
+\begin{tikzpicture}[>={Stealth[length=1.8mm]}, font=\small,
+  m/.style={draw, rounded corners=2pt, fill=omCode!8, minimum height=8mm, align=center, inner sep=3pt},
+  d/.style={draw, dashed, minimum height=8mm, align=center, inner sep=3pt}]
+\node[d] (dir) at (0,0) {文件夹 \\\code{*.txt}};
+\node[m] (fold) at (2.4,0) {\code{folder}\\列表、排序};
+\node[m] (tok) at (5.0,0) {\code{tokenize}\\词};
+\node[m] (ix) at (7.7,0) {\code{index}\\哈希表};
+\node[d] (q) at (0,-2.0) {查询 \\词};
+\node[m] (qr) at (5.0,-2.0) {\code{query}\\AND、加权得分};
+\node[m] (tk) at (7.7,-2.0) {\code{topk}\\大小为 10 的堆};
+\node[m] (out) at (10.2,-2.0) {\code{main}\\打印};
+\draw[->] (dir) -- (fold);
+\draw[->] (fold) -- (tok);
+\draw[->] (tok) -- node[above, font=\scriptsize] {词} (ix);
+\draw[->] (q) -- node[above, font=\scriptsize] {\code{split_words}} (qr);
+\draw[->] (ix) -- node[left, font=\scriptsize] {倒排列表} (qr.north east);
+\draw[->] (qr) -- node[above, font=\scriptsize] {命中} (tk);
+\draw[->] (tk) -- (out);
+\node[m, fill=omThm!10] (sc) at (2.4,-3.6) {\code{scan}\\（预言机）};
+\draw[->, omThm] (fold) to[bend right=30] (sc.north west);
+\draw[->, omThm] (sc.east) -| (tk.south);
+\end{tikzpicture}
+\par\smallskip{\small 搜索引擎的各模块，以及它们之间流动的数据。文本只读取一次，
+用以构建索引；此后每个查询只访问其词对应的\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}。朴素扫描复用\omterm{def:b1:project-text-search-engine:tokenizer}{分词器}
+和堆，但对每个查询都要读取所有文件。}
+\end{omfigure}
+
+\section{把文件切分为词}\label{sec:b1:project-text-search-engine:tokenize}
+
+\begin{definition}[分词器]\label{def:b1:project-text-search-engine:tokenizer}
+\emph{分词器}\index{分词器}是一个函数，它把文本切分为
+一个由\emph{词元}组成的序列；词元即程序其余部分所处理的单位，切分所依据的规则说明哪些字符属于词元，哪些字符起分隔作用。
+\end{definition}
+
+这里一个词元就是一个词，规则很\omterm{def:b1:graph-traversals:path}{简单}：词是由 ASCII 字母组成的极大连续段，并统一转为小写；
+其余每个字节都起分隔作用。该规则按字节工作，无需解码文本。它的代价是对其他字母表所做的
+一项有文档记载的取舍。在 UTF-8 中，字母 \emph{é} 占两个字节 \code{0xC3 0xA9}，二者都不是 ASCII 字母，
+因此 \emph{Café} 会变成词 \emph{caf}。对读法语的人而言这是错误的，真正的引擎会解码
+文本并去除重音。不过它是一致的：查询 \emph{Café} 经同一函数切分后得到同样的
+\emph{caf}，因此仍能找到对应的文档。超过 63 个字母的词会被截断为前 63 个字母，以便
+放入固定大小的缓冲区而不致溢出。
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/tokenize.c}{8}{24}{\omterm{def:b1:project-text-search-engine:tokenizer}{分词器}：跳过分隔符，然后
+复制字母并转为小写，直到下一个分隔符}\label{lst:b1:project-text-search-engine:next-word}
+
+第 18 行的位运算把一个 ASCII 字母转为小写：\emph{A} 是 \code{0x41}，\emph{a} 是 \code{0x61}，因此置位
+第 5 位即可把每个大写字母映射为对应的小写字母，小写字母保持不变。注意函数在文本末尾的
+行为：第二个循环在遇到分隔符时停止，还会在到达 \code{len} 时停止，因此没有结尾换行符的文件的最后一个词
+也会被保留（\cref{exo:b1:project-text-search-engine:5} 给出了一个会丢失它的\omterm{def:b1:project-text-search-engine:tokenizer}{分词器}）。
+
+文件以二进制模式整体读入内存：不断将缓冲区加倍，直到 \code{fread} 不再返回数据，并且
+任何失败都返回 \code{NULL}，且不残留已分配的内存。
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/tokenize.c}{26}{48}{读入整个文件，放入一个不断增长的
+缓冲区}\label{lst:b1:project-text-search-engine:read-file}
+
+\omterm{def:b1:project-text-search-engine:tokenizer}{分词器}有自己的\omterm{def:b1:c-modules-make-tests:unit-test}{单元测试}，输入均选在边界情形上：撇号、两个连字符、大写字母、一个
+非 ASCII 字母、词中的数字、长度超出缓冲区的词，以及最后一个字节为字母的文本。
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/units_test.c}{14}{29}{\omterm{def:b1:project-text-search-engine:tokenizer}{分词器}在棘手输入上的
+\omterm{def:b1:c-modules-make-tests:unit-test}{单元测试}}\label{lst:b1:project-text-search-engine:tok-test}
+
+\section{倒排索引}\label{sec:b1:project-text-search-engine:index}
+
+\begin{definition}[倒排索引，倒排列表]\label{def:b1:project-text-search-engine:inverted-index}
+设文档集合中各文档的编号依次为 $0, 1, \dots, N - 1$。某个词的\emph{倒排列表}\index{倒排列表}
+是包含该词的文档构成的列表，按编号递增排列，每个文档附带该词在其中出现的次数；
+列表中的每个元素称为一个\emph{倒排项}。该集合的\emph{倒排索引}\index{倒排索引}是一个\omterm{def:b1:hash-tables:dictionary}{字典}，
+它把其中出现的每个词映射到该词的倒排列表。
+\end{definition}
+
+文档是一个词的列表；索引则反过来，对每个词给出它所在的文档，这也是其名称的由来。
+索引只需一遍扫描即可建成。文档按文件名顺序读入，因此每次运行得到的编号都相同，并且
+对文档 $d$ 中的每个词，要么在其列表末尾添加一个倒排项 $(d, 1)$，要么（若末尾的倒排项已是
+$(d, c)$），则将其改为 $(d, c + 1)$。由于 $d$ 只增不减，每个列表始终保持有序，无需再排序。\omterm{def:b1:hash-tables:dictionary}{字典}是
+一个采用\omterm{def:b1:hash-tables:collisions}{分离链接法}的\omterm{def:b1:hash-tables:hash-table}{哈希表}，\omterm{def:b1:hash-tables:hash-function}{哈希函数}为 FNV-1a，当词的数量超过桶的数量时，
+桶的数量加倍；每个\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}是一个存放倒排项的\omterm{def:b1:dynamic-arrays:dynamic-array}{动态数组}。
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/index.h}{6}{28}{索引的类型：倒排项、
+\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}、桶中的条目以及索引本身}\label{lst:b1:project-text-search-engine:index-h}
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/index.c}{44}{77}{查找某个词的条目，以及添加
+一次出现}\label{lst:b1:project-text-search-engine:index}
+
+每次分配都要按\cref{ch:b1:dynamic-memory}中的规则检查。已满的\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}通过一个临时
+\omterm{def:b1:pointers-and-arrays:pointer}{指针}扩容，因此 \code{realloc} 失败时列表保持原样，错误则向上交给调用者，由调用者
+放弃：\code{search} 随即以状态 2 退出。只有表的扩容可以静默失败，因为保持旧大小的表
+虽然较慢，但仍然正确。
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/index.c}{79}{101}{为文本建立索引，每次处理
+一个词}\label{lst:b1:project-text-search-engine:index-text}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >={Stealth[length=1.6mm]},
+  b/.style={draw, minimum width=8mm, minimum height=6mm},
+  e/.style={draw, rounded corners=1.5pt, fill=omCode!8, minimum height=6mm, inner sep=2pt},
+  p/.style={draw, minimum width=10mm, minimum height=6mm, font=\scriptsize, fill=omThm!8}]
+\foreach \i in {0,...,4} {\node[b] (k\i) at (0,-\i*0.8) {}; \node[font=\scriptsize, anchor=east] at (-0.5,-\i*0.8) {\i};}
+\node[font=\scriptsize, anchor=east] at (-0.5,-4.4) {$\vdots$};
+\node[e] (e1) at (2.2,-0.8) {\emph{猫}};
+\node[e] (e2) at (4.0,-0.8) {\emph{帽子}};
+\node[e] (e3) at (2.2,-2.4) {\emph{的}};
+\node[e] (e4) at (2.2,-3.2) {\emph{一}};
+\draw[->] (k1.center) -- (e1);
+\draw[->] (e1) -- (e2);
+\draw[->] (k3.center) -- (e3);
+\draw[->] (k4.center) -- (e4);
+\foreach \t/\x in {0\,{,}\,1/0, 1\,{,}\,1/1, 2\,{,}\,1/2} {\node[p] at (6.8+\x*1.05,0.1) {(\t)};}
+\node[font=\scriptsize, anchor=east] (lc) at (6.2,0.1) {\emph{猫}的列表};
+\draw[->, omThm] (e1.north) to[bend left=25] (lc.west);
+\foreach \t/\x in {0\,{,}\,2/0, 1\,{,}\,2/1} {\node[p] at (6.8+\x*1.05,-2.4) {(\t)};}
+\draw[->, omThm] (e3.east) -- (6.25,-2.4);
+\foreach \t/\x in {2\,{,}\,3/0} {\node[p] at (6.8+\x*1.05,-3.2) {(\t)};}
+\draw[->, omThm] (e4.east) -- (6.25,-3.2);
+\node[font=\scriptsize, align=left, anchor=west] at (6.25,-1.2) {倒排项（文档，次数），\\按文档排序};
+\end{tikzpicture}
+\par\smallskip{\small 三个小文档的\omterm{def:b1:project-text-search-engine:inverted-index}{倒排索引}的一部分（
+\cref{exo:b1:project-text-search-engine:2}）。桶\omterm{def:b1:pointers-and-arrays:array}{数组}保存指向条目链的\omterm{def:b1:pointers-and-arrays:pointer}{指针}；\emph{猫}与
+\emph{帽子}共用一个桶（桶号为虚构）。每个条目拥有其词及其\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}；\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}是由（文档，
+次数）对组成的\omterm{def:b1:dynamic-arrays:dynamic-array}{动态数组}。}
+\end{omfigure}
+
+它有多大？函数 \code{index_memory} 汇总索引所分配的全部内存：桶\omterm{def:b1:pointers-and-arrays:array}{数组}、条目、
+词的副本、按容量计的倒排\omterm{def:b1:pointers-and-arrays:array}{数组}（而非按大小计，因为多余的空间也被分配了）以及
+文件名。在语料上，引擎在未给出词时打印其统计信息：
+
+\omoutput[24-25]{code/bachelor-1/30-project-text-search-engine/outputs/build.txt}{语料的索引：5004 个不同的词，
+193\,455 个倒排项，2.46 百万字节。}\label{out:b1:project-text-search-engine:stats}
+
+语料共有 434\,742 个词，索引中只有 193\,455 个倒排项：每个倒排项代表某个词在某文档中的全部出现，
+这也是倒排项数不足词数一半的原因。索引比文本稍大，其中九成是倒排\omterm{def:b1:pointers-and-arrays:array}{数组}，
+而这些\omterm{def:b1:pointers-and-arrays:array}{数组}容量的将近三分之一是加倍扩容留下的余量（\cref{exo:b1:project-text-search-engine:11}）。
+这 5004 个词包括 5000 个词汇（其中每一个都在某处出现）、三个人为植入的词，以及
+片段 \emph{caf}。
+
+\section{回答查询}\label{sec:b1:project-text-search-engine:queries}
+
+含 $k$ 个词的查询要求返回同时包含所有这些词的文档，即它们\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}的交集。两个
+有序列表的交集可通过\omterm{def:b1:sorting:merge-sort}{归并}求得，与\omterm{def:b1:sorting:merge-sort}{归并排序}相同：用各自的一个索引同时遍历两者，前进
+指向较小文档编号的那个索引，并在两者指向同一文档时保留该文档。每一步至少让一个索引前进，因此
+长度分别为 $\ell$ 和 $m$ 的两个列表\omterm{def:b1:sorting:merge-sort}{归并}至多需要 $\ell + m$ 步。对于 $k$ 个词，列表按
+由短到长的顺序取用。这样，中间结果永远不会比最短的列表更长，并且随\omterm{def:b1:sorting:merge-sort}{归并}的进行而不断缩小。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, c/.style={draw, minimum width=7mm, minimum height=6mm},
+  k/.style={c, fill=omThm!25}, >={Stealth[length=1.5mm]}]
+\node[anchor=east] at (-0.45,0) {词 1};
+\node[anchor=east] at (-0.45,-1.3) {词 2};
+\node[anchor=east] at (-0.45,-2.6) {两者};
+\foreach \v/\x/\s in {3/0/k, 8/1/c, 12/2/k, 19/3/k, 27/4/c} {\node[\s] (a\x) at (\x*0.85,0) {\v};}
+\foreach \v/\x/\s in {1/0/c, 3/1/k, 4/2/c, 12/3/k, 15/4/c, 19/5/k, 30/6/c} {\node[\s] (b\x) at (\x*0.85,-1.3) {\v};}
+\foreach \v/\x in {3/0, 12/1, 19/2} {\node[k] (r\x) at (\x*0.85,-2.6) {\v};}
+\draw[<->, omCode] (a0.south) -- (b1.north);
+\draw[<->, omCode] (a2.south) -- (b3.north);
+\draw[<->, omCode] (a3.south) -- (b5.north);
+\node[font=\scriptsize, align=left, anchor=west] at (6.6,-0.65) {共 8 步：每步前进 \\一个列表，或在匹配时两者都前进};
+\end{tikzpicture}
+\par\smallskip{\small 两个词的“与”运算，即对二者有序的文档编号列表做\omterm{def:b1:sorting:merge-sort}{归并}。阴影文档
+同时出现在两个列表中。文档 8 在第一个列表中被跳过，因为第二个列表已从 4 跳到 12；文档 1、4 和 15
+在第二个列表中被跳过。将 27 与 30 比较后，第一个列表已耗尽，\omterm{def:b1:sorting:merge-sort}{归并}随之停止。}
+\end{omfigure}
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/query.c}{33}{67}{对“与”查询：查找每个词，按长度对
+列表排序，再将它们\omterm{def:b1:sorting:merge-sort}{归并}到当前结果中}\label{lst:b1:project-text-search-engine:merge}
+
+一个词若不出现在任何文档中，则根本没有它的\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}；此时没有文档能包含所有的词，
+函数立即停止（第 43 行）；内存分配失败时同样停止，并返回 $-1$。在幸存的文档中，哪些最好？经常使用某个查询词的文档，很可能与该词相关；
+而稀有词比所有文档都用到的词更能说明文档的特点。常用的
+得分方法把这两点结合起来。
+
+\begin{definition}[词频、文档频率与 tf--idf 得分]\label{def:b1:project-text-search-engine:tfidf}
+在包含 $N$ 篇文档的集合中，\emph{词频}\index{词频} $\mathrm{tf}(t, d)$ 指词 $t$
+在文档 $d$ 中出现的次数，亦即 $t$ 在 $d$ 中的计数，而其\emph{文档频率}\index{文档频率}
+$\mathrm{df}(t)$ 是包含该词的文档数。\emph{tf--idf 得分}\index{tf--idf 得分}
+文档 $d$ 对查询词 $t_1, \dots, t_k$ 的得分为
+\[
+  \mathrm{score}(d) = \sum_{i=1}^{k} \mathrm{tf}(t_i, d) \cdot \ln \frac{N}{\mathrm{df}(t_i)} .
+\]
+\end{definition}
+
+因子 $\ln (N / \mathrm{df})$ 称为\emph{逆\omterm{def:b1:project-text-search-engine:tfidf}{文档频率}}：对出现在每篇文档中的词，它为零，
+因而无法区分文档；对只出现在一篇文档中的词，它最大。这只是一种选择，而非定理。其他
+搜索引擎会对\omterm{def:b1:project-text-search-engine:tfidf}{词频}进行衰减（用了十次的词，相关性并不是十倍），或除以文档的长度，结果便有所不同；
+这里采用的是教科书中最朴素的形式。两个因子都已在索引中：
+\omterm{def:b1:project-text-search-engine:tfidf}{词频}即倒排项中的计数，\omterm{def:b1:project-text-search-engine:tfidf}{文档频率}即\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}的长度。
+
+\begin{history}[逆文档频率]
+% ledger: b1:tfidf
+1972 年，卡伦·斯帕克·琼斯在 \emph{Journal of Documentation} 上发表了论文“A statistical interpretation of term
+specificity and its application in retrieval”。她认为，与许多文档匹配的词，
+其权重应低于与少数文档匹配的词，并按该词所出现的文档数的函数为每个词赋权。这种
+对数权重后来被称为逆\omterm{def:b1:project-text-search-engine:tfidf}{文档频率}。与\omterm{def:b1:project-text-search-engine:tfidf}{词频}结合之后，它至今仍是
+大多数搜索引擎排序函数的出发点。
+\end{history}
+
+查询程序为每个幸存的文档计算得分，在其已排序的\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}中用二分查找求出每个词的计数，
+并用一个大小为十的小根堆保留最好的十个结果，方法见\cref{lst:b1:heaps:topk}：新的命中只需与
+保留的最差命中（位于根结点）比较即可。
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/topk.c}{34}{46}{保留 $k$ 个最佳命中：堆未满时\omterm{def:b1:heaps:sift}{上浮}，
+仅在有更好的命中时替换根结点}\label{lst:b1:project-text-search-engine:topk}
+
+“更好”由 \code{hit_better} 定义：得分更高者更好；得分相同时，文档编号更小者更好。并列的情况
+在这里很常见：两篇文档中查询词出现的次数相同，便得到相同的得分；若没有这条规则，相同命中的顺序
+就会取决于堆的操作顺序。朴素扫描随后会以另一种顺序打印同样的文档，而比较二者的测试会因
+一个并非错误的原因而失败。
+有了这条规则，命中的顺序便只取决于命中本身。
+
+\omoutput[26-41]{code/bachelor-1/30-project-text-search-engine/outputs/build.txt}{两个查询。Quixotic 出现在两篇文档中，
+各一次：$\ln(400/2) = 5.2983$。在同时含有 nodo 和 beli 的 34 篇文档中，最好的
+一篇中 nodo 出现两次，beli 出现四次。}\label{out:b1:project-text-search-engine:queries}
+
+第一个得分可以手工验算：\emph{nodo} 出现在 45 篇文档中，\emph{beli} 出现在 265 篇中，因此最好的文档
+得分为 $2 \ln(400/45) + 4 \ln(400/265) = 4.3697 + 1.6469 = 6.0165$。查询 \emph{Quixotic}（含大写字母）经同一
+\omterm{def:b1:project-text-search-engine:tokenizer}{分词器}切分后即可找到。
+
+\section{测试、Makefile 与 Git 历史}\label{sec:b1:project-text-search-engine:tests}
+
+项目包含五个模块、三个程序和一个测试程序，因此
+\cref{lst:b1:c-modules-make-tests:makefile}中的 \omterm{def:b1:c-modules-make-tests:makefile}{Makefile} 略有增长：一个变量列出每个程序都要\omterm{def:b1:compilation-pipeline:compiler}{链接}的核心模块，
+各程序再添加自己需要的模块。
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/Makefile}{1}{35}{项目的 \omterm{def:b1:c-modules-make-tests:makefile}{Makefile}
+}\label{lst:b1:project-text-search-engine:makefile}
+
+\omoutput[1-18]{code/bachelor-1/30-project-text-search-engine/outputs/build.txt}{从头开始构建，然后运行
+\omterm{def:b1:c-modules-make-tests:unit-test}{单元测试}。}\label{out:b1:project-text-search-engine:make}
+
+\omterm{def:b1:c-modules-make-tests:unit-test}{单元测试}分别检验每个模块，所用输入很小，答案已知：\omterm{def:b1:project-text-search-engine:tokenizer}{分词器}的测试在
+\cref{lst:b1:project-text-search-engine:tok-test}中的那一行；索引先用四篇各含几个词的文档检验，再在加入 3000 个词之后检验，以使表格增长；
+堆则用含并列得分的七个得分数据流检验。这些测试能在错误发生处附近将其捕获。
+但它们无法证明各模块能够协同工作、程序会读取所给的文件夹，
+或其输出符合\omterm{def:b1:program-correctness:specification}{规约}的要求。这需要另一类测试来完成。
+
+\begin{definition}[端到端测试]\label{def:b1:project-text-search-engine:end-to-end}
+\emph{端到端测试}\index{端到端测试}像用户那样运行整个程序，从其真实输入（这里是一个
+文件夹和一条命令行）到其真实输出（打印的文本和\omterm{def:b1:the-shell:exit-status}{退出状态}），
+并检查这些输出，而不观察程序内部。
+\end{definition}
+
+这里的\omterm{def:b1:project-text-search-engine:end-to-end}{端到端测试}有一个预言机：朴素扫描。它与引擎共享\omterm{def:b1:project-text-search-engine:tokenizer}{分词器}、得分和打印部分，
+但不共享索引。测试在一个全新的临时文件夹中用 \omterm{def:b1:c-modules-make-tests:makefile}{Makefile} 构建两个程序，生成语料库，
+并对 200 个按种子生成的一至三个词的查询运行两者，外加预先埋入的词、一个含大写字母与标点符号的查询，
+以及一个任何地方都找不到的词。对每个查询，两个程序的输出和两个\omterm{def:b1:the-shell:exit-status}{退出状态}都必须
+逐字节完全相同。
+
+\omcode{code/bachelor-1/30-project-text-search-engine/tests/test_end_to_end.py}{15}{44}{\omterm{def:b1:project-text-search-engine:end-to-end}{端到端测试}：构建、生成，
+并对每个查询与预言机比较}\label{lst:b1:project-text-search-engine:e2e}
+
+得分以四位小数打印，比较之所以是精确的，只因为两个程序以相同的顺序、
+通过同一个函数 \code{tfidf} 累加相同的各项；两种不同的加法顺序可能在最后一位上舍入不同。
+测试还用地址与\omterm{def:b1:c-types-and-control:ub}{未定义行为}检测器构建引擎，并要求它们在二十个查询、一个空查询以及一个
+任何地方都找不到的词上保持沉默。这覆盖了提前释放内存的路径，
+例如没有\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}的那个词。下面是手工进行的一次运行：
+
+\omoutput{code/bachelor-1/30-project-text-search-engine/outputs/asan.txt}{使用检测器构建的引擎：答案相同，
+且错误流上没有任何内容。}\label{out:b1:project-text-search-engine:asan}
+
+\omoutput[42-49]{code/bachelor-1/30-project-text-search-engine/outputs/build.txt}{两个程序对同一查询的输出一致，
+\omterm{def:b1:the-shell:exit-status}{退出状态}为 1（未找到）和 2（文件夹不存在）。}\label{out:b1:project-text-search-engine:status}
+
+\paragraph{历史。}本项目从一开始就保存在 Git 中，共四次\omterm{def:b1:version-control:commit}{提交}，每次\omterm{def:b1:version-control:commit}{提交}各增加一项功能：
+先是\omterm{def:b1:program-correctness:specification}{规约}、语料库和朴素扫描，接着是索引、查询，然后是 \omterm{def:b1:c-modules-make-tests:makefile}{Makefile}、测试与度量。
+下面的会话在一个全新的\omterm{def:b1:version-control:repository}{仓库}中重演这段历史：它复制每个版本的文件并\omterm{def:b1:version-control:commit}{提交}，
+然后显示日志、某次\omterm{def:b1:version-control:commit}{提交}的内容，以及构建之后没有任何待\omterm{def:b1:version-control:commit}{提交}内容的\omterm{def:b1:version-control:staging}{工作树}，
+因为 \code{.gitignore} 列出了程序、\omterm{def:b1:compilation-pipeline:compiler}{目标文件}和
+生成的语料库。
+
+\omoutput{code/bachelor-1/30-project-text-search-engine/outputs/history.txt}{项目历史中的四次\omterm{def:b1:version-control:commit}{提交}，
+以及构建之后干净的\omterm{def:b1:version-control:staging}{工作树}。}\label{out:b1:project-text-search-engine:history}
+
+生成的文件不纳入\omterm{def:b1:version-control:repository}{仓库}：语料库为 1.9 兆字节，脚本一秒钟即可重新生成，
+而\omterm{def:b1:version-control:commit}{提交}的副本可能与本应生成它的脚本产生偏差。
+
+\section{与朴素扫描对比}\label{sec:b1:project-text-search-engine:measure}
+
+索引值得它的代价吗？建立索引时，要读取每个文件一次，这与一次朴素查询的做法相同，同时还要填充一张\omterm{def:b1:hash-tables:hash-table}{哈希表}。
+此后，一次查询只需访问其中各单词的\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}。一个小程序 \code{measure} 用来为以下各项计时：建立索引、
+用索引作答的 200 条查询（重复十遍），以及用扫描作答的前二十条查询。
+它检查两种方法在这前二十条查询上的结果是否一致，并输出索引从第几次查询起
+已经收回了自身的成本。
+
+\omoutput{code/bachelor-1/30-project-text-search-engine/outputs/timing.txt}{索引与朴素扫描的对比，
+在作者的笔记本电脑上测得。}\label{out:b1:project-text-search-engine:timing}
+
+从索引中作答一次查询约需三微秒，而扫描需近六毫秒，扫描要读取
+1.9 兆字节的文本，并将其中每个单词与每个词项逐一比较，快了近两千倍。建立索引的代价约为
+两次半扫描的时间（多于一次，因为它还要对每个单词做哈希并使表增长），因此从第
+三次查询起，索引便已收回成本。
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.8\linewidth, height=5.6cm, xlabel={查询次数 $q$}, ylabel={总时间（ms）},
+  xmin=0, xmax=10, ymin=0, ymax=60, legend pos=north west, legend style={font=\small, draw=none},
+  tick label style={font=\small}, label style={font=\small}, grid=major, grid style={black!10}]
+\addplot[omCode, very thick, mark=*, mark size=1.4pt] table[x=q, y=scan]
+  {code/bachelor-1/30-project-text-search-engine/figures/measure.dat};
+\addlegendentry{对每次查询都扫描每个文件}
+\addplot[omThm, very thick, mark=square*, mark size=1.4pt] table[x=q, y=index]
+  {code/bachelor-1/30-project-text-search-engine/figures/measure.dat};
+\addlegendentry{一次建立索引，之后用它查询}
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small 语料库上 $q$ 次查询的总时间，取自上文的测量输出。扫描的折线每次查询
+上升近六毫秒；索引的折线从建立索引的时间开始并保持水平，其查询过快，
+在此尺度下无法显示。两条折线在第二次与第三次查询之间相交。}
+\end{omfigure}
+
+节省随语料库增大而增加。扫描的代价与文本的总规模成正比，而一次索引查询的代价
+与其各单词的\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}长度成正比。对于那些适合用作查询的稀有单词，
+这些列表很短；而齐普夫定律指出，大多数单词都是稀有的。索引的代价是内存，
+在本例中略多于文本本身，另外还有文本变化时重新建立索引的时间。真正的引擎会逐块更新索引，
+而本程序做不到这一点。
+
+\paragraph{接下来可以做什么。} 有三种经典的改进。\emph{词干提取}可使 \emph{index} 与
+\emph{indexes} 相匹配，做法是把单词截取为共同的词根，这一规则依赖于具体语言。\emph{短语查询}，例如
+按此顺序排列的标题中的五个单词，需要倒排项中记录各单词的位置，
+\cref{exo:b1:project-text-search-engine:10}要求实现这一功能。\emph{压缩倒排项}会使索引比文本本身还小：
+相邻文档编号之间的间隔很小，而小数字只需一个字节甚至更少就能容纳。下一册中关于文本的
+算法会走得更远，\cref{exo:b1:project-text-search-engine:12}要求让索引
+在程序结束后仍然保留，做法是将其写入文件。
+
+\section{练习}\label{sec:b1:project-text-search-engine:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b1:project-text-search-engine:1}
+按顺序给出 \code{next_word}（\cref{lst:b1:project-text-search-engine:next-word}）在 UTF-8 行
+\texttt{It's 9:30-{}-{}Ünal's "e-{}mail" (v2.0)!} 中找到的单词。其中哪些不会被读者称作单词，为何
+查询 \emph{Ünal} 仍能找到这一行？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b1:project-text-search-engine:2}
+按此顺序对三篇文档建立索引：文档 0，\emph{the cat sat on the mat}；文档 1，\emph{The Cat and
+the Hat}；文档 2，\emph{a cat, a hat; a bat}。写出 \emph{the}、\emph{cat}、\emph{hat} 与
+\emph{a} 的\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}，并给出该索引中不同单词的个数与倒排项的个数。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b1:project-text-search-engine:3}
+\omterm{def:b1:sorting:merge-sort}{归并}文档 $[2, 5, 9, 14, 20, 31]$ 与 $[1, 5, 6, 14, 31, 40, 41]$ 的\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}，
+按\cref{lst:b1:project-text-search-engine:merge}中循环的做法。给出结果，以及循环体运行的次数。
+循环为何在第二个列表结束前就停止了？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b1:project-text-search-engine:4}
+一个规模为 $k = 3$ 的堆（\cref{lst:b1:project-text-search-engine:topk}）依次接收得分为 4、8、1、6、9、3、7 的命中，分别对应
+文档 0 至 6（按此顺序）。给出每次入栈后堆的\omterm{def:b1:pointers-and-arrays:array}{数组}，以及 \code{topk_sorted}
+返回的三个命中。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:5}
+一位同事用下面的函数统计单词，单词指一串 ASCII 字母。对输出中的三段文本，
+它打印 4、4 与 3。解释其中 3 的由来，给出它出错的一类输入，并用一行修正该函数。
+为何 \code{next_word} 没有这一错误？
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/exo_last_word.c}{5}{18}{在分隔符处
+统计单词}
+\omoutput[2-4]{code/bachelor-1/30-project-text-search-engine/outputs/exo_last_word.txt}{三段文本，其中最后一段没有
+末尾换行符。}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:6}
+下面的程序为 \emph{cat} 建立\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}，其中文档 0 为 \emph{cat cat the}，文档 1 为 \emph{dog
+cat}。解释它的输出（包括负的逆\omterm{def:b1:project-text-search-engine:tfidf}{文档频率}），并说明
+\cref{lst:b1:project-text-search-engine:index}中的哪一行可防止引擎中的这一错误。这一错误会对
+\omterm{def:b1:project-text-search-engine:end-to-end}{端到端测试}的答案造成什么影响？
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/exo_twice.c}{9}{20}{一个从不查看
+自身最后一个倒排项的\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}}
+\omoutput[2-3]{code/bachelor-1/30-project-text-search-engine/outputs/exo_twice.txt}{cat 的\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}。}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:7}
+编写函数 \code{query_or}，参数与 \code{query_and} 相同，
+查找包含\emph{至少一个}词项的文档，并按其所含单词的 tf--idf 之和计分。
+以蛮力计数为对照，在小型文档上检验它。它的代价与 \code{query_and} 的相比如何？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:8}
+添加选项 \texttt{-{}-{}count}，供 \code{search} 使用：\texttt{search DIR -{}-{}count WORD}\dots{} 只打印
+包含每个单词的文档数，\omterm{def:b1:the-shell:exit-status}{退出状态}与原来相同。编写计数函数，使其不分配任何内存，
+且不计算哪怕一个得分。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:9}
+一个 AND 查询含有 $k \ge 2$ 个单词，它们的\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}长度为 $\ell_1 \le \ell_2 \le \dots \le \ell_k$。
+\begin{enumerate}
+\item 证明按最短列表优先依次进行的 \cref{lst:b1:project-text-search-engine:merge}中的\omterm{def:b1:sorting:merge-sort}{归并}，总共运行循环体的次数
+至多为 $(k - 1)\ell_1 + \ell_2 + \dots + \ell_k$。
+\item 另一种方法对最短列表中的每个文档，用二分查找在其他每个列表中查找它。
+证明其代价为 $\Oh{\ell_1 \log \ell_k \cdot k}$ 次比较。
+\item 比较两种方法在查询 \emph{xylograph ba} 上的表现，其中 \emph{ba} 出现在全部 400 篇文档中。
+\end{enumerate}
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b1:project-text-search-engine:10}
+添加短语查询：找出单词 $w_1, \dots, w_k$ 按此顺序连续出现的文档。为每次出现
+存储它在文档中的位置（即其在该文档全部单词中的序号），并找出满足下列条件的位置 $p$：
+使得 $w_i$ 出现在 $p + i - 1$ 处（对每个 $i$）；这可通过合并（文档，位置）对的列表来实现。在
+单词以两种顺序都出现的文档上检验它。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b1:project-text-search-engine:11}
+将 \code{index_memory} 统计的内存写成桶数 $B$、不同单词数
+$W$、单词总长度 $L$、\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}的容量 $c_t$ 与文档名称的函数，设机器上\omterm{def:b1:pointers-and-arrays:pointer}{指针}占 8 字节，
+\code{int} 占 4 字节。在语料库上，$W = 5004$，$L = 30\,203$，$\sum_t c_t = 274\,086$，且
+400 个名称各含 10 个字符。由表的增长规则求出 $B$，并核对
+\cref{out:b1:project-text-search-engine:stats}中的总量，并说明倒排\omterm{def:b1:pointers-and-arrays:array}{数组}中空余部分所占的比例。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b1:project-text-search-engine:12}
+使索引可持久保存：编写 \code{index_save}，将索引写入\omterm{def:b1:c-strings-structs-files:text-binary}{二进制文件}，并编写 \code{index_load}，
+将其读回，得到与原索引给出相同\omterm{def:b1:project-text-search-engine:inverted-index}{倒排列表}、计数与文档编号的索引。规定文件的
+格式，使加载器在遇到截断或损坏的文件时拒绝加载而不是崩溃，并编写往返测试。为何
+现在的文件不能在不同机器之间移植？
+\end{exercise}

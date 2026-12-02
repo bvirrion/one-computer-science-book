@@ -1,0 +1,317 @@
+\chapter{Sistemas distribuidos: tiempo, fallos y llamadas remotas}\label{ch:b3:distributed-systems}
+
+Los hilos del capítulo anterior compartían una memoria y un reloj. Las máquinas unidas por una red no comparten ninguno: cada una tiene su propia memoria y su propio reloj, y solo se enteran unas de otras por mensajes, que llegan tarde, desfasados o no llegan nunca. Este capítulo construye un pequeño simulador de tales máquinas, demuestra que dos de ellas no pueden ni siquiera ponerse de acuerdo sobre un momento para actuar cuando los mensajes pueden perderse, hace que una máquina llame a una función en otra y cuenta con qué frecuencia la llamada se ejecuta realmente, sustituye el reloj compartido que falta por contadores que siguen la causa y el efecto, y toma una fotografía de un banco entero en la que no se pierde dinero, aunque ninguna sucursal se detenga nunca a que le hagan la foto.
+
+\begin{recall}
+Una conexión TCP transporta un flujo de bytes, en orden y sin pérdidas mientras la conexión dura; un socket es el extremo que el programa tiene en ella, y un servidor acepta conexiones en un puerto de una dirección como 127.0.0.1, es decir, la propia máquina (volumen del segundo año). Un orden parcial es una relación irreflexiva y transitiva en su forma estricta: dos elementos pueden ser incomparables. Una búsqueda en profundidad o en anchura alcanza todos los vértices de un grafo conexo (volumen del primer año).
+\end{recall}
+
+\section{Sin reloj compartido ni memoria compartida}\label{sec:b3:distributed-systems:model}
+
+\begin{definition}[Sistema distribuido, sistema síncrono, sistema asíncrono]\label{def:b3:distributed-systems:model}
+Un \emph{sistema distribuido}\index{sistema distribuido} es un conjunto de procesos que no comparten memoria ni reloj y que se comunican solo enviándose mensajes por canales. Cada proceso ejecuta una secuencia de \emph{eventos}: un paso local, el envío de un mensaje o la recepción de uno. En un \emph{sistema síncrono}\index{sistema síncrono}, se cumplen cotas conocidas para el tiempo que tarda un mensaje y para la velocidad relativa de los procesos. En un \emph{sistema asíncrono}\index{sistema asíncrono}, no existe tal cota: un mensaje llega tras un tiempo finito pero no acotado, y un proceso puede ser lento todo el tiempo que quiera.
+\end{definition}
+
+La diferencia importa sobre todo cuando algo sale mal. En un \omterm{def:b3:distributed-systems:model}{sistema síncrono}, un proceso que espera una respuesta más tiempo que la cota sabe que el otro extremo ha fallado. En un \omterm{def:b3:distributed-systems:model}{sistema asíncrono} no sabe nada: la respuesta puede seguir en camino. Las redes reales están entre ambos extremos. La mayoría de los mensajes llegan en milisegundos, pero no se garantiza ninguna cota fija, y un programa que suponga una acabará, algún día, decidiendo mal.
+
+Los experimentos sobre redes reales son difíciles de repetir: los retardos cambian de una ejecución a otra. Los programas de este capítulo se ejecutan, en cambio, sobre un simulador. Cada proceso es un objeto que reacciona a su arranque, a sus mensajes y a sus temporizadores; el simulador mantiene una cola de eventos futuros ordenada por tiempo, y extrae cada retardo y cada pérdida de un generador aleatorio con semilla fija, de modo que una ejecución sea siempre igual.
+
+\omcode{code/bachelor-3/25-distributed-systems/listings/netsim.py}{53}{62}{Envío de un mensaje: puede perderse; si no, llega tras un retardo aleatorio, nunca antes que un mensaje anterior por el mismo canal cuando los canales son FIFO.}\label{lst:b3:distributed-systems:send}
+
+\omcode{code/bachelor-3/25-distributed-systems/listings/netsim.py}{87}{103}{El bucle de eventos: toma el evento más temprano, lo entrega a un proceso que está activo y registra todo.}\label{lst:b3:distributed-systems:run}
+
+El simulador no tiene un tiempo global que los procesos puedan leer: \code{net.now} existe solo para ordenar los eventos, y un proceso que lo leyera estaría haciendo trampa. El resto del capítulo y el siguiente construyen sus protocolos sobre el simulador.
+
+\section{Fallos}\label{sec:b3:distributed-systems:failures}
+
+\begin{definition}[Fallo de parada, fallo por omisión, fallo bizantino, detector de fallos]\label{def:b3:distributed-systems:failures}
+Un proceso sufre un \emph{fallo de parada}\index{fallo de parada} cuando se detiene y no da ningún paso más; puede recuperarse después, con lo que tuviera guardado en disco. Un \emph{fallo por omisión}\index{fallo por omisión} es un mensaje que se envía pero nunca se recibe, perdido por la red o descartado por un búfer lleno. Un \emph{fallo bizantino}\index{fallo bizantino} es cualquier comportamiento: un proceso que envía valores erróneos, valores distintos a distintos procesos, o mensajes que no debía enviar. Un \emph{detector de fallos}\index{detector de fallos} es un componente que indica a cada proceso qué otros procesos sospecha que han fallado.
+\end{definition}
+
+Entre el \omterm{def:b3:distributed-systems:failures}{fallo de parada} y el \omterm{def:b3:distributed-systems:failures}{fallo bizantino} se sitúa el fallo de temporización: un proceso o un mensaje que es correcto pero demasiado lento para la cota que prometía un \omterm{def:b3:distributed-systems:model}{sistema síncrono}. Cada clase contiene a la anterior: un proceso caído omite todos los mensajes que debía enviar, y un proceso bizantino puede comportarse como si hubiera caído. Los protocolos se diseñan para una clase concreta, y uno que sobrevive a las caídas puede quedar indefenso ante un solo proceso bizantino.
+
+Un \omterm{def:b3:distributed-systems:failures}{detector de fallos} suele construirse sobre \omterm{def:b3:kernel-and-scheduling:metrics}{tiempos de espera}: cada proceso envía un mensaje de latido cada segundo, y se sospecha de un proceso del que no se ha recibido nada durante cinco segundos. En un \omterm{def:b3:distributed-systems:model}{sistema asíncrono}, un detector así se equivoca en ambos sentidos: sospecha de un proceso que solo es lento, y sigue confiando en uno que ha caído hasta que vence el \omterm{def:b3:kernel-and-scheduling:metrics}{tiempo de espera}. El siguiente capítulo muestra lo que todavía puede hacerse con un detector así; este muestra lo que no puede hacerse en absoluto cuando los mensajes pueden perderse.
+
+\begin{definition}[Problema de los dos generales]\label{def:b3:distributed-systems:generals}
+En el \emph{problema de los dos generales}\index{problema de los dos generales}, dos generales acampan en las colinas a ambos lados de un valle y solo pueden vencer si atacan juntos. Se comunican mediante mensajeros que cruzan el valle y pueden ser capturados. El general A tiene un plan para atacar al amanecer. Un protocolo indica a cada general qué mensajeros enviar y, a partir de los mensajeros que ha recibido, si debe atacar. Resuelve el problema si, en toda ejecución, ambos generales toman la misma decisión (acuerdo), y si atacan en la ejecución en la que ningún mensajero es capturado (el plan no queda simplemente descartado).
+\end{definition}
+
+El problema fue planteado y demostrado imposible por primera vez por Akkoyunlu, Ekanadham y Huber en 1975, con dos bandas de gánsteres en lugar de los generales; Jim Gray le dio su nombre actual en 1978. % ledger: b3:akkoyunlu-1975, b3:gray-1978
+
+\begin{theorem}[Los dos generales]\label{thm:b3:distributed-systems:generals}
+Ningún protocolo en el que toda ejecución envíe un número finito de mensajeros resuelve el \omterm{def:b3:distributed-systems:generals}{problema de los dos generales}, si un general que no ha recibido nada sobre el plan no ataca.
+\end{theorem}
+
+\begin{proof}
+Supóngase que un protocolo lo resuelve. Sea $R$ la ejecución en la que no se captura ningún mensajero; tiene un número finito de entregas, digamos $d$, y ambos generales atacan. Se construyen las ejecuciones $R_d = R, R_{d-1}, \ldots, R_0$: la ejecución $R_{j-1}$ es $R_j$ en la que el último mensajero entregado, $m$, es capturado en su lugar, junto con todos los mensajeros enviados en el momento en que $m$ llegó o después. Cada otra entrega de $R_j$ ocurrió antes de ese momento, de un mensajero enviado antes, así que $R_{j-1}$ las conserva todas y tiene $j - 1$ entregas; y hasta ese momento ambos generales reciben lo mismo en las dos ejecuciones. Se demuestra por inducción descendente en $j$ que ambos generales atacan en $R_j$. Se cumple para $R_d$. Supóngase que se cumple para $R_j$, $j \ge 1$, y sea $m$ el último mensajero entregado en $R_j$, enviado por el general $X$. En $R_j$, nada llega a $X$ después de que llegue $m$, puesto que $m$ es la última entrega; en $R_{j-1}$, $X$ recibe exactamente los mismos mensajeros. La decisión de un general depende solo de los mensajeros que ha recibido, así que $X$ decide igual en ambas ejecuciones: ataca en $R_{j-1}$. Por acuerdo, el otro general también ataca. En $R_0$, pues, ambos atacan; pero ningún mensajero llega a nadie en $R_0$, así que B no ha oído nada del plan y no ataca. Esta contradicción demuestra el teorema.
+\end{proof}
+
+La prueba nunca usó el número de mensajeros: añadir confirmaciones de confirmaciones solo alarga la cadena de ejecuciones. El programa siguiente comprueba el teorema por fuerza bruta para el protocolo de ida y vuelta, en el que los mensajeros van y vienen, cada uno respondiendo al anterior, hasta $k$ de ellos. Todo el conocimiento de un general es entonces el número de mensajeros que ha recibido, así que un protocolo es un par de tablas que van de ese número a una decisión, y cada par puede probarse contra cada ejecución.
+
+\omcode{code/bachelor-3/25-distributed-systems/listings/generals.py}{11}{32}{Las ejecuciones del protocolo de ida y vuelta con $k$ mensajeros, una por cada primer mensajero capturado, y todo par de tablas de decisión probado contra ellas.}\label{lst:b3:distributed-systems:generals}
+
+\omoutput{code/bachelor-3/25-distributed-systems/outputs/generals.txt}{Entre todos los protocolos de ida y vuelta, uno siempre se pone de acuerdo: no atacar nunca. Ninguno de ellos ataca además cuando todos los mensajeros llegan.}\label{out:b3:distributed-systems:generals}
+
+TCP tampoco escapa al teorema. Su intercambio de cierre puede dejar a uno de los extremos sin saber si llegó su último acuse de recibo, y el protocolo se conforma con esperar un rato y rendirse. Lo que hacen los sistemas reales es debilitar el problema: aceptan una pequeña probabilidad de desacuerdo, o un protocolo que puede esperar indefinidamente, o ambas cosas.
+
+\section{Llamadas a procedimientos remotos}\label{sec:b3:distributed-systems:rpc}
+
+\begin{definition}[Llamada a procedimiento remoto, resguardo, serialización de argumentos, operación idempotente, semántica de al menos una vez y de como máximo una vez]\label{def:b3:distributed-systems:rpc}
+Una \emph{llamada a procedimiento remoto}\index{llamada a procedimiento remoto} (RPC) ejecuta una función en otro proceso, normalmente en otra máquina, como si fuera una llamada local. El llamante invoca a un \emph{resguardo}\index{resguardo}, una función local con la misma firma, que convierte el nombre de la función y sus argumentos en un mensaje, lo envía, espera la respuesta y devuelve su resultado; en el servidor, otro resguardo hace lo contrario. Convertir valores en una secuencia de bytes que pueda viajar es la \emph{serialización de argumentos}\index{serialización de argumentos}, y lo inverso, la deserialización. Una operación es una \emph{operación idempotente}\index{operación idempotente} si ejecutarla dos veces tiene el mismo efecto que ejecutarla una vez. Una llamada tiene \emph{semántica de al menos una vez}\index{semántica de al menos una vez} si, cuando el llamante recibe una respuesta, la función se ejecutó una o más veces, y \emph{semántica de como máximo una vez}\index{semántica de como máximo una vez} si nunca se ejecuta dos veces por una misma llamada.
+\end{definition}
+
+Bruce Jay Nelson recibe en general el crédito del término, en su tesis de 1981, y el artículo de Birrell y Nelson de 1984 describió una implementación en Xerox PARC. % ledger: b3:nelson-1981, b3:birrell-nelson-1984
+Una llamada local o bien devuelve su resultado o bien lanza una excepción; una remota tiene un tercer desenlace: el silencio. Cuando no llega respuesta, el llamante no puede saber si la petición se perdió, si el servidor cayó antes de ejecutar la función, si cayó después de ejecutarla, o si se perdió la respuesta. Reintentar cubre el primer caso y perjudica en los demás: la función puede ejecutarse dos veces. Leer un saldo es \omterm{def:b3:file-systems:consistency}{idempotente} y puede reintentarse libremente; sumarle 10 no lo es.
+
+El banco del pueblo atiende los depósitos por TCP. Una petición y su respuesta ocupan cada una una línea de JSON, y toda petición lleva un identificador, el nombre del cliente y un contador. Un servidor que recuerda la respuesta a cada identificador puede responder a una petición repetida desde su memoria.
+
+\omcode{code/bachelor-3/25-distributed-systems/listings/rpc_server.py}{24}{36}{El lado del servidor: deserializa una petición, la ejecuta salvo que sea un duplicado que el servidor recuerda, y serializa la respuesta.}\label{lst:b3:distributed-systems:server}
+
+\omcode{code/bachelor-3/25-distributed-systems/listings/rpc_client.py}{21}{40}{El \omterm{def:b3:distributed-systems:rpc}{resguardo} del cliente: cualquier nombre de método se convierte en una llamada que envía una petición con un identificador nuevo y la reintenta tras medio segundo sin respuesta.}\label{lst:b3:distributed-systems:stub}
+
+Para que una respuesta se pierda a voluntad, la demostración coloca un proxy entre el cliente y el servidor, en 127.0.0.1:45102, que reenvía todo excepto la segunda respuesta. El cliente hace tres depósitos de 10.
+
+\omoutput{code/bachelor-3/25-distributed-systems/outputs/rpc_demo.txt}{Tres depósitos a través de un proxy que pierde la segunda respuesta. El servidor de \omterm{def:b3:distributed-systems:rpc}{semántica de al menos una vez} ejecuta dos veces el depósito reintentado; el de como máximo una vez responde al reintento desde su memoria.}\label{out:b3:distributed-systems:rpc}
+
+El reintento del cliente es idéntico en ambos casos. Frente al primer servidor, el segundo depósito se ejecuta dos veces y al cliente se le indica que el saldo es 30 tras dos depósitos; frente al segundo, el servidor reconoce \code{c-2}, devuelve la respuesta que había enviado, 20, y el depósito se ejecuta una sola vez. «Como máximo una vez» no equivale a «exactamente una vez»: si el servidor se cae y pierde su memoria de respuestas, un reintento se ejecuta de nuevo, y si el servidor nunca vuelve, el cliente nunca sabe si el depósito se realizó. El ejercicio~\ref{exo:b3:distributed-systems:12} guarda la memoria en disco y comprueba qué sigue fallando.
+
+\section{Relojes lógicos}\label{sec:b3:distributed-systems:clocks}
+
+Los relojes de las máquinas se desvían unos de otros, y ningún mensaje puede corregirlos con exactitud, ya que su propio retardo es desconocido. Leslie Lamport observó en 1978 que la mayoría de los programas necesitan menos que el tiempo: necesitan saber qué eventos pudieron haber influido en cuáles. % ledger: b3:lamport-1978
+
+\begin{definition}[Relación de ocurre-antes, eventos concurrentes, reloj de Lamport, reloj vectorial]\label{def:b3:distributed-systems:clocks}
+La \emph{relación de ocurre-antes}\index{relación de ocurre-antes} $\to$ sobre los eventos de una ejecución es la menor relación transitiva tal que $e \to f$ si $e$ precede a $f$ en el mismo proceso, o $e$ envía un mensaje que $f$ recibe. Dos eventos distintos son \emph{eventos concurrentes}\index{eventos concurrentes}, que se escriben $e \parallel f$, si no se cumple ni $e \to f$ ni $f \to e$. Un \emph{reloj de Lamport}\index{reloj de Lamport} es un contador en cada proceso: antes de cada evento el proceso suma 1 a él, un mensaje lleva el contador del emisor, y una recepción primero asigna al contador el mayor entre el suyo y el del mensaje. El valor $L(e)$ tras el evento es su marca de tiempo. Un \emph{reloj vectorial}\index{reloj vectorial} mantiene, en cada uno de los $n$ procesos, un vector de $n$ contadores: antes de cada evento, el proceso $i$ suma 1 a la componente $i$; un mensaje lleva el vector del emisor, y una recepción primero toma el máximo componente a componente entre el suyo y el del mensaje. $V(e)$ es el vector tras el evento. Para vectores, $u \le v$ significa $u_k \le v_k$ para todo $k$, y $u < v$ significa $u \le v$ y $u \ne v$.
+\end{definition}
+
+La \omterm{def:b3:distributed-systems:clocks}{relación de ocurre-antes} es irreflexiva: una ejecución no puede contener un ciclo, pues un mensaje se recibe después de enviarse. Es un orden parcial estricto sobre los eventos, y los eventos que deja incomparables son los concurrentes: ninguna cadena de mensajes los une, así que ninguno pudo haber influido en el otro. La ejecución registrada en \code{lamport.py} tiene tres procesos, once eventos y cuatro mensajes.
+
+\omcode{code/bachelor-3/25-distributed-systems/listings/lamport.py}{21}{30}{Un \omterm{def:b3:distributed-systems:clocks}{reloj de Lamport} reproducido sobre una ejecución registrada: avanza en cada evento y salta por encima de la marca de tiempo que lleva un mensaje.}\label{lst:b3:distributed-systems:lamport}
+
+\omoutput{code/bachelor-3/25-distributed-systems/outputs/lamport.txt}{Las marcas de tiempo de la ejecución. Todo par ordenado por ocurre-antes tiene marcas crecientes; diez pares tienen marcas crecientes aunque nada los una.}\label{out:b3:distributed-systems:lamport}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1.1cm, y=1.05cm, ev/.style={circle, fill=black, inner sep=1.6pt}, msg/.style={-{Stealth}, thick, omDef}]
+  \foreach \y/\p in {2/P1, 1/P2, 0/P3} {\draw[->, black!40] (0,\y) -- (9.2,\y); \node[left] at (0,\y) {\p};}
+  \foreach \n/\x/\y/\t in {a1/0.5/2/1, a2/1.5/2/2, a3/6.4/2/7, a4/7.2/2/8, b1/2.5/1/3, b2/3.3/1/4, b3/4.2/1/5, b4/5.2/1/6, c1/0.8/0/1, c2/4.5/0/5, c3/8.4/0/9} {\node[ev] (\n) at (\x,\y) {};}
+  \foreach \n/\t in {a1/1, a2/2, a3/7, a4/8} \node[above=2pt] at (\n) {\n:\,\t};
+  \foreach \n/\t/\w in {b1/3/below, b2/4/above, b3/5/above, b4/6/below} \node[\w=2pt] at (\n) {\n:\,\t};
+  \foreach \n/\t in {c1/1, c2/5, c3/9} \node[below=2pt] at (\n) {\n:\,\t};
+  \draw[msg] (a2) -- node[pos=0.35, left] {m1} (b1);
+  \draw[msg] (b2) -- node[pos=0.35, left] {m2} (c2);
+  \draw[msg] (b4) -- node[pos=0.65, left] {m3} (a3);
+  \draw[msg] (a4) -- node[pos=0.25, right] {m4} (c3);
+\end{tikzpicture}
+\par\smallskip{\small Diagrama espacio-tiempo de la ejecución de \code{lamport.py}: el tiempo avanza hacia la derecha en la línea de cada proceso, y cada flecha es un mensaje. Cada evento muestra su marca de tiempo de Lamport. c1 tiene una marca de tiempo menor que a2, pero ninguna cadena de mensajes lleva de uno a otro.}
+\end{omfigure}
+
+\begin{theorem}[Condición de reloj]\label{thm:b3:distributed-systems:clock-condition}
+Si $e \to f$, entonces $L(e) < L(f)$.
+\end{theorem}
+
+\begin{proof}
+Como $\to$ es la clausura transitiva de los dos casos directos y $<$ es transitiva, basta con comprobarlos. Si $e$ va justo antes que $f$ en el mismo proceso, el contador del proceso tras $e$ vale $L(e)$, y antes de $f$ vale al menos $L(e)$: se suma 1, quizá después de haberlo elevado en una recepción, de modo que $L(f) \ge L(e) + 1$. Los eventos más alejados en el mismo proceso se siguen por inducción. Si $e$ envía un mensaje que $f$ recibe, el mensaje lleva $L(e)$, y el receptor pone su contador en al menos $L(e)$ antes de sumar 1, así que $L(f) \ge L(e) + 1$.
+\end{proof}
+
+La recíproca es falsa, y la \cref{out:b3:distributed-systems:lamport} cuenta diez pares que la incumplen: $L(\mathrm{c1}) = 1 < L(\mathrm{a2}) = 2$ aunque c1 y a2 son concurrentes. Una marca de tiempo de Lamport puede decir que $e$ no ocurrió después de $f$, pero nunca que ocurrió antes. Los \omterm{def:b3:distributed-systems:clocks}{relojes vectoriales} cierran esta brecha a costa de $n$ contadores por mensaje; Colin Fidge y Friedemann Mattern son los autores que se citan como referencia canónica para ellos, ambos en 1988, aunque la idea fue descubierta varias veces de forma independiente. % ledger: b3:fidge-mattern-1988
+
+\omcode{code/bachelor-3/25-distributed-systems/listings/vclock.py}{10}{27}{\omterm{def:b3:distributed-systems:clocks}{Relojes vectoriales}: en una recepción, se toma el máximo componente a componente y luego se cuenta el evento en la componente del propio proceso. Comparar dos vectores es comparar cada componente.}\label{lst:b3:distributed-systems:vclock}
+
+\omoutput{code/bachelor-3/25-distributed-systems/outputs/vclock.txt}{Los vectores de la misma ejecución. Compararlos da exactamente la \omterm{def:b3:distributed-systems:clocks}{relación de ocurre-antes}, y doce pares de eventos son concurrentes.}\label{out:b3:distributed-systems:vclock}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1.1cm, y=1.15cm, ev/.style={circle, fill=black, inner sep=1.6pt}, msg/.style={-{Stealth}, thick, omDef}, hi/.style={circle, draw=omThm, very thick, inner sep=3pt}]
+  \foreach \y/\p in {2/P1, 1/P2, 0/P3} {\draw[->, black!40] (0,\y) -- (9.2,\y); \node[left] at (0,\y) {\p};}
+  \foreach \n/\x/\y in {a1/0.5/2, a2/1.5/2, a3/6.4/2, a4/7.2/2, b1/2.5/1, b2/3.3/1, b3/4.2/1, b4/5.2/1, c1/0.8/0, c2/4.5/0, c3/8.4/0} {\node[ev] (\n) at (\x,\y) {};}
+  \foreach \n/\v in {a1/100, a2/200, a3/340, a4/440} \node[above=2pt, font=\footnotesize] at (\n) {(\v)};
+  \foreach \n/\v/\w in {b1/210/below, b2/220/above, b3/230/above, b4/240/below} \node[\w=2pt, font=\footnotesize] at (\n) {(\v)};
+  \foreach \n/\v in {c1/001, c2/222, c3/443} \node[below=2pt, font=\footnotesize] at (\n) {(\v)};
+  \node[hi] at (c2) {}; \node[hi] at (b3) {};
+  \draw[msg] (a2) -- (b1);
+  \draw[msg] (b2) -- (c2);
+  \draw[msg] (b4) -- (a3);
+  \draw[msg] (a4) -- (c3);
+\end{tikzpicture}
+\par\smallskip{\small La misma ejecución con \omterm{def:b3:distributed-systems:clocks}{relojes vectoriales}, cada vector escrito con sus tres componentes, (220) para $[2, 2, 0]$. Los eventos marcados con un círculo c2 $= [2, 2, 2]$ y b3 $= [2, 3, 0]$ son concurrentes: cada vector tiene una componente mayor que la del otro.}
+\end{omfigure}
+
+\begin{theorem}[Los relojes vectoriales caracterizan la relación de ocurre-antes]\label{thm:b3:distributed-systems:vector}
+Para dos eventos cualesquiera de una ejecución, $e \to f$ si y solo si $V(e) < V(f)$.
+\end{theorem}
+
+\begin{proof}
+Hechos usados: la definición de $\to$ y de la regla de actualización. \emph{Lema.} Para todo evento $f$ y todo proceso $k$, $V(f)_k$ es el número de eventos del proceso $k$ que son $\to f$ o iguales a $f$. Por inducción a lo largo de la ejecución: la componente propia del proceso $k$ cuenta sus propios eventos, uno por cada evento. En una recepción, los eventos que preceden a $f$ son los que preceden o son iguales al evento anterior del proceso de $f$, junto con los que preceden o son iguales al envío; sus cuentas por proceso son los dos vectores, y como el pasado de cada proceso es un prefijo de sus eventos, la cuenta para la unión es el máximo. Luego se suma $f$ a su propia componente. El lema se sigue.
+
+($\Rightarrow$) Si $e \to f$, todo evento que precede o es igual a $e$ precede a $f$, así que $V(e) \le V(f)$ por el lema. Difieren: sea $j$ el proceso de $f$; $f$ se cuenta en $V(f)_j$ pero no en $V(e)_j$, pues $f \to e$ formaría un ciclo con $e \to f$. ($\Leftarrow$) Supóngase $V(e) < V(f)$. Sea $i$ el proceso de $e$ y sea $e$ el $c$-ésimo evento del proceso $i$, de modo que $V(e)_i = c$. Entonces $V(f)_i \ge c$: al menos $c$ eventos del proceso $i$ preceden o son iguales a $f$, y como son un prefijo, el $c$-ésimo, $e$, precede o es igual a $f$. No es $f$, pues $V(e) \ne V(f)$, así que $e \to f$.
+\end{proof}
+
+Un proceso puede usar los vectores para entregar mensajes en un orden que respete causa y efecto, incluso cuando la red los reordena.
+
+\begin{definition}[Entrega causal]\label{def:b3:distributed-systems:causal}
+Un protocolo de difusión tiene \emph{entrega causal}\index{entrega causal} si, siempre que la difusión de $m$ ocurrió antes que la difusión de $m'$, todo proceso entrega $m$ antes que $m'$.
+\end{definition}
+
+La regla es breve. Cada proceso mantiene un vector $v$ cuya componente $k$ cuenta las difusiones del proceso $k$ que ha entregado, y marca cada una de sus propias difusiones con su vector tras sumar 1 a su componente propia. Un mensaje del proceso $j$ marcado con $w$ se entrega cuando $w_j = v_j + 1$, es decir, la siguiente difusión de $j$, y $w_k \le v_k$ para todo otro $k$, es decir, toda difusión que el emisor había entregado cuando envió. Hasta entonces espera en un búfer. Sin la regla, una respuesta puede llegar a un tercer proceso antes que la pregunta a la que responde; el \cref{exo:b3:distributed-systems:6} la implementa en el simulador.
+
+\section{Instantáneas consistentes}\label{sec:b3:distributed-systems:snapshots}
+
+El banco del problema de fin de semana tiene cinco sucursales que se envían dinero unas a otras. Sus auditores quieren el total: los saldos de todas las sucursales más el dinero en tránsito, en un mismo instante. No hay instante sobre el que preguntar, pues no hay reloj compartido; preguntar a cada sucursal por turnos mezcla saldos de momentos distintos, y una transferencia puede contarse en ninguno de sus dos extremos, o en ambos.
+
+\begin{definition}[Corte, corte consistente, instantánea global, estado del canal]\label{def:b3:distributed-systems:cuts}
+Un \emph{corte}\index{corte (de una ejecución)} de una ejecución es un conjunto de sus eventos que contiene, junto con cada evento, todo evento anterior del mismo proceso: un prefijo de los eventos de cada proceso. Es un \emph{corte consistente}\index{corte consistente} si además contiene, junto con cada evento, todo evento que ocurrió antes que él; de forma equivalente, ningún mensaje se recibe dentro del corte y se envía fuera de él. El \emph{estado del canal}\index{estado del canal} de un canal en un corte es la secuencia de mensajes que él envía dentro del corte y que se reciben fuera de él, es decir, los mensajes en tránsito. Una \emph{instantánea global}\index{instantánea global} es el estado de cada proceso en un corte consistente junto con el estado de cada canal.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1.1cm, y=1.4cm, ev/.style={circle, fill=black, inner sep=1.6pt}, msg/.style={-{Stealth}, thick, omDef}]
+  \foreach \y/\p in {2/P1, 1/P2, 0/P3} {\draw[->, black!40] (0,\y) -- (9.2,\y); \node[left] at (0,\y) {\p};}
+  \foreach \n/\x/\y in {a1/0.5/2, a2/1.5/2, a3/6.4/2, a4/7.2/2, b1/2.5/1, b2/3.3/1, b3/4.2/1, b4/5.2/1, c1/0.8/0, c2/4.5/0, c3/8.4/0} {\node[ev] (\n) at (\x,\y) {}; }
+  \foreach \n in {a1, a2, a3, a4} \node[above=2pt] at (\n) {\n};
+  \foreach \n/\w in {b1/below left, b2/below left, b3/above right, b4/below right} \node[\w=0pt and 1pt] at (\n) {\n};
+  \foreach \n in {c1, c2, c3} \node[below=2pt] at (\n) {\n};
+  \draw[msg] (a2) -- (b1);
+  \draw[msg] (b2) -- (c2);
+  \draw[msg] (b4) -- (a3);
+  \draw[msg] (a4) -- (c3);
+  \draw[omThm, very thick] (2.0,2.45) -- (2.0,2) -- (3.95,1) -- (3.0,0) -- (3.0,-0.45) node[below] {$C_1$};
+  \draw[omProp, very thick, dashed] (1.0,2.45) -- (1.0,2) -- (3.6,1) -- (5.0,0) -- (5.0,-0.45) node[below] {$C_2$};
+\end{tikzpicture}
+\par\smallskip{\small Dos \omterm{def:b3:distributed-systems:cuts}{cortes} de la ejecución, cada uno con los eventos a la izquierda de su línea. $C_1$ es consistente: m2 cruza el \omterm{def:b3:distributed-systems:cuts}{corte} de dentro hacia fuera y está en tránsito. $C_2$ no lo es: b1 está dentro, pero a2, que envió el mensaje que recibió b1, está fuera.}
+\end{omfigure}
+
+Un \omterm{def:b3:distributed-systems:cuts}{corte consistente} es un estado en el que el sistema pudo haber estado: los eventos dentro de él pueden reproducirse en algún orden que respete $\to$, y la ejecución pudo haberse detenido allí. El algoritmo de Chandy y Lamport, publicado en 1985, registra uno mientras el sistema funciona, bajo dos supuestos: los canales son FIFO y no pierden nada. % ledger: b3:chandy-lamport-1985
+
+\begin{definition}[Algoritmo de Chandy--Lamport]\label{def:b3:distributed-systems:chandy-lamport}
+En el \emph{algoritmo de Chandy--Lamport}\index{algoritmo de Chandy--Lamport}, un proceso inicia una instantánea registrando su propio estado y enviando un mensaje especial, un marcador, por cada uno de sus canales de salida. Cuando un proceso recibe un marcador por un canal: si aún no ha registrado su estado, lo registra, registra el canal por el que llegó el marcador como vacío, envía un marcador por cada canal de salida y empieza a registrar cada uno de los demás canales de entrada; si ya había registrado su estado, deja de registrar ese canal, cuyo estado son los mensajes que recibió por él desde que registró su propio estado. La instantánea está completa cuando cada proceso ha recibido un marcador por cada canal de entrada.
+\end{definition}
+
+\begin{theorem}[Chandy y Lamport]\label{thm:b3:distributed-systems:chandy-lamport}
+Sobre canales FIFO que no pierden nada, entre procesos cuyos canales conectan cada proceso con todos los demás, el algoritmo termina; los estados de los procesos registrados se sitúan en un \omterm{def:b3:distributed-systems:cuts}{corte consistente}, y el estado registrado de cada canal es su \omterm{def:b3:distributed-systems:cuts}{estado del canal} en ese \omterm{def:b3:distributed-systems:cuts}{corte}.
+\end{theorem}
+
+\begin{proof}
+Hechos usados: el orden FIFO; búsqueda en grafos. \emph{Terminación.} El iniciador registra. Un proceso que registra envía un marcador por cada canal de salida, y los marcadores no se pierden, así que cada vecino de un proceso registrado recibe un marcador y registra, a más tardar entonces; como todo proceso es alcanzable desde el iniciador, todo proceso registra, por inducción a lo largo de una búsqueda desde el iniciador. Entonces cada proceso recibe un marcador por cada canal de entrada, lo que lo cierra. \emph{Consistencia.} Sea el \omterm{def:b3:distributed-systems:cuts}{corte} que contiene, por cada proceso, los eventos anteriores a su registro. Supóngase que un mensaje $m$ de $p$ a $q$ se recibe dentro del \omterm{def:b3:distributed-systems:cuts}{corte} y se envía fuera de él: $q$ recibió $m$ antes de registrar, y $p$ envió $m$ después de registrar. Cuando $p$ registró, envió un marcador a $q$ antes que $m$; por FIFO, el marcador llegó a $q$ antes que $m$, y $q$ registró a más tardar al recibirlo, de modo que antes de recibir $m$: una contradicción. \emph{Canales.} $q$ registra el canal desde $p$ entre su propio registro y la llegada del marcador de $p$ (vacío si el marcador hizo que $q$ registrara). Un mensaje recibido en esa ventana se recibió fuera del \omterm{def:b3:distributed-systems:cuts}{corte}, y, al llegar antes que el marcador, fue enviado antes que él por FIFO, luego dentro del \omterm{def:b3:distributed-systems:cuts}{corte}: está en tránsito. Recíprocamente, un mensaje en tránsito se envió antes del marcador de $p$, así que llega antes que él, y se recibió después de que $q$ registrara: cae en la ventana.
+\end{proof}
+
+Para el banco, el teorema dice más: el dinero de la instantánea es el total del banco. En un \omterm{def:b3:distributed-systems:cuts}{corte consistente}, una transferencia enviada dentro del \omterm{def:b3:distributed-systems:cuts}{corte} se recibe dentro de él, y entonces se cuenta en el saldo de la sucursal receptora, o no se recibe, y se cuenta en el canal; una enviada fuera del \omterm{def:b3:distributed-systems:cuts}{corte} no se cuenta en ningún sitio, pues aún no se había descontado de su emisor, y no puede haber sido recibida dentro del \omterm{def:b3:distributed-systems:cuts}{corte}. Cada unidad monetaria se cuenta exactamente una vez.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1.45cm, y=1.35cm, rec/.style={rectangle, fill=omThm, inner sep=2.6pt}, msg/.style={-{Stealth}, thick, omDef}, mk/.style={-{Stealth}, thick, dashed, omProp}]
+  \foreach \y/\p in {2/B1, 1/B2, 0/B3} {\draw[->, black!40] (0,\y) -- (6.6,\y); \node[left] at (0,\y) {\p};}
+  \fill[omThm!25] (1,1.94) rectangle (5,2.06);
+  \node[rec] (r1) at (1,2) {}; \node[above left=1pt and 0pt] at (r1) {400};
+  \node[rec] (r2) at (3,1) {}; \node[below left=1pt and 0pt] at (r2) {250};
+  \node[rec] (r3) at (4,0) {}; \node[below=2pt] at (r3) {380};
+  \draw[mk] (r1) -- (3,1);
+  \draw[mk] (r1) -- (4,0);
+  \draw[mk] (r2) -- (5,2);
+  \draw[mk] (r2) -- (4.6,0);
+  \draw[mk] (r3) -- (5.6,2);
+  \draw[mk] (r3) -- (6,1);
+  \draw[msg] (2.2,1) -- node[pos=0.6, right=1pt] {30} (3.6,2);
+  \draw[msg] (0.4,2) -- node[pos=0.3, left] {20} (2.4,0);
+\end{tikzpicture}
+\par\smallskip{\small Chandy--Lamport en tres sucursales. B1 inicia; los cuadrados son los momentos en que las sucursales registran sus saldos, mostrados junto a ellos, y los marcadores son discontinuos. La transferencia de 20, enviada antes de que B1 registrara y recibida antes de que lo hiciera B3, está en el saldo registrado de B3. La transferencia de 30 salió de B2 antes de que B2 registrara y llegó a B1 en el tramo sombreado, después de que B1 registrara y antes del marcador de B2: es el estado registrado del canal de B2 a B1.}
+\end{omfigure}
+
+El programa del banco ejecuta 1\,000 transferencias de importes aleatorios entre sus cinco sucursales, e inicia una instantánea cada cinco unidades de tiempo, 100 en total, desde las sucursales por turnos. En paralelo, un auditor ingenuo pide a las sucursales sus saldos en esos mismos momentos y suma las respuestas.
+
+\omcode{code/bachelor-3/25-distributed-systems/listings/snapshot.py}{33}{57}{La parte de una sucursal en el algoritmo: registrar y enviar marcadores; ante una transferencia, contarla en cada instantánea que todavía registra ese canal; ante un marcador, registrar si hace falta y cerrar el canal.}\label{lst:b3:distributed-systems:snapshot}
+
+\omoutput{code/bachelor-3/25-distributed-systems/outputs/snapshot.txt}{Cada instantánea de Chandy--Lamport suma los 5\,000 del banco, con 225, 245 y 211 en tránsito en las tres mostradas; todas las instantáneas ingenuas quedan cortas.}\label{out:b3:distributed-systems:snapshot}
+
+El auditor ingenuo puede equivocarse en ambos sentidos: cuenta dos veces una transferencia que salió de una sucursal ya consultada y llegó a una consultada después, y omite una que salió de una sucursal consultada después y llegó a una consultada antes. Aquí, el dinero en tránsito, que nunca ve, supera a ambos errores. Una instantánea no sirve para conocer el saldo de una sucursal en un momento dado, pues describe un estado que quizá nunca existió de una vez; es justo lo que hace falta para una propiedad \emph{estable}, es decir, una que, una vez cierta, sigue siéndolo, como «todas las sucursales están inactivas y ninguna transferencia está en tránsito», o un \omterm{def:b3:concurrency:deadlock}{interbloqueo}: un ciclo de procesos que esperan cada uno al siguiente. El ejercicio~\ref{exo:b3:distributed-systems:11} demuestra que una instantánea ve una propiedad así si se cumplía cuando comenzó.
+
+\section{Ejercicios}\label{sec:b3:distributed-systems:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:distributed-systems:1}
+Tres procesos ejecutan siete eventos, en este orden: x1, P1 envía n1 a P2; y1, un paso local de P2; z1, P3 envía n3 a P1; y2, P2 recibe n1; y3, P2 envía n2 a P3; x2, P1 recibe n3; z2, P3 recibe n2. Dibújese el diagrama espacio--tiempo e indíquese la marca de tiempo de Lamport de cada evento. Encuéntrense dos eventos con marcas iguales, y un par de eventos con marcas crecientes que no estén relacionados por $\to$.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:distributed-systems:2}
+Indíquense los \omterm{def:b3:distributed-systems:clocks}{relojes vectoriales} de la ejecución del ejercicio~\ref{exo:b3:distributed-systems:1}. Para cada par, dígase si uno ocurrió antes que el otro o si son concurrentes: (x1, z2), (x2, z2), (z1, x2), (y1, x2).
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:distributed-systems:3}
+Un \omterm{def:b3:distributed-systems:cuts}{corte} de la ejecución de \code{lamport.py} viene dado por el número de eventos que contiene en P1, P2 y P3. ¿Cuáles de $(2, 2, 1)$, $(1, 1, 1)$, $(3, 3, 2)$ y $(4, 4, 2)$ son consistentes? Para cada \omterm{def:b3:distributed-systems:cuts}{corte consistente}, ¿qué mensajes están en tránsito?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:distributed-systems:4}
+Se modifica el proxy de la \cref{out:b3:distributed-systems:rpc} para que pierda la segunda y la tercera respuesta. Prevéase, para cada servidor, cuántos depósitos se ejecutan y cuál es el saldo final, y qué se le comunica al cliente en cada llamada.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:distributed-systems:5}
+\code{vector_clocks_buggy} en \code{exercises/ex5_vclock_bug.py} mezcla los vectores en una recepción, pero no suma 1 a su propio componente allí. Encuéntrense dos eventos de la ejecución de \code{lamport.py} a los que asigna el mismo vector, explíquese por qué la comparación del \cref{lst:b3:distributed-systems:vclock} falla entonces, y corríjase.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:distributed-systems:6}
+Impleméntese la difusión causal sobre \code{netsim} con la regla de entrega dada tras la \cref{def:b3:distributed-systems:causal}, sobre canales que pueden reordenar mensajes. P1 difunde tres mensajes; P2 responde al primero en cuanto lo entrega. Compruébese con 200 semillas que P3 nunca entrega la respuesta antes que la pregunta, y que sin la regla a veces sí lo hace.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:distributed-systems:7}
+Ordénense los eventos de una ejecución por sus marcas de tiempo de Lamport, y resuélvanse los empates por el número del proceso. Demuéstrese que esto es un orden total sobre los eventos, y que extiende $\to$: si $e \to f$, $e$ va primero. ¿Por qué es útil que todo proceso pueda calcularlo de la misma forma?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:distributed-systems:8}
+Sean $e$ y $f$ eventos distintos e $i$ el proceso de $e$. Demuéstrese que $e \to f$ si y solo si $V(e)_i \le V(f)_i$. ¿Cuántos enteros deben compararse, en lugar de $n$?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:distributed-systems:9}
+¿Cuántos marcadores envía una instantánea de Chandy--Lamport entre $n$ procesos cuyos canales conectan cada proceso con todos los demás? ¿Y entre procesos unidos por $c$ canales unidireccionales? Compruébese el recuento impreso por la \cref{out:b3:distributed-systems:snapshot}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:distributed-systems:10}
+Muéstrese, con dos procesos, que el \omterm{def:b3:distributed-systems:chandy-lamport}{algoritmo de Chandy--Lamport} puede registrar un \omterm{def:b3:distributed-systems:cuts}{corte} inconsistente cuando un canal puede reordenar mensajes. \code{exercises/ex10_nonfifo.py} lo corrige: cada transferencia lleva el conjunto de instantáneas que ha registrado su emisor; un proceso que recibe una transferencia etiquetada con una instantánea que no ha registrado la registra antes de aplicarla; y cada marcador lleva el número de transferencias enviadas por su canal antes de que el emisor registrara. Demuéstrese que el algoritmo corregido registra un \omterm{def:b3:distributed-systems:cuts}{corte consistente} y los estados de canal correctos, y ejecútese el archivo.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:distributed-systems:11}
+Sea $S$ el estado global registrado por una instantánea de Chandy--Lamport, $S_0$ el estado cuando comenzó y $S_1$ el estado cuando se completó. Demuéstrese que los eventos de la ejecución pueden reordenarse, respetando $\to$, en una ejecución que pasa de $S_0$ a través de $S$ hasta $S_1$. Dedúzcase que si una propiedad estable se cumplía en $S_0$, se cumple en $S$, y que si se cumple en $S$, se cumple en $S_1$.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:distributed-systems:12}
+\code{exercises/ex12_exactly_once.py} guarda los saldos y la respuesta de cada petición en un archivo SQLite, de modo que la memoria de respuestas sobreviva a una caída, y puede caerse antes de ejecutar un depósito, después de ejecutarlo o después de almacenar su respuesta. Ejecútese con el depósito y la respuesta guardados en dos transacciones, y luego en una, y explíquese cada recuento. ¿Da la segunda versión semántica de exactamente una vez? Dígase qué sigue fallando.
+\end{exercise}
+
+\section{Problema de fin de semana}\label{sec:b3:distributed-systems:problem}
+
+\begin{problem}[{Problema de fin de semana --- Las cinco sucursales de la caja de ahorros de Brenmoor}]\label{pb:b3:distributed-systems:1}
+La caja de ahorros de Brenmoor tiene cinco sucursales, de B1 a B5, cada una con 1\,000 al principio. Las sucursales se envían dinero unas a otras todo el día, y el total del banco, 5\,000, no cambia nunca. Los auditores quieren una imagen de todo el dinero a la vez, tomada mientras las transferencias siguen en curso. El \cref{lst:b3:distributed-systems:snapshot} y la \cref{out:b3:distributed-systems:snapshot} son el programa del banco y un día de su funcionamiento.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- Transferencias como mensajes.}
+\begin{enumerate}
+  \item ¿Cuáles son los procesos, los mensajes y los canales del sistema del banco? ¿Es síncrono o asíncrono en el simulador?
+  \item En la instantánea 0, ¿cuál es la suma de los cinco saldos registrados? ¿Dónde está el resto?
+  \item Una transferencia sale de su sucursal en el tiempo 10 y llega en el tiempo 14. En el tiempo 12, ¿qué saldo la contiene?
+  \item ¿Por qué el simulador retira una transferencia del saldo del emisor en cuanto se envía?
+  \item Con canales que pierden mensajes, ¿qué le pasaría al total del banco? ¿Qué tipo de fallo es ese?
+  \item ¿Podría el banco hacer fiable una transferencia sobre un canal con pérdida reintentándola, y qué debe hacer entonces la sucursal receptora para no abonarla dos veces?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- Relojes.}
+\begin{enumerate}[resume]
+  \item Léase la ejecución de \code{lamport.py} como tres sucursales y cuatro transferencias. ¿Qué eventos de P2 ocurrieron antes de c3?
+  \item ¿De cuáles eventos de P2 puede haber sido causada una transferencia recibida en c2?
+  \item Indíquense las marcas de tiempo de Lamport de los eventos de P3 y muéstrese un par de eventos que las marcas ordenan pero que nada une causalmente.
+  \item Usando los vectores de la \cref{out:b3:distributed-systems:vclock}, decídase si b3 ocurrió antes que a4.
+  \item ¿Cuántos pares de eventos de la ejecución son concurrentes, y cuántos están ordenados?
+  \item ¿Podrían los auditores usar solo las marcas de tiempo de Lamport para elegir un conjunto de estados, uno por sucursal, que sea consistente? Explíquese.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- Instantáneas durante el día.}
+\begin{enumerate}[resume]
+  \item ¿Cuántos marcadores envía la ejecución del día y cuántos por instantánea?
+  \item ¿Cómo se compara el número de marcadores con el de transferencias, y por qué?
+  \item En la instantánea 50, ¿qué está en tránsito, y cuál es la suma?
+  \item ¿En cuánto se quedan cortos los totales ingenuos, como mínimo y como máximo?
+  \item ¿Por qué ningún total de Chandy--Lamport queda corto?
+  \item Indíquese un escenario en el que el auditor ingenuo cuenta dos veces una transferencia.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Lo que puede revelar una instantánea.}
+\begin{enumerate}[resume]
+  \item La instantánea 99 registra 1\,529 para B2. ¿Tenía B2 1\,529 en el momento en que comenzó la instantánea 99? ¿Podría ser que nunca lo hubiera tenido mientras las otras sucursales tenían sus saldos registrados?
+  \item ¿Es «el total es 5\,000» una propiedad estable? ¿Lo es «B2 tiene más de 1\,000»?
+  \item Al final del día, cada sucursal deja de enviar. ¿Qué propiedad estable describe el final, y cómo pueden detectarla instantáneas repetidas?
+  \item En un sistema de procesos que esperan los mensajes de los demás, ¿por qué un \omterm{def:b3:concurrency:deadlock}{interbloqueo} es una propiedad estable?
+  \item ¿Cuánto cuesta al banco una instantánea en mensajes, y detiene alguna transferencia?
+  \item Resúmase: ¿qué muestra la ejecución del día sobre las dos formas de auditar, y qué hipótesis del teorema marcó la diferencia?
+\end{enumerate}
+\end{problem}

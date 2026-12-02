@@ -1,0 +1,547 @@
+% Book 4, Year 2, chapter 10 -- Assembly language and the calling convention.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 10.
+\chapter{汇编语言与调用约定}\label{ch:b2:assembly-and-calling-convention}
+
+C 语句 \code{x = a[i] + 1;} 在处理器内部会变成什么？四条指令，每条只做一件小事，
+这里按本系列 RISC-V 机器的运行方式，每条指令占一行进行追踪。
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/hook.S}{6}{11}{RISC-V 中的
+\code{x = a[i] + 1}}\label{lst:b2:assembly-and-calling-convention:hook}
+
+\omoutput[1-2,6-9]{code/bachelor-2/10-assembly-and-calling-convention/outputs/hook.txt}{左移、加法、加载、加法：先
+算出 \code{a[i]} 的地址，再取出其中的值。}\label{out:b2:assembly-and-calling-convention:hook}
+
+C 的这一行语句隐藏了地址计算、一次内存访问，
+以及算术运算只能在寄存器之间进行这一事实。本章读写这类代码：真实指令集的指令，
+它们如何编码为 32 位字，C 的 \code{if}、循环、数组和结构体如何变成这些指令，
+以及让分别编译的函数能够相互调用的约定。
+
+\begin{recall}
+第~2~册：玩具机器有寄存器、标志位、跳转，以及经由栈的 \code{CALL}/\code{RET}。第~3~册：程序
+变成目标文件，再变成进程，其内存包含代码段、数据段、堆和栈；每次调用压入一个栈帧；
+数值按其大小对齐；第~3~册还讲解了字节序、符号扩展和返回地址。
+二进制补码表示负整数。
+\end{recall}
+
+\section{机器及其指令}\label{sec:b2:assembly-and-calling-convention:isa}
+
+\begin{definition}[指令集体系结构]\label{def:b2:assembly-and-calling-convention:isa}
+\emph{指令集体系结构}\index{指令集体系结构}（ISA）是处理器与
+其程序之间的约定：寄存器、带编码与效果的指令、内存模型，以及出错时
+的处理方式。任何实现了该指令集体系结构的处理器，无论其内部如何构造，都运行相同的程序（见\cref{ch:b2:processor-and-pipelining}）。
+（见\cref{ch:b2:processor-and-pipelining}）。
+\end{definition}
+
+本书使用 RISC-V，这是一种开放的\omterm{def:b2:assembly-and-calling-convention:isa}{指令集体系结构}，其规约公开、简洁而规整。本系列的机器
+\code{rv} 实现了基本整数指令集 RV32I 与乘除扩展 M，字长为 32 位。
+
+% ledger: b2:rv-origin
+\begin{history}[一种开放的指令集]
+RISC-V 始于 2010 年 5 月，当时是一所大学实验室里关于指令集的研究项目，起初供教学和实验之用。
+其作者公开发布了规约；2015 年，一个基金会接手了它；
+自 2020 年起，一个国际协会负责维护。任何人都可以不经许可证制造 RISC-V 处理器，
+因此它如今见于微控制器、存储控制器和研究芯片之中。
+\end{history}
+
+\begin{definition}[通用寄存器，寄存器堆]\label{def:b2:assembly-and-calling-convention:register}
+\emph{通用寄存器}\index{通用寄存器}是处理器内部的一个存储单元，保存一个字，
+指令可以直接将其作为操作数。\emph{寄存器堆}\index{寄存器堆}是全部通用寄存器的集合：
+在 RV32 中，共有 32 个 32 位寄存器 \code{x0} 至 \code{x31}，其中 \code{x0} 始终读出 0，写入则被忽略。
+\end{definition}
+
+\begin{definition}[立即数]\label{def:b2:assembly-and-calling-convention:immediate}
+\emph{立即数}\index{立即数}是直接存放在指令字之中的常量操作数，例如
+\code{1}（位于 \code{addi a2, t1, 1} 中）。在 RV32I 中，大多数立即数有 12 位，按有符号数读取：范围为 $-2048$ 至 $2047$。
+\end{definition}
+
+% ledger: b2:rv-abi-names
+% ledger: b2:rv-cc-saved
+\begin{omfigure}
+\centering\footnotesize
+\begin{tabular}{@{}llll@{}}
+\hline
+寄存器 & ABI 名称 & 作用 & 跨调用是否保留 \\
+\hline
+\code{x0} & \code{zero} & 恒为 0 &——\\
+\code{x1} & \code{ra} & 返回地址 & 否 \\
+\code{x2} & \code{sp} & 栈指针 & 是 \\
+\code{x3}, \code{x4} & \code{gp}, \code{tp} & 全局指针与线程指针 & 不分配 \\
+\code{x5}--\code{x7}, \code{x28}--\code{x31} & \code{t0}--\code{t6} & 临时寄存器 & 否（调用者保存） \\
+\code{x8}, \code{x9}, \code{x18}--\code{x27} & \code{s0}--\code{s11} & 保存寄存器 & 是（被调用者保存） \\
+\code{x10}--\code{x17} & \code{a0}--\code{a7} & 参数；\code{a0}、\code{a1} 为结果 & 否（调用者保存） \\
+\hline
+\end{tabular}
+\par\smallskip{\small 以 ABI 名称表示的\omterm{def:b2:assembly-and-calling-convention:register}{寄存器堆}，即程序所用的名称。最后一列为
+为 \cref{sec:b2:assembly-and-calling-convention:convention}的\omterm{def:b2:assembly-and-calling-convention:convention}{调用约定}。}
+\end{omfigure}
+
+算术与逻辑指令接受两个寄存器，或一个寄存器与一个\omterm{def:b2:assembly-and-calling-convention:immediate}{立即数}，并写入第三个寄存器：
+\code{add}、\code{sub}、\code{and}、\code{or}、\code{xor}，移位指令 \code{sll}、\code{srl}（逻辑移位，补零）与
+\code{sra}（算术移位，补入符号位的副本），比较指令 \code{slt} 与 \code{sltu}（若小于则置为 1，
+分别为有符号与无符号比较），以及来自 M 扩展的 \code{mul}、\code{div}、\code{rem}；每条指令都有
+带 \code{i} 后缀的\omterm{def:b2:assembly-and-calling-convention:immediate}{立即数}形式。第一个程序计算 $1$ 到 $100$ 的和：
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/first.S}{3}{15}{前一百个
+整数之和}\label{lst:b2:assembly-and-calling-convention:first}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/first.txt}{$100 \cdot 101 / 2$。}
+
+\begin{definition}[汇编指示符、标号、伪指令]\label{def:b2:assembly-and-calling-convention:directive}
+一行汇编源代码至多包含一条语句。\emph{汇编指示符}\index{汇编指示符}是以点开头的词，
+（\code{.text}、\code{.data}、\code{.word}、\code{.asciz}），告诉汇编器把其后的内容放在何处，
+或发出哪些字节。\emph{标号}\index{标号（汇编）}，如 \code{loop:}，为
+下一条语句的地址命名。\emph{伪指令}\index{伪指令}（\code{li}、\code{la}、\code{mv}、\code{j}、
+\code{ret}、\code{call}）是一个便于使用的名称，汇编器会将其展开为一条或两条真正的指令。
+\end{definition}
+
+\code{ecall} 向运行环境请求服务：由 \code{a7} 中的编号选择服务（1 输出一个整数，11 输出
+一个字符，93 退出），\code{a0} 携带实参。\code{li} 可以加载任意 32 位常量，其方法将在
+编码一节中讲解。
+
+\section{内存}\label{sec:b2:assembly-and-calling-convention:memory}
+
+\begin{definition}[加载–存储体系结构，基址加偏移寻址]\label{def:b2:assembly-and-calling-convention:load-store}
+在\emph{加载–存储体系结构}\index{加载–存储体系结构}中，只有加载与存储指令访问内存；其他
+指令都只操作寄存器。RISC-V 采用\emph{基址加偏移}\index{基址加偏移寻址}的方式访问内存：
+\code{lw t1, 8(t0)} 加载地址为 $\code{t0} + 8$ 处的字，偏移量为一个 12 位有符号\omterm{def:b2:assembly-and-calling-convention:immediate}{立即数}。
+\end{definition}
+
+加载指令有三种宽度：\code{lw} 加载一个字，\code{lh} 加载一个半字（16 位），\code{lb} 加载一个字节，
+后两者经符号扩展为 32 位，\code{lhu} 与 \code{lbu} 则为零扩展。存储指令为 \code{sw}、\code{sh}、
+\code{sb}。RISC-V 采用小端序，\code{rv} 要求字访问的地址为 4 的倍数，
+半字访问的地址为 2 的倍数。
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/memory.S}{2}{20}{字的各字节，有符号与
+无符号}\label{lst:b2:assembly-and-calling-convention:memory}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/memory.txt}{地址最低的字节排在最前；
+同一字节 \code{0xff} 表示 $-1$ 或 255。}\label{out:b2:assembly-and-calling-convention:memory}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/misaligned.txt}{\code{misaligned.S} 加载一个字，
+所用地址为 $\equiv 2 \pmod 4$。}\label{out:b2:assembly-and-calling-convention:misaligned}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, r/.style={draw, minimum width=50mm, align=center}]
+\node[r, minimum height=11mm, fill=omThm!10] (s) at (0,0) {栈，在 \texttt{0x80000000} 之下 8 MiB 处 \\ 向下增长，起点为 \texttt{sp = 0x7ffffff0}};
+\node[r, minimum height=8mm] (g) at (0,-0.95) {（未映射）};
+\node[r, minimum height=8mm, fill=omDef!10] (h) at (0,-1.75) {堆，向上增长（\texttt{sbrk}）};
+\node[r, minimum height=6mm, fill=omDef!20] (d) at (0,-2.45) {\texttt{.data}};
+\node[r, minimum height=8mm] (g2) at (0,-3.15) {（未映射）};
+\node[r, minimum height=7mm, fill=omProp!15] (t) at (0,-3.9) {\texttt{.text}：指令，只读};
+\node[r, minimum height=6mm, fill=black!8] (z) at (0,-4.55) {未映射（空指针会引发故障）};
+\foreach \n/\a in {s.north west/0x80000000, d.south west/0x10000000, t.south west/0x00010000, z.south west/0x00000000}
+  \node[anchor=east, font=\scriptsize\ttfamily] at ([xshift=-2mm]\n) {\a};
+\draw[ptr] ([xshift=-12mm]g.north) -- ++(0,-0.3);
+\draw[ptr] ([xshift=12mm]g.south) -- ++(0,0.3);
+\end{tikzpicture}
+\par\smallskip{\small 一个 \code{rv} 程序的内存，地址向上增长。阴影
+区域之外的每个地址都会发生故障。}
+\end{omfigure}
+
+数组与字符串用指针遍历，循环每次将指针前进一个元素的大小；结构体则是
+一个基地址加固定偏移，并包括内边距。
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/array_sum.S}{6}{20}{用指针遍历：循环
+在指针到达末尾时结束}\label{lst:b2:assembly-and-calling-convention:array}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/array_sum.txt}{六个页数的
+总和。}
+
+C 字符串并不在任何地方存储长度：程序逐字节向后读，直到遇到
+NUL 字符，长度则是两个指针之差。
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/strlen.S}{5}{15}{\code{strlen}：每轮处理一个字节，
+用 \code{lbu}，因为高于 127 的字节不应视为负数}\label{lst:b2:assembly-and-calling-convention:strlen}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/strlen.txt}{街道
+名的长度。}
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/struct_access.S}{1}{24}{8 字节结构体中偏移量为 0、4
+和 6 处的字段}\label{lst:b2:assembly-and-calling-convention:struct}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/struct_access.txt}{书架 B 上两本书的
+页数，$65 + 412$。}
+
+\section{控制流}\label{sec:b2:assembly-and-calling-convention:control}
+
+汇编中没有结构化语句，只有条件分支（\code{beq}、\code{bne}、\code{blt}、
+\code{bge}，以及用于无符号比较的 \code{bltu}、\code{bgeu}），当两个寄存器满足所要求的比较时跳转到\omterm{def:b2:assembly-and-calling-convention:directive}{标号}；
+另有无条件跳转 \code{jal} 与 \code{jalr}。把语句编译为汇编，有固定的方法可循。
+
+\begin{method}[编译 if 语句]\label{met:b2:assembly-and-calling-convention:compile-if}
+对 \code{if (c) A else B}：计算 \code{c} 的操作数，以\emph{相反}条件跳转到
+\omterm{def:b2:assembly-and-calling-convention:directive}{标号} \code{else}；写出 \code{A}，再写 \code{j end}；写出 \code{else:} 与 \code{B}；写出 \code{end:}。若没有
+\code{else}，则分支直接跳到 \code{end}。
+\end{method}
+
+\begin{method}[编译循环]\label{met:b2:assembly-and-calling-convention:compile-loop}
+对 \code{while (c) B}：写出\omterm{def:b2:assembly-and-calling-convention:directive}{标号} \code{test:}，以 \code{c} 的相反条件跳转到 \code{out}，写出 \code{B}，
+\code{j test}，并写出 \code{out:}。若已知循环体至少执行一次（\code{do B while (c)}），则把测试放在
+末尾：写出 \code{loop:}、\code{B}，若 \code{c} 成立则跳转到 \code{loop}，每轮只需一次分支，而非两次。
+\code{for} 循环由初始化加一个 \code{while} 组成。
+\end{method}
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/if_while.S}{3}{27}{绝对值，以及从 27 开始的
+$3n + 1$ 序列}\label{lst:b2:assembly-and-calling-convention:if-while}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/if_while.txt}{$|-42|$，以及从 27 降到 1 的 111 步。}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, b/.style={draw, rounded corners=2pt, fill=omDef!10, align=left, minimum width=30mm}]
+\node[b] (t) at (0,0) {\texttt{test:} \texttt{beq t0, t2, out}};
+\node[b] (p) at (0,-1.2) {\texttt{andi t1, t0, 1}\\ \texttt{bnez t1, odd}};
+\node[b] (e) at (-2.6,-2.6) {\texttt{srli t0, t0, 1}\\ \texttt{j step}};
+\node[b] (o) at (2.6,-2.6) {\texttt{odd:} \texttt{slli}, \texttt{add},\\ \texttt{addi}: $3n + 1$};
+\node[b] (s) at (0,-3.9) {\texttt{step:} \texttt{addi a0, a0, 1}\\ \texttt{j test}};
+\node[b, fill=omThm!10] (x) at (4.6,0) {\texttt{out:} 打印 \texttt{a0}};
+\draw[ptr] (t) -- node[left] {$n \ne 1$} (p);
+\draw[ptr] (t) -- node[above] {$n = 1$} (x);
+\draw[ptr] (p) -- node[left, xshift=-1mm] {偶数} (e);
+\draw[ptr] (p) -- node[right, xshift=1mm] {奇数} (o);
+\draw[ptr] (e) -- (s); \draw[ptr] (o) -- (s);
+\draw[ptr] (s.west) -- ++(-3.6,0) |- (t.west);
+\end{tikzpicture}
+\par\smallskip{\small 在\cref{lst:b2:assembly-and-calling-convention:if-while}中 \code{while} 循环的控制流图：
+每个方框是一段只能从顶部进入的直线指令，每条箭头表示一条分支或一次贯穿。}
+\end{omfigure}
+
+对取值集中的范围上的 \code{switch}，编译结果是一张地址表。
+
+\begin{definition}[跳转表]\label{def:b2:assembly-and-calling-convention:jump-table}
+\emph{跳转表}\index{跳转表}是一个代码地址数组，每个分支取值对应一个元素；对 $v$ 的 \code{switch}
+先检查 $v$ 是否在范围内，取出索引为 $v$ 的元素，并用 \code{jr} 跳转过去：
+无论有多少个分支，都只需一次间接跳转。
+\end{definition}
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/switch_table.S}{2}{37}{四个分支地址组成的表、
+边界检查、各分支与打印循环}\label{lst:b2:assembly-and-calling-convention:switch}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/switch_table.txt}{类型 1、0、3、7 和 2；
+类型 7 未通过边界检查。}\label{out:b2:assembly-and-calling-convention:switch}
+
+\section{编码}\label{sec:b2:assembly-and-calling-convention:encoding}
+
+\begin{definition}[指令格式、操作码]\label{def:b2:assembly-and-calling-convention:format}
+每条 RV32I 指令都是一个 32 位字。其\emph{操作码}\index{操作码}即低 7 位，与
+\code{funct3}、\code{funct7} 字段一起选定操作。\emph{指令格式}\index{指令格式}是
+其余字段的排布；RV32I 共有六种，以字母命名。
+\end{definition}
+
+% ledger: b2:rv-formats
+% ledger: b2:rv-encodings
+\begin{omfigure}
+\begin{tikzpicture}[font=\tiny, x=3.5mm, y=6mm]
+\def\fld#1#2#3#4{\draw[fill=#4] (#1,0) rectangle (#2,1); \node at ({(#1+#2)/2},0.5) {#3};}
+\foreach \y/\name in {0/R, -1/I, -2/S, -3/B, -4/U, -5/J} \node[anchor=east, font=\scriptsize\bfseries] at (-0.4,\y+0.5) {\name};
+\begin{scope}[yshift=0cm]
+\fld{0}{7}{funct7}{black!8}\fld{7}{12}{rs2}{omDef!10}\fld{12}{17}{rs1}{omDef!10}\fld{17}{20}{f3}{black!8}\fld{20}{25}{rd}{omThm!10}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-6mm]
+\fld{0}{12}{imm[11:0]}{omProp!15}\fld{12}{17}{rs1}{omDef!10}\fld{17}{20}{f3}{black!8}\fld{20}{25}{rd}{omThm!10}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-12mm]
+\fld{0}{7}{imm[11:5]}{omProp!15}\fld{7}{12}{rs2}{omDef!10}\fld{12}{17}{rs1}{omDef!10}\fld{17}{20}{f3}{black!8}\fld{20}{25}{imm[4:0]}{omProp!15}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-18mm]
+\fld{0}{7}{imm[12|10:5]}{omProp!15}\fld{7}{12}{rs2}{omDef!10}\fld{12}{17}{rs1}{omDef!10}\fld{17}{20}{f3}{black!8}\fld{20}{25}{imm[4:1|11]}{omProp!15}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-24mm]
+\fld{0}{20}{imm[31:12]}{omProp!15}\fld{20}{25}{rd}{omThm!10}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-30mm]
+\fld{0}{20}{imm[20|10:1|11|19:12]}{omProp!15}\fld{20}{25}{rd}{omThm!10}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\foreach \b/\x in {31/0.5, 25/6.5, 20/11.5, 15/16.5, 12/19.5, 7/24.5, 0/31.5}
+  \node[font=\tiny, text=black!60] at (\x, 1.3) {\b};
+\end{tikzpicture}
+\par\smallskip{\small 六种格式，位 31 在左侧。寄存器字段在各种格式中的位置相同，
+因而处理器能在识别指令之前读取寄存器；\omterm{def:b2:assembly-and-calling-convention:immediate}{立即数}被打散排布，以使之
+成为可能。B 型与 J 型存放偶数偏移量时，不保存其第 0 位。}
+\end{omfigure}
+
+汇编器的清单把每个字与其源代码并列显示。下面是 \code{li} 的实际效果：
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/constants.txt}{\code{constants.S} 汇编后的结果：
+地址、字、反汇编结果、源代码。}\label{out:b2:assembly-and-calling-convention:constants}
+
+% ledger: b2:rv-lui
+\begin{proposition}[构造 32 位常量]\label{prop:b2:assembly-and-calling-convention:li}
+设 $c$ 为 32 位字。令 $\mathit{hi} = \lfloor (c + 2^{11}) / 2^{12} \rfloor \bmod 2^{20}$，并令
+$\mathit{lo}$ 为 $c$ 的低 12 位按有符号数读出的值，取值在 $[-2048, 2047]$ 内。则依次执行 \code{lui rd, hi}
+再接 \code{addi rd, rd, lo}，则 \code{rd} 中留下 $c$（模 $2^{32}$）。
+\end{proposition}
+
+\begin{proof}
+\code{lui} 将 $\mathit{hi} \cdot 2^{12}$ 放入 \code{rd}；\code{addi} 加上符号扩展后的 $\mathit{lo}$。记 $c = 2^{12} q
++ r$，其中 $0 \le r < 2^{12}$。若 $r < 2^{11}$，则 $c + 2^{11} = 2^{12} q + (r + 2^{11})$，其中 $r + 2^{11} < 2^{12}$，
+于是 $\mathit{hi} = q$；$c$ 的位 11 为 0，故 $\mathit{lo} = r$，且 $2^{12} q + r = c$。若 $r \ge 2^{11}$，则 $c +
+2^{11} = 2^{12} (q + 1) + (r - 2^{11})$，于是 $\mathit{hi} = q + 1$；位 11 为 1，故 $\mathit{lo} = r - 2^{12}$，为负数，
+且 $2^{12}(q + 1) + r - 2^{12} = c$。所有的和都取模 $2^{32}$，\code{lui} 与 \code{addi} 也都这样做。
+\end{proof}
+
+项 $2^{11}$ 起舍入的作用：当低位部分将被读作负数时，高位部分须加 1。
+\code{0x12345fff} 在\cref{out:b2:assembly-and-calling-convention:constants}中变为 \code{lui 0x12346} 与 \code{addi -1}。
+打散排布的 B 型与 J 型\omterm{def:b2:assembly-and-calling-convention:immediate}{立即数}，也决定了控制转移能跨越的距离。
+
+\begin{proposition}[分支与跳转的可达范围]\label{prop:b2:assembly-and-calling-convention:ranges}
+条件分支可到达的地址为 $\mathit{pc} - 4096$ 至 $\mathit{pc} + 4094$，\code{jal} 可到达的地址为
+$\mathit{pc} - 2^{20}$ 至 $\mathit{pc} + 2^{20} - 2$：约为 $\pm 4$\,KiB 与 $\pm 1$\,MiB。
+\end{proposition}
+
+\begin{proof}
+B 型\omterm{def:b2:assembly-and-calling-convention:immediate}{立即数}存放 12 位，即偶数偏移量的第 12 至第 1 位（第 0 位恒为 0）：一个 13 位的二进制补码
+数，取值从 $-2^{12}$ 到 $2^{12} - 2$。J 型\omterm{def:b2:assembly-and-calling-convention:immediate}{立即数}存放第 20 至第 1 位：一个 21 位的偶数，取值从 $-2^{20}$ 到
+$2^{20} - 2$。目标地址为 $\mathit{pc}$ 加上偏移量。
+\end{proof}
+
+解码是编码的逆过程：读出\omterm{def:b2:assembly-and-calling-convention:format}{操作码}，判定格式，提取各字段。\code{rv dis} 对一个
+字文件进行这一操作，正如调试器对内存转储所做的那样：
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/decode.txt}{取自
+\code{words.hex} 的五个字，已反汇编。}\label{out:b2:assembly-and-calling-convention:decode}
+
+\section{调用约定}\label{sec:b2:assembly-and-calling-convention:convention}
+
+今天编译的函数，必须能被多年前由另一编译器编译的代码调用。双方为此
+订立一份契约。
+
+% ledger: b2:rv-cc-args
+\begin{definition}[调用约定、参数寄存器、返回值寄存器]\label{def:b2:assembly-and-calling-convention:convention}
+\emph{调用约定}\index{调用约定}规定函数如何传递参数和结果、
+调用可能改变哪些寄存器，以及如何使用栈。在 RISC-V 中，整数参数依次放入
+\emph{参数寄存器}\index{参数寄存器} \code{a0} 至 \code{a7}（其余放在栈上），结果经
+\emph{返回值寄存器}\index{返回值寄存器} \code{a0} 与 \code{a1} 送回。\code{jal ra, f}
+（\code{call f}）跳转，并把返回地址留在 \code{ra} 中；\code{jalr zero, 0(ra)}（\code{ret}）则返回。
+\end{definition}
+
+\begin{definition}[调用者保存寄存器、被调用者保存寄存器]\label{def:b2:assembly-and-calling-convention:saved}
+\emph{调用者保存寄存器}\index{调用者保存寄存器}（\code{t0}--\code{t6}、\code{a0}--\code{a7}、
+\code{ra}）可能被任何调用改变：调用者若在调用后仍需其值，必须事先保存它。一个
+\emph{被调用者保存寄存器}\index{被调用者保存寄存器}（\code{s0}--\code{s11}、\code{sp}）在
+调用前后必须取相同的值：凡使用它的函数，须在入口处保存，并在返回前恢复。
+\end{definition}
+
+\begin{definition}[叶函数、序言、尾声]\label{def:b2:assembly-and-calling-convention:prologue}
+\emph{叶函数}\index{叶函数}不调用其他任何函数。非叶函数，或使用了
+\omterm{def:b2:assembly-and-calling-convention:saved}{被调用者保存寄存器}的函数，以\emph{序言}\index{序言}开始，序言分配栈帧，并保存
+\code{ra} 以及其将使用的\omterm{def:b2:assembly-and-calling-convention:saved}{被调用者保存寄存器}；函数以\emph{尾声}\index{尾声}结束，
+尾声负责恢复它们、释放栈帧并返回。
+\end{definition}
+
+% ledger: b2:rv-sp-align
+\begin{method}[编写序言与尾声]\label{met:b2:assembly-and-calling-convention:frame}
+\begin{enumerate}
+\item 列出必须在调用后保留的内容：若函数会进行调用，则保留 \code{ra}；每个在调用后仍被使用的值，都须保存在一个
+\code{s} 寄存器中。
+\item 栈帧大小：每个已保存的寄存器占 4 字节，加上局部变量所占的空间，再向上取为 16 的倍数（使栈指针
+在每次调用时都保持 16 字节对齐）。
+\item \omterm{def:b2:assembly-and-calling-convention:prologue}{序言}：\code{addi sp, sp, -size}；\code{sw ra, size-4(sp)}；\code{sw s0, size-8(sp)}，依此类推。
+\item \omterm{def:b2:assembly-and-calling-convention:prologue}{尾声}与\omterm{def:b2:assembly-and-calling-convention:prologue}{序言}的顺序相反：先执行各项加载，再执行 \code{addi sp, sp, size}，然后是 \code{ret}。函数的每条
+退出路径都必须经过它。
+\end{enumerate}
+\end{method}
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/factorial.S}{14}{28}{\omterm{def:b2:assembly-and-calling-convention:convention}{调用约定}下的
+递归函数}\label{lst:b2:assembly-and-calling-convention:fact}
+
+\omoutput[1-2,5-13,26-30,33-39]{code/bachelor-2/10-assembly-and-calling-convention/outputs/factorial.txt}{\code{fact(3)}
+的执行轨迹：第一次调用、最深一层调用和第一次返回。}\label{out:b2:assembly-and-calling-convention:fact}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, w/.style={draw, minimum width=34mm, anchor=north west, inner sep=1pt}]
+\foreach \i/\who/\ra/\so/\a in {0/main/{ra = 0xffff0000}/{（未使用）}/0x7fffffe0,
+    1/{fact(3)}/{ra = 0x00010010}/{s0 = 0 （main 的）}/0x7fffffd0, 2/{fact(2)}/{ra = 0x0001004c}/{s0 = 3}/0x7fffffc0,
+    3/{fact(1)}/{ra = 0x0001004c}/{s0 = 2}/0x7fffffb0, 4/{fact(0)}/{ra = 0x0001004c}/{s0 = 1}/0x7fffffa0} {
+  \node[w, minimum height=4.5mm, fill=omDef!10] at (0,-1.3*\i) {\texttt{\ra}};
+  \node[w, minimum height=4.5mm, fill=omThm!10] at (0,-1.3*\i-0.45) {\texttt{\so}};
+  \node[w, minimum height=4mm, text=black!50] at (0,-1.3*\i-0.9) {8 字节未使用};
+  \node[anchor=west] at (4.3,-1.3*\i-0.65) {\who};
+  \node[anchor=east, font=\scriptsize\ttfamily] at (-0.15,-1.3*\i-1.3) {\a};
+  \node[anchor=west, font=\tiny, text=black!60] at (3.5,-1.3*\i-0.22) {+12};
+  \node[anchor=west, font=\tiny, text=black!60] at (3.5,-1.3*\i-0.67) {+8};
+}
+\draw[ptr] (6.0,-6.5) node[anchor=west, text=black!70] {\texttt{sp} 在第 28 步时} -- (3.5,-6.5);
+\end{tikzpicture}
+\par\smallskip{\small \code{fact(0)} 保存寄存器后（第 28 步）的栈，依据执行轨迹绘制：共五个
+16 字节的栈帧，每个栈帧中已保存的 \code{ra} 位于偏移 12 处，已保存的 \code{s0} 位于偏移 8 处（其余 8 字节
+未使用）。每个 \code{fact(n)} 都保存了其调用者的 \code{n}，并在返回时将其恢复。}
+\end{omfigure}
+
+\omterm{def:b2:assembly-and-calling-convention:convention}{调用约定}是每个函数对其调用者作出的承诺；违背它，会使远处的代码出错。这里有一个辅助函数
+未经保存就使用 \code{s0}：
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/clobber_bug.S}{5}{31}{一个会破坏
+\code{s0} 的被调用函数}\label{lst:b2:assembly-and-calling-convention:clobber}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/clobber_bug.txt}{输出 61
+而非 130。}\label{out:b2:assembly-and-calling-convention:clobber}
+
+\code{fine} 每次调用都将 \code{s0} 置为 21，因此调用者的累计总和会从 21 重新开始：$21 + 0$，接着 $21 +
+40 = 61$。单独看任一函数，就其自身用途而言都没有错；问题在于被破坏的约定，这正是它
+在大型程序中如此难以查找。\code{fine} 应当改用 \code{t0}，该寄存器可随意修改。
+
+与前面的短程序一样，此 \code{main} 未经保存就使用 \code{s0}、\code{s1} 和 \code{s2}，
+而约定禁止被调用函数这样做。此处之所以无害，只因 \code{rv} 启动 \code{main}，
+并令 \code{ra} 指向退出地址：\code{main} 返回后不再有任何代码运行，因此无需保留这些寄存器。
+由真实启动代码调用的 \code{main} 与其他函数无异，同样是被调用函数，须保存其所用的 \code{s} 寄存器，
+正如习题中的 \code{count.S} 所做的那样。
+
+\section{阅读编译器的输出}\label{sec:b2:assembly-and-calling-convention:compiler}
+
+编译器所做的工作与此相同。\code{gcc -O1 -S} 为当前机器生成 C 文件的汇编代码，此处的目标机器是
+x86-64，一种较老但规模更大的\omterm{def:b2:assembly-and-calling-convention:isa}{指令集体系结构}，拥有 16 个寄存器，采用双操作数指令，并允许算术运算直接使用内存操作数。
+
+\omoutput[3-21]{code/bachelor-2/10-assembly-and-calling-convention/outputs/compiled.txt}{\code{sum(a, n)}
+经 gcc 针对 x86-64 编译的结果，已删去\omterm{def:b2:assembly-and-calling-convention:directive}{汇编指示符}（\code{compiled.sh}）。}\label{out:b2:assembly-and-calling-convention:gcc-sum}
+
+% ledger: b2:x86-64-args
+两者的思路相同。x86-64 \omterm{def:b2:assembly-and-calling-convention:convention}{调用约定}用\omterm{def:b2:assembly-and-calling-convention:convention}{参数寄存器}传递前几个整型实参：依次为 \code{rdi}、\code{rsi}、
+\code{rdx}、\code{rcx}、\code{r8}、\code{r9}，返回值放在 \code{rax} 中（\code{eax} 为其低半部分）。此处 \code{a} 位于
+\code{rdi}，\code{n} 位于 \code{esi}。循环与\cref{lst:b2:assembly-and-calling-convention:array}相似，是一个指针遍历，
+末尾指针只计算一次（\code{leaq}），测试位于底部；情形 $n \le 0$ 由一个
+绕过循环的分支处理。第一条指令 \code{endbr64} 仅标记间接跳转的合法目标，
+这是近期 x86-64 处理器的一种保护机制。而五个分支的 \code{switch} 则变成了一张\omterm{def:b2:assembly-and-calling-convention:jump-table}{跳转表}：
+
+\omoutput[22-36]{code/bachelor-2/10-assembly-and-calling-convention/outputs/compiled.txt}{\code{fine_per_day}：一次
+无符号比较（\code{ja}），再通过 \code{.L9} 做间接跳转。}\label{out:b2:assembly-and-calling-convention:gcc-switch}
+
+\begin{inpractice}[阅读汇编]
+阅读编译器输出是为了检查优化器做了什么，而不是为了编写它：用 \code{-O1} 或 \code{-O2} 编译并加上
+\code{-S}，或对目标文件使用 \code{objdump -d}。先找出位于寄存器中的实参，再找循环
+（一条向后的分支），然后是存储操作。程序在调试器下失败时，反汇编代码和寄存器内容才是可靠依据；
+\omterm{def:b2:assembly-and-calling-convention:convention}{调用约定}会告诉你，调用者仍可信赖哪些值。
+\end{inpractice}
+
+\section{练习}\label{sec:b2:assembly-and-calling-convention:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:assembly-and-calling-convention:1}
+以十进制预测以下指令执行后 \code{a1} 至 \code{a5} 的值，然后
+对照解答中的寄存器转储进行检验。
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/exo_regs.S}{3}{10}{移位、比较与
+\code{xori}}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:assembly-and-calling-convention:2}
+此程序输出 1。结合\cref{met:b2:assembly-and-calling-convention:compile-loop}解释其原因，并修正
+该分支。
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/exo_bge.S}{2}{11}{只执行一次的循环}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:assembly-and-calling-convention:3}
+编写 \code{max(a0 = address, a1 = n)}，即一个\omterm{def:b2:assembly-and-calling-convention:prologue}{叶函数}，返回 $n \ge 1$ 个有符号字中的最大值，并用
+以温度 $-12, 4, -3, 19, 7, -40$ 为数据进行测试。若改为无符号字，哪一条分支会出错？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:assembly-and-calling-convention:4}
+按本章的格式，用十六进制手工编码：\code{addi a0, a0, -1}；\code{sw ra, 12(sp)}；
+以及 \code{beq a0, zero, main}，其位于 \code{main} 之后 8 字节处。（\code{a0} 为 \code{x10}，\code{ra} 为 \code{x1}，
+\code{sp} 为 \code{x2}；\omterm{def:b2:assembly-and-calling-convention:format}{操作码}分别为 \code{0010011}、\code{0100011} 和 \code{1100011}；\code{funct3} 依次为 0、2 和 0。）
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:5}
+手工译码以下五个机器字 \code{00b50633}、\code{00452283}、\code{fe0518e3}、\code{00c000ef} 和
+\code{0005a503}，设它们从地址 \code{0x00010000} 开始。对于分支与跳转指令，给出其目标地址。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:6}
+此程序永不结束；\code{rv} 会在步数上限处将其停止。沿 \code{ra} 追踪，解释每条 \code{ret}
+的去向，并修正 \code{double_plus_two}。
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/exo_ra.S}{3}{19}{非\omterm{def:b2:assembly-and-calling-convention:prologue}{叶函数}}
+\omoutput[2]{code/bachelor-2/10-assembly-and-calling-convention/outputs/exo_ra.txt}{步数上限。}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:7}
+按照\omterm{def:b2:assembly-and-calling-convention:convention}{调用约定}编写 \code{strcmp(a0, a1)}：当第一个字符串较小、相等或
+较大时，分别返回负数、零或正数，比较字节时按无符号数处理。测试时，比较 \code{Mill Lane} 与 \code{Mill Row}、
+一个字符串与其自身，以及 \code{Mill} 与 \code{Mill Lane}。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:8}
+(a) 证明 \cref{prop:b2:assembly-and-calling-convention:li} 中的数对 $(\mathit{hi}, \mathit{lo})$ 是唯一满足
+$\mathit{lo} \in [-2048, 2047]$ 且 $\mathit{hi} \in [0, 2^{20})$ 的数对。(b) 对哪些常数，\code{li}
+只需一条指令，\code{addi} 或 \code{lui}？(c) 求 \code{0x7ffff800} 对应的 $\mathit{hi}$，并检验
+模 $2^{32}$ 意义下，该数对仍然有效。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:9}
+手工编译 \code{int fine(const struct loan *l)}，其中 \code{struct loan { int days; short rate; char lost; }}，
+若 \code{lost} 非零，返回 2000；否则，若 $(\mathit{days} - 21) \cdot \mathit{rate}$ 为正，则返回该值，否则返回 0。请先给出
+各字段的偏移量以及结构体的大小。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:assembly-and-calling-convention:10}
+编写递归二分查找 \code{find(a0 = array, a1 = lo, a2 = hi, a3 = key)}，返回
+\code{key} 在有序区间 \code{a[lo..hi)} 中的索引，若不存在则返回 $-1$，并按\omterm{def:b2:assembly-and-calling-convention:convention}{调用约定}实现，然后用七个已排序的页数进行测试，
+测试键存在、不存在、小于全部与大于全部的情形。哪些寄存器必须保存，为什么它的
+其递归调用为何本质上是\omterm{def:b2:functional-programming:tail}{尾调用}？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:assembly-and-calling-convention:11}
+朴素的递归 \code{fib(n)} 在 16 字节的栈帧中保存 \code{ra}、\code{s0} 与 \code{s1}，而当
+$n < 2$ 时则立即返回，不建立栈帧。(a) 证明它共进行 $C(n) = 2F_{n+1} - 1$ 次调用，其中 $F$
+为斐波那契数列。(b) 栈的最大深度是多少，分别以栈帧数与字节数表示？(c) 解答中的测试统计执行的 \code{jal}
+与 \code{jalr} 的条数，它应期望得到什么数值？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:assembly-and-calling-convention:12}
+用\omterm{def:b2:assembly-and-calling-convention:jump-table}{跳转表}编译 \code{switch (shelf) { case 3: 'A'; case 4: case 5: 'B'; case 7: 'D'; default: '?' }}。
+边界检查只用一条无符号比较，并说明为何它也能拒绝小于 3 的值以及负数。
+\end{exercise}
+
+\section{问题：手工编译图书馆的校验位}\label{sec:b2:assembly-and-calling-convention:problem}
+
+\begin{problem}[{周末问题——手工编译图书馆的校验位}]\label{pb:b2:assembly-and-calling-convention:1}
+图书馆的书号以一位校验位结尾，该校验位由其余各位算出，使得误输入的数字能在
+柜台处被发现。本题手工编译该函数，按\omterm{def:b2:assembly-and-calling-convention:convention}{调用约定}调用一个辅助函数，并证明其恰好执行的
+指令条数。
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——C 函数。}\par\nopagebreak
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/check_digit.c}{4}{18}{C 中的校验位}
+\begin{enumerate}[beginpenalty=10000]
+\item 手工计算 4006 的校验位，并与解答中的输出比较。
+\item 为何用 \code{do}--\code{while} 而不用 \code{while}？\code{check_digit(0)} 将返回什么？
+\item 证明改变编码中的任一位数字都会改变校验位。（考虑权重 1 与 3
+在模 10 意义下的情形。）
+\item 相邻两位数字 $x$ 与 $y$ 互换，会使加权和改变 $\pm 2(x - y)$。何时这种互换
+不会被发现？
+\item 哪些值跨越 \code{weigh} 的调用仍然有效？哪些可能会丢失？
+\item 32 位无符号整数能容纳多少位数字的编码？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——手工编译。}\par\nopagebreak
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/count.S}{5}{22}{\omterm{def:b2:assembly-and-calling-convention:prologue}{序言}与循环}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 哪些寄存器保存 \code{code}、\code{i} 与 \code{sum}？为何使用 \code{s} 寄存器？
+\item 栈帧为 16 字节，用于保存四个寄存器。写出\omterm{def:b2:assembly-and-calling-convention:prologue}{尾声}，并与 \code{count.S} 对照检验。
+\item 哪些指令计算 \code{code} 模 10 与 \code{code / 10}？为何使用无符号形式？
+\item 循环的判断位于何处？本章的哪一种方法被应用？
+\item 改写循环，使 \code{sum} 保存在 \code{a2} 中而非 \code{s2}。会出现什么问题？
+\item 最终表达式两次使用 \code{remu}。第一次能否省去？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——按\omterm{def:b2:assembly-and-calling-convention:convention}{调用约定}的辅助函数。}\par\nopagebreak
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/count.S}{40}{46}{\code{weigh}，\omterm{def:b2:assembly-and-calling-convention:prologue}{叶函数}}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 为何 \code{weigh} 完全不需要\omterm{def:b2:assembly-and-calling-convention:prologue}{序言}？
+\item \code{weigh} 不用分支计算权重。证明 \code{3 - 2 * (i & 1)} 在 $i$ 为偶数时为 3，
+在 $i$ 为奇数时为 1。
+\item \code{weigh} 会改变 \code{t0} 与 \code{t1}。这样做是否允许？它会破坏哪一个调用者？该调用者的错误是如何
+避免的？
+\item 将 \code{weigh} 内联到循环中。每位数字可省去多少条指令？
+\item 对于可能距离较远的目标，真实的汇编器会将 \code{call} 展开为两条指令，\code{auipc} 与 \code{jalr}。
+这将如何改变指令条数？
+\item 本章的测试还会运行编码 12、123456789 与 100000000。预测它们的指令条数。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——统计每条指令。}\par\nopagebreak
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/run_count.txt}{\code{rv --stats} 作用于
+位数分别为 1、4 与 9 的编码。}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 统计每位数字所执行的指令条数，从 \code{digit:} 到 \code{bnez}，包括 \code{weigh}。
+\item 统计只执行一次的指令条数，包括循环前后的部分。
+\item 证明位数为 $n$ 的编码恰好执行 $an + b$ 条指令，并给出 $a$ 与 $b$。
+\item 用输出中的三个计数检验该公式。
+\item 为何指令条数只依赖于 $n$，而与数字本身无关？
+\item 陈述本题的结论。
+\end{enumerate}
+\end{problem}

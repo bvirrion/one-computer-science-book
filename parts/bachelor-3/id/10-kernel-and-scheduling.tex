@@ -1,0 +1,316 @@
+\chapter{Kernel dan Penjadwalan CPU}\label{ch:b3:kernel-and-scheduling}
+
+Sebuah laptop menjalankan jauh lebih banyak proses daripada jumlah core prosesornya, dan setiap proses berperilaku seolah-olah ia memiliki prosesornya sendiri. Buku~2 memakai ilusi itu dari luar, lewat pemanggilan sistem. Bab ini membangunnya dari dalam: bagaimana kendali masuk ke \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} dan keluar lagi, bagaimana \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} menghentikan satu program dan melanjutkan program lain tepat di tempat ia berhenti, dan bagaimana ia memutuskan program mana yang berjalan berikutnya. \omterm{def:b3:kernel-and-scheduling:switch}{Pergantian konteks} ditulis dalam asembli RISC-V dan dihitung pada \code{rv}; keputusan penjadwalan dipelajari dengan simulator, dan kebijakan-kebijakan klasik dibandingkan, sebagian terbukti optimal atau adil.
+
+\begin{recall}
+Dalam Buku~2, proses adalah program yang berjalan dengan memorinya sendiri; ia meminta layanan dari sistem operasi dengan pemanggilan sistem, dan prosesor menjalankan kode sistem operasi dalam mode \omterm{def:b3:kernel-and-scheduling:kernel}{kernel}, tempat instruksi privileged diizinkan, lalu kembali ke mode pengguna.
+\end{recall}
+
+\section{Kernel}\label{sec:b3:kernel-and-scheduling:kernel}
+
+\begin{definition}[Kernel, kernel monolitik, mikrokernel]\label{def:b3:kernel-and-scheduling:kernel}
+\emph{kernel}\index{kernel} adalah bagian sistem operasi yang berjalan dalam mode kernel: hanya ia yang menyentuh perangkat, peta memori, dan keadaan privileged prosesor, dan setiap proses mencapainya melalui kernel. Sebuah \emph{kernel monolitik}\index{kernel monolitik} menjalankan semua layanannya (sistem berkas, driver perangkat, tumpukan jaringan, penjadwal) dalam mode kernel, dalam satu ruang alamat. Sebuah \emph{mikrokernel}\index{mikrokernel} hanya menyimpan di mode kernel apa yang memerlukan hak istimewa, yaitu ruang alamat, thread, dan pesan di antara keduanya, dan menjalankan layanan lain sebagai proses biasa yang saling bertukar pesan.
+\end{definition}
+
+Pertukarannya adalah kecepatan melawan isolasi. Pada \omterm{def:b3:kernel-and-scheduling:kernel}{kernel monolitik}, panggilan dari sistem berkas ke driver disk adalah pemanggilan fungsi; pada \omterm{def:b3:kernel-and-scheduling:kernel}{mikrokernel}, ia berupa dua pesan, masing-masing melintas masuk ke \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} dan keluar lagi. Sebagai gantinya, driver yang rusak pada \omterm{def:b3:kernel-and-scheduling:kernel}{mikrokernel} hanya membuat satu proses mogok, yang dapat dijalankan ulang, sedangkan pada \omterm{def:b3:kernel-and-scheduling:kernel}{kernel monolitik} ia dapat merusak apa saja. Antarmuka pemanggilan sistem sama di keduanya: sebuah tabel, diindeks dengan nomor yang diletakkan program dalam sebuah register, berisi fungsi-fungsi \omterm{def:b3:kernel-and-scheduling:kernel}{kernel}. \code{rv} memiliki tabel seperti itu (\code{Machine.ecalls}), dengan print, read, \code{sbrk}, dan exit.
+
+\section{Interupsi dan trap}\label{sec:b3:kernel-and-scheduling:traps}
+
+\begin{definition}[Interupsi, trap, eksepsi perangkat keras, vektor interupsi, interupsi pewaktu]\label{def:b3:kernel-and-scheduling:interrupt}
+Sebuah \emph{trap}\index{trap} adalah perpindahan kendali dari program yang berjalan ke \omterm{def:b3:kernel-and-scheduling:kernel}{kernel}, yang dilakukan oleh prosesor sendiri di tengah aliran instruksi. Ia disebabkan oleh instruksi yang sedang dieksekusi, sebuah \emph{eksepsi perangkat keras}\index{eksepsi perangkat keras} (instruksi ilegal, muatan dari alamat yang bermasalah, pemanggilan sistem), atau oleh peristiwa di luar program, sebuah \emph{interupsi}\index{interupsi} (sebuah perangkat memiliki data, sebuah pewaktu telah habis). \emph{Vektor interupsi}\index{vektor interupsi} adalah alamat, atau tabel alamat, yang dilompati prosesor ketika terjadi trap. Sebuah \emph{interupsi pewaktu}\index{interupsi pewaktu} adalah interupsi yang dimunculkan ketika sebuah clock mencapai nilai yang ditetapkan \omterm{def:b3:kernel-and-scheduling:kernel}{kernel}.
+\end{definition}
+
+Pada RISC-V, \omterm{def:b3:kernel-and-scheduling:interrupt}{trap} ke mode mesin menuliskan alamat instruksi yang diinterupsi, atau instruksi yang memicu eksepsi, ke dalam register \code{mepc}, dan kode penyebabnya ke \code{mcause}, yang bit tertingginya menyatakan apakah itu \omterm{def:b3:kernel-and-scheduling:interrupt}{interupsi}; prosesor kemudian melompat ke alamat yang dikonfigurasi di \code{mtvec}. Instruksi \code{mret} kembali ke alamat di \code{mepc}. % ledger: b3:rv-mepc, b3:rv-mcause, b3:rv-mtvec
+\omterm{def:b3:kernel-and-scheduling:interrupt}{Interupsi pewaktu} mesin menjadi tertunda ketika penghitung \code{mtime} yang berjalan bebas mencapai nilai \code{mtimecmp}, yang ditulis \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} untuk memilih tik berikutnya. % ledger: b3:rv-mtimecmp
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, x=10mm, y=10mm,
+  b/.style={draw, rounded corners=2pt, align=center, inner sep=3pt, minimum height=8mm}]
+  \draw[densely dashed, black!50] (-0.5, 0.9) -- (12.5, 0.9);
+  \node[anchor=west, font=\scriptsize, black!60] at (-0.5, 1.15) {mode pengguna};
+  \node[anchor=west, font=\scriptsize, black!60] at (-0.5, 0.6) {mode kernel};
+  \node[b, fill=omDef!10] (p) at (1.2, 2) {program\\berjalan};
+  \node[b, fill=omThm!12, font=\scriptsize] (hw) at (4.1, 2) {prosesor:\\\code{mepc} = pc\\\code{mcause} = penyebab\\pc = \code{mtvec}};
+  \node[b, fill=black!6] (save) at (4.1, -0.4) {simpan\\register};
+  \node[b, fill=black!6] (h) at (7, -0.4) {tangani: system call,\\kesalahan, perangkat, timer};
+  \node[b, fill=black!6] (rest) at (10, -0.4) {pulihkan\\register};
+  \node[b, fill=omDef!10, font=\scriptsize] (back) at (10, 2) {\code{mret}: pc = \code{mepc}\\(+4 setelah \code{ecall})};
+  \draw[->] (p) -- node[above, font=\scriptsize] {jebakan} (hw);
+  \draw[->] (hw) -- (save);
+  \draw[->] (save) -- (h);
+  \draw[->] (h) -- (rest);
+  \draw[->] (rest) -- (back);
+  \draw[->] (back.east) -- ++(1.2, 0) node[right, font=\scriptsize, align=left] {program yang sama,\\atau yang lain};
+\end{tikzpicture}
+\par\smallskip{\small Sebuah \omterm{def:b3:kernel-and-scheduling:interrupt}{trap}. Prosesor melakukan tiga hal sendiri, sekaligus dalam satu langkah: ia mencatat tempat program berada dan mengapa ia berhenti, lalu melompat ke titik masuk \omterm{def:b3:kernel-and-scheduling:kernel}{kernel}. \omterm{def:b3:kernel-and-scheduling:kernel}{Kernel} menyimpan register yang akan dipakai penangan, menangani peristiwa itu, memulihkan register (mungkin milik proses lain), lalu kembali. Untuk pemanggilan sistem, \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} menambahkan 4 pada alamat yang tersimpan, agar program dilanjutkan tepat setelah \code{ecall} itu.}
+\end{omfigure}
+
+\begin{definition}[Preemption, pergantian konteks, blok kontrol proses]\label{def:b3:kernel-and-scheduling:switch}
+\emph{preemption}\index{preemption} adalah \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} yang mengambil prosesor dari proses yang sedang berjalan dan tidak meminta melepaskannya. \emph{Pergantian konteks}\index{pergantian konteks} menyimpan keadaan proses yang berjalan (register dan program counter-nya) dan memuat keadaan tersimpan milik proses lain, yang kemudian dilanjutkan tepat di tempat ia berhenti. \emph{Blok kontrol proses}\index{blok kontrol proses} adalah catatan \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} tentang sebuah proses: keadaan tersimpannya, peta memorinya, berkas-berkas yang terbuka, dan informasi penjadwalannya.
+\end{definition}
+
+Tanpa pewaktu, program yang tidak pernah melakukan pemanggilan sistem dan tidak pernah mengalami kesalahan akan menguasai prosesor selamanya. Dengan pewaktu, \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} mendapatkan kembali kendali pada setiap tik, apa pun yang dilakukan program. \code{rv} tidak punya pewaktu, tetapi \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} yang ditulis dengan Python di sekelilingnya dapat menghitung instruksi dan mengambil alih kendali setiap 50 instruksi (lihat \cref{lst:b3:kernel-and-scheduling:timer}). Dua program yang dijalankan bergantian adalah perulangan yang tidak pernah melepaskan prosesor (\code{two_loops.S}).
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/timer.py}{1}{40}{\omterm{def:b3:kernel-and-scheduling:kernel}{Kernel} preemptif dalam Python di sekitar \code{rv}: satu \omterm{def:b3:kernel-and-scheduling:switch}{blok kontrol proses} untuk tiap program, pewaktu setiap 50 instruksi, dan \omterm{def:b3:kernel-and-scheduling:switch}{pergantian konteks} yang menyimpan dan memulihkan seluruh 32 register serta program counter.}\label{lst:b3:kernel-and-scheduling:timer}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/timer.txt}{Dua perulangan yang masing-masing mencetak hurufnya 12 kali, bergantian karena pewaktu: tidak ada satu pun instruksi dalam kedua program yang menyerahkan kendali ke yang lain.}\label{out:b3:kernel-and-scheduling:timer}
+
+\section{Pergantian konteks}\label{sec:b3:kernel-and-scheduling:switch}
+
+\omterm{def:b3:kernel-and-scheduling:switch}{Pergantian konteks} \omterm{def:b3:kernel-and-scheduling:kernel}{kernel}, seperti yang dilakukan \cref{lst:b3:kernel-and-scheduling:timer}, menyimpan semua register, karena program dihentikan di antara dua instruksi mana pun. Pergantian yang diminta program, dengan memanggil sebuah fungsi, memerlukan lebih sedikit: menurut konvensi pemanggilan, pemanggil sudah menyimpan apa pun yang ia butuhkan di antara register yang mungkin diubah oleh pemanggilan. Hanya register yang disimpan callee, yaitu \code{s0}--\code{s11} bersama \code{ra} dan \code{sp}, yang harus tetap utuh. % ledger: b3:rv-preserved
+Itulah pergantian yang berada di inti sebagian besar \omterm{def:b3:kernel-and-scheduling:kernel}{kernel}, yang dipanggil oleh kode \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} sendiri: entri \omterm{def:b3:kernel-and-scheduling:interrupt}{trap} menyimpan register program yang diinterupsi di tumpukan \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} milik proses itu, lalu pergantian hanya perlu berpindah dari satu tumpukan \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} ke tumpukan \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} lainnya.
+
+\begin{recall}
+Dalam konvensi pemanggilan RISC-V pada Buku~2, \code{a0}--\code{a7} membawa argumen dan hasil, \code{ra} return address dan \code{sp} stack pointer; sebuah fungsi boleh mengubah \code{t0}--\code{t6} dan \code{a0}--\code{a7}, dan harus membiarkan \code{s0}--\code{s11} dan \code{sp} seperti semula.
+\end{recall}
+
+\Cref{lst:b3:kernel-and-scheduling:coroutines} menjalankan dua koroutin, masing-masing di tumpuknya sendiri dan masing-masing menghitung di \code{s1}; \cref{lst:b3:kernel-and-scheduling:switch} adalah pergantian itu, 28 penyimpanan dan pemuatan serta sebuah \code{ret}. \code{ret} kembali ke alamat dalam \code{ra} yang \emph{sudah dimuat}: ke koroutin lain, tepat setelah pemanggilan yang dengannya ia menyerahkan prosesor.
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/switch.S}{30}{50}{Dua koroutin yang saling menyerahkan prosesor; masing-masing menghitung di \code{s1}.}\label{lst:b3:kernel-and-scheduling:coroutines}
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/switch.S}{62}{91}{Pergantian: simpan register yang disimpan callee, \code{ra} dan \code{sp} dari satu konteks, muat milik konteks lain, lalu kembali ke dalamnya.}\label{lst:b3:kernel-and-scheduling:switch}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=5mm, >=Stealth,
+  w/.style={draw, minimum width=22mm, minimum height=5mm, inner sep=0pt}]
+  \foreach \ctx/\x/\ra/\sp/\sone in {ctx\_a/0/dalam \texttt{loop\_a}/stack\_a/1, ctx\_b/4.6/\texttt{task\_b}/stack\_b/0} {
+    \node[font=\small] at (\x + 1.1, 1.2) {\texttt{\ctx}};
+    \node[w, anchor=west] at (\x, 0) {\ra};
+    \node[w, anchor=west] at (\x, -1) {\sp};
+    \node[w, anchor=west] at (\x, -2) {s0: 0};
+    \node[w, anchor=west] at (\x, -3) {s1: \sone};
+    \node[w, anchor=west] at (\x, -4) {s2 \dots s11};
+  }
+  \foreach \y/\f in {0/ra, -1/sp, -2/s0, -3/s1, -4/s2\dots} \node[anchor=east] at (-0.1, \y) {\f};
+  \draw[->, thick, omThm] (3.3, -1.5) -- node[above, font=\scriptsize] {simpan} (2.3, -1.5);
+  \draw[->, thick, omMeth] (3.5, -1.5) -- node[above, font=\scriptsize] {muat} (4.5, -1.5);
+  \node[draw, rounded corners, fill=omThm!8, align=center] at (3.4, -5.8) {\code{switch(ctx_a, ctx_b)}\\selama A berjalan};
+\end{tikzpicture}
+\par\smallskip{\small Pergantian pertama dari A ke B dalam \cref{lst:b3:kernel-and-scheduling:coroutines}. Register A disimpan ke \code{ctx_a}: \code{ra}-nya adalah instruksi setelah pemanggilannya ke \code{switch}, \code{s1}-nya bernilai 1. Konteks B disiapkan oleh \code{main}: \code{ra} = \code{task_b}, \code{sp} = puncak tumpukan B, sisanya 0. Maka \code{ret} di akhir pergantian memulai B.}
+\end{omfigure}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/switch_count.txt}{Koroutin bergiliran. Masing-masing dari 8 pergantian menjalankan 29 instruksi, 14 penyimpanan dan 14 pemuatan: 112 pemuatan dari seluruh eksekusi berada di dalam pergantian.}\label{out:b3:kernel-and-scheduling:switchcount}
+
+Dari 371 instruksi dalam eksekusi itu, 232 berada di dalam 8 pergantian. Pergantian \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} sungguhan juga mengubah peta memori ketika kedua proses berbeda, dan biaya tidak langsungnya jauh lebih besar daripada instruksinya, karena cache dan terjemahan alamat milik proses lama tidak berguna bagi proses baru: bab~\ref{ch:b3:virtual-memory} membahasnya kembali. Pustaka C menawarkan mekanisme yang sama kepada program sebagai \code{ucontext}: \code{getcontext} menangkap konteks saat ini, \code{makecontext} menyiapkan konteks yang akan menjalankan sebuah fungsi pada tumpukan tertentu, dan \code{swapcontext} menyimpan satu konteks dan melanjutkan yang lain (lihat \cref{lst:b3:kernel-and-scheduling:ucontext}). POSIX menandai fungsi-fungsi ini usang pada 2004 dan kemudian menghapusnya, dengan menyarankan thread sebagai gantinya; pustaka GNU C masih menyediakannya. % ledger: b3:ucontext-obsolescent, b3:ucontext-removed
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/ucontext_switch.c}{9}{41}{Permainan ping-pong yang sama dengan \code{ucontext}. Ketika \code{task_a} kembali, konteks di \code{uc_link}, milik \code{main}, dilanjutkan.}\label{lst:b3:kernel-and-scheduling:ucontext}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/ucontext_switch.txt}{Permainan ping-pong dalam C.}\label{out:b3:kernel-and-scheduling:ucontext}
+
+\section{Kebijakan penjadwalan}\label{sec:b3:kernel-and-scheduling:policies}
+
+\begin{definition}[Waktu perputaran, waktu tunggu, dan waktu respons]\label{def:b3:kernel-and-scheduling:metrics}
+Untuk pekerjaan yang tiba pada waktu $a$, membutuhkan $b$ satuan waktu prosesor (\emph{burst}-nya), pertama kali berjalan pada waktu $f$ dan selesai pada waktu $c$: \emph{waktu perputaran}\index{waktu perputaran} adalah $c - a$, \emph{waktu tunggu}\index{waktu tunggu} adalah $c - a - b$, yaitu waktu ia siap tetapi tidak berjalan, dan \emph{waktu respons}\index{waktu respons} adalah $f - a$.
+\end{definition}
+
+\begin{definition}[Kebijakan penjadwalan]\label{def:b3:kernel-and-scheduling:policies}
+\emph{Kebijakan penjadwalan}\index{kebijakan penjadwalan} memilih pekerjaan siap mana yang berjalan berikutnya, dan berapa lama. \emph{First come first served}\index{first come first served} menjalankan pekerjaan sampai selesai menurut urutan kedatangannya. \emph{Shortest job first}\index{shortest job first} menjalankan sampai selesai pekerjaan siap dengan burst terkecil. \emph{Shortest remaining time first}\index{shortest remaining time first} adalah bentuk preemptifnya: setiap kali sebuah pekerjaan tiba, pekerjaan dengan sisa kerja paling sedikit berjalan. \emph{Round robin} menjalankan pekerjaan siap secara bergiliran, masing-masing paling lama sebuah \emph{irisan waktu}\index{irisan waktu} $q$, yaitu \emph{kuantum}, lalu menempatkannya di belakang antrean.
+\end{definition}
+
+\code{sched.py} mensimulasikannya (lihat \cref{lst:b3:kernel-and-scheduling:sim}): waktu maju dari satu keputusan ke keputusan berikutnya, pekerjaan yang tiba selama sebuah giliran masuk ke antrean sebelum pekerjaan yang tadi berjalan, dan pergantian pekerjaan dapat memakan \code{switch} satuan waktu.
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/sched.py}{38}{75}{Simulator. Kebijakannya adalah fungsi \code{pick}, ditambah sebuah kuantum dan apakah kedatangan melakukan \omterm{def:b3:kernel-and-scheduling:switch}{preemption}.}\label{lst:b3:kernel-and-scheduling:sim}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/fcfs_sjf.txt}{Lima pekerjaan, A sampai E, tiba pada waktu 0, 1, 2, 3, 6 dengan burst 8, 4, 9, 5, 2, di bawah empat kebijakan: rata-rata, lalu setiap linimasa dalam bentuk \code{job[start,end)}.}\label{out:b3:kernel-and-scheduling:policies}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=4.2mm, y=6mm]
+  \tikzset{seg/.style={draw, minimum height=5mm, inner sep=0pt, anchor=south west}}
+  \newcommand{\row}[3]{% y, label, list of start/end/name
+    \node[anchor=east] at (-0.4, #1 + 0.4) {#2};
+    \foreach \s/\e/\n in {#3} {
+      \pgfmathsetmacro{\w}{(\e - \s) * 4.2}
+      \node[seg, minimum width=\w mm, fill=black!6] at (\s, #1) {\n};
+    }}
+  \row{3}{FCFS}{0/8/A, 8/12/B, 12/21/C, 21/26/D, 26/28/E}
+  \row{2}{SJF}{0/8/A, 8/10/E, 10/14/B, 14/19/D, 19/28/C}
+  \row{1}{SRTF}{0/1/A, 1/5/B, 5/6/D, 6/8/E, 8/12/D, 12/19/A, 19/28/C}
+  \row{0}{RR $q = 3$}{0/3/A, 3/6/B, 6/9/C, 9/12/D, 12/15/A, 15/17/E, 17/18/B, 18/21/C, 21/23/D, 23/25/A, 25/28/C}
+  \foreach \t in {0, 4, ..., 28} {
+    \draw (\t, -0.2) -- (\t, -0.35);
+    \node[below] at (\t, -0.3) {\t};
+  }
+\end{tikzpicture}
+\par\smallskip{\small Linimasa dalam \cref{out:b3:kernel-and-scheduling:policies}. \omterm{def:b3:kernel-and-scheduling:policies}{Shortest job first} mendahulukan E, yang paling pendek, sebelum B, D dan C; \omterm{def:b3:kernel-and-scheduling:policies}{shortest remaining time first} juga menginterupsi A pada waktu 1, dan D pada waktu 6. Round robin memberi setiap pekerjaan prosesor dalam 9 satuan waktu sejak kedatangannya, dengan harga selesai lebih lambat untuk A, B dan C dibandingkan \omterm{def:b3:kernel-and-scheduling:policies}{first come first served}.}
+\end{omfigure}
+
+\omterm{def:b3:kernel-and-scheduling:policies}{Shortest remaining time first} memberi rata-rata terbaik, dan round robin memberi \omterm{def:b3:kernel-and-scheduling:metrics}{waktu perputaran} terburuk tetapi \omterm{def:b3:kernel-and-scheduling:metrics}{waktu respons} yang mendekati yang terbaik. Sebuah kebijakan adalah pilihan tentang apa yang dioptimalkan. Untuk \omterm{def:b3:kernel-and-scheduling:metrics}{waktu tunggu}, ketika semua pekerjaan hadir sekaligus, \omterm{def:b3:kernel-and-scheduling:policies}{shortest job first} adalah urutan terbaik yang mungkin.
+
+\begin{recall}
+Buku kelas~1 membuktikan bahwa algoritma greedy optimal dengan argumen pertukaran: ambil solusi optimal yang berbeda dari solusi greedy, tukar dua elemen agar ia lebih dekat ke solusi greedy, lalu tunjukkan bahwa pertukaran itu tidak membuatnya lebih buruk.
+\end{recall}
+
+\begin{theorem}[Shortest job first adalah optimal]\label{thm:b3:kernel-and-scheduling:sjf}
+Untuk pekerjaan yang semuanya hadir pada waktu 0, menjalankannya sampai selesai dalam urutan burst yang menaik meminimalkan rata-rata \omterm{def:b3:kernel-and-scheduling:metrics}{waktu tunggu} di antara semua urutan.
+\end{theorem}
+
+\begin{proof}
+Dalam urutan $b_1, b_2, \dots, b_n$, pekerjaan ke-$k$ menunggu $b_1 + \dots + b_{k-1}$, sehingga total \omterm{def:b3:kernel-and-scheduling:metrics}{waktu tunggunya} adalah $\sum_{k} (n - k)\, b_k$: pekerjaan di posisi $k$ menunda $n - k$ pekerjaan sesudahnya. Ambil sebuah urutan yang memuat dua tetangga yang tidak berurutan, $b_k > b_{k+1}$. Menukar keduanya mengubah total sebesar $(n - k) b_{k+1} + (n - k - 1) b_k - (n - k) b_k - (n - k - 1) b_{k+1} = b_{k+1} - b_k < 0$. Jadi, urutan optimal tidak memiliki pasangan seperti itu: ia terurut. Membagi prosesor di antara pekerjaan juga tidak membantu, sebab hal itu hanya menunda pekerjaan yang akan selesai lebih dulu.
+\end{proof}
+
+\code{test_sched.py} memeriksa teorema itu terhadap setiap urutan pada 200 kumpulan pekerjaan acak. Dengan kedatangan pada waktu yang berbeda, \omterm{def:b3:kernel-and-scheduling:policies}{shortest remaining time first} adalah padanannya yang preemptif, dan \cref{out:b3:kernel-and-scheduling:policies} menunjukkan keunggulannya. Keduanya memerlukan burst di muka, yang tidak diketahui \omterm{def:b3:kernel-and-scheduling:kernel}{kernel}; \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} hanya dapat membuat taksiran burst berikutnya setiap proses dari burst masa lalunya, misalnya dengan rata-rata eksponensial. Keduanya juga dapat membuat pekerjaan panjang kelaparan selama pekerjaan pendek terus berdatangan (latihan~\ref{exo:b3:kernel-and-scheduling:12}). Round robin tidak dapat membuat siapa pun kelaparan, dan membatasi \omterm{def:b3:kernel-and-scheduling:metrics}{waktu respons}.
+
+\begin{theorem}[Waktu respons round robin]\label{thm:b3:kernel-and-scheduling:rr}
+Dengan $n$ pekerjaan siap pada waktu 0, kuantum $q$, dan tanpa biaya pergantian, setiap pekerjaan pertama kali berjalan paling lambat pada waktu $(n - 1)q$.
+\end{theorem}
+
+Buktinya ada di latihan~\ref{exo:b3:kernel-and-scheduling:8}. Kuantum menukar respons dengan throughput: setiap pergantian memakan waktu, dan soal akhir pekan mengukur seberapa besar biayanya.
+
+\begin{definition}[Antrean umpan balik multitingkat]\label{def:b3:kernel-and-scheduling:mlfq}
+Sebuah \emph{multilevel feedback queue}\index{multilevel feedback queue} menyimpan beberapa antrean round robin dengan prioritas yang menurun, dengan kuantum yang lebih panjang di bagian bawah. Pekerjaan baru masuk ke antrean paling atas; pekerjaan yang menghabiskan seluruh kuantumnya turun satu tingkat; pekerjaan yang melepaskan prosesor sebelum kuantumnya habis, untuk menunggu masukan, mempertahankan tingkatnya. Antrean tertinggi yang tidak kosong dijalankan, dan pekerjaan yang tiba di antrean yang lebih tinggi melakukan \omterm{def:b3:kernel-and-scheduling:switch}{preemption} terhadap pekerjaan di antrean yang lebih rendah.
+\end{definition}
+
+Kebijakan ini belajar hal-hal yang tidak dapat diberitahukan kepadanya: pekerjaan yang terus menghitung menyingkapkan dirinya sebagai pekerjaan panjang dan turun, sedangkan pekerjaan interaktif, yang menghitung sebentar di antara masukan, tetap di atas dan merespons seketika (\cref{out:b3:kernel-and-scheduling:mlfq}). Dua kelemahan hanya dijelaskan dengan kata-kata, tidak disimulasikan: banyak pekerjaan interaktif dapat membuat antrean terbawah kelaparan, obatnya ialah memindahkan setiap pekerjaan kembali ke atas sesekali; dan pekerjaan yang melepaskan prosesor tepat sebelum kuantumnya habis akan tetap di atas selamanya, kecuali penjadwal menghitung waktu prosesor yang dipakai pada suatu tingkat, bukan per giliran.
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/mlfq.py}{13}{42}{Tiga tingkat, kuantum 2, 4 dan 8, disimulasikan satu satuan waktu setiap kali.}\label{lst:b3:kernel-and-scheduling:mlfq}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/mlfq.txt}{Sebuah komputasi panjang, \code{render}, dan sebuah editor, \code{edit}, yang membutuhkan satu satuan waktu setelah setiap penekanan tombol. \code{render} turun ke tingkat terbawah dalam dua giliran; \code{edit} tetap di atas dan, setelah penekanan tombol pertama, berjalan seketika.}\label{out:b3:kernel-and-scheduling:mlfq}
+
+\begin{definition}[Penjadwalan fair-share: lottery dan stride]\label{def:b3:kernel-and-scheduling:share}
+\emph{Penjadwalan fair-share}\index{penjadwalan fair-share} memberi setiap klien bagian prosesor yang sebanding dengan jumlah tiket yang dimilikinya. \emph{Penjadwalan lottery}\index{penjadwalan lottery} mengundi satu tiket secara acak pada setiap kuantum, dan pemegangnya yang berjalan. \emph{Penjadwalan stride}\index{penjadwalan stride} memberi setiap klien sebuah \emph{stride}, yaitu konstanta besar dibagi jumlah tiketnya, dan sebuah \emph{pass}, yang mulanya sama dengan stride-nya; pada setiap kuantum, klien dengan pass terkecil berjalan dan pass-nya bertambah sebesar stride-nya.
+\end{definition}
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/stride.py}{11}{27}{Penjadwal lottery dan penjadwal stride untuk tiga klien yang sama.}\label{lst:b3:kernel-and-scheduling:stride}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/stride.txt}{Kuantum yang diterima A, B dan C, yang memegang 100, 50 dan 250 tiket. Lottery tepat secara rata-rata; stride berada dalam satu kuantum pada setiap checkpoint.}\label{out:b3:kernel-and-scheduling:stride}
+
+\begin{theorem}[Penjadwalan stride hampir tepat]\label{thm:b3:kernel-and-scheduling:stride}
+Misalkan $k$ klien memegang $t_1, \dots, t_k$ tiket, $T = \sum_i t_i$, dengan stride eksak $s_i = L/t_i$ dan pass awal $s_i$. Setelah $N$ kuantum, klien $i$ telah menerima $n_i$ kuantum dengan
+\[ -1 < n_i - N\frac{t_i}{T} \le (k - 1)\frac{t_i}{T}. \]
+Secara khusus, galatnya kurang dari satu kuantum untuk dua klien, dan kurang dari $k - 1$ untuk berapa pun jumlah klien.
+\end{theorem}
+
+Buktinya ada di latihan~\ref{exo:b3:kernel-and-scheduling:10}. Galat lottery setelah $t$ kuantum tumbuh seperti $\sqrt{t}$: galat terbesarnya dalam 1\,000 kuantum adalah 27.6 kuantum, sedangkan penjadwal stride 0.88 kuantum.
+
+\begin{definition}[Penjadwalan real-time, tenggat waktu, rate-monotonic, earliest deadline first]\label{def:b3:kernel-and-scheduling:realtime}
+\emph{Penjadwalan real-time}\index{penjadwalan real-time} harus menyelesaikan setiap pekerjaan sebelum \emph{tenggat waktu}\index{tenggat waktu}, yaitu waktu yang ditetapkan di muka. Sebuah tugas periodik $i$ melepaskan sebuah pekerjaan setiap $T_i$ satuan waktu, membutuhkan $C_i$ satuan waktu, dan harus selesai sebelum pelepasan berikutnya. \emph{Penjadwalan rate-monotonic}\index{penjadwalan rate-monotonic} memberi setiap tugas prioritas tetap, yang lebih tinggi untuk periode yang lebih pendek. \emph{Earliest deadline first}\index{earliest deadline first} menjalankan, pada setiap saat, pekerjaan siap yang tenggat waktunya paling dekat.
+\end{definition}
+
+Dua hasil Liu dan Layland dinyatakan di sini, dengan utilisasi $U = \sum_i C_i / T_i$, yaitu bagian prosesor yang dibutuhkan oleh tugas-tugas itu. \omterm{def:b3:kernel-and-scheduling:realtime}{Penjadwalan rate-monotonic} memenuhi setiap \omterm{def:b3:kernel-and-scheduling:realtime}{tenggat waktu} jika $U \le n(2^{1/n} - 1)$ untuk $n$ tugas, batas yang menurun mendekati $\ln 2 \approx 0.69$; \omterm{def:b3:kernel-and-scheduling:realtime}{earliest deadline first} memenuhi setiap \omterm{def:b3:kernel-and-scheduling:realtime}{tenggat waktu} kapan pun $U \le 1$, yang tidak dapat diperbaiki oleh kebijakan mana pun. % ledger: b3:liu-layland-1973
+Latihan~\ref{exo:b3:kernel-and-scheduling:11} membuktikan batas pertama untuk dua tugas.
+
+\begin{history}[Penjadwal]
+Fernando Corbató, Marjorie Merwin-Daggett dan Robert Daley memaparkan sebuah sistem time-sharing eksperimental pada Mei 1962. % ledger: b3:corbato-1962
+C.~L.~Liu dan James Layland menerbitkan algoritma penjadwalan mereka untuk multiprogramming hard-real-time pada Januari 1973. % ledger: b3:liu-layland-1973
+Carl Waldspurger dan William Weihl mengajukan \omterm{def:b3:kernel-and-scheduling:share}{penjadwalan lottery} pada 1994. % ledger: b3:waldspurger-weihl-1994
+\end{history}
+
+\section{Latihan}\label{sec:b3:kernel-and-scheduling:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:1}
+Gambarkan linimasa round robin dengan $q = 2$ untuk P (tiba pada 0, burst 5), Q (1, 3) dan R (2, 1). Pada waktu berapa setiap pekerjaan selesai?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:2}
+Tentukan rata-rata \omterm{def:b3:kernel-and-scheduling:metrics}{waktu tunggu} menurut \omterm{def:b3:kernel-and-scheduling:policies}{first come first served} dalam urutan tersebut, dan menurut \omterm{def:b3:kernel-and-scheduling:policies}{shortest job first}. Empat pekerjaan yang hadir pada waktu 0 memiliki burst 6, 2, 8 dan 3.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:3}
+Manakah di antara ini yang menyerahkan kendali ke \omterm{def:b3:kernel-and-scheduling:kernel}{kernel} RISC-V melalui \omterm{def:b3:kernel-and-scheduling:interrupt}{trap}, dan apa jenisnya: sebuah \code{ecall}; pembagian integer dengan nol; pemuatan dari alamat 0; pewaktu mencapai \code{mtimecmp}; sebuah tombol ditekan; sebuah instruksi ilegal; sebuah \code{ret}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:kernel-and-scheduling:4}
+Pada \code{switch.S}, \code{main} beralih ke \code{ctx_b} alih-alih \code{ctx_a}. Prediksikan keluarannya.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:5}
+\code{switch_bug.S} adalah \code{switch.S} dengan rutin switch yang tidak menyimpan maupun memuat \code{s1}. Program itu hanya mencetak dua baris. Jelaskan keduanya, dan mengapa program kemudian berhenti secara normal.
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/switch_bug.txt}{Rutin switch tanpa \code{s1}.}\label{out:b3:kernel-and-scheduling:switchbug}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:6}
+Tulis penjadwalan prioritas non-preemptive dengan aging: angka yang lebih kecil dijalankan lebih dulu, dan prioritas sebuah pekerjaan naik 1 untuk setiap \code{age} satuan waktu yang telah ditunggunya. Uji dengan sebuah pekerjaan berprioritas rendah berdurasi 3 satuan pada waktu 0 dan sepuluh pekerjaan berprioritas tinggi, masing-masing 3 satuan, yang tiba setiap 3 satuan: tanpa aging, kapan pekerjaan yang rendah itu selesai?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:7}
+Tunjukkan bahwa rasio rata-rata \omterm{def:b3:kernel-and-scheduling:metrics}{waktu tunggu} di bawah \omterm{def:b3:kernel-and-scheduling:policies}{first come first served} terhadap rata-rata \omterm{def:b3:kernel-and-scheduling:metrics}{waktu tunggu} di bawah \omterm{def:b3:kernel-and-scheduling:policies}{shortest job first}, untuk pekerjaan yang semuanya hadir pada waktu 0, dapat dibuat sebesar yang kamu mau.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:8}
+Buktikan \cref{thm:b3:kernel-and-scheduling:rr}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:kernel-and-scheduling:9}
+Dari \cref{lst:b3:kernel-and-scheduling:switch}, hitung instruksi yang dijalankan oleh satu switch, termasuk yang menyiapkan dan melakukan pemanggilan, lalu periksa totalnya terhadap \cref{out:b3:kernel-and-scheduling:switchcount}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:kernel-and-scheduling:10}
+Buktikan \cref{thm:b3:kernel-and-scheduling:stride}. (Tunjukkan dulu bahwa pass selalu berada dalam satu stride dari pass terkecil.) Periksa batasnya terhadap \cref{out:b3:kernel-and-scheduling:stride}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:kernel-and-scheduling:11}
+Dua tugas periodik dengan periode $T_1 < T_2$ dijalankan di bawah \omterm{def:b3:kernel-and-scheduling:realtime}{penjadwalan rate-monotonic}. Buktikan bahwa setiap \omterm{def:b3:kernel-and-scheduling:realtime}{tenggat waktu} terpenuhi ketika $C_1/T_1 + C_2/T_2 \le 2(\sqrt{2} - 1) \approx 0.828$.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:kernel-and-scheduling:12}
+Bangun beban kerja tempat \omterm{def:b3:kernel-and-scheduling:policies}{shortest remaining time first} membuat sebuah pekerjaan berdurasi 20 satuan menunggu selama yang kamu mau, lalu perbaiki dengan aging: kuncinya menjadi sisa kerja dikurangi \omterm{def:b3:kernel-and-scheduling:metrics}{waktu tunggu} dibagi \code{age}. Berapa lama pekerjaan panjang itu selesai dengan 100 pekerjaan pendek berdurasi 2 satuan, dengan dan tanpa aging, $\mathit{age} = 2$?
+\end{exercise}
+
+\section{Soal akhir pekan}\label{sec:b3:kernel-and-scheduling:problem}
+
+\begin{problem}[{Soal akhir pekan --- Antrean toko cetak}]\label{pb:b3:kernel-and-scheduling:1}
+Toko cetak di kota itu memiliki satu mesin dan sebuah antrean. Enam puluh pekerjaan tiba secara acak, rata-rata satu setiap 45 satuan waktu; empat dari lima berukuran kecil (2 sampai 12 satuan), satu dari lima panjang (40 sampai 120). Setiap switch dari satu pekerjaan ke pekerjaan lain memakan $s = 1$ satuan. \Cref{out:b3:kernel-and-scheduling:pb} menjalankan \omterm{def:b3:kernel-and-scheduling:policies}{first come first served}, \omterm{def:b3:kernel-and-scheduling:policies}{shortest job first}, dan round robin untuk setiap kuantum dari 1 sampai 20; gambar di bawahnya memplot rata-ratanya.
+
+\omcode{code/bachelor-3/10-kernel-and-scheduling/listings/rr_quantum.py}{1}{29}{Beban kerja toko cetak dan sapuan atas kuantum.}\label{lst:b3:kernel-and-scheduling:pb}
+
+\omoutput{code/bachelor-3/10-kernel-and-scheduling/outputs/rr_quantum.txt}{Rata-rata untuk setiap kebijakan; untuk round robin, jumlah switch, pecahan waktu sibuk mesin yang dihabiskan untuk switch, model $s/(q + s)$, dan beban setelah switch diperhitungkan.}\label{out:b3:kernel-and-scheduling:pb}
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.8\linewidth, height=5.6cm, ymode=log, xmin=0.5, xmax=20.5,
+      xlabel={kuantum $q$}, ylabel={satuan waktu}, legend pos=north east, legend cell align=left,
+      ytick={5, 10, 20, 50, 100, 200, 400}, yticklabels={5, 10, 20, 50, 100, 200, 400}]
+    \addplot[omThm, thick, mark=*, mark size=1.2pt] table[x=q, y=turnaround]
+      {code/bachelor-3/10-kernel-and-scheduling/figures/quantum.dat};
+    \addlegendentry{RR waktu perputaran}
+    \addplot[omDef, thick, mark=square*, mark size=1.2pt] table[x=q, y=response]
+      {code/bachelor-3/10-kernel-and-scheduling/figures/quantum.dat};
+    \addlegendentry{RR waktu respons}
+    \addplot[black!60, dashed, domain=0.5:20.5] {51.6};
+    \addlegendentry{FCFS waktu perputaran}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Round robin pada pekerjaan toko cetak, dalam skala logaritmik. Di bawah $q = 3$ switch memakan seperempat mesin atau lebih dan \omterm{def:b3:kernel-and-scheduling:metrics}{waktu perputaran} meledak; dari $q = 9$ sampai 20 nilainya datar, di bawah \omterm{def:b3:kernel-and-scheduling:policies}{first come first served}; \omterm{def:b3:kernel-and-scheduling:metrics}{waktu respons} paling kecil di sekitar $q = 5$ dan tumbuh, tidak merata, di luar titik itu.}
+\end{omfigure}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian I --- Tanpa preemption.}
+\begin{enumerate}
+\item Berapa beban mesin, yaitu pecahan waktu mesin sibuk tanpa switch? Mengapa beban harus tetap di bawah 1?
+\item \omterm{def:b3:kernel-and-scheduling:policies}{First come first served} memberi rata-rata \omterm{def:b3:kernel-and-scheduling:metrics}{waktu perputaran} 51.6 satuan. Mengapa rata-rata \omterm{def:b3:kernel-and-scheduling:metrics}{waktu respons}, 20.7, begitu besar padahal sebagian besar pekerjaan berukuran kecil?
+\item Mengapa \omterm{def:b3:kernel-and-scheduling:policies}{shortest job first} memperbaiki kedua rata-rata itu, dan sebesar berapa?
+\item Mengapa \omterm{def:b3:kernel-and-scheduling:policies}{shortest job first} tidak adil bagi pekerjaan panjang? Berikan situasi ketika sebuah pekerjaan panjang menunggu paling lama.
+\item Di bawah \omterm{def:b3:kernel-and-scheduling:policies}{first come first served}, paling banyak berapa switch yang terjadi? Berapa pecahan waktu sibuk yang dihabiskan oleh switch itu?
+\item Pelanggan dengan pekerjaan 3 satuan peduli pada apa: \omterm{def:b3:kernel-and-scheduling:metrics}{waktu perputaran} atau \omterm{def:b3:kernel-and-scheduling:metrics}{waktu respons}? Bagaimana dengan toko?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian II --- Round robin dengan biaya switch.}
+\begin{enumerate}[resume]
+\item Jika setiap giliran memakai satu kuantum penuh, tunjukkan bahwa pecahan waktu sibuk yang dihabiskan untuk switch adalah $s/(q + s)$.
+\item Mengapa overhead terukur berada di bawah $s/(q + s)$ untuk setiap $q \ge 2$?
+\item Dengan beban $\rho$ dan setiap giliran memakai satu kuantum penuh, tunjukkan bahwa beban mesin setelah switch diperhitungkan adalah $\rho (q + s)/q$. Untuk $q$ yang mana beban itu di bawah 1 di sini?
+\item Jelaskan \omterm{def:b3:kernel-and-scheduling:metrics}{waktu perputaran} 402.7 pada $q = 1$ dari kolom terakhir.
+\item Mengapa \omterm{def:b3:kernel-and-scheduling:metrics}{waktu respons} round robin tumbuh seiring $q$? Menuju nilai berapa \omterm{def:b3:kernel-and-scheduling:metrics}{waktu respons} itu cenderung ketika $q$ membesar?
+\item Round robin menjadi seperti apa ketika $q$ melampaui setiap burst?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian III --- Terukur.}
+\begin{enumerate}[resume]
+\item Baca kuantum $q^*$ yang memberikan rata-rata \omterm{def:b3:kernel-and-scheduling:metrics}{waktu perputaran} terkecil, beserta nilainya. Berapa selisihnya dari \omterm{def:b3:kernel-and-scheduling:policies}{first come first served} dan \omterm{def:b3:kernel-and-scheduling:policies}{shortest job first}?
+\item Pada \omterm{def:b3:lexical-analysis:scanner}{rentang} $q$ yang mana \omterm{def:b3:kernel-and-scheduling:metrics}{waktu perputarannya} berada dalam 3~\% dari nilai minimumnya?
+\item Bandingkan overhead pada $q = 2$ dengan model, dan jelaskan kesesuaiannya.
+\item Pada $q = 5$, overhead-nya 8.2~\%, sekitar setengah dari 16.7~\% model. Berapa switch yang dibutuhkan jika kuantum penuh, dibandingkan dengan 166 yang terukur, dan mengapa jumlahnya lebih sedikit?
+\item Mengapa \omterm{def:b3:kernel-and-scheduling:metrics}{waktu respons} pada $q = 1$ (11.9) lebih besar daripada pada $q = 5$ (3.4), padahal kuantum yang lebih pendek seharusnya memberi giliran pertama yang lebih cepat?
+\item Hitung switch pada $q = 20$: mengapa jumlahnya dekat dengan jumlah giliran yang dibutuhkan \omterm{def:b3:kernel-and-scheduling:policies}{first come first served}?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian IV --- Memilih kuantum.}
+\begin{enumerate}[resume]
+\item Sebuah aturan praktis menetapkan kuantum agar sebagian besar pekerjaan selesai dalam satu kuantum. Untuk $q$ yang mana aturan itu menyarankan di sini, dan seberapa baik hasilnya?
+\item Jika biaya switch menjadi dua kali lipat, yaitu $s = 2$, kuantum yang mana yang akan membuat mesin overload?
+\item Apa yang akan berubah jika pekerjaan kecil itu interaktif, yang membutuhkan respons pertama yang cepat?
+\item Mengapa \omterm{def:b3:kernel-and-scheduling:mlfq}{multilevel feedback queue} cocok untuk toko ini?
+\item Sebuah pekerjaan panjang berdurasi 120 satuan tiba di toko yang kosong pada $q = 17$. Berapa switch yang ditimbulkannya jika tidak ada pekerjaan lain yang datang?
+\item Simpulkan: kuantum mana yang kamu pilih, berapa biayanya dalam switch, dan apa keuntungannya dibandingkan \omterm{def:b3:kernel-and-scheduling:policies}{first come first served}?
+\end{enumerate}
+\end{problem}

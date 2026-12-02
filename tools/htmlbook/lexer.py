@@ -49,7 +49,12 @@ LIST_ENVS = ("itemize", "enumerate")
 # Quant-book boxes (styles/onequant.sty) -> number of mandatory arguments:
 # dated{YYYY-MM}{title}, strategyfile{title}, predictorcard{title}.
 QUANT_BOXES = {"dated": 2, "strategyfile": 1, "predictorcard": 1,
-               "tutorial": 0, "build": 0}
+               "tutorial": 0, "build": 0,
+               # AI books (styles/oneai.sty): paperfile{title},
+               # failure{crashes|hangs|nolearn|wrong}{title}
+               "paperfile": 1, "failure": 2}
+# The four failure markers of the AI books, in print order.
+FAILURE_MARKERS = ("crashes", "hangs", "nolearn", "wrong")
 # Chemistry- and Earth-book asides (styles/onechemistry.sty, oneearth.sty),
 # unnumbered: recall (no argument), inthefield/inthelab/history ([optional
 # title]), safety ({GHS pictograms} in chemistry, no argument in Earth).
@@ -137,6 +142,10 @@ def drop_print_tweaks(text):
                   r"\{[^{}]*\}%?", "", text)
     # (\needspace{4\baselineskip}, \Needspace*{…}: keep-together hints)
     text = re.sub(r"\\[Nn]eedspace\*?\{[^{}]*\}", "", text)
+    # (AI books: \frenchspacing in a table figure, the [t] of a tabular
+    # set in a list item — print spacing and alignment only)
+    text = re.sub(r"\\frenchspacing\b", "", text)
+    text = re.sub(r"\\begin\{tabular\}\[[tcb]\]\{", r"\\begin{tabular}{", text)
     text = re.sub(r"\{\\sisetup\{range-phrase=\{\\text\{--\}\}\}"
                   r"(\\\[.*?\\\])\}", r"\1", text, flags=re.S)
     return re.sub(r"\\qty\{([^{}]*)\}(?!\s*\{)", r"\1", text)
@@ -207,6 +216,9 @@ QUANT_SYMBOLS = {
     # Earth books
     "textquoteleft": "\u2018", "textquoteright": "\u2019",
     "textcopyright": "\u00a9", "textbackslash": "\\",
+    # AI books
+    "texttrademark": "\u2122", "textregistered": "\u00ae", "S": "\u00a7",
+    "L": "\u0141", "l": "\u0142",
 }
 # An italic aside group: {\small\itshape\color{omIq} ...}
 ITSHAPE_GROUP = re.compile(r"\{\s*(?:\\(?:small|footnotesize)\s*)?\\itshape\b")
@@ -296,6 +308,26 @@ def find_env_end(cur, name):
     cur.err(f"missing \\end{{{name}}}")
 
 
+VERB_RE = re.compile(r"\\verb([^a-zA-Z\s*])(.*?)\1")
+
+
+def verb_to_code(text):
+    """\\verb|…| (AI books: regular expressions in prose) read as \\code{…},
+    whose argument is already taken as written everywhere ($, & and
+    backslashes are characters). Its braces must balance."""
+    def repl(m):
+        body = m.group(2)
+        depth = 0
+        for ch in body:
+            depth += {"{": 1, "}": -1}.get(ch, 0)
+            if depth < 0:
+                break
+        if depth:
+            raise ParseError(f"\\verb with unbalanced braces: {m.group(0)!r}")
+        return "\\code{" + body + "}"
+    return VERB_RE.sub(repl, text)
+
+
 def _verbatim_group_end(s, i):
     """Index just past the balanced {...} group opening at s[i] (the
     argument of \\code, read without interpreting what is inside)."""
@@ -365,13 +397,14 @@ def column_alignments(colspec, filename):
     """tabular colspec -> one of "l"/"c"/"r" per column: p{}/m{}/b{}/X
     columns are left-aligned text; @{} >{} <{} and | are layout only;
     *{n}{spec} repeats."""
-    spec = colspec
+    # layout-only groups first, so a repeat holds at most p{width}
+    # (AI books: *{5}{>{\raggedright\arraybackslash}p{2.35cm}})
+    spec = re.sub(r"[@<>!]\{(?:[^{}]|\{[^{}]*\})*\}|\|", "", colspec)
     while True:
-        m = re.search(r"\*\{(\d+)\}\{([^{}]*)\}", spec)
+        m = re.search(r"\*\{(\d+)\}\{((?:[^{}]|\{[^{}]*\})*)\}", spec)
         if not m:
             break
         spec = spec[:m.start()] + m.group(2) * int(m.group(1)) + spec[m.end():]
-    spec = re.sub(r"[@<>!]\{(?:[^{}]|\{[^{}]*\})*\}|\|", "", spec)
     spec = re.sub(r"[pmb]\{(?:[^{}]|\{[^{}]*\})*\}|X", "l", spec)
     spec = re.sub(r"\s+", "", spec)
     if not re.fullmatch(r"[lcr]+", spec):
@@ -396,7 +429,16 @@ class Parser:
         # \setchemfig{...} in force (chemistry books): prefixed to the
         # source of every chemfig picture that follows it
         self.chem_setup = ""
-        text = drop_print_tweaks(strip_comments(text))
+        # verbatim blocks (AI books: a robots.txt, two shell lines) are set
+        # aside before the comments go: a % in them is a character
+        self.verbatims = []
+
+        def keep(m):
+            self.verbatims.append(m.group(1).strip("\n"))
+            return f"\n\n\\omverbatim{{{len(self.verbatims) - 1}}}\n\n"
+        text = re.sub(r"\\begin\{verbatim\}(.*?)\\end\{verbatim\}", keep,
+                      text, flags=re.S)
+        text = verb_to_code(drop_print_tweaks(strip_comments(text)))
         self.cur = Cursor(text, filename)
 
     # ---------------------------------------------------------------- blocks
@@ -484,6 +526,13 @@ class Parser:
                         parbuf.append("\\textbf{" + name + "}\\ ")
                     else:
                         parbuf.append("\\omfieldlead{" + name + "}\\ ")
+                    continue
+                m = re.match(r"\\omverbatim\{(\d+)\}", s[cur.i:])
+                if m:
+                    flush()
+                    cur.i += m.end()
+                    blocks.append({"t": "verbatim",
+                                   "text": self.verbatims[int(m.group(1))]})
                     continue
                 m = re.match(r"\\iqlookfor\s*\{", s[cur.i:])
                 if m:
@@ -713,7 +762,10 @@ class Parser:
                         "shortstack": 1,
                         "code": 1, "key": 1, "menu": 1, "phantom": 1,
                         "usd": 1, "eur": 1, "gbp": 1, "jpy": 1,
-                        "dal": 1, "kst": 1}.get(name, 0)
+                        "dal": 1, "kst": 1,
+                        # AI books
+                        "href": 2, "omnolink": 1, "omlisten": 3,
+                        "crefrange": 2}.get(name, 0)
             if name in ("H", "c", "v") \
                     and (cur.i >= len(s) or s[cur.i] != "{"):
                 n_groups = 0  # bare-letter accent form (\v S)
@@ -917,11 +969,15 @@ class Parser:
                 and re.match(r"\s*\{\d{4}\}", s[cur.i:]) is not None
             n_args = 1 if year_only else QUANT_BOXES[name]
             args = [read_group(cur) for _ in range(n_args)]
-            title, asof = None, None
+            title, asof, marker = None, None, None
             if name == "dated":
                 asof = args[0].strip()
                 if not year_only and not re.fullmatch(r"\d{4}-\d{2}", asof):
                     cur.err(f"dated box date {asof!r} is not YYYY-MM")
+            if name == "failure":
+                marker = args[0].strip()
+                if marker not in FAILURE_MARKERS:
+                    cur.err(f"unknown failure marker {marker!r}")
             if args and not year_only:
                 title = self.parse_inlines(args[-1])
             label = None
@@ -930,9 +986,12 @@ class Parser:
                 cur.i += m.end() - 1
                 label = read_group(cur)
             body_blocks = self.parse_blocks(find_env_end(cur, name))
-            return {"t": "env", "kind": name, "title": title, "label": label,
+            node = {"t": "env", "kind": name, "title": title, "label": label,
                     "difficulty": None, "sol_key": None, "asof": asof,
                     "body": body_blocks}
+            if marker:
+                node["marker"] = marker
+            return node
         if name in ("omchart", "openingchart"):
             # economics: a chart drawn from data — {caption}{source line},
             # then the picture; print sets both under it (an omfigure)
@@ -1074,6 +1133,13 @@ class Parser:
                         f"{self.filename}: unsupported list option [{opt}]")
             body = find_env_end(cur, name)
             chunks = split_top_level(body, "item", self.filename)
+            # AI books: \setcounter{enumi}{N} before the first \item
+            # numbers the list from N+1 (a question list split by prose)
+            counter = None
+            mset = re.match(r"\s*\\setcounter\{enumi\}\{(\d+)\}", chunks[0])
+            if mset and name == "enumerate":
+                counter = int(mset.group(1))
+                chunks[0] = chunks[0][mset.end():]
             # \sloppy before the first \item: a print line-breaking hint
             if chunks[0].replace("\\sloppy", "").strip():
                 raise ParseError(
@@ -1081,6 +1147,8 @@ class Parser:
             items = [self.parse_blocks(cchunk) for cchunk in chunks[1:]]
             node = {"t": "list", "kind": name, "resume": resume,
                     "items": items}
+            if counter is not None:
+                node["counter"] = counter
             if alpha:
                 node["alpha"] = True
             if marker:
@@ -1226,7 +1294,9 @@ class Parser:
         r"|pgfplotstableread|pgfplotstablegetelem"
         # computer science: colours and forest styles local to a figure,
         # and a generated file of definitions the picture reads
-        r"|definecolor|forestset|input)\s*\{")
+        r"|definecolor|forestset|input)\s*"
+        # AI books: \pgfplotstableread[col sep=semicolon]{file}\macro
+        r"(\[[^\[\]{}]*\])?\s*\{")
 
     def expand_photo_macro(self, body):
         """A photo-grid macro defined inside the figure (Earth books):
@@ -1261,12 +1331,18 @@ class Parser:
         body = self.expand_photo_macro(body)
         pictures = [(m.start(), m.end()) for m in re.finditer(
             PLAIN_PICTURE_RE, body, re.S)]
+        # (AI books: an \input inside a minipage is the picture's content,
+        # set after the macros it uses — it stays in place)
+        minipages = [(m.start(), m.end()) for m in re.finditer(
+            r"\\begin\{minipage\}.*?\\end\{minipage\}", body, re.S)]
         pos = 0
         while True:
             m = self.FIGURE_SETUP.search(body, pos)
             if not m:
                 break
-            if any(a <= m.start() < b for a, b in pictures):
+            if any(a <= m.start() < b for a, b in pictures) or (
+                    m.group(1) == "input"
+                    and any(a <= m.start() < b for a, b in minipages)):
                 pos = m.end()
                 continue
             cur = Cursor(body, self.filename)
@@ -1274,7 +1350,7 @@ class Parser:
             groups = 2 if m.group(1) in ("tdplotsetmaincoords", "colorlet",
                                          "pgfplotstablegetelem") else \
                 3 if m.group(1) == "definecolor" else 1
-            setup = f"\\{m.group(1)}" + "".join(
+            setup = f"\\{m.group(1)}{m.group(2) or ''}" + "".join(
                 "{" + read_group(cur) + "}" for _ in range(groups))
             trailer = {
                 # \pgfplotstableread{file}\macro
@@ -1316,6 +1392,20 @@ class Parser:
         "grid" = [[{"src", "label"}, ...], ...]."""
         tikzs, widths, sublabels = [], {}, {}
         table = None
+        # AI books: a named pgfplots legend set under its chart, outside the
+        # picture (\end{tikzpicture}\par\pgfplotslegendfromname{x}): drawn
+        # inside it instead, as the other charts of the series do
+        body = re.sub(r"\\end\{tikzpicture\}(?:\s|\\par\b)*"
+                      r"\\pgfplotslegendfromname\{([^{}]*)\}",
+                      r"\\node[below] at (current bounding box.south) "
+                      r"{\\pgfplotslegendfromname{\1}};\n\\end{tikzpicture}",
+                      body)
+        # AI books: a minipage of a fixed width ({6.2cm}) is that share of
+        # the text width (472 pt = 16.59 cm)
+        body = re.sub(
+            r"(\\begin\{minipage\}(?:\[[a-z]\])?)\{([\d.]+)cm\}",
+            lambda m: f"{m.group(1)}{{{float(m.group(2)) / 16.59:.3f}"
+                      "\\linewidth}", body)
         # \makebox[0.32\linewidth]{\includegraphics…}: print-only cell width
         rest = re.sub(r"\\makebox\[[^\]]*\]\{(\\includegraphics"
                       r"(?:\[[^\]]*\])?\{[^{}]*\})\}", r"\1", body)
@@ -1323,6 +1413,22 @@ class Parser:
         # drawing beside it (computer science) — print-only alignment
         rest = re.sub(r"\\raisebox\{[^{}]*\}\{(\\includegraphics"
                       r"(?:\[[^\]]*\])?\{[^{}]*\})\}", r"\1", rest)
+        # AI books: a figure that is a framed text (an invented paper's
+        # abstract and method, to be discussed): its paragraphs, boxed
+        # (with a chart and a table beside it inside the frame: the whole
+        # frame compiles as one picture, as printed)
+        textbox, framed = None, []
+        mt = re.search(r"\\begin\{tcolorbox\}", rest)
+        if mt:
+            tcur = Cursor(rest, self.filename)
+            tcur.i = mt.end()
+            read_optional(tcur)     # print frame and colours
+            inner = find_env_end(tcur, "tcolorbox")
+            if "\\begin{tikzpicture}" in inner:
+                framed = [rest[mt.start():tcur.i]]
+            else:
+                textbox = self.parse_blocks(inner)
+            rest = rest[:mt.start()] + rest[tcur.i:]
         composed = self.composed_picture(rest)
         if composed:
             tikzs, rest = [composed[0]], composed[1]
@@ -1331,7 +1437,7 @@ class Parser:
             tikzs, widths, sublabels, table, rest = \
                 self.parse_minipage_figure(rest)
         pictures, rest = self.take_pictures(rest)
-        tikzs += pictures
+        tikzs += framed + pictures
         if tikzs and table is None and self.INCLUDEGRAPHICS.search(rest):
             # photos in the same figure as a chart (Earth books)
             tikzs += [m.group(0) for m in self.INCLUDEGRAPHICS.finditer(rest)]
@@ -1365,7 +1471,8 @@ class Parser:
                     math = mathpar_tex(math[len("\\begin{mathpar}"):
                                             -len("\\end{mathpar}")])
                 rest = rest[:mm.start()] + rest[e:]
-        if not tikzs and table is None and math is None and grid is None:
+        if not tikzs and table is None and math is None and grid is None \
+                and textbox is None:
             raise ParseError(
                 f"{self.filename}: omfigure without tikzpicture, "
                 "\\includegraphics or tabular")
@@ -1400,7 +1507,9 @@ class Parser:
                          r"|\\renewcommand\{\\arraystretch\}\{[\d.]+\}",
                          " ", rest).strip()
         label, numbered, aliases = None, False, []
-        bare = re.sub(r"\\centering|\\hspace\*?\{[^{}]*\}", " ",
+        # (AI books: a \small set for a table figure stays before its
+        # \omcaption)
+        bare = re.sub(r"\\centering|\\hspace\*?\{[^{}]*\}|\\small\b", " ",
                       caption).strip()
         if bare.startswith("\\omcaption"):
             # print layout around quant pictures (\centering, \hspace
@@ -1448,6 +1557,8 @@ class Parser:
             node["table"] = table
         if math is not None:
             node["math"] = math
+        if textbox is not None:
+            node["textbox"] = textbox
         return node
 
     # The books' text width (a4paper, inner/outer 2.2cm): minipage widths
@@ -1726,6 +1837,9 @@ class Parser:
         while i < len(rows_raw):
             pics = [c.strip() for c in
                     self.split_raw_cells(rows_raw[i])]
+            # (AI books: a short last row ends in empty cells)
+            while len(pics) > 1 and not pics[-1]:
+                pics.pop()
             if not all(self.INCLUDEGRAPHICS.fullmatch(c) for c in pics):
                 raise ParseError(
                     f"{self.filename}: photo grid row is not all "
@@ -1735,6 +1849,8 @@ class Parser:
                     rows_raw[i + 1]):
                 labels = [c.strip() for c in
                           self.split_raw_cells(rows_raw[i + 1])]
+                while len(labels) > len(pics) and not labels[-1]:
+                    labels.pop()
                 if len(labels) != len(pics):
                     raise ParseError(
                         f"{self.filename}: photo grid label row has "
@@ -1746,6 +1862,9 @@ class Parser:
                                   r"\s+(.*)\}", lab, re.S)
                 if m2:
                     lab = m2.group(1)
+                # (AI books: an unbraced \footnotesize label)
+                lab = re.sub(r"^\\(?:footnotesize|small|scriptsize)\b\s*",
+                             "", lab)
                 row.append({"src": src, "label": self.parse_inlines(lab)})
             grid.append(row)
             i += 1
@@ -2003,6 +2122,15 @@ class Parser:
                 # the closing {\small …} group is the caption
                 pic, caption = pic[:m.start()], pic[m.start():]
                 break
+        if not caption:
+            # AI books: a closing \omcaption{…}\label{…} is the caption
+            for m in re.finditer(r"\\omcaption\{", pic):
+                cur = Cursor(pic, self.filename)
+                cur.i = m.end() - 1
+                read_group(cur)
+                if not re.sub(r"\\label\{[^{}]*\}", "", pic[cur.i:]).strip():
+                    pic, caption = pic[:m.start()], pic[m.start():]
+                    break
         _, leftover = self.take_pictures(pic)
         if not self.FIGURE_SPACING.sub("", leftover).strip() \
                 and "\\chemmove" not in bare:
@@ -2540,6 +2668,42 @@ class Parser:
                     emit_text()
                     out.append({"t": "code",
                                 "inl": [{"t": "text", "s": read_group(cur)}]})
+                elif name == "href":
+                    # AI books: \href{url}{text}, a link to an outside page
+                    emit_text()
+                    url = read_group(cur).replace("\\#", "#") \
+                        .replace("\\%", "%").replace("\\_", "_") \
+                        .replace("\\&", "&")
+                    out.append({"t": "link", "url": url,
+                                "inl": self.parse_inlines(read_group(cur))})
+                elif name == "omnolink":
+                    # AI books: a term's later use, kept unlinked
+                    emit_text()
+                    out.extend(self.parse_inlines(read_group(cur)))
+                elif name == "omlisten":
+                    # AI books: "Listen. Run <step>, then play <file>: <text>"
+                    emit_text()
+                    step, audio = read_group(cur), read_group(cur)
+                    out.append({"t": "bold",
+                                "inl": [{"t": "text", "s": "Listen."}]})
+                    out.append({"t": "text", "s": " Run "})
+                    out.append({"t": "code",
+                                "inl": [{"t": "text", "s": step}]})
+                    out.append({"t": "text", "s": ", then play "})
+                    out.append({"t": "code",
+                                "inl": [{"t": "text", "s": audio}]})
+                    out.append({"t": "text", "s": ": "})
+                    out.extend(self.parse_inlines(read_group(cur)))
+                elif name == "crefrange":
+                    # "Listings 4.2 to 4.5": both ends linked
+                    emit_text()
+                    first, last = read_group(cur), read_group(cur)
+                    out.append({"t": "crefrange", "label": first,
+                                "last": last})
+                elif name in ("LaTeX", "TeX"):
+                    if s.startswith("{}", cur.i):
+                        cur.i += 2
+                    text.append(name)
                 else:
                     cur.err(f"unsupported command \\{name}")
                 continue
@@ -2605,6 +2769,17 @@ def expand_generated(text, path):
     if root is not None:
         text = re.sub(r"\\input\{(parts/[a-z0-9-]+/generated/[^{}]+)\}",
                       inline, text)
+
+        def table(m):
+            # AI books: a script-written table set as a figure
+            # (\input{figdata/<book>/<chapter>/<name>.tex}); any other
+            # figdata file (a picture's data) is read by the compile
+            target = root / m.group(1)
+            body = target.read_text(encoding="utf-8") \
+                if target.exists() else ""
+            return body if body.lstrip().startswith("\\begin{tabular}") \
+                else m.group(0)
+        text = re.sub(r"\\input\{(figdata/[^{}]+\.tex)\}", table, text)
     # sloppypar: a paragraph with looser line breaking in print; it starts
     # and ends a paragraph, as blank lines do
     text = re.sub(r"\\(?:begin|end)\{sloppypar\}", "\n\n", text)
@@ -2641,11 +2816,18 @@ def parse_solutions(path, iv=None):
     p = Parser(str(path), text, iv)
     blocks = p.parse()
     solutions = {}
+    last = None
     for b in blocks:
-        if b["t"] == "subsection" and b["star"]:
+        if b["t"] in ("subsection", "section") and b["star"]:
             continue    # a print heading of the solutions appendix
+        if b["t"] == "lookfor" and last is not None:
+            # AI books: \iqlookfor right after the \end{solution} of an
+            # interview question, printed under its answer
+            solutions[last].append(b)
+            continue
         if b["t"] != "env" or b["kind"] != "solution":
             raise ParseError(
                 f"{path}: unexpected top-level content in solutions file")
         solutions[b["sol_key"]] = b["body"]
+        last = b["sol_key"]
     return solutions

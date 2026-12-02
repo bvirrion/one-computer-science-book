@@ -1,0 +1,336 @@
+\chapter{Gestión de memoria y recolección de basura}\label{ch:b3:garbage-collection}
+
+Un programa en C pide memoria con \code{malloc} y la devuelve con \code{free}; un programa en Python, Java o Lisp solo la pide, y algo más decide cuándo un bloque puede reutilizarse. Este capítulo abre ambas cajas. Se escribe el \omterm{def:b3:garbage-collection:allocator}{asignador} que está detrás de \code{malloc} y se mide cómo su memoria libre se desmenuza en pedazos; después se escriben las tres formas clásicas de encontrar los bloques que un programa ya no puede usar (el \omterm{def:b3:garbage-collection:refcount}{conteo de referencias}, el trazado desde las raíces y la copia), se demuestra qué garantiza cada una y se mide cuánto cuesta cada una en un modelo del servidor de la ciudad. Una última sección plantea qué paga, en cambio, un lenguaje sin recolector, como Rust.
+
+\begin{recall}
+El montículo del libro del primer año es la región desde la que \code{malloc} entrega bloques mientras un programa se ejecuta; \code{free} devuelve uno. Un bloque que el programa ya no puede alcanzar pero que nunca se liberó es una fuga de memoria; un puntero que se usa después de liberarse su bloque es colgante.
+\end{recall}
+
+\omimg{images/book5/b3-09-core-memory.jpg}{0.5\linewidth}{Un plano de memoria de núcleos magnéticos: 32 por 32 anillos de ferrita en los cruces de los cables, cada uno con un bit, 1024 bits en total, o 128 bytes. Los programas que construyen listas y árboles mientras se ejecutan deben reutilizar memoria: un plano entero solo contiene ocho de las celdas de este capítulo.} % ledger: b3:core-plane-bits
+
+\section{Asignadores}\label{sec:b3:garbage-collection:allocators}
+
+\begin{definition}[Asignador, lista de bloques libres, primer ajuste, mejor ajuste, etiqueta de frontera]\label{def:b3:garbage-collection:allocator}
+Un \emph{asignador}\index{asignador} gestiona una región de memoria: entrega bloques cuando se le piden y los recupera. Su \emph{lista de bloques libres}\index{lista de bloques libres} es el conjunto de sus bloques libres, que se encuentra recorriendo todos los bloques en orden de dirección o enlazándolos a través de los propios bloques libres. Dada una petición, el \emph{primer ajuste}\index{primer ajuste} toma el primer bloque libre lo bastante grande, en orden de dirección; el \emph{mejor ajuste}\index{mejor ajuste} toma el bloque libre más pequeño que basta. Una \emph{etiqueta de frontera}\index{etiqueta de frontera} es una palabra en cada extremo de un bloque que registra su tamaño y si está en uso.
+\end{definition}
+
+El \cref{lst:b3:garbage-collection:tags} organiza la arena: los bloques la recubren de un extremo al otro, de modo que el tamaño en la cabecera de un bloque conduce al siguiente, y el pie al final de cada bloque permite al bloque siguiente encontrar el inicio de este. Una palabra usada en cada extremo de la arena, el prólogo y el epílogo, ahorra a cada recorrido tener que comprobar los límites.
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/arena.c}{1}{17}{\omterm{def:b3:garbage-collection:allocator}{Etiquetas de frontera}. Los tamaños son múltiplos de 16 bytes, así que el bit más bajo de una etiqueta queda libre para indicar si el bloque está en uso.}\label{lst:b3:garbage-collection:tags}
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/arena.c}{19}{40}{Una arena vacía y las dos políticas de colocación, cada una un recorrido sobre los bloques.}\label{lst:b3:garbage-collection:fits}
+
+Una petición de $n$ bytes necesita un bloque de $n$ más dos etiquetas, redondeado al alza a 16 bytes. Si el bloque libre elegido es mayor, el \omterm{def:b3:garbage-collection:allocator}{asignador} lo divide y el resto queda libre; si el resto fuera demasiado pequeño para contener ni siquiera sus propias etiquetas y un poco de carga útil, la petición se queda con el bloque entero (véase el \cref{lst:b3:garbage-collection:allocfree}).
+
+\begin{definition}[Fragmentación, fusión de bloques libres]\label{def:b3:garbage-collection:fragmentation}
+La \emph{fragmentación interna}\index{fragmentación interna} es la memoria dentro de bloques usados que el programa no pidió: etiquetas y redondeo. La \emph{fragmentación externa}\index{fragmentación externa} es memoria libre dividida en bloques demasiado pequeños para atender una petición, aunque su total sí bastaría; la medimos como $1 - \text{mayor bloque libre}/\text{total libre}$. La \emph{fusión de bloques libres}\index{fusión de bloques libres} une un bloque liberado con los bloques libres contiguos a él en memoria, de modo que no haya dos bloques libres contiguos.
+\end{definition}
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/arena.c}{48}{71}{Asignación con división, y liberación con fusión por ambos lados. El pie en $i - 1$ da el tamaño del bloque anterior, y con él su inicio, en tiempo constante.}\label{lst:b3:garbage-collection:allocfree}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1mm, y=1mm,
+  u/.style={draw, fill=omDef!25, minimum height=6mm, inner sep=0pt},
+  f/.style={draw, fill=white, minimum height=6mm, inner sep=0pt},
+  t/.style={draw, fill=black!20, minimum width=2mm, minimum height=6mm, inner sep=0pt}]
+  \newcommand{\blk}[4]{% x, width, style, label
+    \node[t, anchor=west] at (#1, 0) {};
+    \node[#3, anchor=west, minimum width=#2 mm - 4mm] at (#1 + 2, 0) {#4};
+    \node[t, anchor=west] at (#1 + #2 - 2, 0) {};}
+  \begin{scope}[yshift=12mm]
+    \node[anchor=east] at (-2, 0) {antes};
+    \blk{0}{24}{u}{used 96}
+    \blk{24}{20}{f}{free 64}
+    \blk{44}{24}{u}{freed: 96}
+    \blk{68}{28}{f}{free 128}
+    \blk{96}{20}{u}{used 64}
+  \end{scope}
+  \node[anchor=east] at (-2, 0) {después};
+  \blk{0}{24}{u}{used 96}
+  \blk{24}{72}{f}{free $64 + 96 + 128 = 288$}
+  \blk{96}{20}{u}{used 64}
+  \draw[->, >=Stealth, omThm] (56, 8.5) -- (56, 3.5);
+  \node[font=\scriptsize, text=omThm, anchor=west] at (57, 6) {\code{arena_free}: una etiqueta en cada extremo};
+\end{tikzpicture}
+\par\smallskip{\small Liberación del bloque central de 96 bytes. Sus vecinos a ambos lados están libres: el pie justo antes de él da el inicio del bloque de 64, y su propio tamaño da la cabecera del bloque de 128. Los tres se convierten en un bloque de 288 bytes; las \omterm{def:b3:garbage-collection:allocator}{etiquetas de frontera} grises en sus dos extremos se reescriben, y las intermedias simplemente se olvidan.}
+\end{omfigure}
+
+El \cref{out:b3:garbage-collection:frag} ejecuta una carga de trabajo con semilla fija, de 20\,000 pasos, con cada política: 280 ranuras, cada una vacía o con un bloque, se reservan y liberan al azar, con peticiones en su mayoría pequeñas y una de cada cinco un buffer de 400 a 2\,000 bytes, en una arena de 64~KiB.
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/frag.txt}{Una carga de trabajo con \omterm{def:b3:garbage-collection:allocator}{primer ajuste} y \omterm{def:b3:garbage-collection:allocator}{mejor ajuste}: las peticiones que no encontraron ningún bloque libre lo bastante grande, y la arena al final.}\label{out:b3:garbage-collection:frag}
+
+El \omterm{def:b3:garbage-collection:allocator}{mejor ajuste} rechazó 11 peticiones y el \omterm{def:b3:garbage-collection:allocator}{primer ajuste} 17, todas ellas buffers de como máximo 2\,016 bytes, aunque en cada caso había al menos 6\,208 bytes libres: \omterm{def:b3:garbage-collection:fragmentation}{fragmentación externa}, no falta de memoria. El \omterm{def:b3:garbage-collection:allocator}{primer ajuste} termina con 17 bloques libres de menos de 64 bytes, astillas demasiado pequeñas para casi cualquier petición. La \omterm{def:b3:garbage-collection:fragmentation}{fragmentación interna} es inferior al 10~\%, el precio de las etiquetas y del redondeo. Un \omterm{def:b3:garbage-collection:allocator}{asignador} real mantiene una lista libre separada por clase de tamaño (\emph{listas segregadas}), de modo que una petición pequeña nunca busca entre los bloques grandes y los bloques de un mismo tamaño quedan juntos; para una petición de una clase dada, su búsqueda es de tiempo constante.
+
+\section{Conteo de referencias}\label{sec:b3:garbage-collection:refcount}
+
+A partir de aquí el programa no llama a \code{free}: el entorno de ejecución debe averiguar por sí mismo cuándo un bloque ya no puede volver a usarse nunca.
+
+\begin{definition}[Conteo de referencias]\label{def:b3:garbage-collection:refcount}
+El \emph{conteo de referencias}\index{conteo de referencias} guarda en cada objeto su \emph{contador de referencias}\index{contador de referencias}, es decir, el número de referencias a él que mantienen las variables y otros objetos. Cada copia de una referencia incrementa el contador de su destino, cada referencia sobrescrita o descartada lo decrementa, y un objeto cuyo contador llega a 0 se libera de inmediato, decrementando los contadores de los objetos a los que se refiere.
+\end{definition}
+
+CPython cuenta las referencias. \code{sys.getrefcount} muestra un contador una unidad mayor de lo esperado, porque su propio argumento es una referencia mientras se ejecuta (véase el \cref{lst:b3:garbage-collection:refcount}). % ledger: b3:py-getrefcount-plus-one
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/refcount.py}{1}{33}{Contadores que suben y bajan, un objeto liberado en cuanto su contador llega a 0, y un ciclo que el conteo no puede liberar.}\label{lst:b3:garbage-collection:refcount}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/refcount.txt}{\code{Dune} se libera con \code{del a}, antes de que se ejecute la línea siguiente. \code{Emma} y \code{Ulysses} sobreviven al borrado de sus nombres: cada uno mantiene en 1 el contador del otro, hasta que el recolector de ciclos encuentra que son inalcanzables.}\label{out:b3:garbage-collection:refcount}
+
+La parte buena del conteo está en la primera mitad de la salida: la memoria vuelve en un momento conocido, en pasos pequeños, sin pausa. La parte mala es la segunda mitad: dos objetos que se refieren el uno al otro mantienen sus contadores por encima de 0 para siempre, pueda o no el programa alcanzarlos. Por ello CPython añade un recolector por trazado para los ciclos, tema de la siguiente sección, y \code{gc.collect} informa del número de objetos inalcanzables que encontró. % ledger: b3:py-gc-collect-returns
+El conteo tiene otros dos costos: cada asignación de una referencia escribe dos contadores, lo que resulta costoso cuando varios hilos comparten objetos, y liberar una lista larga libera sus celdas una tras otra en una sola pasada. \emph{Conteo diferido} ignora las referencias que mantienen las variables locales y comprueba los contadores en cero de vez en cuando; \emph{conteo ponderado} reparte un peso entre las copias de una referencia, de modo que copiarla no toca el destino.
+
+\section{Trazado: marcado y barrido}\label{sec:b3:garbage-collection:tracing}
+
+\begin{definition}[Conjunto de raíces, objeto alcanzable, basura]\label{def:b3:garbage-collection:reachability}
+El \emph{conjunto de raíces}\index{conjunto de raíces} de un programa en ejecución es el conjunto de referencias que mantiene fuera del montículo: en sus variables, sus registros y su pila de llamadas. Un objeto es \emph{alcanzable}\index{objeto alcanzable} si un camino de referencias lleva a él desde una raíz. Un objeto del montículo que no es alcanzable es \emph{basura}\index{basura}: ningún paso futuro del programa puede leerlo.
+\end{definition}
+
+La \omterm{def:b3:garbage-collection:reachability}{basura} es una aproximación segura de «nunca más se usa»: un objeto inalcanzable con certeza nunca se usa, mientras que uno \omterm{def:b3:garbage-collection:reachability}{alcanzable} puede usarse o no. Un recolector libera solo \omterm{def:b3:garbage-collection:reachability}{basura}, así que nunca libera un objeto que el programa vaya a usar.
+
+Los recolectores de este capítulo gestionan un montículo de \emph{celdas} (\code{heap.h}), cada una con un entero y dos referencias, lo que basta para listas, árboles y grafos arbitrarios. Su programa es un modelo del servidor de la ciudad (\code{server.h}): cada petición construye una lista de trabajo de vida corta y después una sesión, una lista de unas pocas celdas guardada en una tabla de las sesiones más recientes, que son las raíces. Toda referencia que el programa conserva a través de una reserva de memoria está en esa tabla, ya que una reserva puede disparar una recolección.
+
+\begin{definition}[Recolección de basura, marcado y barrido, invariante tricolor]\label{def:b3:garbage-collection:marksweep}
+La \emph{recolección de basura}\index{recolección de basura} es la liberación automática de la \omterm{def:b3:garbage-collection:reachability}{basura}. Un recolector de \emph{marcado y barrido}\index{marcado y barrido} marca cada \omterm{def:b3:garbage-collection:reachability}{objeto alcanzable} desde las raíces, luego barre todo el montículo y libera cada objeto que quedó sin marcar. Durante el marcado, un objeto es \emph{blanco} si aún no se ha alcanzado, \emph{gris} si se ha alcanzado pero sus referencias aún no se han examinado, \emph{negro} si se ha alcanzado y todas sus referencias se han examinado. El \emph{invariante tricolor}\index{invariante tricolor} afirma que ningún objeto negro se refiere a uno blanco.
+\end{definition}
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/marksweep.c}{24}{56}{Marcado con una pila explícita: una celda gris es una celda marcada que aún está en la pila. El barrido visita cada celda del montículo.}\label{lst:b3:garbage-collection:marksweep}
+
+\begin{theorem}[El marcado es correcto]\label{thm:b3:garbage-collection:tricolour}
+El bucle de marcado del \cref{lst:b3:garbage-collection:marksweep} mantiene el \omterm{def:b3:garbage-collection:marksweep}{invariante tricolor}, y termina con cada celda \omterm{def:b3:garbage-collection:reachability}{alcanzable} en negro y cada una de las demás en blanco.
+\end{theorem}
+
+\begin{proof}
+Las celdas grises son exactamente las celdas de la pila: una celda se marca cuando se apila y pasa a negra cuando se desapila y se examinan sus dos referencias. Al principio ninguna es negra. Una iteración desapila una celda gris $c$ y examina sus referencias; cada una blanca se marca y se apila, con lo que pasa a gris. Después $c$ es negra y no se refiere a ninguna celda blanca; ninguna otra celda negra ha cambiado de color, ya que los colores solo pasan de blanco a gris y de gris a negro, así que el invariante se mantiene tras cada iteración. Cada celda se apila como mucho una vez, cuando deja de ser blanca, así que el bucle termina con la pila vacía: ninguna celda gris. Sea una celda \omterm{def:b3:garbage-collection:reachability}{alcanzable} $x$ y un camino $r = x_0, x_1, \dots, x_k = x$ desde una raíz. $x_0$ fue convertida en gris por el primer bucle, así que al final es negra. Si $x_i$ es negra, $x_{i+1}$ no es blanca por el invariante, y tampoco gris, pues ya no queda ninguna: es negra. Por inducción $x$ es negra. Recíprocamente, una celda se vuelve gris solo cuando se alcanza desde una raíz o desde una celda gris, así que toda celda marcada es \omterm{def:b3:garbage-collection:reachability}{alcanzable}.
+\end{proof}
+
+El invariante es lo que hace seguro intercalar el marcado con el programa, tema de los recolectores que funcionan en paralelo con él: el programa puede cambiar referencias mientras el marcado está en curso, y entonces nunca debe guardar una referencia a una celda blanca dentro de una negra sin avisar al recolector (el ejercicio~\ref{exo:b3:garbage-collection:11} plantea la misma restricción de otra forma). La pila explícita puede contener todas las celdas del montículo; un recolector que no puede permitirse una pila así marca con una pila acotada, y cuando se produce un desbordamiento, vuelve a recorrer el montículo en busca de celdas marcadas cuyas referencias todavía apuntan a blancas.
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/ms_demo.txt}{El servidor sobre un montículo de 3\,000 celdas: 150 sesiones de 8 celdas, cada una cerrada formando un ciclo, y 24 celdas de trabajo por petición. En régimen estacionario, una recolección marca las 1\,208 celdas vivas y barre las otras 1\,792.}\label{out:b3:garbage-collection:ms}
+
+Cada sesión es un ciclo, y el recolector las libera igualmente, ya que un ciclo que ninguna raíz alcanza es \omterm{def:b3:garbage-collection:reachability}{basura} como cualquier otra celda. El costo de una recolección es el número de celdas \omterm{def:b3:garbage-collection:reachability}{alcanzables} para el marcado más el tamaño de todo el montículo para el barrido; entre dos recolecciones, el programa reserva las celdas que se barrieron.
+
+\section{Recolección por copia y generacional}\label{sec:b3:garbage-collection:copying}
+
+\begin{definition}[Recolector por copia, puntero de reenvío]\label{def:b3:garbage-collection:copying}
+Un \emph{recolector por copia}\index{recolector por copia} divide el montículo en dos mitades, \emph{espacio origen}, donde el programa reserva, y \emph{espacio destino}, que se mantiene vacío. Una recolección copia cada celda \omterm{def:b3:garbage-collection:reachability}{alcanzable} del espacio origen en el espacio destino, actualiza cada referencia para que apunte a las copias e intercambia los papeles de las dos mitades. Cuando se copia una celda, su lugar antiguo recibe un \emph{puntero de reenvío}\index{puntero de reenvío}, la dirección de la copia, de modo que las referencias posteriores a ella se redirigen en lugar de copiarla dos veces.
+\end{definition}
+
+El algoritmo de Cheney lo hace en anchura y sin pila: las celdas copiadas en el espacio destino forman la cola. Dos índices recorren el espacio destino: \code{next}, donde va la siguiente copia, y \code{scan}, la primera celda copiada cuyas referencias aún no se han actualizado. Las celdas anteriores a \code{scan} son negras, las comprendidas entre \code{scan} y \code{next} grises, y las celdas del espacio origen sin \omterm{def:b3:garbage-collection:copying}{puntero de reenvío} blancas (el \cref{lst:b3:garbage-collection:cheney}).
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/cheney.c}{22}{46}{Algoritmo de Cheney: reenvía las raíces y después examina el espacio destino hasta que el índice scan alcanza al índice free.}\label{lst:b3:garbage-collection:cheney}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=9mm, y=8mm, >=Stealth,
+  c/.style={draw, minimum width=8mm, minimum height=5mm, inner sep=0pt}]
+  \node[anchor=east] at (-0.6, 2) {origen};
+  \foreach \n/\x/\col in {D/0/white, C/1/black!8, B/2/black!8, A/3/black!8, E/4/white} {
+    \node[c, fill=\col] (f\n) at (\x, 2) {};
+    \node[font=\tiny, above] at (f\n.north) {\n};
+  }
+  \node at (fA) {$\to 0$};
+  \node at (fB) {$\to 1$};
+  \node at (fC) {$\to 2$};
+  \node at (fD) {D};
+  \node at (fE) {\textcolor{black!50}{basura}};
+  \node[anchor=east] at (-0.6, 0) {destino};
+  \foreach \n/\x/\col in {A/0/black!45, B/1/black!20, C/2/black!20, e1/3/white, e2/4/white, e3/5/white}
+    \node[c, fill=\col] (t\n) at (\x, 0) {};
+  \node at (tA) {A}; \node at (tB) {B}; \node at (tC) {C};
+  \draw[->] (0.5, -0.9) node[below] {\code{scan}} -- (0.5, -0.3);
+  \draw[->] (2.5, -0.9) node[below] {\code{next}} -- (2.5, -0.3);
+  \draw[->, omThm, densely dashed] (fA.south) -- (tA.north);
+  \draw[->, omThm, densely dashed] (fB.south) -- (tB.north);
+  \draw[->, omThm, densely dashed] (fC.south) -- (tC.north);
+  \node[anchor=west, align=left] at (6, 0.9) {negro: A (examinada)\\gris: B, C (copiadas)\\blanco: D (aún no alcanzada)};
+\end{tikzpicture}
+\par\smallskip{\small El algoritmo de Cheney sobre el grafo del ejercicio~\ref{exo:b3:garbage-collection:8}, después de copiar y examinar la raíz A. Las referencias de A se reenviaron: B y C se copiaron y sus antiguos lugares contienen \omterm{def:b3:garbage-collection:copying}{punteros de reenvío} (a las celdas 1 y 2). E, \omterm{def:b3:garbage-collection:reachability}{basura}, no se toca nunca. Al examinar B a continuación se copiará D en la celda 3.}
+\end{omfigure}
+
+\begin{theorem}[Algoritmo de Cheney]\label{thm:b3:garbage-collection:cheney}
+Una recolección copia cada celda \omterm{def:b3:garbage-collection:reachability}{alcanzable} desde las raíces exactamente una vez, y ninguna otra, deja cada referencia apuntando a la copia de la celda a la que se refería, y realiza un trabajo proporcional al número de celdas \omterm{def:b3:garbage-collection:reachability}{alcanzables} más el número de raíces.
+\end{theorem}
+
+\begin{proof}
+Una celda se copia solo en \code{forward}, la primera vez que se reenvía una referencia a ella; el \omterm{def:b3:garbage-collection:copying}{puntero de reenvío} que deja hace que cada llamada posterior devuelva la misma copia. Cada copia se examina una vez, cuando \code{scan} la alcanza, y cada una de sus dos referencias se reenvía entonces, así que el conjunto de celdas copiadas está cerrado bajo referencias y contiene las celdas a las que apuntan las raíces: contiene toda celda \omterm{def:b3:garbage-collection:reachability}{alcanzable}. Recíprocamente, una celda se copia solo cuando una raíz o una celda copiada la referencia, así que toda celda copiada es \omterm{def:b3:garbage-collection:reachability}{alcanzable}. Toda referencia del espacio destino y toda raíz fue reenviada, así que apunta a una copia. El trabajo es un reenvío por raíz y dos por celda copiada, cada uno en tiempo constante. La \omterm{def:b3:garbage-collection:reachability}{basura} nunca se examina.
+\end{proof}
+
+Esta es la gran propiedad del \omterm{def:b3:garbage-collection:copying}{recolector por copia}: su costo no depende de la cantidad de \omterm{def:b3:garbage-collection:reachability}{basura}. La \cref{out:b3:garbage-collection:cheney} ejecuta sobre él la carga de trabajo del servidor de la \cref{out:b3:garbage-collection:ms}, sobre las mismas 3\,000 celdas.
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/cheney_demo.txt}{La misma carga sobre un montículo por copia de 3\,000 celdas, es decir, 1\,500 por mitad. Una recolección copia las celdas vivas y ninguna otra.}\label{out:b3:garbage-collection:cheney}
+
+Con la misma memoria, el \omterm{def:b3:garbage-collection:copying}{recolector por copia} realiza 211 recolecciones en lugar de 34, porque el programa dispone solo de la mitad: tras copiar 1\,204 celdas vivas, solo quedan 296 libres en el espacio origen. El problema de fin de semana cuantifica el costo de esa mitad: el ejercicio~\ref{exo:b3:garbage-collection:10} demuestra que, con $L$ celdas vivas en un montículo de $H$ celdas, el \omterm{def:b3:garbage-collection:copying}{recolector por copia} copia $L/(H/2 - L)$ celdas por cada celda reservada.
+
+La mayoría de los objetos muere joven: la lista de trabajo de una petición es \omterm{def:b3:garbage-collection:reachability}{basura} antes de que la petición termine. Los recolectores \emph{generacionales} apuestan por esta \emph{hipótesis generacional}: recolectar con frecuencia los objetos jóvenes y raramente los viejos gasta poco tiempo en los objetos que sobreviven.
+
+\begin{definition}[Recolección generacional, barrera de escritura, conjunto recordado]\label{def:b3:garbage-collection:generational}
+Un \emph{recolector generacional}\index{recolección generacional} reserva en una pequeña \emph{guardería} y la recolecta sola en una recolección \emph{menor}, que traslada a sus supervivientes a una generación vieja (\emph{promoción}); una recolección \emph{mayor} recolecta todo el montículo. El \emph{conjunto recordado}\index{conjunto recordado} contiene los objetos viejos que pueden referirse a objetos de la guardería; una recolección menor los trata como raíces. Una \emph{barrera de escritura}\index{barrera de escritura} es código que se ejecuta en cada escritura de una referencia en un objeto; aquí, añade el objeto al conjunto recordado cuando un objeto viejo recibe una referencia a uno joven.
+\end{definition}
+
+Sin el \omterm{def:b3:garbage-collection:generational}{conjunto recordado}, una recolección menor tendría que recorrer toda la generación vieja para encontrar las referencias hacia la guardería, y dejaría de ser menor. En \code{gen.c}, una recolección menor es el bucle de Cheney aplicado solo a la guardería, que copia en el extremo libre de la generación vieja (el \cref{lst:b3:garbage-collection:gen}); una referencia a una celda vieja se deja como está.
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/gen.c}{30}{58}{Las dos piezas de Cheney del \omterm{def:b3:garbage-collection:generational}{recolector generacional}: \code{copy} traslada una celda solo si es joven, o en una recolección mayor; una recolección menor parte de las celdas recordadas y de las raíces.}\label{lst:b3:garbage-collection:gen}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=10mm, y=10mm, >=Stealth,
+  c/.style={draw, circle, minimum size=5mm, inner sep=0pt, fill=white}]
+  \draw[fill=black!6] (0, 0) rectangle (6, 1.6);
+  \node[anchor=north west] at (0, 1.6) {generación vieja};
+  \draw[fill=omDef!10] (6.4, 0) rectangle (9, 1.6);
+  \node[anchor=north west] at (6.4, 1.6) {guardería};
+  \node[c] (o1) at (1, 0.6) {};
+  \node[c] (o2) at (2.5, 0.6) {};
+  \node[c, fill=omThm!25] (o3) at (4.5, 0.6) {$s$};
+  \node[c] (y1) at (7.2, 0.6) {$y$};
+  \node[c, fill=black!30] (y2) at (8.3, 0.6) {};
+  \draw[->] (o1) -- (o2);
+  \draw[->, thick, omThm] (o3) to[bend left=15] (y1);
+  \node[font=\scriptsize, text=omThm] at (6.2, 1.85) {\code{gc_write}};
+  \node[draw, rounded corners, anchor=north, align=left] (rs) at (4.5, -0.5) {conjunto recordado: $\{s\}$};
+  \draw[->, densely dashed] (rs.north) -- (o3.south);
+  \node[anchor=west] at (9.2, 0.6) {gris: basura};
+  \draw[->] (-0.8, 1.2) node[left] {raíz} -- (o1);
+\end{tikzpicture}
+\par\smallskip{\small Dos generaciones. La escritura de una referencia a la celda joven $y$ en la celda vieja $s$ pasa por la \omterm{def:b3:garbage-collection:generational}{barrera de escritura}, que añade $s$ al \omterm{def:b3:garbage-collection:generational}{conjunto recordado}. La siguiente recolección menor parte de las raíces y de $s$, así que promueve $y$; la celda gris, a la que nada apunta, nunca se examina.}
+\end{omfigure}
+
+La carga de trabajo de esta ejecución no tiene sesiones cíclicas, así que el servidor nunca escribe en una celda después de crearla: una celda nueva solo puede referirse a otras más antiguas y su \omterm{def:b3:garbage-collection:generational}{conjunto recordado} permanece vacío; el ejercicio~\ref{exo:b3:garbage-collection:11} escribe la barrera para un programa que sí escribe. La \cref{out:b3:garbage-collection:gen} ejecuta la carga del problema de fin de semana, con 2\,000 celdas vivas, bajo el \omterm{def:b3:garbage-collection:generational}{recolector generacional} con 12\,000 celdas en total.
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/gen_demo.txt}{El \omterm{def:b3:garbage-collection:generational}{recolector generacional} con guarderías de 250 a 2\,000 celdas: recolecciones menores y mayores, celdas promovidas por las menores y copiadas por las mayores, y todas las copias por celda reservada.}\label{out:b3:garbage-collection:gen}
+
+El \omterm{def:b3:garbage-collection:copying}{recolector por copia} sobre las mismas 12\,000 celdas copia 0.492 celdas por celda reservada (véase la \cref{out:b3:garbage-collection:pbcopy}, más abajo); el generacional, de 0.390 a 0.427. La ganancia es modesta porque aquí la hipótesis solo se cumple en tres cuartas partes: 4 de cada 16 celdas pertenecen a una sesión, que vive las siguientes 500 peticiones, así que cada recolección menor la promueve, y la generación vieja se llena de sesiones que mueren allí. Cuando casi todo muere joven, las recolecciones menores casi no copian nada y la ganancia es grande; eso lo decide el programa.
+
+\section{Seguridad de memoria sin recolector}\label{sec:b3:garbage-collection:ownership}
+
+El Rust del libro~2 libera un valor cuando su único propietario sale de su ámbito, algo que comprueba el compilador: sin conteos, sin recorridos y sin pausas. Para un valor con varios propietarios, Rust ofrece \code{Rc}, un puntero de \omterm{def:b3:garbage-collection:refcount}{conteo de referencias}, con la debilidad de todo conteo: un ciclo entre punteros \code{Rc} nunca se libera. Su remedio es \code{Weak}, una referencia que no cuenta: \code{Weak::upgrade} devuelve \code{None} una vez que el valor ya no existe (el \cref{lst:b3:garbage-collection:rc}). % ledger: b3:rust-rc-cycle
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/rc_cycle.rs}{21}{44}{Dos miembros que son amigos mutuos nunca se liberan. Un miembro que sostiene a su patrocinadora mediante un puntero \code{Weak} no la mantiene con vida.}\label{lst:b3:garbage-collection:rc}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/rc_cycle.txt}{Ann y Bob provocan una fuga de memoria: no se imprime nada cuando termina su ámbito. Cleo y Dan se liberan en cuanto desaparece el último conteo fuerte de Cleo.}\label{out:b3:garbage-collection:rc}
+
+La documentación de Rust establece la regla para un árbol: punteros fuertes del padre a sus hijos, y débiles de un hijo de vuelta a su padre. Una tercera vía evita liberar objeto por objeto: una \emph{arena}, una región en la que un cálculo reserva memoria con libertad y que se libera de una vez cuando el cálculo termina, como hace un compilador con un árbol de sintaxis completo. La \cref{tab:b3:garbage-collection:costs} resume el costo de cada estrategia. % ledger: b3:rust-rc-cycle
+
+\begin{table}[ht]
+\centering\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{22mm}>{\raggedright\arraybackslash}p{28mm}>{\raggedright\arraybackslash}p{34mm}>{\raggedright\arraybackslash}p{22mm}>{\raggedright\arraybackslash}p{26mm}@{}}
+\hline
+estrategia & costo en cada escritura de puntero & costo de la recuperación & ciclos & cuándo vuelve la memoria \\
+\hline
+liberación manual \code{free} & ninguno & constante por bloque & tarea del programador & cuando lo indique el programa \\
+conteo & dos conteos actualizados & constante por objeto & fuga & al instante \\
+\omterm{def:b3:garbage-collection:marksweep}{marcado y barrido} & ninguno & objetos vivos + montículo completo & se liberan & en una recolección \\
+por copia & ninguno & solo objetos vivos; la mitad de la memoria ociosa & se liberan & en una recolección \\
+generacional & una \omterm{def:b3:garbage-collection:generational}{barrera de escritura} & objetos jóvenes vivos; mayores poco frecuentes & se liberan & en una recolección \\
+propiedad & ninguno (comprobado por el compilador) & constante por objeto & imposible sin \code{Rc} & fin del ámbito del propietario \\
+arena & ninguno & un solo paso para la arena & se liberan con ella & cuando la arena desaparece \\
+\hline
+\end{tabular}
+\caption{Lo que cuesta cada forma de gestionar la memoria, y cuándo.}\label{tab:b3:garbage-collection:costs}
+\end{table}
+
+\begin{history}[Recolectores]
+Al inicio figuran dos artículos de 1960 sobre el procesamiento de listas: el de John McCarthy, \emph{Recursive functions of symbolic expressions and their computation by machine}, de abril, y el de George Collins, \emph{A method for overlapping and erasure of lists}, de diciembre. % ledger: b3:mccarthy-1960, b3:collins-1960
+C.~J.~Cheney publicó en noviembre de 1970 su algoritmo no recursivo de compactación de listas. % ledger: b3:cheney-1970
+Edsger Dijkstra, Leslie Lamport, A.~J.~Martin, C.~S.~Scholten y E.~F.~M.~Steffens publicaron en 1978 la \omterm{def:b3:garbage-collection:marksweep}{recolección de basura} en marcha. % ledger: b3:dijkstra-onthefly-1978
+Henry Lieberman y Carl Hewitt describieron en 1983 un recolector de \omterm{def:b3:garbage-collection:reachability}{basura} en tiempo real basado en los tiempos de vida de los objetos, y David Ungar, en 1984, el barrido generacional. % ledger: b3:lieberman-hewitt-1983, b3:ungar-1984
+\end{history}
+
+\section{Ejercicios}\label{sec:b3:garbage-collection:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:1}
+Una arena contiene, en orden de direcciones, bloques libres de 96, 48, 160 y 64 bytes, separados por bloques ocupados, y después un bloque libre grande. Llegan en ese orden peticiones de 40, 24, 130 y 80 bytes; cada una necesita un bloque de su tamaño más 16 bytes de etiquetas, redondeado hacia arriba a múltiplo de 16. Indíquese qué bloque toma cada una con \omterm{def:b3:garbage-collection:allocator}{primer ajuste} y con \omterm{def:b3:garbage-collection:allocator}{mejor ajuste}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:2}
+Tras \texttt{a = O(); b = a; c = [a, b]; d = \{\textquotesingle{}k\textquotesingle{}:\ a\}; del a; b = None; c.append(c[0]); d[\textquotesingle{}k\textquotesingle{}] = None}, indíquese cuál es el \omterm{def:b3:garbage-collection:refcount}{contador de referencias} del objeto y qué imprime \code{sys.getrefcount(c[0])}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:3}
+Raíces: $r_1 \to A$ y $r_2 \to D$. Referencias: $A \to B$, $B \to C$, $C \to A$, $E \to F$, $F \to E$, $G \to D$. Indíquense cuáles objetos son \omterm{def:b3:garbage-collection:reachability}{basura} y cuáles de ellos libera el \omterm{def:b3:garbage-collection:refcount}{conteo de referencias}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:garbage-collection:4}
+En el \cref{lst:b3:garbage-collection:rc}, la línea que convierte a Ann en amiga de Bob queda como \code{*bob.sponsor.borrow_mut() = Rc::downgrade(&ann);}. Prevéase el primer bloque de la salida.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:5}
+\code{exercises/ex5_sweep_bug.c} es \code{marksweep.c} con una línea que falta. Con la carga de trabajo de la \cref{out:b3:garbage-collection:ms}, marca cada vez menos celdas, barre cada vez menos y se queda sin memoria durante la petición 367. Encuéntrese la línea y explíquese la ejecución.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:6}
+Escríbase el siguiente ajuste: una política de colocación para \code{arena.c} que empieza cada búsqueda en el bloque donde terminó la anterior, y vuelve al principio al llegar al final. Explíquese por qué puede quedar mal la posición guardada tras un \code{arena_free}, y cómo mantenerla correcta.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:7}
+Usando el \omterm{def:b3:garbage-collection:marksweep}{invariante tricolor}, demuéstrese que, tras \code{mark} y \code{sweep}, la \omterm{def:b3:garbage-collection:allocator}{lista de bloques libres} contiene exactamente las celdas que antes eran \omterm{def:b3:garbage-collection:reachability}{basura} o estaban libres, y que todas las celdas vuelven a ser blancas.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:8}
+El montículo contiene las celdas D, C, B, A, E, asignadas en ese orden, con $A \to B, C$; $B \to D, A$; $C \to D$; $E \to A$. Solo A es una raíz. Indíquense las celdas que copia el algoritmo de Cheney, en orden, junto con el nuevo valor de cada referencia.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:garbage-collection:9}
+Encuéntrese una secuencia corta de peticiones sobre una arena con dos bloques libres de 2\,000 y 1\,504 bytes, en ese orden, que el \omterm{def:b3:garbage-collection:allocator}{primer ajuste} atiende por completo y el \omterm{def:b3:garbage-collection:allocator}{mejor ajuste} no.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:garbage-collection:10}
+Un programa mantiene exactamente $L$ celdas vivas y asigna sin fin, en un montículo de copia de $H$ celdas con $H/2 > L$. Demuéstrese que, en régimen estacionario, el recolector copia $L/(H/2 - L)$ celdas por celda asignada. ¿Cuál es el costo análogo de \omterm{def:b3:garbage-collection:marksweep}{marcado y barrido}, contando una unidad por celda marcada y otra por celda barrida?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:garbage-collection:11}
+Escríbase \code{gc_write(c, k, v)} para \code{gen.c}: una escritura de la referencia $v$ en el campo $k$ de la celda $c$ con \omterm{def:b3:garbage-collection:generational}{barrera de escritura}. Compruébese que una celda vieja que recibe una referencia a una joven la mantiene viva tras una recolección menor, y que sin la barrera se pierde la celda joven.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:garbage-collection:12}
+Demuéstrese que el \omterm{def:b3:garbage-collection:refcount}{conteo de referencias} libera exactamente los objetos \omterm{def:b3:garbage-collection:reachability}{basura} que no pueden alcanzarse desde un ciclo de objetos \omterm{def:b3:garbage-collection:reachability}{basura}.
+\end{exercise}
+
+\section{Problema de fin de semana}\label{sec:b3:garbage-collection:problem}
+
+\begin{problem}[{Problema de fin de semana --- Elegir el tamaño del montículo del servidor del pueblo}]\label{pb:b3:garbage-collection:1}
+El servidor del pueblo guarda las sesiones de sus últimas 500 peticiones, 4 celdas cada una; cada petición construye además 12 celdas de trabajo que mueren con ella (el \cref{lst:b3:garbage-collection:server}). ¿Cuánta memoria debería tener? La \cref{out:b3:garbage-collection:pbcopy} ejecuta 20\,000 peticiones con el \omterm{def:b3:garbage-collection:copying}{recolector por copia}, para montículos de $H$ celdas entre 2.5 y 16 veces los datos vivos $L$; la \cref{out:b3:garbage-collection:pbms} hace lo mismo con \omterm{def:b3:garbage-collection:marksweep}{marcado y barrido}.
+
+\omcode{code/bachelor-3/09-garbage-collection/listings/server.h}{24}{35}{Una petición del servidor: trabajo y, después, una sesión que sustituye a la más antigua.}\label{lst:b3:garbage-collection:server}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/pb_copying.txt}{El \omterm{def:b3:garbage-collection:copying}{recolector por copia}: recolecciones, celdas copiadas, celdas copiadas por celda asignada, y el modelo $L/(H/2 - L)$, con $L$ el número medio de celdas copiadas por una recolección.}\label{out:b3:garbage-collection:pbcopy}
+
+\omoutput{code/bachelor-3/09-garbage-collection/outputs/pb_marksweep.txt}{\omterm{def:b3:garbage-collection:marksweep}{Marcado y barrido} con las mismas peticiones: celdas marcadas y barridas, trabajo por celda asignada (marcadas más el montículo barrido en cada recolección), y el modelo $(L + H)/(H - L)$.}\label{out:b3:garbage-collection:pbms}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte I --- Datos vivos y asignación.}
+\begin{enumerate}
+\item ¿Cuántas celdas están vivas tras ejecutar 500 peticiones, y cuántas más, como máximo, mientras se atiende una petición?
+\item ¿Cuántas celdas asigna una petición y qué fracción de ellas es \omterm{def:b3:garbage-collection:reachability}{basura} al terminar la siguiente petición?
+\item Con celdas de 16 bytes, ¿cuántos bytes están vivos? ¿Cuántos bytes asigna el servidor a lo largo de las 20\,000 peticiones?
+\item ¿Por qué el número de celdas copiadas en una recolección es cercano a $L$, pero no siempre igual a él?
+\item La hipótesis generacional: ¿qué fracción de las celdas muere antes de que se asignen 16 celdas más? ¿Y antes de 8\,000?
+\item ¿Por qué la lista de trabajo que se construye debe ser una raíz?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte II --- El modelo de copia.}
+\begin{enumerate}[resume]
+\item Tras una recolección, ¿cuántas celdas puede asignar el programa antes de la siguiente?
+\item Derívese el costo, $L/(H/2 - L)$ celdas copiadas por celda asignada.
+\item ¿Qué ocurre con el costo cuando $H$ se acerca a $2L$? ¿Cuál es el montículo más pequeño que funciona?
+\item Muéstrese que, para $H$ mucho mayor que $L$, el costo se aproxima a $2L/H$, de modo que duplicar el montículo lo reduce a la mitad.
+\item Con $L = 2\,000$, ¿qué montículo da una celda copiada por celda asignada?
+\item La memoria que el programa nunca usa también es un costo. ¿Qué fracción de un montículo de copia contiene datos vivos con $H = 4L$?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte III --- Valores medidos.}
+\begin{enumerate}[resume]
+\item Compruébese el modelo frente a la columna medida para $H = 2.5L$ y $H = 8L$.
+\item ¿Por qué el valor medido es ligeramente inferior al modelo para $H$ grande? (Obsérvese el número de recolecciones.)
+\item Según el modelo, ¿cuántas recolecciones necesitaría $H = 32L$?
+\item De $H = 4L$ a $H = 8L$, ¿en qué factor disminuye el trabajo? ¿Y de $8L$ a $16L$?
+\item El número total de copias con $H = 16L$ es exactamente 22 veces 2\,000. Explíquese.
+\item Si copiar una celda cuesta 20~ns, ¿cuánto tiempo dedica el recolector con $H = 2.5L$ y con $H = 6L$ a lo largo de las 20\,000 peticiones?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Parte IV --- Marcado y barrido comparados.}
+\begin{enumerate}[resume]
+\item Derívese el modelo $(L + H)/(H - L)$ para \omterm{def:b3:garbage-collection:marksweep}{marcado y barrido}.
+\item Compárense los dos recolectores con la misma memoria, $H = 4L$: ¿cuál realiza menos trabajo por celda, contando por igual una copia y un paso de barrido?
+\item ¿Por qué el costo de \omterm{def:b3:garbage-collection:marksweep}{marcado y barrido} nunca baja de 1, por grande que sea el montículo?
+\item Un paso de barrido es más barato que una copia: lee una celda y puede enlazarla en la \omterm{def:b3:garbage-collection:allocator}{lista de bloques libres}. Si un paso de barrido cuesta una cuarta parte de una copia, ¿qué recolector gana con $H = 4L$ y con $H = 16L$?
+\item ¿Qué ofrece el \omterm{def:b3:garbage-collection:copying}{recolector por copia} a cambio de su mitad ociosa, además de la velocidad?
+\item Resúmase: ¿qué tamaño de montículo se le asigna al servidor, y por qué?
+\end{enumerate}
+\end{problem}

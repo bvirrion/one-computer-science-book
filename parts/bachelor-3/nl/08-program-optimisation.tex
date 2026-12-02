@@ -1,0 +1,402 @@
+\chapter{Programma-analyse en optimalisatie}\label{ch:b3:program-optimisation}
+
+De compiler uit hoofdstuk~\ref{ch:b3:code-generation} is correct en traag: elke tijdelijke variabele leeft in het geheugen, elke kopie wordt uitgevoerd, en een constante die tijdens het compileren door een lezer wordt uitgerekend, wordt tijdens de uitvoering door de machine opnieuw uitgerekend. Dit hoofdstuk maakt het sneller zonder het fout te maken. Elke optimalisatie berust op een feit over het programma dat op alle uitvoeringen geldt, zoals ``deze tijdelijke variabele wordt nooit meer gelezen'' of ``deze tijdelijke variabele bevat altijd 42'', en zulke feiten worden met één methode berekend: een stelsel vergelijkingen over de besturingsstroomgraaf, opgelost als \omterm{def:b3:program-optimisation:lfp}{vast punt}. Met die feiten verwijdert het hoofdstuk nutteloos werk uit de \omterm{def:b3:code-generation:tac}{drieadresscode}, kent daarna de tijdelijke variabelen registers toe door een graaf te kleuren, en meet met \code{rv} wat elke stap bespaart.
+
+\section{Dataflowanalyse als vast punt}\label{sec:b3:program-optimisation:dataflow}
+
+Beschouw de vraag ``welke tijdelijke variabelen kunnen later nog gelezen worden?'' op elk punt van een functie. Een tijdelijke variabele is nodig vóór een instructie als de instructie haar leest, of als ze na de instructie nodig is en de instructie haar niet overschrijft. Na een blok is ze nodig als ze aan het begin van een opvolger nodig is. Dit zijn vergelijkingen, één paar per blok, en een lus maakt ze circulair: wat aan het eind van de body van de lus nodig is, hangt af van wat bovenaan nodig is, en dat hangt af van de body. De vergelijkingen worden opgelost door te beginnen met ``niets is nodig'' en ze toe te passen tot er niets meer verandert. Waarom dit eindigt, en waarom het eindigt bij het juiste antwoord, is een stelling over geordende verzamelingen.
+
+\begin{recall}
+Een partiële orde $\sqsubseteq$ op een verzameling is reflexief, antisymmetrisch en transitief. Een bovengrens van twee elementen ligt boven beide; hun kleinste bovengrens, als die bestaat, ligt onder elke andere bovengrens.
+\end{recall}
+
+\begin{definition}[Dataflowrooster, hoogte]\label{def:b3:program-optimisation:lattice}
+Een \emph{dataflowrooster}\index{dataflowrooster} is een verzameling feiten $L$ met een partiële orde $\sqsubseteq$, te lezen als ``is een bewering die niet informatiever is dan'', waarin elke twee feiten $x, y$ een kleinste bovengrens $x \sqcup y$ hebben, hun \emph{join}, en dat een kleinste element $\bot$ heeft. De \emph{hoogte} is het grootste aantal strikte stappen in een keten $x_0 \sqsubset x_1 \sqsubset \dots \sqsubset x_h$.
+\end{definition}
+
+Voor \omterm{def:b3:program-optimisation:liveness}{levendigheid} zijn de feiten verzamelingen van tijdelijke variabelen, geordend op inclusie; de join is de vereniging en $\bot$ is de lege verzameling; met $m$ tijdelijke variabelen is de hoogte $m$. Voor constanten is het feit over één tijdelijke variabele ``nog niet gezien'' ($\bot$), ``altijd de constante $k$'' of ``geen constante'' ($\top$), een rooster van hoogte 2, hoeveel constanten er ook zijn (de figuur hieronder); voor $m$ tijdelijke variabelen neemt men één zo'n feit per tijdelijke variabele, hoogte $2m$.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, x=10mm, y=11mm,
+  v/.style={font=\small, inner sep=2pt}]
+  \node[v] (top) at (0, 2) {$\top$ (geen constante)};
+  \foreach \k/\j in {-2/1, -1/2, 0/3, 1/4, 2/5}
+    \node[v] (c\j) at ({1.2*\k}, 1) {$\k$};
+  \node[v] at (-3.3, 1) {$\cdots$};
+  \node[v] at (3.3, 1) {$\cdots$};
+  \node[v] (bot) at (0, 0) {$\bot$ (nog niet gezien)};
+  \foreach \j in {1, ..., 5} {
+    \draw (c\j) -- (top.south);
+    \draw (c\j) -- (bot.north);
+  }
+  \begin{scope}[xshift=75mm]
+    \node[v] (abc) at (0, 3) {$\{n, s, i\}$};
+    \node[v] (ns) at (-1.4, 2) {$\{n, s\}$};
+    \node[v] (ni) at (0, 2) {$\{n, i\}$};
+    \node[v] (si) at (1.4, 2) {$\{s, i\}$};
+    \node[v] (n) at (-1.4, 1) {$\{n\}$};
+    \node[v] (s) at (0, 1) {$\{s\}$};
+    \node[v] (i) at (1.4, 1) {$\{i\}$};
+    \node[v] (e) at (0, 0) {$\emptyset$};
+    \draw (abc) -- (ns) (abc) -- (ni) (abc) -- (si);
+    \draw (ns) -- (n) (ns) -- (s) (ni) -- (n) (ni) -- (i) (si) -- (s) (si) -- (i);
+    \draw (n) -- (e) (s) -- (e) (i) -- (e);
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Twee \omterm{def:b3:program-optimisation:lattice}{dataflowroosters}, kleinere elementen onder. Links: de waarde van één tijdelijke variabele voor \omterm{def:b3:program-optimisation:constprop}{constante propagatie}; twee verschillende constanten geven bij de join $\top$, dus de hoogte is 2. Rechts: de verzamelingen van drie tijdelijke variabelen, geordend op inclusie, het rooster van \omterm{def:b3:program-optimisation:liveness}{levendigheid}; de hoogte is 3.}
+\end{omfigure}
+
+\begin{definition}[Transferfunctie, monotoon raamwerk]\label{def:b3:program-optimisation:framework}
+Een \emph{transferfunctie}\index{transferfunctie} $f_B : L \to L$ geeft het feit aan het ene einde van een blok $B$ uit het feit aan het andere: aan het eind uit het begin bij een \emph{voorwaartse} analyse, aan het begin uit het eind bij een \emph{achterwaartse}. Ze is \emph{monotoon} als $x \sqsubseteq y$ impliceert dat $f_B(x) \sqsubseteq f_B(y)$. Een \emph{monotoon raamwerk}\index{monotoon raamwerk} is een \omterm{def:b3:program-optimisation:lattice}{dataflowrooster}, een richting, een monotone transferfunctie per blok, en een feit op de rand (de ingang, of de uitgangen). De vergelijkingen zijn $\mathit{in}(B) = \bigsqcup_{P} \mathit{out}(P) \sqcup \mathit{boundary}$, over de blokken $P$ waaruit de feiten stromen, en $\mathit{out}(B) = f_B(\mathit{in}(B))$.
+\end{definition}
+
+Zet alle feiten van de blokken in één vector $X \in L^n$, componentsgewijs geordend. De vergelijkingen zeggen $X = F(X)$ voor één functie $F : L^n \to L^n$, monotoon omdat joins en de $f_B$ dat zijn. Een oplossing is een \omterm{def:b3:program-optimisation:lfp}{vast punt} van $F$, en de bruikbare is de kleinste.
+
+\begin{definition}[Kleinste vast punt]\label{def:b3:program-optimisation:lfp}
+Een \emph{vast punt}\index{vast punt} van $F$ is een $X$ met $F(X) = X$. Het \emph{kleinste vast punt}\index{kleinste vast punt} is een vast punt dat onder elk ander ligt.
+\end{definition}
+
+\begin{theorem}[Vaste punten door iteratie]\label{thm:b3:program-optimisation:kleene}
+Zij $F$ monotoon op een rooster van eindige hoogte $h$ met kleinste element $\bot$. De rij $\bot, F(\bot), F(F(\bot)), \dots$ is stijgend, wordt na hooguit $h$ strikte stappen constant, en haar eindwaarde is het kleinste vaste punt van $F$.
+\end{theorem}
+
+\begin{proof}
+$\bot \sqsubseteq F(\bot)$ omdat $\bot$ het kleinste element is, en als $F^{k-1}(\bot) \sqsubseteq F^{k}(\bot)$ dan geeft monotoniciteit $F^{k}(\bot) \sqsubseteq F^{k+1}(\bot)$: de rij is stijgend. Een strikt stijgende keten heeft hooguit $h$ stappen, dus na hooguit $h$ strikte stappen zijn twee opeenvolgende termen gelijk, $F(X) = X$, en de rij blijft daar. Om te bewijzen dat dit het kleinste is, zij $Y$ een willekeurig \omterm{def:b3:program-optimisation:lfp}{vast punt}. $\bot \sqsubseteq Y$, en als $F^k(\bot) \sqsubseteq Y$ dan $F^{k+1}(\bot) \sqsubseteq F(Y) = Y$; dus $X \sqsubseteq Y$.
+\end{proof}
+
+Het itereren van $F$ op de hele vector herberekent elk blok wanneer één ervan is veranderd. Het \emph{worklistalgoritme}\index{worklistalgoritme} herberekent alleen de blokken waarvan de invoer is veranderd: het houdt een wachtrij van blokken bij, begint met alle blokken erin, en wanneer de uitvoer van een blok verandert, zet het de blokken waarnaar zijn feiten stromen in de wachtrij (zie \cref{lst:b3:program-optimisation:solve}). Het berekent hetzelfde kleinste vaste punt, want elke herberekening is één component van $F$ toegepast op een vector onder het vaste punt, en de waarden groeien alleen; oefening~\ref{exo:b3:program-optimisation:7} begrenst zijn werk. \Cref{lst:b3:program-optimisation:trait} is de interface die een analyse implementeert.
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/dataflow.rs}{13}{21}{Een \omterm{def:b3:program-optimisation:framework}{monotoon raamwerk} als Rust-trait: het rooster (zijn kleinste element en join), de richting, de rand en de \omterm{def:b3:program-optimisation:framework}{transferfunctie}.}\label{lst:b3:program-optimisation:trait}
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/dataflow.rs}{40}{75}{Het \omterm{thm:b3:program-optimisation:kleene}{worklistalgoritme}, voor beide richtingen. Een blok wordt pas opnieuw in de wachtrij geplaatst wanneer een feit dat het leest, is veranderd.}\label{lst:b3:program-optimisation:solve}
+
+\subsection{Levendigheid en bereikende definities}
+
+\begin{definition}[Levende tijdelijke variabele]\label{def:b3:program-optimisation:liveness}
+Een tijdelijke variabele is \emph{levend}\index{levendigheid}\index{levende tijdelijke variabele} op een punt als een pad vanaf dat punt haar leest voordat ze haar schrijft. \emph{Levendigheid} is de achterwaartse analyse waarvan de feiten verzamelingen van tijdelijke variabelen zijn, met als join de vereniging en met de lege verzameling aan de uitgangen, en $\mathit{live}_{\mathrm{before}}(i) = \mathit{uses}(i) \cup (\mathit{live}_{\mathrm{after}}(i) \setminus \mathit{def}(i))$ voor elke instructie $i$.
+\end{definition}
+
+De overdrachtsfunctie van een blok past deze regel toe op zijn instructies van de laatste naar de eerste (zie \cref{lst:b3:program-optimisation:liveness}). Ze is monotoon, want een grotere verzameling na de instructie geeft een grotere verzameling ervoor. Met \cref{out:b3:program-optimisation:live} wordt de functie \code{sumsq} van \code{loop.moor} doorgerekend, een som van kwadraten; de oplossing kostte 12 bezoeken voor 6 blokken, twee doorlopen van een lus.
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/liveness.rs}{34}{59}{\omterm{def:b3:program-optimisation:liveness}{Levendigheid}: eerst één instructie, dan een blok, achterwaarts gelezen.}\label{lst:b3:program-optimisation:liveness}
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/live_demo.txt}{De \omterm{def:b3:program-optimisation:liveness}{levende tijdelijke variabelen} aan het begin en aan het eind van elk blok van \code{sumsq}. \code{n}, \code{s} en \code{i} blijven \omterm{def:b3:program-optimisation:liveness}{levend} rond de lus; binnen de body blijven \code{t3}, \code{sq}, \code{t5} en \code{t6} elk één instructie lang \omterm{def:b3:program-optimisation:liveness}{levend}.}\label{out:b3:program-optimisation:live}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\ttfamily\scriptsize, >=Stealth,
+  b/.style={draw, fill=omDef!6, rounded corners=1pt, align=left, inner sep=3pt},
+  lv/.style={font=\scriptsize, text=omThm},
+  lab/.style={font=\sffamily\scriptsize\bfseries, text=omThm}]
+  \node[b] (b0) at (0, 0) {s = 0\\i = 0};
+  \node[b] (b1) at (0, -1.7) {L1:\\if i < n goto L2};
+  \node[b] (b3) at (3.6, -3.4) {L2:\\t3 = i * i\\sq = t3\\t5 = s + sq\\s = t5\\t6 = i + 1\\i = t6\\goto L1};
+  \node[b] (b2) at (-2.4, -3.1) {goto L3};
+  \node[b] (b4) at (-2.4, -4.6) {L3:\\return s};
+  \foreach \n/\k in {b0/B0, b1/B1, b2/B2, b4/B4}
+    \node[lab, anchor=south east] at (\n.north west) {\k};
+  \node[lab, anchor=north west] at (b3.north east) {B3};
+  \draw[->] (b0) -- (b1);
+  \draw[->] (b1) -- (b2);
+  \draw[->] (b1) -- (b3);
+  \draw[->] (b2) -- (b4);
+  \draw[->] (b3.north) |- (b1.east);
+  \node[lv, anchor=south west] at (b0.north east) {$\{n\}$};
+  \node[lv, anchor=north west] at (b0.south east) {$\{n, s, i\}$};
+  \node[lv, anchor=north, yshift=-1pt] at (b1.south) {$\{n, s, i\}$};
+  \node[lv, anchor=north] at (b3.south) {$\{n, s, i\}$};
+  \node[lv, anchor=north west] at (b2.south east) {$\{s\}$};
+  \node[lv, anchor=north west] at (b4.south east) {$\emptyset$};
+\end{tikzpicture}
+\par\smallskip{\small De besturingsstroomgraaf van \code{sumsq} met de levende verzamelingen van \cref{out:b3:program-optimisation:live} in rood, aan het begin van de functie en na elk blok. De onbereikbare laatste \code{return} is niet getekend.}
+\end{omfigure}
+
+\begin{definition}[Bereikende definitie]\label{def:b3:program-optimisation:reaching}
+Een \emph{definitie}\index{definitie} is een instructie die een tijdelijke variabele schrijft. Ze \emph{bereikt} een punt als er een pad van die instructie naar dat punt bestaat waarop dezelfde tijdelijke variabele nergens anders geschreven wordt. Bereikende definities zijn een voorwaartse analyse op verzamelingen van instructies, samengevoegd met de vereniging: een instructie die $t$ schrijft, voegt zichzelf toe en verwijdert de andere definities van $t$.
+\end{definition}
+
+\code{reaching.rs} implementeert het in twintig regels met dezelfde trait. Bovenaan de lus van \code{sumsq} zijn de bereikende \omterm{def:b3:program-optimisation:reaching}{definities} $s = 0$ en $i = 0$ uit het begin, plus de zes uit de body van de lus die via de achterwaartse boog terugkomen (test \code{reaching_definitions_of_the_loop}). Twee \omterm{def:b3:program-optimisation:reaching}{definities} van \code{i} \omterm{def:b3:lexical-analysis:scanner}{bereiken} de test \code{i < n}: die uit het begin en die uit de body. De volgende paragraaf geeft elk van hen een eigen naam.
+
+\section{SSA-vorm}\label{sec:b3:program-optimisation:ssa}
+
+De meeste tijdelijke variabelen van hoofdstuk~\ref{ch:b3:code-generation} worden één keer geschreven, door de constructie zelf. De uitzonderingen zijn de variabelen, die bij elke toekenning opnieuw geschreven worden. Een analyse over een variabele moet dan op elk punt vragen over welke toekenning het gaat; dat beantwoorden bereikende \omterm{def:b3:program-optimisation:reaching}{definities}, tegen de prijs van een verzameling per punt. Een vorm waarin elke tijdelijke variabele één \omterm{def:b3:program-optimisation:reaching}{definitie} heeft, maakt die vraag overbodig: de naam wijst de \omterm{def:b3:program-optimisation:reaching}{definitie} aan.
+
+\begin{definition}[SSA-vorm, phi-functie]\label{def:b3:program-optimisation:ssa}
+Een functie is in \emph{SSA-vorm}\index{SSA-vorm} als elke tijdelijke variabele precies één \omterm{def:b3:program-optimisation:reaching}{definitie} heeft in de tekst. Waar \omterm{def:b3:program-optimisation:reaching}{definities} van één variabele uit verschillende paden samenkomen, aan het begin van een blok, definieert een \emph{$\phi$-functie}\index{phi-functie@$\phi$-functie} $x_3 = \phi(B_1{:}\,x_1, B_2{:}\,x_2)$ een nieuwe naam waarvan de waarde $x_1$ is als de besturing uit $B_1$ kwam, en $x_2$ als ze uit $B_2$ kwam.
+\end{definition}
+
+De vraag is waar de $\phi$-functies geplaatst moeten worden. Overal waar twee paden samenkomen zou volstaan, maar dat zou veel te veel opleveren. De juiste plaatsen volgen uit dominantie.
+
+\begin{definition}[Dominator, dominantiegrens]\label{def:b3:program-optimisation:dominator}
+Een blok $d$ \emph{domineert}\index{dominator} een blok $b$ als elk pad van het begin naar $b$ door $d$ loopt; elk blok domineert zichzelf, en $d$ domineert $b$ \emph{strikt} als bovendien $d \ne b$. De \emph{directe dominator} van $b \ne$ beginblok is de strikte dominator van $b$ die elke andere strikte dominator van $b$ domineert. De \emph{dominantiegrens}\index{dominantiegrens} $\mathrm{DF}(x)$ is de verzameling blokken $y$ zodat $x$ een voorganger van $y$ domineert maar $y$ niet strikt domineert. Voor een verzameling $S$ is $\mathrm{DF}^{+}(S)$ de limiet van $S_1 = \mathrm{DF}(S)$, $S_{k+1} = \mathrm{DF}(S \cup S_k)$, de \emph{geïtereerde} dominantiegrens.
+\end{definition}
+
+De \omterm{def:b3:program-optimisation:dominator}{dominatoren} van $b$ zijn de eigen verzameling plus die welke alle voorgangers gemeen hebben: $\mathrm{Dom}(b) = \{b\} \cup \bigcap_{p} \mathrm{Dom}(p)$, met $\mathrm{Dom}(\mathrm{entry}) = \{\mathrm{entry}\}$. Dit is opnieuw een \omterm{def:b3:program-optimisation:lfp}{vast punt}, een voorwaartse analyse waarvan de join de doorsnede is, gestart vanuit ``alle blokken'' (zie \cref{lst:b3:program-optimisation:dom}). De \omterm{def:b3:program-optimisation:dominator}{dominatoren} van een blok vormen een keten, waarin elk de volgende \omterm{def:b3:program-optimisation:dominator}{domineert}; ze vormen dus een pad in een boom, de \emph{dominatorboom}, waarin de ouder van elk blok zijn directe \omterm{def:b3:program-optimisation:dominator}{dominator} is. De dominantiegrenzen worden berekend door vanaf elke voorganger van een join omhoog door die boom te lopen (zie \cref{lst:b3:program-optimisation:df}).
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/ssa.rs}{21}{56}{\omterm{def:b3:program-optimisation:dominator}{Dominatoren} door iteratie. Onbereikbare blokken zijn weggelaten: geen pad bereikt ze, dus niets \omterm{def:b3:program-optimisation:dominator}{domineert} ze.}\label{lst:b3:program-optimisation:dom}
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/ssa.rs}{71}{102}{Dominantiegrenzen, en de geïtereerde \omterm{def:b3:program-optimisation:dominator}{dominantiegrens} van een verzameling blokken, waar $\phi$-functies komen te staan.}\label{lst:b3:program-optimisation:df}
+
+\begin{lemma}[Dominantie verlaten]\label{lem:b3:program-optimisation:leave}
+Laat $x = u_0, u_1, \dots, u_k = y$ een pad zijn. Als $x$ $y$ niet strikt \omterm{def:b3:program-optimisation:dominator}{domineert}, ligt een $u_i$ met $i \ge 1$ in $\mathrm{DF}(x)$.
+\end{lemma}
+
+\begin{proof}
+Laat $i \ge 1$ de kleinste index zijn zodat $x$ $u_i$ niet strikt \omterm{def:b3:program-optimisation:dominator}{domineert}; die bestaat, want $u_k = y$ voldoet. Dan \omterm{def:b3:program-optimisation:dominator}{domineert} $x$ $u_{i-1}$: ofwel is $i - 1 = 0$ en $u_0 = x$, ofwel \omterm{def:b3:program-optimisation:dominator}{domineert} $x$ $u_{i-1}$ strikt volgens de keuze van $i$. Dus \omterm{def:b3:program-optimisation:dominator}{domineert} $x$ een voorganger van $u_i$, en \omterm{def:b3:program-optimisation:dominator}{domineert} het $u_i$ zelf niet strikt: $u_i \in \mathrm{DF}(x)$.
+\end{proof}
+
+\begin{theorem}[Plaatsen van phi-functies]\label{thm:b3:program-optimisation:phi}
+Laat $S$ de blokken zijn die een variabele $v$ definiëren, het beginblok meegerekend als $v$ een parameter is, en plaats een $\phi$-functie voor $v$ aan het begin van elk blok van $\mathrm{DF}^{+}(S)$. Dan geldt: (a) bij elk gebruik van $v$ is de laatste \omterm{def:b3:program-optimisation:reaching}{definitie} van $v$ (een oorspronkelijke of een $\phi$) op elk pad vanaf het begin dezelfde, en het blok ervan \omterm{def:b3:program-optimisation:dominator}{domineert} het gebruik. (b) Elke $\phi$ die zo geplaatst wordt, staat op een blok waar twee paden van verschillende \omterm{def:b3:program-optimisation:reaching}{definities} van $v$ voor het eerst samenkomen: nergens wordt er een geplaatst waar slechts één \omterm{def:b3:program-optimisation:reaching}{definitie} kan aankomen. Sommige kunnen nog geplaatst worden waar $v$ niet meer \omterm{def:b3:program-optimisation:liveness}{levend} is; die kunnen worden weggelaten zonder (a) te verliezen, en gesneoeide SSA laat ze weg (zie \cref{exo:b3:program-optimisation:9}).
+\end{theorem}
+
+\begin{proof}
+We bewijzen (a); (b) wordt zonder bewijs aangenomen. Laat $D = S \cup \mathrm{DF}^{+}(S)$ de blokken zijn waarin $v$ gedefinieerd is zodra de $\phi$-functies geplaatst zijn. $D$ is gesloten onder dominantiegrenzen: $\mathrm{DF}(D) \subseteq D$, door de constructie van de limiet. Neem een gebruik van $v$ in blok $y$, na elke \omterm{def:b3:program-optimisation:reaching}{definitie} van $v$ in $y$ (anders behandel het begin van $y$ op dezelfde manier), en een pad $\pi$ van het begin naar $y$. Laat $x$ het laatste blok van $D$ op $\pi$ zijn, $y$ meegerekend; het bestaat, want $v$ is gedefinieerd voordat het gebruikt wordt. Als $x \ne y$ en $x$ $y$ niet strikt domineerde, zou, met \cref{lem:b3:program-optimisation:leave} toegepast op het deel van $\pi$ van $x$ naar $y$, een later blok van $\mathrm{DF}(x) \subseteq D$ op $\pi$ opleveren, in strijd met de keuze van $x$. Dus \omterm{def:b3:program-optimisation:dominator}{domineert} $x$ $y$.
+
+Laat $x'$ het laatste blok van $D$ op een ander pad $\pi'$ zijn. Beide domineren $y$, dus de een \omterm{def:b3:program-optimisation:dominator}{domineert} de ander; neem aan dat $x$ $x'$ strikt \omterm{def:b3:program-optimisation:dominator}{domineert}. Omdat $x'$ $x$ niet \omterm{def:b3:program-optimisation:dominator}{domineert}, is er een pad van het begin naar $x$ dat $x'$ vermijdt. Volg dit, en daarna het deel van $\pi$ na het laatste bezoek aan $x$: dat deel bevat geen blok van $D$ behalve $x$, dus ook dat deel vermijdt $x'$, en het geheel is een pad van het begin naar $y$ dat $x'$ vermijdt, wat in strijd is met het feit dat $x'$ $y$ \omterm{def:b3:program-optimisation:dominator}{domineert}. Dus $x = x'$: elk pad bereikt het gebruik via dezelfde laatste \omterm{def:b3:program-optimisation:reaching}{definitie}.
+\end{proof}
+
+Het hernoemen doorloopt dan de dominatorboom vanaf het begin, met per variabele een stack van huidige namen: een \omterm{def:b3:program-optimisation:reaching}{definitie} duwt een nieuwe naam op de stack, een gebruik neemt de naam bovenaan, en bij het verlaten van een blok worden de stacks weer teruggepopt. Voordat het blok verlaten wordt, vult de doorloop de argumenten van de $\phi$-functies van zijn opvolgers in met de namen die aan het eind van het blok gelden. In \cref{out:b3:program-optimisation:ssa} staat het resultaat voor \code{sumsq}: \code{s} en \code{i} worden elk twee keer toegekend, dus elk krijgt een $\phi$ in de kop van de lus, B1, die de \omterm{def:b3:program-optimisation:dominator}{dominantiegrens} is van de body B3. De tijdelijke variabelen die één keer geschreven worden, behouden hun naam.
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/ssa_demo.txt}{\omterm{def:b3:program-optimisation:dominator}{Dominatoren}, directe \omterm{def:b3:program-optimisation:dominator}{dominatoren} en grenzen van \code{sumsq}, daarna de \omterm{def:b3:program-optimisation:ssa}{SSA-vorm} ervan. Namen worden per variabele vanaf 0 genummerd.}\label{out:b3:program-optimisation:ssa}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >=Stealth, x=13mm, y=10mm,
+  n/.style={draw, circle, fill=omDef!8, minimum size=7mm, inner sep=0pt, font=\sffamily\small}]
+  \node[n] (b0) at (0, 0) {B0};
+  \node[n] (b1) at (0, -1.2) {B1};
+  \node[n] (b2) at (-1, -2.4) {B2};
+  \node[n] (b3) at (1, -2.4) {B3};
+  \node[n] (b4) at (-1, -3.6) {B4};
+  \draw[->, thick] (b0) -- (b1);
+  \draw[->, thick] (b1) -- (b2);
+  \draw[->, thick] (b1) -- (b3);
+  \draw[->, thick] (b2) -- (b4);
+  \draw[->, densely dashed, omThm] (b3) to[bend right=40] node[right, font=\scriptsize] {DF(B3)} (b1);
+  \draw[->, densely dashed, omThm] (b1) to[loop left, min distance=9mm] node[left, font=\scriptsize] {DF(B1)} (b1);
+  \node[font=\scriptsize, align=left, anchor=west] at (1.8, -1.2) {$\phi$ voor \texttt{s} en \texttt{i} bij B1:\\$\mathrm{DF}^{+}(\{\mathrm{B0}, \mathrm{B3}\}) = \{\mathrm{B1}\}$};
+\end{tikzpicture}
+\par\smallskip{\small De dominatorboom van \code{sumsq} (ononderbroken), elk blok onder zijn directe \omterm{def:b3:program-optimisation:dominator}{dominator}, en de twee niet-lege dominantiegrenzen (gestreept). \code{s} en \code{i} worden gedefinieerd in B0 en B3; de geïtereerde \omterm{def:b3:program-optimisation:dominator}{dominantiegrens} van deze blokken is B1, de kop van de lus.}
+\end{omfigure}
+
+SSA is de manier waarop optimaliserende compilers een programma vasthouden tussen hun passes door: een analyse over een naam is een analyse over één \omterm{def:b3:program-optimisation:reaching}{definitie}, en veel analyses van de volgende paragraaf worden zo één pass. Het programma in dit hoofdstuk blijft in \omterm{def:b3:code-generation:tac}{drieadresscode} en gebruikt de dataflowvergelijkingen; de \omterm{def:b3:program-optimisation:ssa}{SSA-vorm} wordt berekend en afgedrukt, en de oefeningen gebruiken haar.
+
+\section{De klassieke optimalisaties}\label{sec:b3:program-optimisation:optimisations}
+
+Een optimalisatie is een transformatie van de code die de betekenis behoudt, in de zin van hoofdstuk~\ref{ch:b3:code-generation}: bij elke invoer waarop het oorspronkelijke programma normaal eindigt, drukt het getransformeerde programma hetzelfde af en eindigt het met dezelfde code. Elk van de onderstaande is gerechtvaardigd door een feit dat door een dataflowanalyse berekend wordt, en dat feit is wat het bewijs nodig heeft.
+
+\begin{definition}[Constante propagatie]\label{def:b3:program-optimisation:constprop}
+\emph{Constante propagatie}\index{constante propagatie} is de voorwaartse analyse waarvan het feit op elk punt elke tijdelijke variabele afbeeldt op $\bot$, een constante $k$, of $\top$, samengevoegd puntsgewijs in het \omterm{def:b3:program-optimisation:lattice}{dataflowrooster} van de figuur hierboven; de parameters zijn $\top$ aan het begin. Haar transformatie vervangt een gebruik van een tijdelijke variabele door $k$ waar het feit $k$ aangeeft, berekent op compileertijd een bewerking waarvan de operanden constanten zijn (\emph{constante vouwing}\index{constante vouwing}), en vervangt een tak waarvan de uitkomst dan bekend is door een sprong of door niets.
+\end{definition}
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/opt.rs}{15}{29}{Het \omterm{def:b3:program-optimisation:lattice}{dataflowrooster} van één tijdelijke variabele, en zijn join, volgens traditie \code{meet} genoemd.}\label{lst:b3:program-optimisation:lattice}
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/opt.rs}{140}{172}{De transformatie van \omterm{def:b3:program-optimisation:constprop}{constante propagatie}: de feiten worden instructie voor instructie opnieuw berekend vanaf het begin van elk blok.}\label{lst:b3:program-optimisation:constprop}
+
+\begin{theorem}[Constante propagatie is correct]\label{thm:b3:program-optimisation:cpsound}
+Als het kleinste vaste punt $t$ op een punt afbeeldt op de constante $k$, dan geldt bij elke uitvoering die dat punt bereikt, dat $t$ daar $k$ bevat.
+\end{theorem}
+
+\begin{proof}
+Een concrete toestand, een waarde voor elke tijdelijke variabele, \emph{stemt overeen met} een feit als elke tijdelijke variabele die op een constante is afgebeeld die constante bevat. Door inductie op het aantal uitgevoerde instructies stemt de toestand op elk punt overeen met het feit dat de oplossing daar geeft. Aan het begin beeldt het feit alleen parameters af op $\top$, en elke toestand stemt daarmee overeen. Eén instructie: als de toestand ervoor overeenstemt met het feit ervoor, dan stemt de toestand erna overeen met de \omterm{def:b3:program-optimisation:framework}{transferfunctie} van dat feit, want de \omterm{def:b3:program-optimisation:framework}{transferfunctie} berekent dezelfde bewerking op dezelfde constanten, en geeft $\top$ wanneer een operand niet bekend is; vouwen gebruikt de 32-bits rekenkunde van Moor, die van de interpreter. Langs een boog is het feit in het doelblok de join van de feiten van zijn voorgangers, dus het ligt boven het feit van de genomen boog, en een toestand die met een feit overeenstemt, stemt ook overeen met elk feit erboven. Een tijdelijke variabele die op een bereikbaar punt op $\bot$ is afgebeeld, is op geen enkel pad ernaartoe geschreven, en de \omterm{def:b3:lexical-analysis:phases}{frontend} laat haar niet lezen.
+\end{proof}
+
+Een gebruik vervangen door zijn constante verandert dan geen waarde, dus ook geen uitvoer. Een tak op twee constanten gaat altijd dezelfde kant op, dus het vervangen ervan door een sprong of het verwijderen ervan verandert geen pad dat uitgevoerd wordt.
+
+\begin{definition}[Kopie-propagatie, waardenummering, dode code]\label{def:b3:program-optimisation:others}
+\emph{Kopie-propagatie}\index{kopie-propagatie} vervangt een gebruik van $x$ door $y$ waar de kopie $x = y$ \emph{beschikbaar} is: op elk pad naar het punt is ze uitgevoerd, en daarna is noch $x$ noch $y$ geschreven. \emph{Waardenummering}\index{waardenummering} geeft elke berekende waarde een nummer, zodanig dat twee bewerkingen met dezelfde operator op operanden met dezelfde nummers hetzelfde nummer krijgen; een berekening waarvan de waarde al een tijdelijke variabele heeft, wordt vervangen door een kopie daarvan. Een instructie is \emph{dode code}\index{dode code} als ze nooit uitgevoerd kan worden, of als ze geen effect heeft behalve het schrijven van een tijdelijke variabele die na haar niet \omterm{def:b3:program-optimisation:liveness}{levend} is; \emph{eliminatie van dode code} verwijdert haar.
+\end{definition}
+
+Beschikbare kopieën zijn een voorwaartse analyse zoals de andere, met één verschil: een kopie moet op \emph{elk} pad gelden, dus de join is de doorsnede, en het kleinste element is ``elke kopie''. \code{opt.rs} nummert waarden alleen binnen elk blok, en dat is genoeg om \code{a * b} te vinden dat twee keer in één uitdrukking berekend wordt. Met \cref{lst:b3:program-optimisation:dce} wordt \omterm{def:b3:program-optimisation:others}{dode code} verwijderd op basis van de \omterm{def:b3:program-optimisation:liveness}{levendigheid} uit de vorige paragraaf. Elk wordt op dezelfde manier als \omterm{def:b3:program-optimisation:constprop}{constante propagatie} als correct bewezen: het feit geldt bij elke uitvoering, en onder het feit verandert de transformatie geen waarde die ooit gelezen wordt.
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/opt.rs}{284}{310}{Eliminatie van \omterm{def:b3:program-optimisation:others}{dode code}. Een opslag, een aanroep of een sprong wordt nooit als \omterm{def:b3:program-optimisation:others}{dode code} verwijderd, want het effect ervan is geen tijdelijke variabele.}\label{lst:b3:program-optimisation:dce}
+
+De passes voeden elkaar. Het vouwen van \code{a * 7} met \code{a} bekend als 6 geeft 42; het propageren ervan kan een tak beslissen; de verwijderde tak maakt een blok onbereikbaar; het verwijderde blok maakt enkele tijdelijke variabelen dood; het verwijderen van hun \omterm{def:b3:program-optimisation:reaching}{definities} maakt nog meer tijdelijke variabelen dood. \code{optimise} voert de vier passes daarom om de beurt uit totdat een ronde niets meer verandert, wat gebeurt omdat elke pass alleen instructies verwijdert of operanden door constanten vervangt. Oefening~\ref{exo:b3:program-optimisation:4} voorspelt het resultaat voor een programma dat volledig vouwt.
+
+\begin{remark}
+Het vaste punt dat \omterm{def:b3:program-optimisation:constprop}{constante propagatie} berekent, is niet het best mogelijke feit. In \code{if c > 0 { a = 2; b = 3; } else { a = 3; b = 2; } x = a + b;} is $x$ op beide paden 5, maar de join aan het eind van de \code{if} maakt \code{a} en \code{b} beide $\top$ vóór de optelling, en $x$ wordt $\top$ gevonden. Oefening~\ref{exo:b3:program-optimisation:10} laat zien dat dit gebeurt omdat de \omterm{def:b3:program-optimisation:framework}{transferfunctie} van \omterm{def:b3:program-optimisation:constprop}{constante propagatie} niet distribueert over joins.
+\end{remark}
+
+Nog één transformatie wordt besproken en als oefening~\ref{exo:b3:program-optimisation:12} overgelaten. In \code{while i < 100 { s = s + a * b + i; i = i + 1; }} is het product \code{a * b} bij elke iteratie hetzelfde, want niets in de lus schrijft \code{a} of \code{b}. \emph{Lusinvariante codeverplaatsing} berekent het één keer, vóór de lus. De \omterm{def:b3:program-optimisation:dominator}{dominatoren} bepalen de lussen: een boog $b \to h$ zodat $h$ $b$ \omterm{def:b3:program-optimisation:dominator}{domineert} is een \emph{achterwaartse boog}, en de blokken die $b$ kunnen \omterm{def:b3:lexical-analysis:scanner}{bereiken} zonder door $h$ te gaan, vormen samen met $h$ de lus die hij sluit.
+
+\section{Registertoewijzing door graafkleuring}\label{sec:b3:program-optimisation:regalloc}
+
+\begin{definition}[Registertoewijzing, interferentiegraaf]\label{def:b3:program-optimisation:regalloc}
+\emph{Registertoewijzing}\index{registertoewijzing} bepaalt voor elke tijdelijke variabele of ze in een register leeft, en in welk register, of in het geheugen. Twee tijdelijke variabelen \emph{interfereren} als er één geschreven wordt op een punt waar de andere \omterm{def:b3:program-optimisation:liveness}{levend} is en mogelijk een andere waarde bevat; de \emph{interferentiegraaf}\index{interferentiegraaf} heeft de tijdelijke variabelen als knopen en een boog tussen elk paar dat interfereert.
+\end{definition}
+
+Twee tijdelijke variabelen die niet interfereren, kunnen een register delen: waar de ene een waarde bevat die gelezen wordt, bevat de andere niets dat gelezen wordt. De uitzondering in de \omterm{def:b3:program-optimisation:reaching}{definitie} van interferentie geldt voor kopieën: na \code{x = y} bevatten de twee dezelfde waarde, en een register delen is onschadelijk, zelfs nuttig (de kopie verdwijnt). \Cref{lst:b3:program-optimisation:interference} bouwt de graaf op uit de levend-verzamelingen na elke instructie. De parameters komen samen binnen, in \code{a0}, \code{a1}, \dots, dus ze interfereren met elkaar en met alles wat aan het begin \omterm{def:b3:program-optimisation:liveness}{levend} is.
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/regalloc.rs}{31}{59}{De \omterm{def:b3:program-optimisation:regalloc}{interferentiegraaf}: elke \omterm{def:b3:program-optimisation:reaching}{definitie} tegenover de tijdelijke variabelen die erna \omterm{def:b3:program-optimisation:liveness}{levend} zijn, behalve de bron van een kopie.}\label{lst:b3:program-optimisation:interference}
+
+\begin{recall}
+Het boek van jaar~1 behandelde gekleurde grafen: een kleuring met $k$ kleuren geeft elke knoop een van $k$ kleuren, zodanig dat de twee uiteinden van elke boog verschillen. Het zette de vraag ``bestaat er een $k$-kleuring?'' om in een satisfiability-probleem.
+\end{recall}
+
+Een $k$-kleuring van de \omterm{def:b3:program-optimisation:regalloc}{interferentiegraaf} is een toewijzing met $k$ registers. Of een graaf zo'n kleuring heeft, is voor elke vaste $k \ge 3$ NP-volledig, zoals hoofdstuk~\ref{ch:b3:np-completeness} voor $k = 3$ bewijst; het kleinste aantal kleuren dat volstaat, het chromatisch getal van de graaf, is even moeilijk te berekenen. Een compiler gebruikt daarom een heuristiek, gebouwd op één eenvoudig feit.
+
+\begin{proposition}[Simplificeren]\label{prop:b3:program-optimisation:simplify}
+Als een knoop $v$ van $G$ minder dan $k$ buren heeft, dan is $G$ $k$-kleurbaar dan en slechts dan als $G - v$ dat is.
+\end{proposition}
+
+\begin{proof}
+Een kleuring van $G$ beperkt zich tot een kleuring van $G - v$. Omgekeerd: kleur $G - v$; de buren van $v$ gebruiken hoogstens $k - 1$ kleuren, dus is een van de $k$ vrij voor $v$.
+\end{proof}
+
+\begin{definition}[Uitgeslagen variabele]\label{def:b3:program-optimisation:spill}
+Een \emph{uitgeslagen}\index{uitgeslagen} tijdelijke variabele leeft in een plek van het frame in plaats van in een register, en wordt geladen vóór elk gebruik en opgeslagen na elke \omterm{def:b3:program-optimisation:reaching}{definitie}. Haar \emph{uitslagkosten} schatten de geheugentoegangen die dit toevoegt: hier telt elk gebruik of elke \omterm{def:b3:program-optimisation:reaching}{definitie} $10^{d}$, met $d$ de diepte van de lussen eromheen.
+\end{definition}
+
+De toewijzer (\cref{lst:b3:program-optimisation:colour}) herhaalt de propositie: zolang een knoop minder dan $k$ buren heeft, verwijdert hij die en legt hem op een stack (\emph{simplificeren}). Als geen enkele dat heeft, verwijdert hij de knoop met de laagste \omterm{def:b3:program-optimisation:spill}{uitslagkosten} per buur en markeert hem als \omterm{def:b3:program-optimisation:spill}{uitgeslagen} (\emph{uitslaan}). Daarna haalt hij de stack leeg en geeft elke knoop de laagste kleur die zijn reeds gekleurde buren niet gebruiken (\emph{selecteren}); volgens de propositie is er altijd één vrij. De registers zijn \code{s0}--\code{s11}, die een aangeroepen functie moet bewaren, zodat een waarde in zo'n register een aanroep overleeft; elke functie bewaart de registers die ze gebruikt. % ledger: b3:rv-preserved
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/regalloc.rs}{104}{137}{Simplificeren, uitslaan en selecteren. Een \omterm{def:b3:program-optimisation:spill}{uitgeslagen} tijdelijke variabele krijgt geen kleur; ze houdt een plek op de stack.}\label{lst:b3:program-optimisation:colour}
+
+\Cref{out:b3:program-optimisation:colour} optimaliseert \code{sumsq}, bouwt zijn \omterm{def:b3:program-optimisation:regalloc}{interferentiegraaf} en kleurt die. \code{n}, \code{s}, \code{i} en \code{t3} zijn alle vier \omterm{def:b3:program-optimisation:liveness}{levend} na \code{t3 = i * i}, dus vormen ze een kliek en hebben ze vier registers nodig; met drie wordt één ervan \omterm{def:b3:program-optimisation:spill}{uitgeslagen}, en de goedkoopste per buur is \code{n}, die eenmaal per iteratie gelezen wordt en vijf buren heeft.
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/color_demo.txt}{\code{sumsq} geoptimaliseerd (de kopie \code{sq = t3} is verdwenen), zijn \omterm{def:b3:program-optimisation:regalloc}{interferentiegraaf} met de \omterm{def:b3:program-optimisation:spill}{uitslagkosten} en buren van elke tijdelijke variabele, en kleuringen met drie en vier registers.}\label{out:b3:program-optimisation:colour}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\ttfamily\small, x=14mm, y=12mm,
+  r/.style={circle, draw, minimum size=8mm, inner sep=0pt}]
+  \node[r, fill=omDef!25] (n) at (0, 0) {n};
+  \node[r, fill=omMeth!30] (s) at (1.5, 0.9) {s};
+  \node[r, fill=omThm!20] (i) at (1.5, -0.9) {i};
+  \node[r, fill=black!8] (t3) at (3, 0) {t3};
+  \node[r, fill=black!8] (t5) at (-1.5, -0.9) {t5};
+  \node[r, fill=black!8] (t6) at (-1.5, 0.9) {t6};
+  \draw (n) -- (s) (n) -- (i) (n) -- (t3) (n) -- (t5) (n) -- (t6);
+  \draw (s) -- (i) (s) -- (t3) (s) -- (t6);
+  \draw (i) -- (t3) (i) -- (t5);
+  \node[font=\scriptsize\rmfamily, align=left, anchor=west] at (3.6, 0) {kleur 0: \texttt{t3}, \texttt{t5}, \texttt{t6}\\kleur 1: \texttt{i}\\kleur 2: \texttt{n}\\kleur 3: \texttt{s}};
+\end{tikzpicture}
+\par\smallskip{\small De \omterm{def:b3:program-optimisation:regalloc}{interferentiegraaf} van \code{sumsq}, 6 knopen en 10 bogen zoals in \cref{out:b3:program-optimisation:colour}, gekleurd met vier kleuren. \code{n}, \code{s}, \code{i} en \code{t3} vormen een kliek, dus drie kleuren volstaan niet. De drie kortlevende tijdelijke variabelen delen kleur 0.}
+\end{omfigure}
+
+De selectie van hoofdstuk~\ref{ch:b3:code-generation} wordt op één plek aangepast: een operand in een register wordt gebruikt waar hij staat, en alleen een \omterm{def:b3:program-optimisation:spill}{uitgeslagen} operand wordt in een hulpregister geladen (\cref{lst:b3:program-optimisation:get}). Een resultaat wordt rechtstreeks in zijn register berekend en alleen opgeslagen als het \omterm{def:b3:program-optimisation:spill}{uitgeslagen} is.
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/rvgen.rs}{35}{63}{Operanden en resultaten zodra tijdelijke variabelen een locatie hebben. De constante 0 is het register \code{zero}.}\label{lst:b3:program-optimisation:get}
+
+\begin{definition}[Registersamenvoeging]\label{def:b3:program-optimisation:coalescing}
+\emph{Registersamenvoeging}\index{registersamenvoeging} voegt de twee knopen van een kopie \code{x = y} die niet interfereren tot één samen, zodat ze hetzelfde register krijgen en de kopie \code{mv r, r} wordt, die wordt verwijderd.
+\end{definition}
+
+Onze toewijzer voegt niet samen, en de uitvoer laat de kosten zien: in de lus van \code{sumsq} worden \code{s = t5} en \code{i = t6} \code{mv}-instructies die in elke iteratie worden uitgevoerd. Samenvoegen verhoogt de graden en kan een kleurbare graaf in een niet-kleurbare veranderen, dus wordt alleen samengevoegd als dat geen uitslaan kan veroorzaken, bijvoorbeeld wanneer de samengevoegde knoop minder dan $k$ buren heeft van graad $k$ of meer.
+
+\section{Gemeten}\label{sec:b3:program-optimisation:measured}
+
+\code{moorc_opt} compileert op drie niveaus: \code{-O0} is de compiler van hoofdstuk~\ref{ch:b3:code-generation}, \code{-O1} voert de optimalisaties van dit hoofdstuk uit en houdt elke tijdelijke variabele op de stack, en \code{-O2} voegt de toewijzer toe. \Cref{out:b3:program-optimisation:measured} draait op \code{rv} drie samples op elk niveau, die exact telt; dit zijn aantallen instructies, geen tijden.
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/before_after.txt}{Drie samples van hoofdstuk~\ref{ch:b3:code-generation} gecompileerd op de drie niveaus: uitgevoerde instructies, laadoperaties en opslagoperaties. Elk niveau drukt hetzelfde af en eindigt met dezelfde exitcode.}\label{out:b3:program-optimisation:measured}
+
+Drie dingen vallen op. Ten eerste helpt \code{-O1} deze samples nauwelijks: hun kopieën zijn lusvariabelen, die \omterm{def:b3:program-optimisation:liveness}{levend} zijn rond de lus en die geen enkele hier besproken doorgang kan verwijderen. Bij code zonder vertakkingen helpt het veel: \code{expr.moor} gaat van 45 instructies naar 13, omdat alles erin een constante is. Ten tweede verwijdert de toewijzer overal het grootste deel van de geheugentoegangen: \code{sum_array} gaat van 263 naar 34 laad- en opslagoperaties. Ten derde, bij \code{fib}, voert \code{-O2} \emph{meer} instructies uit dan \code{-O1}, 448\,781 tegenover 426\,885, hoewel het een kwart minder geheugentoegangen doet. Elke aanroep bewaart en herstelt nu de \code{s}-registers die ze gebruikt, drie ervan en \code{ra}, en de helft van alle aanroepen zijn bladaanroepen die meteen terugkeren: de bladaanroep ging van 11 naar 16 instructies. Een compiler die $n < 2$ test voordat hij iets bewaart, zoals gcc deed in hoofdstuk~\ref{ch:b3:code-generation}, vermijdt deze kosten; de techniek, die de bewaaracties alleen plaatst op de paden die ze nodig hebben, heet \emph{shrink-wrapping}.
+
+\begin{inpractice}[Tel voordat je meet]
+De tellingen van \code{rv} zijn exact en bij elke run gelijk, dus een verandering van één instructie per iteratie is zichtbaar, wat geen meting op een laptop zou laten zien. Het zijn geen tijden: op een echte processor kost een load meer of minder naargelang waar de data staat, en de caches die het volume van jaar~2 behandelt, beslissen dat. Tellen laat zien of een optimalisatie doet wat hij moet doen; alleen tijd meten op het doel laat zien of het ertoe doet.
+\end{inpractice}
+
+\begin{history}[Dataflow en kleuring]
+Gary Kildall publiceerde in 1973 een verenigde aanpak van globale programma-optimalisatie, de analyses van dit hoofdstuk als één algoritme over een rooster. % ledger: b3:kildall-1973
+John Kam en Jeffrey Ullman karakteriseerden in 1977 monotone dataflow-raamwerken. % ledger: b3:kam-ullman-1977
+Gregory Chaitin beschreef in 1982 \omterm{def:b3:program-optimisation:regalloc}{registertoewijzing} en uitslaan via graafkleuring. % ledger: b3:chaitin-1982
+Ron Cytron, Jeanne Ferrante, Barry Rosen, Mark Wegman en Kenneth Zadeck publiceerden in 1991 hoe de \omterm{def:b3:program-optimisation:ssa}{SSA-vorm} efficiënt berekend kan worden, met dominantiegrenzen. % ledger: b3:cytron-1991
+\end{history}
+
+\section{Oefeningen}\label{sec:b3:program-optimisation:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:program-optimisation:1}
+In \code{sumsq} (\cref{out:b3:program-optimisation:live}): welke tijdelijke variabelen zijn \omterm{def:b3:program-optimisation:liveness}{levend} na \code{s = 0}, na \code{sq = t3} en na \code{t6 = i + 1}? Welke is \omterm{def:b3:program-optimisation:liveness}{levend} aan het begin, en waarom alleen die?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:program-optimisation:2}
+Geef de \omterm{def:b3:program-optimisation:dominator}{dominatoren} en de directe \omterm{def:b3:program-optimisation:dominator}{dominator} van elk blok van de functie \code{f} uit oefening~\ref{exo:b3:code-generation:9} van hoofdstuk~\ref{ch:b3:code-generation}, een \code{while}-lus met een \code{return} erin.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:program-optimisation:3}
+Plaats de $\phi$-functies van \texttt{fn f(n:\ int) -> int \{ var x = 0; var y = 1; if n > 0 \{ x = n; \} else \{ y = n; \} while x < 10 \{ x = x + y; \} return x; \}} en geef hun argumenten.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:program-optimisation:4}
+Voorspel de \omterm{def:b3:code-generation:tac}{drieadresscode} van \code{var a = 6; var b = a * 7; var c = b - 40; if c > 1 { print(b); } else { print(a); } return c * a;} na \code{optimise}, en het aantal rondes dat het kost.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:program-optimisation:5}
+\code{exercises/ex5_wrong_way.rs} is \omterm{def:b3:program-optimisation:liveness}{levendigheid} met de richting op forward gezet en verder niets veranderd. Op \code{sumsq} zegt het dat niets \omterm{def:b3:program-optimisation:liveness}{levend} is aan het begin en dat \code{n}, \code{s} en \code{i} \omterm{def:b3:program-optimisation:liveness}{levend} zijn na de laatste \code{return}. Verklaar beide antwoorden uit de vergelijkingen, en zeg wat een toewijzer ermee zou doen.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:program-optimisation:6}
+Schrijf dode-opslageliminatie voor globale variabelen: een opslag \code{g = v} wordt verwijderd als \code{g} later in hetzelfde blok opnieuw wordt opgeslagen, zonder lezing van \code{g} en zonder aanroep daartussen. Waarom moet een aanroep het zoeken stoppen? Test het op \code{g = 1; h = 2; g = 3; print(g); g = 4; h = g; g = 5; return g + h;}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:program-optimisation:7}
+Bewijs dat het \omterm{thm:b3:program-optimisation:kleene}{worklistalgoritme} blokken hoogstens $n + h \cdot e$ keer bezoekt, voor $n$ blokken, $e$ bogen en een rooster van hoogte $h$ per blok.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:program-optimisation:8}
+Kleur de \omterm{def:b3:program-optimisation:regalloc}{interferentiegraaf} van \cref{out:b3:program-optimisation:colour} met drie registers, of bewijs dat een uitslaan nodig is.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:program-optimisation:9}
+Een nest van $d$ \code{while}-lussen, elk met een eigen teller \code{i0}, \dots, die er vlak voor wordt geïnitialiseerd, verhoogt één accumulator \code{s} in de binnenste body. Hoeveel $\phi$-functies plaatst de plaatsing van \cref{thm:b3:program-optimisation:phi} als functie van $d$? Hoeveel daarvan zijn nuttig?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:program-optimisation:10}
+Een raamwerk is \emph{distributief} als $f(x \sqcup y) = f(x) \sqcup f(y)$ voor elke \omterm{def:b3:program-optimisation:framework}{transferfunctie}. Toon aan dat \omterm{def:b3:program-optimisation:constprop}{constante propagatie} dat niet is, met het programma uit de opmerking in \cref{sec:b3:program-optimisation:optimisations}, en bewijs dat voor een distributief raamwerk het \omterm{def:b3:program-optimisation:lfp}{kleinste vast punt} gelijk is aan de join, over alle paden naar een punt, van de feiten die langs elk pad worden berekend.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:program-optimisation:11}
+Een graaf is \emph{chordaal} als elke cykel van vier of meer knopen een koorde heeft. Neem aan dat de \omterm{def:b3:program-optimisation:regalloc}{interferentiegraaf} van een programma in \omterm{def:b3:program-optimisation:ssa}{SSA-vorm}, met interferentie gedefinieerd bij \omterm{def:b3:program-optimisation:reaching}{definities}, chordaal is. Bewijs dat een chordale graaf een knoop heeft waarvan de buren een kliek vormen, leid af dat simplify nooit vastloopt als $k$ minstens de grootste kliek is, en concludeer dat zo'n programma precies evenveel registers nodig heeft als het grootste aantal tijdelijke variabelen dat in één punt \omterm{def:b3:program-optimisation:liveness}{levend} is.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:program-optimisation:12}
+Schrijf loop-invariante codeverplaatsing: verplaats een bewerking waarvan geen instructie in de lus de operanden schrijft, naar een tijdelijke variabele die nergens anders wordt geschreven, naar vlak voor de kop van de lus. Waarom is het verplaatsen veilig, ook als de body van de lus misschien niet wordt uitgevoerd, gegeven de divisie van Moor? Test het op \code{while i < 100 { s = s + a * b + i; i = i + 1; }} en tel de bespaarde instructies.
+\end{exercise}
+
+\section{Weekendprobleem}\label{sec:b3:program-optimisation:problem}
+
+\begin{problem}[{Weekendprobleem --- Een hete lus in de facturatie van de stad}]\label{pb:b3:program-optimisation:1}
+De bibliotheek van de verzonnen stad van de reeks boetet late retourneringen: 10 cent per dag voor de eerste week, 25 cent per dag daarna, hoogstens 500. \code{billing.moor} leest de dagen te laat van elke teruggebrachte uitlening, en boetet en totaliseert ze daarna in één lus. De gegevens zijn de tabel \code{loans} van de stad (\code{data/town/loans.csv}). \Cref{out:b3:program-optimisation:pbgraph} geeft de \omterm{def:b3:program-optimisation:regalloc}{interferentiegraaf} van het programma na \code{-O1} en twee kleuringen; \cref{out:b3:program-optimisation:pbcounts} compileert het op elk niveau, met steeds minder registers, en telt.
+
+\omcode{code/bachelor-3/08-program-optimisation/listings/billing.moor}{15}{28}{De hete lus van \code{billing.moor}. De tarieven en het maximum zijn variabelen die er vlak voor worden ingesteld.}\label{lst:b3:program-optimisation:billing}
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/pb_graph.txt}{De \omterm{def:b3:program-optimisation:regalloc}{interferentiegraaf} van \code{billing.moor} na \code{-O1}, en kleuringen met zeven en zes registers. \code{t0} is \code{n}: \omterm{def:b3:program-optimisation:others}{kopie-propagatie} verving \code{n} door de tijdelijke variabele die \code{read} teruggeeft.}\label{out:b3:program-optimisation:pbgraph}
+
+\omoutput{code/bachelor-3/08-program-optimisation/outputs/pb_billing.txt}{Het programma bij \code{-O0}, \code{-O1} en \code{-O2} met 12 tot en met 1 registers, uitgevoerd op de 378 teruggebrachte uitleningen: tellingen voor de hele run, daarna voor de hete lus alleen. Alle drie drukken 87 late uitleningen af, 24\,305 cent aan boetes, en een grootste boete van 500.}\label{out:b3:program-optimisation:pbcounts}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel I --- Levendigheid.}
+\begin{enumerate}
+\item Welke van \code{n}, \code{i}, \code{days}, \code{fine}, \code{total}, \code{count}, \code{worst}, \code{day_rate}, \code{week_rate} en \code{cap} zijn \omterm{def:b3:program-optimisation:liveness}{levend} aan het begin van de lus in de bron, vóór enige optimalisatie?
+\item Na \code{-O1} zijn \code{day_rate}, \code{week_rate} en \code{cap} uit de graaf verdwenen. Welke pass heeft ze verwijderd, en wat heeft die in hun plaats gezet?
+\item Waarom is \code{fine} \omterm{def:b3:program-optimisation:liveness}{levend} over de test \code{fine > cap}, en \code{days} niet na de berekening van \code{fine}?
+\item Welke tijdelijke variabelen zijn \omterm{def:b3:program-optimisation:liveness}{levend} op het punt waar er de meeste zijn, en hoeveel zijn dat er?
+\item Waarom interfereert \code{t3}, de waarde die \code{read} in de eerste lus teruggeeft, met slechts twee tijdelijke variabelen?
+\item Wat telt de kost 82 van \code{i}?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel II --- Kleuren.}
+\begin{enumerate}[resume]
+\item Vind een kliek van zeven knopen in de graaf. Wat bewijst die over het aantal benodigde registers?
+\item Controleer dat de kleuring met zeven registers correct is op de bogen van \code{fine}.
+\item Waarom kunnen de tien tijdelijke variabelen \code{t3}, \code{t4}, \code{t11}, \code{t14}, \dots, \code{t21} allemaal kleur 0 delen?
+\item Met 12 beschikbare registers, hoeveel gebruikt de toewijzer er, en welke \code{s}-registers moet de functie bewaren?
+\item Verklaar waarom \code{total} en \code{count} geen register kunnen delen, en waarom \code{t14} en \code{t16} dat wel kunnen.
+\item Simuleer simplify met de hand met $k = 7$ voor de eerste drie knopen die het verwijdert.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel III --- Minder registers.}
+\begin{enumerate}[resume]
+\item Met zes registers, welke tijdelijke variabele wordt \omterm{def:b3:program-optimisation:spill}{uitgeslagen}, en waarom die door de kost per buur?
+\item Tel uit het programma de extra laadinstructies die het uitslaan van \code{t0} per iteratie van elke lus toevoegt, en controleer dat tegen de tabel.
+\item Met vijf registers, welke tijdelijke variabelen zou je daarna verwachten \omterm{def:b3:program-optimisation:spill}{uitgeslagen} te worden? Controleer de laad- en opslaginstructies van de tabel.
+\item Waarom vallen de tellingen met 12 en met 8 registers samen, terwijl die met 6 verschillen? (8 staat niet in de tabel; argumenteer vanuit de graaf.)
+\item Met één register wordt de helft van de tijdelijke variabelen \omterm{def:b3:program-optimisation:spill}{uitgeslagen}. Waarom ligt de telling toch ver onder die van \code{-O1}?
+\item Plot of tabelleer de instructies tegen $k$. Waar is de grootste stap?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel IV --- De tellingen.}
+\begin{enumerate}[resume]
+\item Welk deel van de laad- en opslaginstructies van \code{-O0} verwijdert \code{-O1} in de hete lus, en welk deel van zijn instructies?
+\item Welk deel van de laad- en opslaginstructies van \code{-O1} verwijdert de toewijzer in de hete lus met 12 registers, en welk deel van zijn instructies? Vergelijk met de hele run.
+\item Waar komen de 385 laadinstructies vandaan die in de hele run met 12 registers overblijven? En de 385 opslaginstructies?
+\item Hoeveel instructies voert één iteratie van de hete lus uit bij \code{-O1}, en bij \code{-O2}, gemiddeld?
+\item Wat zou samenvoegen op deze lus besparen? Tel de \code{mv}-instructies erin.
+\item Vat samen: het percentage laad- en opslaginstructies, en van alle instructies, dat kleuringstoewijzing op de facturatielus verwijdert, en wat dat beperkt.
+\end{enumerate}
+\end{problem}

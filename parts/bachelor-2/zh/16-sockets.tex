@@ -1,0 +1,433 @@
+% Book 4, Year 2, chapter 16 -- Sockets.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 16.
+\chapter{套接字}\label{ch:b2:sockets}
+
+一台笔记本上的两个程序，它们之间没有电缆，却仍然能够通信：
+
+\omoutput{code/bachelor-2/16-sockets/outputs/echo_pair.txt}{一个服务器和一个客户端，两个进程，一条
+连接。}\label{out:b2:sockets:hook}
+
+客户端发送了 13 个字节；服务器收到后，看出它们来自地址 \code{127.0.0.1}，
+并将其原样送回。这些字节经操作系统的网络代码向下、再向上走了一遍，
+与它们在两个大洲的两台机器之间传输时完全一样，只是它们从未离开这台机器。这一工具就是\emph{\omterm{def:b2:sockets:socket}{套接字}}，一个
+用于网络通信的\omterm{def:b2:files-pipes-signals:descriptor}{文件描述符}。本章用\omterm{def:b2:sockets:socket}{套接字}编写客户端与服务器，并指出每个网络程序都会遇到的两个
+陷阱（流没有消息边界；数有字节序），以三种方式同时服务多个
+客户端，并对它们进行测量。
+
+\begin{recall}
+第~2~册：浏览器是一种客户端，向服务器发送请求，由服务器作答；网络上的机器有一个
+地址，\emph{\omterm{def:b2:sockets:port}{端口号}}用来指明其上的一个程序，因此一台机器可以运行多个服务器。第~3~册第~6~章：
+机器的字节序说明一个数的各个字节在内存中的排列顺序。\cref{ch:b2:files-pipes-signals}：
+描述符、\code{read}与\code{write}，以及\omterm{def:b2:files-pipes-signals:pipe}{管道}的文件结束。\cref{ch:b2:threads-and-synchronisation}：
+\omterm{def:b2:threads-and-synchronisation:thread}{线程}、锁，以及\omterm{def:b2:threads-and-synchronisation:thread}{线程}的代价。
+\end{recall}
+
+\section{套接字接口}\label{sec:b2:sockets:interface}
+
+\begin{definition}[套接字、套接字地址]\label{def:b2:sockets:socket}
+称\emph{套接字}\index{套接字}为通信的端点，由 \code{socket(domain, type, 0)} 创建，该调用返回
+一个\omterm{def:b2:files-pipes-signals:descriptor}{文件描述符}。\emph{套接字地址}\index{套接字地址}用于标识一个端点：对于互联网域
+（\code{AF_INET}），即 IP地址和\omterm{def:b2:sockets:port}{端口号}，保存在 \code{struct sockaddr_in} 中。
+\end{definition}
+
+\begin{definition}[端口号]\label{def:b2:sockets:port}
+称\emph{端口号}\index{端口号}为一个 16 位数，用来区分一台机器上的各个端点：系统
+将每个到达的报文段或数据报交给绑定到其目的地址和端口的\omterm{def:b2:sockets:socket}{套接字}。
+\end{definition}
+
+\begin{definition}[流式套接字、数据报套接字]\label{def:b2:sockets:kinds}
+称\emph{流式套接字}\index{流式套接字}（\code{SOCK_STREAM}，即 TCP 协议）为在两个已连接端点之间
+传送可靠、有序字节序列的\omterm{def:b2:sockets:socket}{套接字}；称\emph{数据报套接字}\index{数据报套接字}（\code{SOCK_DGRAM}，即 UDP 协议）为
+传送彼此独立、各自寻址的消息的\omterm{def:b2:sockets:socket}{套接字}。
+\end{definition}
+
+% ledger: b2:loopback-block
+\begin{definition}[回环地址]\label{def:b2:sockets:loopback}
+称\emph{回环地址}\index{回环地址}为地址块 \code{127.0.0.0/8} 中的地址，通常
+\code{127.0.0.1}：发往它的数据包永远不会离开本机。
+\end{definition}
+
+本章每个程序都使用它，因此它们的所有操作对外部都不可见。
+传输层（见\cref{ch:b2:transport-layer}）讲解 TCP 与 UDP 在底层的工作；这里直接使用它们。
+
+服务器与客户端按固定顺序执行不同的调用：
+
+\begin{method}[TCP 服务器与客户端]\label{met:b2:sockets:server-skeleton}
+服务器：\code{socket}；用 \code{bind} 把它绑定到地址和端口；\code{listen} 使其成为一个\omterm{def:b2:sockets:listening}{监听
+套接字}；然后反复调用 \code{accept}，它等待客户端到来，并为该连接返回一个\emph{新}\omterm{def:b2:sockets:socket}{套接字}；
+\code{recv} 与 \code{send} 作用于该\omterm{def:b2:sockets:socket}{套接字}；最后调用 \code{close}。客户端：调用 \code{socket}；\code{connect} 连接到服务器的
+地址和端口（客户端自己的端口由系统选定）；\code{send} 与 \code{recv}；\code{close}。每个调用
+失败时返回 $-1$，实际的程序需要检查这一返回值。
+\end{method}
+
+\begin{definition}[监听套接字、已连接套接字]\label{def:b2:sockets:listening}
+称\emph{监听套接字}\index{监听套接字}为已调用 \code{listen} 的\omterm{def:b2:sockets:kinds}{流式套接字}：它不传送数据，
+只传送连接请求；\code{accept} 把每个请求变为一个\emph{已连接套接字}\index{已连接套接字}
+，每个客户端一个，用于传送该连接的字节。
+\end{definition}
+
+\omcode{code/bachelor-2/16-sockets/listings/echo_pair.c}{42}{65}{服务器的\omterm{def:b2:sockets:socket}{套接字}：先设地址，
+然后调用 \code{listen}；客户端在子进程中运行}
+
+\omcode{code/bachelor-2/16-sockets/listings/echo_pair.c}{14}{40}{客户端连接并发送；服务器接受连接、
+接收数据并回显}\label{lst:b2:sockets:echo}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, c/.style={draw, rounded corners=2pt, fill=omDef!10, minimum width=1.7cm,
+  minimum height=5mm, inner sep=2pt}, s/.style={draw, rounded corners=2pt, fill=omThm!12, minimum width=1.7cm,
+  minimum height=5mm, inner sep=2pt}, w/.style={-{Stealth[length=1.8mm]}}]
+\node[font=\small\bfseries] at (0,0.6) {服务器}; \node[font=\small\bfseries] at (7.0,0.6) {客户端};
+\node[s] (s1) at (0,0) {\code{socket}}; \node[s] (s2) at (0,-0.7) {\code{bind}};
+\node[s] (s3) at (0,-1.4) {\code{listen}}; \node[s] (s4) at (0,-2.1) {\code{accept}};
+\node[s] (s5) at (0,-3.5) {\code{recv}}; \node[s] (s6) at (0,-4.2) {\code{send}}; \node[s] (s7) at (0,-4.9)
+{\code{close}};
+\node[c] (c1) at (7.0,-1.4) {\code{socket}}; \node[c] (c2) at (7.0,-2.1) {\code{connect}};
+\node[c] (c3) at (7.0,-2.8) {\code{send}}; \node[c] (c4) at (7.0,-4.2) {\code{recv}}; \node[c] (c5) at (7.0,-4.9)
+{\code{close}};
+\foreach \a/\b in {s1/s2,s2/s3,s3/s4,s4/s5,s5/s6,s6/s7,c1/c2,c2/c3,c3/c4,c4/c5} \draw[w] (\a) -- (\b);
+\draw[w, omThm, thick] (c2.west) -- node[above, sloped] {连接建立} (s4.east);
+\draw[w, omThm, thick] (c3.west) -- node[above, sloped] {13 个字节} (s5.east);
+\draw[w, omThm, thick] (s6.east) -- node[above] {返回 13 个字节} (c4.west);
+\node[anchor=east, align=right] at (-1.0,-2.1) {\code{accept} 等待客户端，\\ 然后返回一个 \\ 新套接字};
+\end{tikzpicture}
+\par\smallskip{\small \cref{lst:b2:sockets:echo} 中调用的时间顺序，自上而下。\code{accept} 在
+客户端的 \code{connect} 到达时返回；随后数据在新\omterm{def:b2:sockets:socket}{套接字}上流动，\omterm{def:b2:sockets:listening}{监听套接字}则可以等待
+下一个客户端。}
+\end{omfigure}
+
+客户端是在 \code{listen} 之后 fork 出来的，因此它的 \code{connect} 不可能早于服务器就绪。
+服务器在应答之前打印并\omterm{def:b2:files-pipes-signals:buffering}{刷新}输出，而客户端只在应答到达之后才打印，这就确定了
+\cref{out:b2:sockets:hook}中两行输出的先后顺序。
+
+\section{流没有消息边界}\label{sec:b2:sockets:streams}
+
+客户端用一次 \code{send} 发送了 13 个字节，服务器用一次 \code{recv} 收到了 13 个字节，这只是运气。
+\omterm{def:b2:sockets:kinds}{流式套接字}传送的是字节，而非消息：接收方按顺序得到这些字节，但一次 \code{recv} 可能返回
+任意数量的字节，从一个直到已到达的全部字节。
+
+\omoutput{code/bachelor-2/16-sockets/outputs/partial_recv.txt}{一次 \code{send} 发送的 1 MiB 数据，由若干次
+\code{recv} 调用接收。}
+
+\omoutput{code/bachelor-2/16-sockets/outputs/boundaries.txt}{每种\omterm{def:b2:sockets:socket}{套接字}上的三次发送：流把它们合并在一起，
+数据报则把它们分开。}\label{out:b2:sockets:boundaries}
+
+在 TCP 上，三次发送的“ab”、“cd”和“efgh”以八个字节到达，一次 \code{recv} 就能把它们一并返回；
+它也可以分成五段返回。在 UDP 上，每次 \code{sendto} 就是一个数据报，每次 \code{recvfrom} 恰好返回一个。
+不过，数据报可能丢失，超过缓冲区长度的数据报会被截断
+（见\cref{exo:b2:sockets:5}）；TCP 既不丢失数据，也保持顺序，但把消息边界交由程序自行处理。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, b/.style={draw, minimum height=5mm, inner sep=2pt, fill=omDef!12},
+  w/.style={-{Stealth[length=1.8mm]}}]
+\node[anchor=east] at (-0.2,0.6) {发送}; \node[anchor=east] at (-0.2,-0.3) {TCP 接收};
+\node[anchor=east] at (-0.2,-1.2) {UDP 接收};
+\node[b] at (0.4,0.6) {\code{ab}}; \node[b] at (1.4,0.6) {\code{cd}}; \node[b] at (2.6,0.6) {\code{efgh}};
+\node[b, fill=omThm!12, minimum width=2.6cm] at (1.5,-0.3) {\code{abcdefgh}};
+\node[font=\scriptsize, anchor=west] at (3.1,-0.3) {一次 \code{recv}；或 \code{abc} + \code{defgh}；或八次，
+每次一个字节 \dots};
+\node[b, fill=omThm!12] at (0.4,-1.2) {\code{ab}}; \node[b, fill=omThm!12] at (1.4,-1.2) {\code{cd}};
+\node[b, fill=omThm!12] at (2.6,-1.2) {\code{efgh}};
+\node[font=\scriptsize, anchor=west] at (3.1,-1.2) {三次 \code{recvfrom}，每次一个数据报（或数据报丢失）};
+\end{tikzpicture}
+\par\smallskip{\small 流与数据报的对比。流保留的是字节及其顺序，而不是各次发送之间的
+分界；数据报保留的是分界，却不保证送达。}
+\end{omfigure}
+
+因此，要接收 $n$ 个字节的程序必须使用循环：
+
+\omcode{code/bachelor-2/16-sockets/listings/net.c}{56}{68}{接收恰好 $n$ 个字节，或
+流结束前剩下的字节}\label{lst:b2:sockets:recv-all}
+
+\begin{proposition}[接收全部数据]\label{prop:b2:sockets:recv-all}
+若所有调用都不失败，则 \code{recv_all(fd, buf, n)} 返回 $n$，并把流中接下来的 $n$ 个字节放入 \code{buf}，或者，
+若流先结束，则返回剩余字节数 $k < n$，并将这 $k$ 个字节放入 \code{buf}。
+\end{proposition}
+
+\begin{proof}
+循环保持如下不变式：\code{buf[0..got)} 按顺序保存流中接下来的 \code{got} 个字节，并且
+$\text{got} \le n$。初始时（$\text{got} = 0$）不变式成立。若 \code{recv} 返回 $k > 0$，则它把接下来的 $k$ 个字节（至多 $n - \text{got}$ 个）
+复制到 \code{buf + got}，\code{got} 增加 $k$，不变式依然成立。
+每一轮要么使 \code{got} 增大，要么结束循环，因此循环必然结束：要么 $\text{got} = n$，要么 \code{recv}
+返回了 0，对流而言这意味着对端已关闭，且不再有剩余字节。
+\end{proof}
+
+\code{send} 在另一个方向上也有同样的弱点：它接受的字节数可能少于所给的字节数，而
+\code{send_all} 同样要用循环实现。
+
+\section{字节序与帧定界}\label{sec:b2:sockets:framing}
+
+% ledger: b2:network-byte-order
+网络上的数也有字节序。
+
+\begin{definition}[网络字节序]\label{def:b2:sockets:network-order}
+\emph{网络字节序}\index{网络字节序}是大端序：互联网协议发送头部中的每个数时，
+都让最高有效字节排在最前。
+\end{definition}
+
+这台笔记本电脑是小端序，因此每个要放进协议
+头部或消息的数都必须转换：\code{htons} 和 \code{htonl}（主机到网络，short 和 long），以及
+\code{ntohs}、\code{ntohl} 则逆向转换。
+
+\omoutput{code/bachelor-2/16-sockets/outputs/byteorder.txt}{同一组数在内存中与
+以\omterm{def:b2:sockets:network-order}{网络字节序}存放时的样子。}\label{out:b2:sockets:bytes}
+
+\omterm{def:b2:sockets:port}{端口号}以\omterm{def:b2:sockets:network-order}{网络字节序}放入 \code{sin_port}。忘记调用 \code{htons} 不会报错：服务器监听的
+端口，其字节恰为 44164 的字节逆序，而请求 44164 的客户端找不到任何服务器：
+
+\omoutput{code/bachelor-2/16-sockets/outputs/wrong_port.txt}{漏写 \code{htons}
+（见\cref{exo:b2:sockets:2}）。}
+
+由于流不保留消息边界，协议必须自行标出边界，方法有两种。
+其一是用\emph{定界符}结束每条消息，正如许多文本协议中换行符结束一行；消息因此绝不能
+包含定界符，或者必须对其转义。另一种是用\emph{长度前缀}，把长度放在最前；消息随后可以包含
+任意内容。
+
+\begin{definition}[长度前缀帧定界]\label{def:b2:sockets:framing}
+在\emph{长度前缀帧定界}\index{长度前缀帧定界}中，长 $n$ 字节的消息先发送 4 个字节，
+其中以\omterm{def:b2:sockets:network-order}{网络字节序}存放 $n$，之后是这 $n$ 个字节。解码缓冲区时，先读 4 个字节作为长度 $n$，
+再取接下来的 $n$ 个字节作为消息，然后从其后重新开始。
+\end{definition}
+
+\omcode{code/bachelor-2/16-sockets/listings/net.c}{70}{89}{成帧与拆帧：完整的消息，或
+尚无足够数据时什么也不取}\label{lst:b2:sockets:frame}
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=2.6em]{9}
+\bitheader{0-8} \\
+\bitbox{1}{\scriptsize 00} & \bitbox{1}{\scriptsize 00} & \bitbox{1}{\scriptsize 00} & \bitbox{1}{\scriptsize 05}
+& \bitbox{1}{\scriptsize\code{w}} & \bitbox{1}{\scriptsize\code{h}} & \bitbox{1}{\scriptsize\code{o}}
+& \bitbox{1}{\scriptsize\textvisiblespace} & \bitbox{1}{\scriptsize\code{1}}
+\end{bytefield}
+\par\smallskip{\small 请求 \code{who 1} 成帧后的逐字节形式（偏移量见上）：长度 5 用四个大端序字节表示，
+其后是消息的五个字节。接收方先读这四个字节，再恰好多读五个字节；之后的内容就是下一条消息。}
+\end{omfigure}
+
+\begin{proposition}[唯一解码]\label{prop:b2:sockets:prefix-free}
+设 $w$ 为消息 $m_1, \dots, m_k$ 各自的帧定界依次连接所得。从 $w$ 的第一个字节开始解码，得到
+恰好为 $m_1, \dots, m_k$（按此顺序），并用到了 $w$ 的全部字节。
+\end{proposition}
+
+证明对 $k$ 用归纳法，见\cref{exo:b2:sockets:8}。定界符只有在
+没有任何消息包含它时，才能给出同样的保证。
+
+\section{目录服务}\label{sec:b2:sockets:directory}
+
+镇上的居民与街道分别记在两张表中。一个小型服务通过 TCP 应答两类请求，两者都
+按上文方式成帧：\code{who 7} 给出某人的姓名、出生年份和街道；\code{street Mill Lane} 统计
+住在那里的人数。每个连接只承载一个请求和一个应答。客户端是一段简短的 Python 程序，其中
+\code{struct.pack("!I", n)} 以四个大端序字节写入 $n$（\code{!} 表示\omterm{def:b2:sockets:network-order}{网络字节序}）：
+
+\omcode{code/bachelor-2/16-sockets/listings/directory_client.py}{7}{22}{Python 客户端：相同的成帧方式，相同的
+循环}
+
+\omoutput{code/bachelor-2/16-sockets/outputs/directory_demo.txt}{C 编写的服务器，
+Python 编写的客户端。}\label{out:b2:sockets:directory}
+
+服务器中的 \code{&} 使其在后台运行；它服务完四个连接后结束，\code{wait} 等待其结束。
+C 服务器与 Python 客户端能够协同工作，是因为协议规定了每个字节：长度的大小与字节序，文本的
+编码。两端所用的语言并不影响结果。
+
+\section{同时服务多个客户端}\label{sec:b2:sockets:concurrency}
+
+若服务器从 \code{accept} 到 \code{close} 只处理一个客户端，那么即使第一个客户端发送得很慢，其他所有客户端也都得等待。
+它发出的调用也随之等待。
+
+\begin{definition}[阻塞调用、非阻塞描述符]\label{def:b2:sockets:blocking}
+称\emph{阻塞调用}\index{阻塞调用}为一直等待、直到能够完成的调用：\code{accept} 等到有客户端连接为止，
+\code{recv} 等到有字节到达为止。在设为\emph{非阻塞}\index{非阻塞描述符}的描述符上（标志
+\code{O_NONBLOCK}），同样的调用会立即返回错误 \code{EAGAIN}，而不再等待。
+\end{definition}
+
+同时服务多个客户端有三种经典做法。
+
+\omcode{code/bachelor-2/16-sockets/listings/servers.c}{27}{42}{每个连接一个进程：子进程负责服务，
+父进程则再次接受连接}
+
+子进程\omterm{def:b2:cpp-polymorphism:inheritance}{继承}已连接的\omterm{def:b2:sockets:socket}{套接字}，父进程关闭其副本（与\omterm{def:b2:files-pipes-signals:pipe}{管道}一样，
+只有两者都关闭，连接才结束）。子进程结束后即被回收。每个连接一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}更轻量，因为\omterm{def:b2:threads-and-synchronisation:thread}{线程}与所属进程共享
+内存，且启动开销也更小：
+
+\omcode{code/bachelor-2/16-sockets/listings/servers.c}{53}{64}{每个连接一个分离\omterm{def:b2:threads-and-synchronisation:thread}{线程}}
+
+\begin{definition}[事件循环]\label{def:b2:sockets:event-loop}
+称\emph{事件循环}\index{事件循环}为用一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}服务多个连接的结构：它借助
+\code{poll(fds, n, timeout)} 询问系统，一组描述符中哪些已就绪（对它们做 \code{recv} 或 \code{accept} 不会等待），
+对每个就绪的描述符简短处理，然后再次询问。连接在两次事件之间的状态（如只收到部分的请求），
+保存在程序的某个结构中。
+\end{definition}
+
+\omcode{code/bachelor-2/16-sockets/listings/servers.c}{69}{104}{\omterm{def:b2:sockets:event-loop}{事件循环}：一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}、一次 \code{poll}，
+每个连接的状态都保存在 \code{st} 中}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, d/.style={draw, minimum width=1.3cm, minimum height=5mm, inner sep=1pt},
+  w/.style={-{Stealth[length=1.8mm]}}]
+\node[draw, rounded corners=3pt, fill=omThm!12, minimum width=2.2cm, minimum height=9mm, align=center] (p) at (0,0)
+{\code{poll}\\ 等待};
+\node[d, fill=omDef!25] (l) at (4,1.2) {监听套接字};
+\node[d, fill=omDef!25] (a) at (4,0.4) {客户端 A};
+\node[d] (b) at (4,-0.4) {客户端 B};
+\node[d, fill=omDef!25] (c) at (4,-1.2) {客户端 C};
+\foreach \x in {l,a,b,c} \draw[w, gray] (p.east) -- (\x.west);
+\node[anchor=west, align=left] at (5.0,1.2) {就绪：\code{accept}，加入新的套接字};
+\node[anchor=west, align=left] at (5.0,0.4) {就绪：\code{recv}；若请求完整，则应答并关闭};
+\node[anchor=west, align=left] at (5.0,-0.4) {未就绪：跳过};
+\node[anchor=west, align=left] at (5.0,-1.2) {就绪：\code{recv}；只是部分请求：保留};
+\draw[w] (4,-1.6) -- ++(0,-0.35) -| node[pos=0.25, below] {然后再次 \code{poll}} (p.south);
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b2:sockets:event-loop}{事件循环}。一次调用报告每个就绪的描述符；每个都无需等待即可服务，并且
+循环回到 \code{poll}。没有任何调用会阻塞，因此一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}即可让每个连接持续推进。}
+\end{omfigure}
+
+哪一种最快？\code{loadtest.c} 在子进程中启动每个服务器，并用 8 个客户端\omterm{def:b2:threads-and-synchronisation:thread}{线程}向它发起 4000 个
+连接，每个连接只含一个请求：
+
+\omoutput{code/bachelor-2/16-sockets/outputs/load.txt}{作者笔记本上的一次运行：每种设计 4000 个
+连接。}\label{out:b2:sockets:load}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[omrecord, width=0.68\linewidth, height=4.8cm, ybar, bar width=18pt, ymin=0,
+    symbolic x coords={process,thread,poll}, xtick=data, enlarge x limits=0.3,
+    xticklabels={每个连接一个进程, 每个连接一个线程, 事件循环},
+    xticklabel style={font=\scriptsize}, ylabel={每秒请求数},
+    nodes near coords, nodes near coords style={font=\scriptsize}, scaled y ticks=false,
+    yticklabel style={/pgf/number format/1000 sep={\,}}]
+  \addplot[fill=omDef!40, draw=omDef] table[x=design, y=rate]
+    {code/bachelor-2/16-sockets/figures/designs.dat};
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b2:sockets:load} 中的速率。每个连接的代价是一次 \code{fork}、一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}，或
+没有额外开销；每个连接只有一个短请求时，这部分开销占了工作的大部分。}
+\end{omfigure}
+
+各设计的排序取决于它为每个连接付出的代价：进程（复制页表、退出、
+回收），\omterm{def:b2:threads-and-synchronisation:thread}{线程}（一个栈与一个调度条目），或数组中的一个条目。若连接较长、每个连接承载多个
+请求，差距便会缩小；若有成千上万个空闲连接，\omterm{def:b2:sockets:event-loop}{事件循环}无需为每个连接配一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}，这正是
+繁忙服务器以它为基础构建的原因（见\cref{exo:b2:sockets:11}）。其弱点在于：一个处理函数过慢，就会拖住所有客户端，因此
+处理函数绝不能等待。
+
+\begin{inpractice}[端口与重启]
+服务器若立即重启，常会因“Address already in use”而失败：其旧连接会在一段时间内停留在
+\code{TIME_WAIT} 状态，以吸收迟到的数据包。选项 \code{SO_REUSEADDR} 须在 \code{bind} 之前设置，它允许
+照常执行 bind，本章每个服务器都设置了它（见\cref{exo:b2:sockets:12}）。1024 以下的端口保留给
+特权程序使用；待测服务器使用高位端口。 % ledger: b2:ephemeral-range
+\begin{dated}{2026}
+在 Linux 上，客户端自身的端口默认从 32\,768 到 60\,999 中选取；负载测试的 12\,000 个短
+连接会在一分钟内\omterm{def:b2:rust-ownership:borrow}{借用}其中相当大的一部分。
+\end{dated}
+\end{inpractice}
+
+\section{练习}\label{sec:b2:sockets:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:sockets:1}
+服务器先发送“ab”，再发送“cd”，然后关闭。客户端用 3 字节的缓冲区读取，并把每一段
+用方括号括起后打印。列出它所有可能打印的输出。
+\omcode{code/bachelor-2/16-sockets/listings/exo_abcd.c}{9}{23}{两端的程序}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:sockets:2}
+在 \code{wrong_port.c} 中，根据 44164 的各字节计算服务器实际监听的端口，并说明
+\code{bind} 为何能成功。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:sockets:3}
+按 \cref{prop:b2:sockets:recv-all} 的规定编写 \code{recv_all(fd, buf, n)}，以及 \code{send_all}。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:sockets:4}
+用十六进制写出帧化请求 \code{street Mill Lane} 在线路上的各字节。
+一次 \code{recv_msg} 要读取多少字节？需要分几次调用 \code{recv_all}？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:sockets:5}
+这个程序打印什么？为什么？其余 90 字节会怎样？
+\omcode{code/bachelor-2/16-sockets/listings/exo_truncate.c}{19}{26}{一个 100 字节的数据报，缓冲区为 10 字节}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:sockets:6}
+客户端离开后，这个回显服务器会一直空转。解释输出，并修正循环。
+\omcode{code/bachelor-2/16-sockets/listings/exo_loop.c}{25}{30}{服务器的循环}
+\omoutput{code/bachelor-2/16-sockets/outputs/exo_loop.txt}{循环因条件而停止。}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:sockets:7}
+编写行读取函数 \code{lr_line(r, out, cap)}，返回流中去掉换行符的下一行，并使用
+自己的缓冲区，使 \code{recv} 以较大长度调用，且绝不多读需要留待后用的数据。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:sockets:8}
+用对 $k$ 的归纳法证明 \cref{prop:b2:sockets:prefix-free}。举例说明，使用分隔符时，若
+消息中含有分隔符，解码就不唯一。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:sockets:9}
+编写一个服务器，为每个客户端各开一个\omterm{def:b2:threads-and-synchronisation:thread}{线程}，对客户端发来的每一行，都回复
+截至当前从所有客户端收到的行数。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:sockets:10}
+用 \code{poll} 编写一个聊天服务器：客户端发来的每一行，都发送给其他所有已连接的客户端。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:sockets:11}
+将每种设计每个连接的耗时建模为固定代价 $f$ 加上一个请求的代价 $r$，两者对所有设计都相同。
+由\cref{out:b2:sockets:load}，估计进程和\omterm{def:b2:threads-and-synchronisation:thread}{线程}各自的 $f$，并取\omterm{def:b2:sockets:event-loop}{事件循环}的 $f = 0$。
+每个连接需要多少个请求，才能使进程设计的速率达到\omterm{def:b2:sockets:event-loop}{事件循环}速率的 90~\%？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:sockets:12}
+解释这个实验的输出。实验中，一个服务器先关闭连接并结束，然后一个新服务器
+分别在不使用和使用 \code{SO_REUSEADDR} 的情况下绑定同一端口。
+\omoutput{code/bachelor-2/16-sockets/outputs/reuse.txt}{两次绑定，
+紧接在服务器关闭之后。}
+\end{exercise}
+
+\section{问题：小镇目录服务}\label{sec:b2:sockets:problem}
+
+\begin{problem}[{周末问题——小镇目录服务}]\label{pb:b2:sockets:1}
+本题沿着 \cref{out:b2:sockets:directory} 的目录服务，从其协议讲到负载测试。
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——协议。}\par\nopagebreak
+\begin{enumerate}
+\item 写出帧化请求 \code{who 1} 被服务器接收到的各字节。
+\item 四字节长度最多能描述多大的消息？为什么 \code{recv_msg} 需要一个容量参数？
+\item 客户端在同一连接上先后发送 \code{who 1} 和 \code{who 2}。服务器第一次
+\code{recv} 能否返回两者的部分内容？为何帧定界使之无害？
+\item \code{who 1} 的应答长 39 字节。写出它的前四个字节。
+\item Python 客户端写入 \code{struct.pack("!I", n)}。若改用 \code{"<I"}，会发送什么，
+则 C 服务器随后会将 \code{who 1} 的长度读为多少？
+\item 对未知请求的回复为何是一条消息，而不是直接关闭连接？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——服务器。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 按顺序列出 \code{tcp_listen} 所用的系统调用，并说明每个调用的作用。
+\item \code{accept} 返回什么？为什么它返回的是新的描述符，而不是监听描述符？
+\item 在 \code{handle} 中，若客户端连接后什么也不发，每种设计分别会怎样？
+\item 利用 \cref{prop:b2:sockets:recv-all}，证明 \code{recv_msg} 要么返回一条完整消息，要么返回 $-1$。
+\item \code{send_all} 传入了 \code{MSG_NOSIGNAL}。若去掉它，客户端在应答发出前关闭连接，
+服务器会出现什么情况？（见\cref{ch:b2:files-pipes-signals}）
+\item 演示服务器为什么恰好服务四个连接后便停止？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——三种方式的并发。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 在 \code{serve_fork} 中，父进程为何必须关闭 \code{c}？否则客户端会怎样？
+\item 在 \code{serve_threads} 中，描述符为何按值传递、经强制类型转换为指针，而不是以 \code{&c} 的形式传递？
+\item 各\omterm{def:b2:threads-and-synchronisation:thread}{线程}共享 \code{directory_answer} 的表。为何不需要加锁？
+\item 在 \code{serve_poll} 中，若一个请求分两次到达，会发生什么？
+\item 删除数组中的项时，\code{serve_poll} 为何从数组末尾向前遍历？
+\item 若某个处理函数因段错误而崩溃，哪种设计仍能正常运行，哪些则不能？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——负载测试。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 每种设计各接收多少个连接，这些连接来自多少个\omterm{def:b2:threads-and-synchronisation:thread}{线程}？
+\item 负载测试为何把每个服务器放在子进程中运行，而不是放在自己的\omterm{def:b2:threads-and-synchronisation:thread}{线程}中？
+\item 为何在客户端一侧测量耗时？
+\item 依据 \cref{out:b2:sockets:load} 对各设计排序，并给出最快与最慢者之比。
+\item 若每个连接承载一千个请求，排序为何可能改变？
+\item 写出结果：在笔记本电脑上，三种服务器设计在\omterm{def:b2:sockets:loopback}{回环地址}上的每秒请求数。
+\end{enumerate}
+\end{problem}

@@ -1,0 +1,273 @@
+\chapter{查询处理与优化}\label{ch:b3:query-optimisation}
+
+SQL 查询只说明需要哪些行，从不说明如何找到它们。二者之间是优化器：它把查询转换为一棵算法树，并在许多等价的树中挑选一棵它估计代价较低的。本章在\cref{ch:b3:database-storage}的页文件之上构建这两部分：一个执行器，其算子统计每次读写的页数；两表连接的五种方法及其精确代价；在保持查询含义的同时缩小中间结果的代数改写；估计每一步产生多少行的统计信息；以及搜索连接顺序的动态规划。图书馆的逾期借阅报告分别由手工、程序和 SQLite 规划，三者将被比较。
+
+\begin{recall}
+关系代数由选择 $\sigma$、投影 $\pi$、重命名、笛卡尔积与连接 $\bowtie$ 构造查询，每个运算都把关系映为关系；等值连接 $R \bowtie_{a = b} S$ 保留满足 $r.a = s.b$ 的元组对（一年级分册）。比较排序需要 $\Omega(n \log n)$ 次比较；哈希表可以在期望常数时间内查找一个键；动态规划由子问题的解求解问题，每个子问题只计算一次（一年级分册）。高度为 $h$ 的 \omterm{def:b3:database-storage:bptree}{B+树}在 $h$ 次页读取内可查找到一个键（\cref{thm:b3:database-storage:height}）。
+\end{recall}
+
+\section{算子、排序与连接}\label{sec:b3:query-optimisation:operators}
+
+\begin{definition}[查询计划、物理算子、访问路径]\label{def:b3:query-optimisation:plan}
+一个\emph{查询计划}\index{查询计划}是一棵树，其叶结点读取存储的关系，内部结点为\emph{物理算子}\index{物理算子}：实现关系算子的算法，例如\omterm{def:b3:query-optimisation:joins}{块嵌套循环连接}或外部排序，每个算子都有以页读写次数计的代价。\emph{访问路径}\index{访问路径}是读取某个存储关系中元组的一种方式：全表扫描，或通过索引的查找。
+\end{definition}
+
+本章的执行器采用迭代器模型：每个算子都是一个 Python 生成器，逐个从其子结点拉取元组，因此计划运行时无需存储流水线算子之间传递的内容。该模型出自戈茨·格雷费 1994 年的 Volcano 系统，他在 1993 年的综述中将其与查询求值的其他技术一并描述。% ledger: b3:volcano-1994, b3:graefe-1993
+关系就是若干页的列表，每页十个元组；每次读写页都经过计数的 \code{Disk}。
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/exec.py}{29}{47}{以生成器实现的扫描、选择与投影；\code{materialise} 将流写出为若干页。}\label{lst:b3:query-optimisation:exec}
+
+超出内存大小的关系无法用 \code{sorted} 排序。内存为 $B$ 页时，需对文件分若干遍进行排序。
+
+\begin{definition}[外部归并排序]\label{def:b3:query-optimisation:sort}
+\emph{外部归并排序}\index{外部归并排序}对包含 $N$ 页的文件进行排序，缓冲区有 $B$ 页。第 0 遍每次读入 $B$ 页，在内存中排序后写出为一个有序的\emph{\omterm{def:b3:database-storage:lsm}{有序段}}，共得到 $\lceil N/B \rceil$ 个\omterm{def:b3:database-storage:lsm}{有序段}。此后每一遍将每 $B - 1$ 个\omterm{def:b3:database-storage:lsm}{有序段}合并为一个：每个段通过一页缓冲读入，合并结果通过最后一页写出，直到只剩一个\omterm{def:b3:database-storage:lsm}{有序段}。
+\end{definition}
+
+\begin{theorem}[外部归并排序的代价]\label{thm:b3:query-optimisation:sort}
+对 $N > B$ 页进行\omterm{def:b3:query-optimisation:sort}{外部归并排序}，需要 $1 + \lceil \log_{B-1} \lceil N/B \rceil \rceil$ 遍，页读写次数为 $2N(1 + \lceil \log_{B-1} \lceil N/B \rceil \rceil)$。
+\end{theorem}
+
+\begin{proof}
+第 0 遍得到 $r_0 = \lceil N/B \rceil$ 个\omterm{def:b3:database-storage:lsm}{有序段}。一遍归并将 $r$ 个\omterm{def:b3:database-storage:lsm}{有序段}变为 $\lceil r/(B-1) \rceil$ 个，故经过 $k$ 遍归并后剩下 $\lceil r_0 / (B-1)^k \rceil$ 个\omterm{def:b3:database-storage:lsm}{有序段}（向上取整可以复合：$\lceil \lceil x \rceil / m \rceil = \lceil x/m \rceil$，其中 $m$ 为整数）。只剩一个\omterm{def:b3:database-storage:lsm}{有序段}当且仅当 $(B-1)^k \ge r_0$，故满足条件的最小 $k$ 为 $\lceil \log_{B-1} r_0 \rceil$。每遍读每页一次、写每页一次：每遍 $2N$ 次。
+\end{proof}
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/sort_ext.py}{12}{28}{\omterm{def:b3:query-optimisation:sort}{外部归并排序}：每段 $B$ 页，再做 $(B-1)$ 路归并，归并用 \code{heapq.merge}。}\label{lst:b3:query-optimisation:sort}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/sort_ext.txt}{每种规模下计数的 I/O 都与公式相符。缓冲区为 100 页时，10\,000 页需三遍排序；为 3 页时则需十三遍。}\label{out:b3:query-optimisation:sort}
+
+对数的底数正是内存的收益：当 $B = 100$ 时，两遍即可排序至多 $100 \times 99 = 9\,900$ 页的任何文件，三遍则可排序近百万页的文件。多数实际排序只需两遍。
+
+\begin{definition}[嵌套循环连接、块嵌套循环连接、索引嵌套循环连接、排序归并连接与哈希连接]\label{def:b3:query-optimisation:joins}
+设 $R$ 有 $M$ 页、$|R|$ 个元组，$S$ 有 $N$ 页，且缓冲区 $B$ 页均空闲。\emph{嵌套循环连接}\index{嵌套循环连接}使 $S$ 为 $R$ 的每个元组完整扫描一次：页读取次数为 $M + |R| N$。\emph{块嵌套循环连接}\index{块嵌套循环连接}每次载入 $B - 2$ 页 $R$，每一块扫描一次 $S$：$M + \lceil M/(B-2) \rceil N$。\emph{索引嵌套循环连接}\index{索引嵌套循环连接}在 $S$ 连接列上的索引中，为 $R$ 的每个元组查找一次：代价为 $M + |R|(h + 1)$，其中索引高度为 $h$，且每个元组恰有一个匹配元组。\emph{排序归并连接}\index{排序归并连接}按连接列对两个输入排序后归并：两次排序的代价加上 $M + N$。\emph{哈希连接}\index{哈希连接}在较小的输入上建立哈希表，并用另一输入探测：代价为 $M + N$（若较小者可装入 $B - 2$ 页）；否则采用 Grace 变体，先按连接列的哈希值把两个输入划分到磁盘上的 $B - 1$ 个桶中，再逐桶连接，代价为 $3(M + N)$。
+\end{definition}
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/joins.py}{18}{33}{两种嵌套循环：每个元组一次，或每 $B - 2$ 页为一块一次。}\label{lst:b3:query-optimisation:nested}
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/joins.py}{59}{94}{\omterm{def:b3:query-optimisation:joins}{排序归并连接}与\omterm{def:b3:query-optimisation:joins}{哈希连接}。归并只在 $S$ 中推进，因为 $S$ 的列是键。}\label{lst:b3:query-optimisation:merge-hash}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/join_demo.txt}{10\,000 条借阅记录与 1\,000 本图书的五种连接，缓冲区 12 页。除 Grace \omterm{def:b3:query-optimisation:joins}{哈希连接}外，各计数代价都与其公式相符；该连接的 22 个桶文件以未填满的页结尾。}\label{out:b3:query-optimisation:joins}
+
+逐元组的嵌套循环需要一百万次页读取，而\omterm{def:b3:query-optimisation:joins}{哈希连接}仅需 3\,328 次：对同样的 10\,000 行，前者多出三百倍。块嵌套循环则把这一代价除以每页元组数与块的大小。索引嵌套循环每条借阅记录需 $h + 1 = 3$ 次读取，这里每条借阅记录都有匹配，所以并不划算；只有当一个选择性很强的条件使 $R$ 中仅有少数元组参与时，它才占优。\omterm{def:b3:query-optimisation:joins}{排序归并连接}需付出两次排序的代价，但其结果按连接列有序，后续算子可能会利用这一点。
+
+\begin{omfigure}
+\begin{tikzpicture}
+  \begin{axis}[omrecord, width=0.72\linewidth, height=6cm, xlabel={$M$，$R$ 的页数}, ylabel={页 I/O}, ymode=log, xmin=100, xmax=1000, legend pos=outer north east, legend cell align=left, legend style={font=\small}]
+    \addplot[omThm, thick, mark=triangle*] table[x=M, y=inl] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{索引嵌套循环}
+    \addplot[omDef, thick, mark=square*] table[x=M, y=bnl] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{块嵌套循环}
+    \addplot[omThm, thick, dashed, mark=o] table[x=M, y=sm] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{排序归并}
+    \addplot[omDef, thick, dashed, mark=*] table[x=M, y=hash] {code/bachelor-3/22-query-optimisation/figures/joins.dat};
+    \addlegendentry{哈希（Grace）}
+  \end{axis}
+\end{tikzpicture}
+\par\smallskip{\small 四种连接的计数页 I/O，$R$ 的页数从 100 增至 1\,000，$S$ 固定为 100 页，缓冲区 12 页。逐元组嵌套循环超出图的范围：$M = 100$ 时即已达 100\,100。}
+\end{omfigure}
+
+\section{代数改写}\label{sec:b3:query-optimisation:rewriting}
+
+同一个查询有许多代数树。一年级分册的定律指出哪些树是等价的：条件的合取即选择的级联，$\sigma_{c_1 \wedge c_2}(E) = \sigma_{c_1}(\sigma_{c_2}(E))$；连接满足交换律与结合律（不计列的顺序）；选择可以穿过连接移动。
+
+\begin{theorem}[将选择下推穿过连接]\label{thm:b3:query-optimisation:push}
+若条件 $c$ 只使用 $E_1$ 的列，则 $\sigma_c(E_1 \bowtie_\theta E_2) = \sigma_c(E_1) \bowtie_\theta E_2$。
+\end{theorem}
+
+\begin{proof}
+左边的一个元组是一对 $(t_1, t_2)$，其中 $t_1 \in E_1$，$t_2 \in E_2$，$\theta(t_1, t_2)$ 为真且 $c(t_1, t_2)$ 为真。由于 $c$ 只读取 $E_1$ 的列，$c(t_1, t_2) = c(t_1)$，于是条件变为 $t_1 \in E_1$ 且 $c(t_1)$，即 $t_1 \in \sigma_c(E_1)$，再加上 $t_2 \in E_2$ 与 $\theta(t_1, t_2)$：恰为右边的元组。
+\end{proof}
+
+改写从不改变结果，却几乎总能让结果尽早变小：下推的选择在连接之前过滤，而不是在连接之后。\code{rewrite.py} 将每个选择尽可能下推到其列所允许的最低处，并在镇上的各表上运行两棵树。
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/rewrite.py}{25}{39}{将选择下推到包含其所读全部列的那一侧连接输入。}\label{lst:b3:query-optimisation:push}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/rewrite.txt}{逾期的神秘类借阅：原式与改写后的结果相同，均为 11 行，中间结果从 1\,331 行减为 162 行。}\label{out:b3:query-optimisation:rewrite}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, level distance=0.95cm, every node/.style={inner sep=2pt}, sibling distance=1.9cm]
+  \node at (0, 0) {$\pi$}
+    child {node {$\sigma_{\mathit{myst}}$}
+      child {node {$\sigma_{\mathit{late}}$}
+        child {node {$\bowtie$}
+          child {node {$\bowtie$}
+            child {node {$\bowtie$}
+              child {node {借阅}}
+              child {node {图书}}}
+            child {node {会员}}}
+          child {node {人员}}}}};
+  \draw[->, thick, omDef] (2.6, -2.6) -- node[above, font=\scriptsize] {下推} (3.8, -2.6);
+  \begin{scope}[xshift=7.2cm, sibling distance=2.3cm]
+  \node at (0, 0) {$\pi$}
+    child {node {$\bowtie$}
+      child {node {$\bowtie$}
+        child {node {$\bowtie$}
+          child {node {$\sigma_{\mathit{late}}$} child {node {借阅}}}
+          child {node {$\sigma_{\mathit{myst}}$} child {node {图书}}}}
+        child {node {会员}}}
+      child {node {人员}}};
+  \end{scope}
+\end{tikzpicture}
+\par\smallskip{\small \cref{out:b3:query-optimisation:rewrite}中的两棵树。左边每个连接都携带全部 400 条借阅记录，条件最终去掉其中的 389 条；右边第一个连接处就只有 11 行。}
+\end{omfigure}
+
+投影同样可以按同样方式下推，只要每个投影保留后续连接和选择所需的列。仅由这些规则构造的计划，即选择和投影都尽量靠下，已经是好的；剩下的工作是选择连接的顺序以及每个连接所用的算法，为此优化器需要数字。
+
+\section{估计规模}\label{sec:b3:query-optimisation:estimates}
+
+\begin{definition}[选择率、基数估计、等深直方图]\label{def:b3:query-optimisation:estimates}
+关系上某个条件的\emph{选择率}\index{选择率}是满足该条件的元组所占的比例。\emph{基数估计}\index{基数估计}是优化器对某个算子将输出的元组数目所作的预测，由存储的统计信息算出。某列的\emph{等宽直方图}将其取值范围切分为宽度相等的桶，并存储每个桶的计数；\emph{等深直方图}\index{等深直方图}则按分位数切分，使每个桶中的元组数大致相同。在一个桶内，假定取值均匀分布，且每个不同取值出现的频率相同。
+\end{definition}
+
+没有统计信息时，优化器假定取值均匀：对于一列有 $V$ 个不同取值的相等条件，选出 $1/V$ 的元组。有了直方图，在取值偏斜的情形下效果更好。镇上的日降雨非常偏斜：731 天中有 447 天是干燥的。
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/histogram.py}{17}{37}{一个\omterm{def:b3:query-optimisation:estimates}{等深直方图}，以及任意直方图对某个区间或某个相等条件给出的估计。}\label{lst:b3:query-optimisation:histogram}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/histogram.txt}{同一组 731 个值上的两个 8 个桶的直方图、三个条件，以及借阅记录中两个相关的列。}\label{out:b3:query-optimisation:histogram}
+
+等宽直方图把 568 天放入第一个桶，并将它们均匀分布在 2.5\,mm 的范围内：它估计干燥天数为 22 天，而实际为 447 天；它估计介于 1 与 3\,mm 之间的有 358 天，而实际只有 85 天。\omterm{def:b3:query-optimisation:estimates}{等深直方图}给干燥天数分了四个桶，两方面都较为接近；只在长尾处较差，其最后一个桶把 92 天分布在 4.6 至 20.1\,mm 之间。每种直方图在划分桶较多的区域都更为准确。
+
+多列上的条件通过假定独立性来组合：$c_1 \wedge c_2$ 的\omterm{def:b3:query-optimisation:estimates}{选择率}等于两者\omterm{def:b3:query-optimisation:estimates}{选择率}之积。对于借阅记录的两列，这一假定严重失效：一笔借阅在借出后 21 天到期，因此到期日在三月之前的借阅，其借出日也必在三月之前。按乘积估计此类借阅有 6.4 笔，实际为 40 笔。对于列上的连接，其不同取值数分别为 $V(R, a)$ 与 $V(S, b)$，标准估计假定取值较少的那一列中的每个取值都出现在另一列中：
+\[ |R \bowtie_{a = b} S| \approx \frac{|R|\,|S|}{\max(V(R, a), V(S, b))}. \]
+对于外键上的连接，此估计是精确的；对于其他连接，误差可能很大，并且误差会沿着计划累积放大，因为每个连接的估计都建立在其下方各连接的估计之上。扬尼斯·伊奥安尼迪斯与斯塔夫罗斯·克里斯托杜拉基斯于 1991 年研究了误差沿连接的这种传播。 % ledger: b3:ioannidis-1991
+
+\section{搜索计划}\label{sec:b3:query-optimisation:search}
+
+\begin{definition}[左深计划、有意义的排序、基于代价的优化器]\label{def:b3:query-optimisation:search}
+\emph{左深计划}\index{左深计划}每次连接一个已存储的关系：每个连接的右输入都是一个已存储的关系。\emph{基于代价的优化器}\index{基于代价的优化器}枚举各个计划，依据统计信息估计每个计划的代价，并保留代价最小者。\emph{有意义的排序}\index{有意义的排序}是中间结果的一种排序顺序，它可以被之后的算子利用，例如之后的\omterm{def:b3:query-optimisation:joins}{排序归并连接}所需的连接列上的顺序。
+\end{definition}
+
+对 $n$ 个关系，共有 $n!$ 种左深顺序，以及 $(2n - 2)!/(n - 1)!$ 种任意形状的连接树（见\cref{exo:b3:query-optimisation:8}）：对于六个关系，分别为 720 种和 30\,240 种。帕特里夏·塞林格及其同事于 1979 年描述了接下来的动态规划。 % ledger: b3:selinger-1979
+对于关系集合 $S$，代价最小的\omterm{def:b3:query-optimisation:search}{左深计划}的最后一步是将某个 $r \in S$ 与 $S \setminus \{r\}$ 的一个计划相连接，而该计划不妨取 $S \setminus \{r\}$ 中代价最小的那个：因此，最优计划按集合规模递增的顺序计算，每个集合的最优计划由规模小一的集合的最优计划得出。那些会把两个之间没有任何条件的关系连接起来（即笛卡尔积）的计划被跳过。
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/selinger.py}{17}{46}{关系集合上的动态规划；每个连接分别按\omterm{def:b3:query-optimisation:joins}{哈希连接}与\omterm{def:b3:query-optimisation:joins}{排序归并连接}计算代价。}\label{lst:b3:query-optimisation:selinger}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/selinger.txt}{生成关系上的链式查询与星形查询：只需计算几十个计划的代价，而非计算 $n!$ 种顺序。}\label{out:b3:query-optimisation:selinger}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, x=1cm, y=1.1cm, on/.style={draw, fill=omDef!12, inner sep=2pt, rounded corners=2pt}, off/.style={draw=black!35, text=black!45, inner sep=2pt, rounded corners=2pt}]
+  \foreach \s/\x in {1/1.5, 2/3.5, 3/5.5, 4/7.5} { \node[on] (n\s) at (\x, 0) {\s}; }
+  \node[on] (n12) at (2.5, 1.2) {12}; \node[on] (n23) at (4.5, 1.2) {23}; \node[on] (n34) at (6.5, 1.2) {34};
+  \node[on] (n123) at (3.5, 2.4) {123}; \node[on] (n234) at (5.5, 2.4) {234};
+  \node[on] (n1234) at (4.5, 3.6) {1234};
+  \foreach \a/\b in {1/12, 2/12, 2/23, 3/23, 3/34, 4/34, 12/123, 23/123, 23/234, 34/234, 123/1234, 234/1234} { \draw[omDef] (n\a) -- (n\b); }
+  \draw[black!30, dashed] (8.4, -0.3) -- (8.4, 3.9);
+  \node[off] at (9.2, 1.2) {13}; \node[off] at (10.1, 1.2) {14}; \node[off] at (11.0, 1.2) {24};
+  \node[off] at (9.6, 2.4) {124}; \node[off] at (10.7, 2.4) {134};
+  \node[font=\scriptsize, black!55] at (10.1, 3.6) {跳过};
+\end{tikzpicture}
+\par\smallskip{\small 链式查询 $R_1 - R_2 - R_3 - R_4$ 的关系集合。动态规划自下而上填充阴影集合；右边的灰色集合需要笛卡尔积，因此被跳过。每条线段都是一个被计算代价的连接。}
+\end{omfigure}
+
+该程序对每个集合只保留一个计划。这正是\omterm{def:b3:query-optimisation:search}{有意义的排序}发挥作用之处：对于 $\{R_1, R_2\}$ 的一个计划，它的代价稍高，但使其结果在下一个连接列上有序，却可能使整个计划更便宜。优化器可以为每个集合保留每种\omterm{def:b3:query-optimisation:search}{有意义的排序}下的最便宜计划，以及总体最便宜的计划；\cref{exo:b3:query-optimisation:12}为此增加了这一做法，并给出一个从中获益的查询。对于关系很多、连子集都多到难以穷尽的情形，优化器转而采用贪心启发式：下一步连接能得到最小中间结果的那个关系。
+
+\section{阅读 SQLite 的计划}\label{sec:b3:query-optimisation:sqlite}
+
+SQLite 将每个连接都实现为嵌套扫描，而 \code{EXPLAIN QUERY PLAN} 为每个循环打印一行，最外层的循环在前。 % ledger: b3:sqlite-nested
+其优化器选择各循环的顺序，以及每个循环的\omterm{def:b3:query-optimisation:plan}{访问路径}：扫描、按 rowid 查找，或通过索引查找。\code{ANALYZE} 将表和索引的统计信息收集到供规划器读取的内部表中；它并非必需，但可能改变计划。 % ledger: b3:sqlite-analyze
+表 \code{sqlite_stat1} 每个索引有一行：先是近似的行数，然后是第一列某个值的平均共享行数；没有索引的行则存放该表的行数。 % ledger: b3:sqlite-stat1
+
+\omoutput[1-31]{code/bachelor-3/22-query-optimisation/outputs/plans.txt}{逾期借阅报告，以及镇上图书馆中按人统计的借阅数：每个连接都是一个循环，每个内层循环都按 rowid 查找。}\label{out:b3:query-optimisation:plans}
+
+\omoutput[33-77]{code/bachelor-3/22-query-optimisation/outputs/plans.txt}{在 \code{loans.member_id} 上建立索引后，以及执行 \code{ANALYZE} 后的同一计数：有了统计信息，外层循环转为 60 位会员，每位会员在索引中查找约 7 条借阅记录。}\label{out:b3:query-optimisation:analyze}
+
+没有统计信息时，SQLite 扫描借阅表，并按 rowid 查找每条借阅所属的会员和人员：内层循环是基于主键的\omterm{def:b3:query-optimisation:joins}{索引嵌套循环连接}。\code{member_id} 上的索引起初只是把对借阅表的扫描改为对更小索引的扫描，而该索引覆盖了整个查询。一旦 \code{ANALYZE} 记录下该索引有 400 行，平均每个会员约 7 行，规划器便把循环对调：60 位会员在外层，每位会员做一次索引查找。统计信息改变的是计划，而不是结果。
+
+\section{练习}\label{sec:b3:query-optimisation:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:1}
+$R$ 有 2\,000 页，$S$ 有 300 页。若有 52 个缓冲页，以 $R$ 作外层时，\omterm{def:b3:query-optimisation:joins}{块嵌套循环连接}的代价是多少？以 $S$ 作外层时呢？一般而言，哪一个关系应作为外层关系？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:2}
+\omterm{def:b3:query-optimisation:sort}{外部归并排序}处理 5\,000 页时，分别使用 11 个和 101 个缓冲页，各需要多少趟、多少次页 I/O？使用 11 个缓冲页、两趟排序所能处理的最大文件有多大？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:3}
+根据\cref{out:b3:query-optimisation:histogram}的两个直方图，手工计算干燥天数的两个估计值。\cref{def:b3:query-optimisation:estimates}中的哪一个假定，使等宽估计如此偏低？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:query-optimisation:4}
+\code{exercises/ex4_plan.sql} 列出了悬疑类图书及其借阅记录，分别在 \code{loans.book_id} 上建立索引之前与之后各一次。预测 SQLite 的两个计划，再运行它。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:5}
+\code{exercises/ex5_hash.py} 总是在其第一个输入上建立哈希表，其结果是正确的。用 8 个缓冲页连接一个 20 页的关系与一个 5 页的关系，统计其 I/O，并与在较小输入上建立哈希表的连接相比较。解释两者的差异，并加以修正。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:6}
+编写 \code{sort_merge_dup}，即一个用于两侧连接列都含重复值的\omterm{def:b3:query-optimisation:joins}{排序归并连接}，使 $R$ 中一组相等键的每个元组都与 $S$ 中对应组的每个元组相遇。用随机关系将其与\omterm{def:b3:query-optimisation:joins}{嵌套循环连接}进行测试。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:7}
+证明投影可以穿过连接而下推，即 $\pi_L(E_1 \bowtie_\theta E_2) = \pi_L(\pi_{L_1}(E_1) \bowtie_\theta \pi_{L_2}(E_2))$，其中 $L_i$ 为 $E_i$ 中出现在 $L$ 或 $\theta$ 中的列的集合。为什么 $L_i$ 必须包含 $\theta$ 中的列？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:8}
+证明左深连接顺序共有 $n!$ 种（$n$ 为关系个数），以及任意形状的连接树共有 $(2n - 2)!/(n - 1)!$ 种，其中每个连接的两个输入均视为有序。对于链式查询中的 $n$ 个关系，有多少种左深顺序能避免笛卡尔积？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:query-optimisation:9}
+根据 400 条借阅记录与 60 位会员，估计由同一会员所做的借阅对的数目，即借阅表在 \code{member_id} 上与其自身的连接；然后在镇上的数据中统计该数目。证明：对于一个关系在某一列上与其自身的连接，\cref{sec:b3:query-optimisation:estimates}中的估计永远不会偏高。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:query-optimisation:10}
+证明 Grace \omterm{def:b3:query-optimisation:joins}{哈希连接}读写的页数为 $3(M + N)$，前提是较小输入的每个桶都能装入 $B - 2$ 页；并证明当哈希函数均匀时，在 $\min(M, N) \le (B-1)(B-2)$ 的条件下此结论仍然成立。当此条件不成立时，再多进行一轮划分需要付出多大代价？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:query-optimisation:11}
+在 \code{exercises/ex11_twocol.py} 中，对四组月份，比较真实的借阅数目（借出日早于某月、到期日早于另一月）与独立性假定下的估计值，然后建立一个双列统计量，统计每个（借出月、到期月）组合的借阅数目，并再次估计。双列估计何时是精确的？存储它需要多大代价？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:query-optimisation:12}
+扩展 \code{best_plan}，使其对每个关系集合，保留其输出的每种顺序下的最便宜计划。对四个各有 50 个元组、在同一列上链式连接的关系，找出它现在选择的计划，以及之前选择的计划。证明扩展后的搜索在该代价模型下能找到代价最小的\omterm{def:b3:query-optimisation:search}{左深计划}。
+\end{exercise}
+
+\section{周末问题}\label{sec:b3:query-optimisation:problem}
+
+\begin{problem}[{周末问题——逾期图书报表}]\label{pb:b3:query-optimisation:1}
+每周图书馆都会打印逾期借阅清单，列出每本书的书名和借阅人的姓名：这是四个表的连接，外加一个条件\emph{逾期}，当图书迟于到期日归还或仍未归还时，该条件为真。每页可存 10 个元组，四个表分别占 40、8、6 和 12 页，并有 5 个缓冲页可用。本题用三种方式规划该报表，用公式计算各计划的代价，实际运行它们，并将结果与塞林格的选择和 SQLite 的选择相比较。
+
+\omcode{code/bachelor-3/22-query-optimisation/listings/overdue.py}{21}{43}{三种物理计划；每个中间结果都先写出，再读回。}\label{lst:b3:query-optimisation:overdue}
+
+\omoutput{code/bachelor-3/22-query-optimisation/outputs/overdue.txt}{统计三种计划，以及 \code{selinger.py} 在其自身模型中选出的计划及代价。}\label{out:b3:query-optimisation:overdue}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——查询。}
+\begin{enumerate}
+  \item 用关系代数写出该报表，并将选择放在最后。
+  \item \emph{逾期}条件可以下推到哪个表？依据哪个定理？
+  \item 为什么它不能下推到 books、members 或 people 表中？
+  \item 画出查询图：每个表对应一个结点，每个连接条件对应一条边。它是什么形状？
+  \item 四个关系有多少种左深顺序？其中有多少种在此处不产生笛卡尔积？
+  \item 为什么对 title、name 和 due date 的列投影不能整体下推到连接之下？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——用公式计算代价。}
+\begin{enumerate}[resume]
+  \item 计划 A 按查询中的顺序做\omterm{def:b3:query-optimisation:joins}{块嵌套循环连接}，并最后做选择。计算它的读页数和写页数，每个连接结果都有 400 个元组。
+  \item 计划 C 先做选择，写出 109 个元组，然后在三个主键上做\omterm{def:b3:query-optimisation:joins}{索引嵌套循环连接}，各索引的高度为 1。计算它的读页数和写页数。
+  \item 计划 B 先做选择，再将 people 与 members 连接，然后把结果与逾期借阅记录连接，最后与 books 连接，三次连接均采用 Grace \omterm{def:b3:query-optimisation:joins}{哈希连接}。用公式计算其代价，中间结果分别有 60 和 109 个元组。
+  \item 为什么带索引的计划 C 在此处代价最高？
+  \item 若三个小表及其索引都常驻\omterm{def:b3:database-storage:buffer}{缓冲池}，计划 C 的代价是多少？
+  \item 对于这个数据库，你会选择哪个计划？若借阅记录有 100 万行且其中 1\,\% 逾期，又会选择哪个计划？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——实测。}
+\begin{enumerate}[resume]
+  \item 核对计划 A 统计的读写页数，并与第 7 题比较。
+  \item 核对计划 C 统计的读写页数，并与第 8 题比较。
+  \item 计划 B 统计到 244 次页 I/O，与第 9 题公式的结果相比，多出的页来自哪里？
+  \item 三种计划返回的结果都是相同的 109 行。哪些定理保证了这一点？
+  \item 计划 A 在连接未逾期的借阅记录时，花费了多少次页读取？
+  \item 若采用流水线方式，即不写出元组、直接将其从一个连接传给下一个连接，计划 A 和计划 B 会有何变化？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——优化器。}
+\begin{enumerate}[resume]
+  \item \code{selinger.py} 选择了计划 B 的顺序。为什么它模型中算出的代价 162 与统计得到的 244 不同？
+  \item 它为什么从 people 和 members 开始，而不是从逾期借阅记录开始？
+  \item 在\cref{out:b3:query-optimisation:plans}中，三种计划里哪一种是 SQLite 选的？
+  \item 尽管按本章的统计它是最差的，为什么这一计划对 SQLite 仍是好的选择？
+  \item \code{ANALYZE} 在\cref{out:b3:query-optimisation:analyze}中向 SQLite 提供了什么信息？计划为何发生了变化？
+  \item 总结一下：所选计划的代价与按原始写法执行的计划相比如何？优化器考察了多少个计划？
+\end{enumerate}
+\end{problem}

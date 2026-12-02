@@ -1,0 +1,597 @@
+% Book 4, Year 2, chapter 12 -- Caches and the memory hierarchy.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 12.
+\chapter{Caches en de geheugenhiërarchie}\label{ch:b2:caches}
+
+Hier volgt een programma dat de $4096 \times 4096$ gehele getallen van een matrix twee keer optelt: één keer rij voor rij, één keer
+kolom voor kolom. De twee lussen voeren dezelfde optellingen uit op dezelfde getallen en drukken dezelfde som af.
+
+\omcode{code/bachelor-2/12-caches/listings/rows_cols.c}{23}{35}{Dezelfde som, in twee volgorden}
+
+\omoutput{code/bachelor-2/12-caches/outputs/rows_cols.txt}{Eén uitvoering op de laptop van de auteur, gecompileerd met
+\code{-O2}.}\label{out:b2:caches:hook}
+
+De kolomvolgorde is ongeveer dertig keer zo traag. Niets in de instructies verklaart dat: beide lussen voeren per element één load
+en één optelling uit. Het verschil zit in waar de geladen gehele getallen vandaan komen. Een load die zijn woord
+vindt in een klein geheugen naast de processor kost ongeveer een nanoseconde; een load die naar de geheugenmodules op het
+moederbord moet, kost meer dan honderd. Dit hoofdstuk legt uit wat deze kleine geheugens zijn, hoe ze beslissen wat ze
+bewaren, hoe de misses ervan geteld worden met een simulator gevoed door \code{rv}, en hoe code geschreven wordt die ze goed benut.
+
+\begin{recall}
+Boek~1: het RAM-geheugen bevat de actieve programma's en hun gegevens en wordt leeggemaakt als de stroom uitvalt; een
+harde schijf bewaart bestanden. Boek~3: het geheugen van een proces is een reeks bytes met adressen; een tweedimensionale C-array wordt opgeslagen
+rij na rij, zodat \code{a[i][j]} van een $n \times m$-array ligt op offset $(i m + j)$ maal de grootte van een
+element. Zie \cref{ch:b2:assembly-and-calling-convention}: \code{lw} en \code{sw} berekenen een adres en benaderen één
+woord. Zie \cref{ch:b2:processor-and-pipelining}: de geheugenfase van de pipeline werd verondersteld één cyclus te duren.
+\end{recall}
+
+\section{Lokaliteit en de geheugenhiërarchie}\label{sec:b2:caches:hierarchy}
+
+Het vorige hoofdstuk veronderstelde dat een load één cyclus duurt. Een geheugen dat zowel groot als zo snel is, kan niet
+worden gebouwd: een groter geheugen heeft langere draden en meer cellen om uit te kiezen, en de geheugenchips zitten centimeters
+verwijderd van de processor. Wat wel gebouwd kan worden, is een klein snel geheugen naast een groot langzaam geheugen. Het loont omdat
+programma's hun adressen niet willekeurig gebruiken.
+
+\begin{definition}[Temporele lokaliteit, ruimtelijke lokaliteit]\label{def:b2:caches:locality}
+Een programma heeft \emph{temporele lokaliteit}\index{temporele lokaliteit} wanneer een adres dat het zojuist gebruikte waarschijnlijk
+snel opnieuw wordt gebruikt, en \emph{ruimtelijke lokaliteit}\index{ruimtelijke lokaliteit} wanneer de adressen dicht bij een adres dat het zojuist
+gebruikte, waarschijnlijk snel gebruikt worden.
+\end{definition}
+
+Een lus heeft beide: zijn instructies worden bij elke ronde opnieuw opgehaald (temporeel), en een doorloop langs een array gebruikt
+opeenvolgende adressen (ruimtelijk). De som rij voor rij uit het openingsvoorbeeld heeft \omterm{def:b2:caches:locality}{ruimtelijke lokaliteit}; de kolomvolgorde springt
+$4096 \times 4 = 16\,384$ bytes bij elke stap en heeft er geen, zolang een kolom niet in het snelle geheugen past.
+
+\begin{definition}[Geheugenhiërarchie]\label{def:b2:caches:hierarchy}
+Een \emph{geheugenhiërarchie}\index{geheugenhiërarchie} is een reeks geheugens, elk groter en langzamer dan het
+ervoor, waarbij elk niveau kopieën bijhoudt van de delen van het volgende niveau die recent zijn gebruikt. Vanaf de processor
+naar buiten: de registers, twee of drie niveaus van \omterm{def:b2:caches:cache}{cache}, het hoofdgeheugen en de harde schijven.
+\end{definition}
+
+De niveaus kunnen vanuit een programma gemeten worden. De truc is om elke load af te laten hangen van de voorgaande, zodat de
+processor ze niet kan laten overlappen: een buffer wordt gevuld met pointers die één willekeurige cykel vormen door zijn 64-byte
+blokken, en het programma volgt de pointers. De tijd per stap is dan de tijd van één load, en die hangt af van
+welk niveau de buffer bevat.
+
+\omcode{code/bachelor-2/12-caches/listings/sweep.c}{23}{47}{Het volgen van een willekeurige cykel van pointers door buffers van
+groeiende grootte}
+
+\omoutput{code/bachelor-2/12-caches/outputs/sweep.txt}{Eén uitvoering op de laptop van de auteur: de tijd van een load, naar de
+grootte van de buffer waaruit die wordt geladen.}\label{out:b2:caches:sweep}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[omrecord, width=0.9\linewidth, height=6cm, xmode=log, log basis x=2, ymode=log,
+    xlabel={grootte van de buffer (KiB)}, ylabel={ns per laadoperatie},
+    xtick={4,32,256,2048,16384,131072}, xticklabels={4,32,256,2\,048,16\,384,131\,072},
+    ytick={1,2,5,10,20,50,100,200}, yticklabels={1,2,5,10,20,50,100,200}, ymin=0.7, ymax=300]
+  \addplot[omDef, thick, mark=*, mark size=1.3pt] table[x=kib, y=ns]
+    {code/bachelor-2/12-caches/figures/sweep.dat};
+  \draw[omThm, dashed] (axis cs:48,0.7) -- (axis cs:48,300) node[pos=0.93, left, font=\scriptsize] {L1};
+  \draw[omThm, dashed] (axis cs:2048,0.7) -- (axis cs:2048,300) node[pos=0.93, left, font=\scriptsize] {L2};
+  \draw[omThm, dashed] (axis cs:24576,0.7) -- (axis cs:24576,300) node[pos=0.93, left, font=\scriptsize] {L3};
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small De metingen van \cref{out:b2:caches:sweep}, op logaritmische schalen. De gestreepte lijnen zijn de
+capaciteiten van de drie \omterm{def:b2:caches:cache}{caches} van de laptop, zoals \code{getconf} ze hieronder rapporteert. Telkens als de buffer een
+niveau ontgroeit, stijgt de tijd van een load naar die van het volgende niveau.}
+\end{omfigure}
+
+De kromme heeft vier plateaus. Tot 32 KiB kost een load ongeveer één nanoseconde; van 64 KiB tot 1 MiB ongeveer vier;
+rond 4 MiB ongeveer twintig; boven 16 MiB ongeveer 150. Een sprong hoeft niet precies op een capaciteit te vallen: een \omterm{def:b2:caches:cache}{cache} wordt gedeeld
+met andere programma's, en wanneer willekeurige adressen duizenden geheugenpagina's bestrijken, voegt de vertaling van adressen door de processor
+adressen, een onderwerp van besturingssystemen, eigen misses toe. Registers komen niet voor in de sweep: ze worden
+gelezen binnen de cyclus van de instructie die ze noemt. Harde schijven zijn weer veel trager, en een programma bereikt ze
+alleen via het besturingssysteem, zoals blijkt uit \cref{ch:b2:files-pipes-signals}.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, lev/.style={draw, fill=omDef!#1, minimum height=8mm, align=center}]
+\node[lev=40, minimum width=2.6cm] (r) at (0,4.0) {registers};
+\node[lev=30, minimum width=4.0cm] (l1) at (0,3.2) {L1-cache, 48 KiB};
+\node[lev=22, minimum width=5.4cm] (l2) at (0,2.4) {L2-cache, 2 MiB};
+\node[lev=15, minimum width=6.8cm] (l3) at (0,1.6) {L3-cache, 24 MiB};
+\node[lev=8, minimum width=8.2cm] (m) at (0,0.8) {hoofdgeheugen, gigabytes};
+\node[lev=3, minimum width=9.6cm] (d) at (0,0) {solid-state of harde schijf};
+\node[anchor=west, font=\scriptsize] at (5.2,4.0) {binnen de cyclus};
+\node[anchor=west, font=\scriptsize] at (5.2,3.2) {ongeveer 1 ns};
+\node[anchor=west, font=\scriptsize] at (5.2,2.4) {ongeveer 4 ns};
+\node[anchor=west, font=\scriptsize] at (5.2,1.6) {ongeveer 20 ns};
+\node[anchor=west, font=\scriptsize] at (5.2,0.8) {ongeveer 150 ns};
+\node[anchor=west, font=\scriptsize] at (5.2,0) {via het systeem};
+\draw[-{Stealth}] (-5.4,4.2) -- node[left, align=right, font=\scriptsize] {kleiner,\\ sneller} (-5.4,2.6);
+\draw[-{Stealth}] (-5.4,1.8) -- node[left, align=right, font=\scriptsize] {groter,\\ langzamer} (-5.4,0.0);
+\end{tikzpicture}
+\par\smallskip{\small De \omterm{def:b2:caches:hierarchy}{geheugenhiërarchie} van de laptop van de auteur. De capaciteiten zijn die van \code{getconf}; de
+tijden zijn de plateaus van \cref{out:b2:caches:sweep}, de tijd van één load die door dat niveau wordt bediend.}
+\end{omfigure}
+
+\omimg{book4/memory-modules-rear.jpg}{0.5\linewidth}{De achterkant van twee geheugenmodules voor laptops van elk 8\,GB. De gouden
+contacten langs de onderrand steken in het moederbord; een toegang die in elke \omterm{def:b2:caches:cache}{cache} een \omterm{def:b2:caches:cache}{miss} oplevert, wordt bediend door modules
+zoals deze. Foto: ITEagle Europe -- Sebastiaan Broekhoven, CC BY-SA 4.0.}
+
+% ledger: b2:cache-wilkes, b2:cache-360-85
+\begin{history}[Een slavengeheugen]
+In april 1965 publiceerde M.~V.~Wilkes een artikel van twee pagina's waarin hij een klein, snel ``slavengeheugen'' voorstelde dat kopieën
+van de woorden van een groot, traag hoofdgeheugen bevatte die het meest recent waren gebruikt, zodat de meeste toegangen even snel zouden zijn als het kleine
+geheugen. In 1968 noemde de beschrijving van een grote commerciële computer, de IBM System/360 Model 85, zo'n buffer een
+\emph{\omterm{def:b2:caches:cache}{cache}}, en het woord bleef in gebruik.
+\end{history}
+
+\section{Gerichte caches}\label{sec:b2:caches:direct}
+
+\begin{definition}[Cache, cacheregel, hit, miss]\label{def:b2:caches:cache}
+Een \emph{cache}\index{cache} is een klein, snel geheugen dat kopieën van blokken van een groter geheugen bevat. Het blok dat het
+in één keer verplaatst, $B$ bytes met $B$ een macht van twee op een adres dat een veelvoud van $B$ is, is een \emph{cacheregel}\index{cacheregel}.
+Een toegang waarvan de regel in de cache zit, is een \emph{hit}\index{hit}; anders is het een \emph{miss}\index{miss}, en de regel wordt opgehaald uit het volgende niveau.
+De \emph{hitrate}\index{hitrate} van een reeks is het aantal hits
+gedeeld door het aantal toegangen, en de \emph{missratio} is één min de hitrate.
+\end{definition}
+
+De laptop uit de opening heeft \omterm{def:b2:caches:cache}{cacheregels} van 64 byte: de eerste load van een rij brengt 16 gehele getallen mee, en de volgende 15 loads zijn \omterm{def:b2:caches:cache}{hits}. Dat is
+waarom de som in rijvolgorde snel is: er is maar één \omterm{def:b2:caches:cache}{miss} per 16 gehele getallen. Een \omterm{def:b2:caches:cache}{cache} moet voor elke regel beslissen waar die mag worden opgeslagen
+en hoe die later weer terug te vinden is. De eenvoudigste regel geeft elke regel precies één plaats.
+
+\begin{definition}[Tagveld, indexveld en offsetveld]\label{def:b2:caches:fields}
+In een \omterm{def:b2:caches:cache}{cache} van $S$ sets van regels van $B$ bytes, met $S$ en $B$ machten van twee, wordt een adres opgesplitst in drie velden:
+het \emph{offsetveld}\index{offsetveld}, de laagste $\log_2 B$ bits, die een byte in de regel selecteren; het
+\emph{indexveld}\index{indexveld}, de volgende $\log_2 S$ bits, die de set kiezen; en het
+\emph{tagveld}\index{tagveld}, de overige hoge bits, die naast de regel worden opgeslagen om te zien welke van de vele regels
+die dezelfde set delen er op dat moment in zit.
+\end{definition}
+
+\begin{definition}[Direct-mapped, set-associative, volledig associatief]\label{def:b2:caches:mapping}
+Een \omterm{def:b2:caches:cache}{cache} is \emph{direct-mapped}\index{direct-mapped cache} wanneer elke set één regel bevat, zodat een regel
+maar op één plaats kan staan; \emph{$A$-way set-associative}\index{set-associative cache} als elke set $A$ regels bevat, waarvan elk een regel van die set mag ontvangen;
+\emph{volledig associatief}\index{volledig associatieve cache} wanneer er één set is,
+zodat elke regel overal terecht kan.
+\end{definition}
+
+\begin{proposition}[Veldbreedten]\label{prop:b2:caches:fields}
+Een \omterm{def:b2:caches:cache}{cache} van $C$ bytes, $A$-way set-associative met regels van $B$ bytes, allemaal machten van twee, heeft $S = C / (A B)$ sets.
+Bij adressen van $w$ bits heeft het \omterm{def:b2:caches:fields}{offsetveld} $\log_2 B$ bits, het \omterm{def:b2:caches:fields}{indexveld} $\log_2 S$ bits, en het \omterm{def:b2:caches:fields}{tagveld}
+$w - \log_2 S - \log_2 B$ bits.
+\end{proposition}
+
+\begin{proof}
+De \omterm{def:b2:caches:cache}{cache} bevat $C / B$ regels, $A$ per set gegroepeerd, dus $S = C/(AB)$ sets. Een byte in een regel van $B = 2^b$ bytes wordt
+aangeduid met $b$ bits, een set uit $S = 2^s$ met $s$ bits, en het \omterm{def:b2:caches:fields}{tagveld} bewaart alle overige bits, want twee regels die
+dezelfde index hebben, alleen daar van elkaar verschillen: als de set en het \omterm{def:b2:caches:fields}{tagveld} bekend zijn, is het adres van de regel het \omterm{def:b2:caches:fields}{tagveld}, gevolgd door de index, en dan
+$b$ nulbits.
+\end{proof}
+
+\begin{omfigure}
+\begin{bytefield}[bitwidth=0.95em, bitheight=6mm]{32}
+\bitheader[endianness=big]{0,4,5,8,9,31} \\
+\bitbox{23}{tag: de overige 23 bits} & \bitbox{4}{index} & \bitbox{5}{offset}
+\end{bytefield}
+\par\smallskip{\small De velden van een 32-bitadres voor een \omterm{def:b2:caches:mapping}{direct-mapped cache} van 512 bytes met regels van 32 bytes:
+16 sets, dus 4 indexbits en 5 offsetbits. Hetzelfde adres, voor een andere \omterm{def:b2:caches:cache}{cache} opgesplitst, geeft andere velden.}
+\end{omfigure}
+
+De simulator \code{cache.py} implementeert de drie soorten tegelijk: \code{ways = 1} geeft een \omterm{def:b2:caches:mapping}{direct-mapped cache},
+\code{ways} gelijk aan het aantal regels geeft een \omterm{def:b2:caches:mapping}{volledig associatieve cache}. Elke set is een geordend woordenboek van tags naar een
+``vuile''-vlag, bewaard in de volgorde van laatste gebruik; de vlag en de volgorde dienen in de volgende paragraaf.
+
+\omcode{code/bachelor-2/12-caches/listings/cache.py}{5}{17}{De vorm van de \omterm{def:b2:caches:cache}{cache}}\label{lst:b2:caches:shape}
+
+\omcode{code/bachelor-2/12-caches/listings/cache.py}{19}{46}{Een adres opsplitsen, en één
+toegang}\label{lst:b2:caches:access}
+
+\begin{method}[Een direct-mapped cache met de hand nalopen]\label{met:b2:caches:trace}
+Begin met een lege \omterm{def:b2:caches:cache}{cache}. Schrijf voor elk adres het in binaire vorm op en splits het in \omterm{def:b2:caches:fields}{tagveld}, \omterm{def:b2:caches:fields}{indexveld} en \omterm{def:b2:caches:fields}{offsetveld}; kijk naar de
+set die bij de index hoort; als die dezelfde tag bevat, is het een \omterm{def:b2:caches:cache}{hit}; anders is het een \omterm{def:b2:caches:cache}{miss}, en de set bevat nu de nieuwe
+tag, wat er daarvoor ook in zat. Houd een tabel met één rij per set bij en werk die bij elke \omterm{def:b2:caches:cache}{miss} bij.
+\end{method}
+
+Een \omterm{def:b2:caches:cache}{cache} van 256 bytes met regels van 16 bytes heeft 16 sets: 4 offsetbits, 4 indexbits. Hieronder staat een spoor van acht
+toegangen:
+
+\omoutput{code/bachelor-2/12-caches/outputs/run_hand_trace.txt}{Een \omterm{def:b2:caches:mapping}{direct-mapped cache}, toegang voor toegang; de
+laatste regel geeft per geldige set de tag die erin staat.}\label{out:b2:caches:hand}
+
+\code{0x004} is een \omterm{def:b2:caches:cache}{hit}, omdat \code{0x000} de hele regel \code{0x000} tot en met \code{0x00f} heeft binnengehaald. \code{0x100} heeft
+dezelfde index als \code{0x000} en een andere tag: het verdringt die regel, en de volgende \code{0x000} is opnieuw een \omterm{def:b2:caches:cache}{miss}, hoewel de \omterm{def:b2:caches:cache}{cache} veertien lege sets heeft.
+Twee regels die elkaar steeds verdringen terwijl elders ruimte vrij is, zijn de
+zwakte van de direct mapping.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, cell/.style={draw, minimum height=4.6mm, inner sep=1pt}]
+\foreach \i in {0,...,15} {
+  \node[cell, minimum width=8mm] at (0,-0.46*\i) {\i};
+  \node[cell, minimum width=8mm] at (0.8,-0.46*\i) {\ifnum\i<2 1\else 0\fi};
+  \node[cell, minimum width=10mm] at (1.7,-0.46*\i) {\ifnum\i=0 2\else\ifnum\i=1 0\else --\fi\fi};
+  \node[cell, minimum width=34mm] at (3.9,-0.46*\i)
+    {\ifnum\i=0 bytes \texttt{0x200}--\texttt{0x20f}\else\ifnum\i=1 bytes \texttt{0x010}--\texttt{0x01f}\else\fi\fi};
+}
+\node[above] at (0,0.25) {set}; \node[above] at (0.8,0.25) {geldig}; \node[above] at (1.7,0.25) {tag};
+\node[above] at (3.9,0.25) {de 16 bytes van de regel};
+\node[anchor=west, align=left, text width=4.6cm] at (6.1,-1.0) {set 0 bevatte tag 0, daarna 1, daarna 0, daarna 2: elke
+miss van een regel met index 0 verdrong de vorige.\\[3pt] set 1 bevatte tag 0, daarna 1, en daarna weer 0.};
+\end{tikzpicture}
+\par\smallskip{\small De \omterm{def:b2:caches:cache}{cache} na het spoor van \cref{out:b2:caches:hand}. Slechts twee van zijn zestien sets werden
+ooit gebruikt; het geldigheidsbit onderscheidt een lege set van een set met tag 0.}
+\end{omfigure}
+
+Dezelfde simulator kan met echte programma's worden gevoed. \code{matrix_sum.S} vult een matrix van $32 \times 32$ woorden en
+telt ze op in de volgorde die de invoer kiest; \code{trace_demo.py} voert die uit op \code{rv} en houdt het adres van elke
+load, via de callback \code{trace} die in \cref{ch:b2:processor-and-pipelining} aan bod kwam. Net als de korte programma's uit
+\cref{ch:b2:assembly-and-calling-convention}, zijn \code{main} gebruikt de \code{s}-registers zonder ze te bewaren, wat alleen
+\code{rv} verdraagt, omdat na \code{main} niets meer draait.
+
+\omcode{code/bachelor-2/12-caches/listings/matrix_sum.S}{25}{40}{De som: \code{s2} kiest welke teller de
+rij}
+
+\omcode{code/bachelor-2/12-caches/listings/trace_demo.py}{6}{21}{De loads van een run, door een 1 KiB \omterm{def:b2:caches:mapping}{direct-mapped
+cache} met \omterm{def:b2:caches:cache}{cacheregels} van 32-byte}
+
+\omoutput{code/bachelor-2/12-caches/outputs/run_trace.txt}{Rijvolgorde en kolomvolgorde op de
+simulator.}\label{out:b2:caches:trace}
+
+In rijvolgorde lopen de adressen met stappen van 4, en elke \omterm{def:b2:caches:cache}{cacheregel} van 32-byte bedient 8 loads: 128 misses voor 1024 loads, een missratio
+van $1/8$. In kolomvolgorde lopen ze met stappen van 128 byte, dus een hele rij; elke load is een \omterm{def:b2:caches:cache}{miss}. Toch hebben de 32 rijen van de matrix
+in een kolom maar 32 \omterm{def:b2:caches:cache}{cacheregels} nodig, en de \omterm{def:b2:caches:cache}{cache} heeft er 32. \cref{sec:b2:caches:three-c} zoekt uit waarom ze niet blijven staan.
+
+\section{Associatieve caches en schrijfbeleid}\label{sec:b2:caches:associative}
+
+Een $A$-way-cache laat $A$ regels met dezelfde index tegelijk in de \omterm{def:b2:caches:cache}{cache} staan. Bij een \omterm{def:b2:caches:cache}{miss} in een volle set moet er één verdwijnen.
+
+\begin{definition}[Vervangingsbeleid, LRU]\label{def:b2:caches:lru}
+Het \emph{vervangingsbeleid}\index{vervangingsbeleid} van een set-associatieve \omterm{def:b2:caches:cache}{cache} kiest welke regel van een volle set
+een \omterm{def:b2:caches:cache}{miss} verdringt. Het \emph{minst recent gebruikt}\index{minst recent gebruikt} (LRU)-beleid verdringt de regel waarvan de laatste
+toegang het oudst is.
+\end{definition}
+
+In hardware heeft een 2-way-set één bit nodig om te onthouden welke van de twee regels ouder is; de simulator houdt per set de
+tags bij in volgorde van gebruik en verplaatst bij elke \omterm{def:b2:caches:cache}{hit} een tag naar het eind (\code{move_to_end}), zodat de eerste tag altijd
+de tag is die verdrongen moet worden (\code{popitem(last=False)}).
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, c/.style={draw, minimum width=9mm, minimum height=5mm, inner sep=1pt},
+  hd/.style={font=\scriptsize\bfseries}]
+\node[hd] at (0,0.6) {toegang}; \node[hd] at (1.3,0.6) {tag}; \node[hd] at (2.5,0.6) {weg 0};
+\node[hd] at (3.6,0.6) {weg 1}; \node[hd] at (4.8,0.6) {LRU}; \node[hd] at (6.0,0.6) {resultaat};
+\foreach [count=\r] \a/\t/\wa/\wb/\l/\res in {
+    0x000/0/0/--/1/mis, 0x080/1/0/1/0/mis, 0x000/0/0/1/1/treffer, 0x100/2/0/2/0/mis,
+    0x080/1/1/2/1/mis, 0x000/0/1/0/0/mis, 0x100/2/2/0/1/mis} {
+  \node at (0,-0.55*\r+0.55) {\texttt{\a}}; \node at (1.3,-0.55*\r+0.55) {\t};
+  \node[c] at (2.5,-0.55*\r+0.55) {\wa}; \node[c] at (3.6,-0.55*\r+0.55) {\wb};
+  \node at (4.8,-0.55*\r+0.55) {weg \l}; \node at (6.0,-0.55*\r+0.55) {\res};
+}
+\end{tikzpicture}
+\par\smallskip{\small Set 0 van een 2-way-cache van 256-byte met \omterm{def:b2:caches:cache}{cacheregels} van 16-byte (8 sets, dus de tag is het adres
+naar rechts verschoven met 7), na elke toegang van een spoor. Het LRU-bit geeft de weg aan die bij de volgende \omterm{def:b2:caches:cache}{miss} verdreven moet worden. De derde toegang
+is een \omterm{def:b2:caches:cache}{hit}; vanaf dat moment wordt elke regel net voor hij weer nodig is verdreven.}
+\end{omfigure}
+
+Schrijfacties roepen een tweede vraag op: als de \omterm{def:b2:caches:cache}{cache} een kopie van een regel bevat, verandert een schrijfactie die kopie, en het geheugen eronder
+moet de wijziging uiteindelijk zien.
+
+\begin{definition}[Doorschrijven, terugschrijven, allocatie bij schrijven]\label{def:b2:caches:write}
+Een \emph{write-through}\index{write-through}-cache stuurt elke schrijfactie ook door naar het volgende niveau. Een
+\emph{write-back}\index{write-back}-cache wijzigt alleen zijn kopie en markeert de regel als \emph{vuil}; een vuile regel wordt
+naar het volgende niveau geschreven wanneer ze wordt verdrongen. Een \omterm{def:b2:caches:cache}{cache} is \emph{write-allocate}\index{write-allocate} wanneer een schrijfactie
+die een \omterm{def:b2:caches:cache}{miss} geeft, eerst de regel in de \omterm{def:b2:caches:cache}{cache} brengt; anders gaat de schrijfactie naar het volgende niveau en blijft de \omterm{def:b2:caches:cache}{cache}
+ongewijzigd.
+\end{definition}
+
+\omterm{def:b2:caches:write}{Write-back} bespaart verkeer wanneer een regel vaak wordt beschreven voordat ze de \omterm{def:b2:caches:cache}{cache} verlaat: een lus die bij dezelfde teller
+een miljoen keer optelt, schrijft het geheugen maar één keer. \omterm{def:b2:caches:write}{Write-through} houdt het volgende niveau altijd bij, tegen de kosten van één geheugenschrijfactie
+per schrijfactie. In \code{cache.py} is de waarde die een set in zijn woordenboek bewaart de vuile vlag: een verdringing telt die op bij
+\code{memory_writes}, en een write-through-cache telt bij elke schrijfactie één op.
+
+\section{Drie soorten misses}\label{sec:b2:caches:three-c}
+
+\begin{definition}[Verplichte, capaciteits- en conflictmissen]\label{def:b2:caches:three-c}
+Een \omterm{def:b2:caches:cache}{miss} is \emph{verplicht}\index{verplichte miss} wanneer de regel ervan nooit eerder is benaderd: elke \omterm{def:b2:caches:cache}{cache} geeft er een \omterm{def:b2:caches:cache}{miss} op.
+Het is een \emph{capaciteitsmis}\index{capaciteitsmis} wanneer een volledig associatieve \omterm{def:b2:caches:cache}{LRU-cache} van dezelfde grootte
+er ook een \omterm{def:b2:caches:cache}{miss} op zou geven: het programma gebruikte sinds het laatste gebruik van deze regel meer verschillende regels dan de \omterm{def:b2:caches:cache}{cache} kan bevatten. Anders
+is een \emph{conflictmis}\index{conflictmis}: alleen de afbeelding van regels op sets heeft hem veroorzaakt.
+\end{definition}
+
+De definitie is een recept: voer het spoor uit op de \omterm{def:b2:caches:cache}{cache} en daarnaast op een volledig associatieve ``schaduw''-cache van dezelfde
+grootte, en classificeer elke \omterm{def:b2:caches:cache}{miss} naar wat de schaduwcache deed. In \cref{exo:b2:caches:7} wordt de classificator geschreven; hier volgt zijn
+oordeel over de som in kolomvolgorde, en over een lus die 33 \omterm{def:b2:caches:cache}{cacheregels} steeds opnieuw doorloopt door een \omterm{def:b2:caches:cache}{cache} van 32.
+
+\omoutput{code/bachelor-2/12-caches/outputs/run_three_c.txt}{Misses geclassificeerd, voor drie \omterm{def:b2:caches:cache}{caches} van 1 KiB met
+\omterm{def:b2:caches:cache}{cacheregels} van 32-byte.}\label{out:b2:caches:three-c}
+
+In kolomvolgorde zijn 896 van de 1024 misses conflictmissen. Een kolom bezoekt adressen die 128 byte uit elkaar liggen; met
+\omterm{def:b2:caches:cache}{cacheregels} van 32-byte en 32 sets bestaat de index uit de bits 5 tot en met 9 van het adres, en 128 optellen voegt daar 4 aan toe: de 32 regels van een kolom vallen in
+de 8 sets waarvan de index een veelvoud van 4 is (de eerste regel van de kolom bepaalt welk veelvoud), en de andere 24 sets
+blijven leeg. Twee wegen helpen niet: bij 16 sets van twee wegen vallen de 32 regels dan in 4 sets, 8 plaatsen voor 32 regels. Een \omterm{def:b2:caches:mapping}{volledig associatieve cache} van dezelfde
+grootte houdt de 32 regels vast en geeft alleen bij het eerste gebruik een \omterm{def:b2:caches:cache}{miss}. De cyclische doorloop toont het tegenovergestelde.
+
+\begin{proposition}[Een cyclische doorloop verslaat LRU]\label{prop:b2:caches:cyclic}
+Een volledig associatieve \omterm{def:b2:caches:cache}{LRU-cache} van $C$ regels, cyclisch benaderd over $C + 1$ verschillende regels $\ell_0, \ell_1,
+\dots, \ell_C, \ell_0, \ell_1, \dots$, mist bij elke toegang.
+\end{proposition}
+
+Het bewijs staat in \cref{exo:b2:caches:8}; de simulator controleert het voor meerdere $C$ in de tests van het hoofdstuk, en de uitvoer
+hierboven toont het voor $C = 32$: 330 toegangen, 330 misses. De \omterm{def:b2:caches:mapping}{direct-mapped cache} doet het beter bij deze doorloop, 51 misses,
+omdat hij alleen de regel verdringt die een set deelt met de nieuwkomer: de regels $\ell_0$ en $\ell_{32}$ vechten om set 0,
+en de 31 andere blijven staan. LRU, een goed beleid voor de meeste programma's, is het slechtst mogelijke voor een lus die net te groot is voor de
+\omterm{def:b2:caches:cache}{cache}. De remedie is de data van de lus te laten passen: de 18 misses die zelfs in de \omterm{def:b2:caches:mapping}{direct-mapped cache} overblijven, zijn nog steeds
+capaciteitsmissen.
+
+\begin{proposition}[Rij- en kolomvolgorde]\label{prop:b2:caches:traversal}
+Zij een $N \times N$-matrix van elementen van $w$ byte, rij na rij opgeslagen, met elke rij een geheel aantal \omterm{def:b2:caches:cache}{cacheregels} van
+$B$ byte, en eenmaal gelezen vanuit een koude volledig associatieve \omterm{def:b2:caches:cache}{LRU-cache} van $C$ regels. In rijvolgorde geven de lezingen
+$N^2 w / B$ keer een \omterm{def:b2:caches:cache}{miss}. In kolomvolgorde geven ze $N^2 w / B$ misses als $C \ge N$, en $N^2$ keer, bij elke lezing, als
+$C < N$.
+\end{proposition}
+
+\begin{proof}
+Een regel bevat $B/w$ opeenvolgende elementen van één rij. In rijvolgorde wordt elke regel gelezen in $B/w$ opeenvolgende toegangen: de
+eerste is een \omterm{def:b2:caches:cache}{miss} (\omterm{def:b2:caches:three-c}{verplicht}) en de overige zijn \omterm{def:b2:caches:cache}{hits}, omdat er niets tussenin komt. Dat geeft één \omterm{def:b2:caches:cache}{miss} per regel, en
+de matrix heeft $N^2 w / B$ regels.
+In kolomvolgorde worden het element $(i, j)$ en het volgende element van zijn regel, $(i, j + 1)$, $N$ toegangen uit elkaar gelezen.
+Ertussen komen de elementen $(i + 1, j), \dots, (N - 1, j)$ en $(0, j + 1), \dots, (i - 1, j + 1)$: $N - 1$
+elementen van $N - 1$ andere rijen, dus van $N - 1$ verschillende regels, die elk één keer worden gelezen. Onder LRU is
+de regel van $(i, j)$ na die elementen nog aanwezig, dan en slechts dan als de \omterm{def:b2:caches:cache}{cache} minstens $N$ regels bevat. Als $C \ge N$, geeft elke regel alleen bij
+zijn eerste toegang een \omterm{def:b2:caches:cache}{miss}; als $C < N$, is bij elke toegang de regel al verdrongen.
+\end{proof}
+
+De matrix van het openingsvoorbeeld heeft $N = 4096$ rijen; een kolom vraagt 4096 regels van 64 bytes, 256 KiB, meer dan de 48 KiB L1. Volgens
+de propositie missen bij de kolomvolgorde elke load in L1, tegenover één op de 16 bij de rijvolgorde. In de \omterm{def:b2:caches:mapping}{direct-mapped
+cache} van de simulator uit \cref{out:b2:caches:trace} geldt $C = N = 32$, maar door conflicten kreeg de kolomvolgorde
+toch het slechtste geval.
+
+\section{Code die de cache respecteert}\label{sec:b2:caches:code}
+
+\begin{definition}[Lusuitwisseling, blocking]\label{def:b2:caches:blocking}
+\emph{Lusuitwisseling}\index{lusuitwisseling} wisselt twee geneste lussen om, zodat de binnenste lus opeenvolgende
+adressen doorloopt. \emph{Blocking}\index{blocking}, of \emph{tiling}\index{tiling}, snijdt een array in tegels die klein genoeg zijn
+om samen in de \omterm{def:b2:caches:cache}{cache} te blijven, en voert al het werk uit op één tegel, of op een paar tegels, voordat het verder gaat.
+\end{definition}
+
+Het product van twee $n \times n$ matrices, $C_{ij} = \sum_k A_{ik} B_{kj}$, is het klassieke voorbeeld. Zoals in de
+formule geschreven, loopt de binnenste lus $B$ langs een kolom af: $n$ doubles, $8n$ bytes uit elkaar. Door de twee binnenste
+lussen om te wisselen, wordt elke binnenste doorloop een rijdoorloop, voor dezelfde optellingen in een andere volgorde.
+
+\omcode{code/bachelor-2/12-caches/listings/matmul.c}{17}{36}{Het product zoals geschreven, en met de lussen
+omgewisseld}
+
+\omcode{code/bachelor-2/12-caches/listings/matmul.c}{38}{49}{Het omgewisselde product met $64 \times 64$
+tegels}\label{lst:b2:caches:blocked}
+
+\omoutput{code/bachelor-2/12-caches/outputs/matmul.txt}{Eén uitvoering op de laptop van de auteur: drie lusvolgorden, twee
+groottes. De controle is een som van de elementen van $C$, voor elke volgorde gelijk.}\label{out:b2:caches:matmul}
+
+De uitwisseling alleen maakt het product van $1024 \times 1024$ ongeveer tien keer sneller. \omterm{def:b2:caches:blocking}{Blocking} is bij deze grootte
+trager dan de gewone omgewisselde lus: de drie matrices beslaan elk 8 MiB, $B$ past in de L3 van 24 MiB, en de
+processor haalt de volgende regels van een rijdoorloop al op vóór de loads die ze nodig hebben (\emph{prefetching}), zodat de
+rijdoorlopen van \code{ikj} zelden wachten. Bij $n = 2048$ neemt elke matrix 32 MiB in beslag, meer dan de L3. Dan leest \code{ikj}
+het hele $B$ uit het geheugen voor elke rij van $A$: de tijd groeit ongeveer negentienvoudig bij acht keer zoveel rekenwerk. De getegelde
+versie hergebruikt elke tegel van $B$ voor 64 rijen van $A$ zolang ze in de \omterm{def:b2:caches:cache}{cache} staat, en haar tijd groeit ongeveer achtvoudig, net als
+het rekenwerk. \omterm{def:b2:caches:blocking}{Blocking} loont als de data niet meer past.
+
+\begin{omfigure}
+\begin{tikzpicture}[scale=0.42, font=\scriptsize]
+\foreach \ox/\name in {0/C, 9/A, 18/B} {
+  \draw[step=2, black!25] (\ox,0) grid (\ox+8,8); \draw (\ox,0) rectangle (\ox+8,8);
+  \node at (\ox+4,8.7) {$\name$};
+}
+\fill[omThm!45] (2,4) rectangle (4,6); \draw[thick] (2,4) rectangle (4,6);
+\fill[omDef!35] (9,4) rectangle (17,6); \fill[omDef!70] (13,4) rectangle (15,6); \draw[thick] (9,4) rectangle (17,6);
+\fill[omProp!30] (20,0) rectangle (22,8); \fill[omProp!70] (20,2) rectangle (22,4); \draw[thick] (20,0) rectangle (22,8);
+\node at (8.5,4) {$=$}; \node at (17.5,4) {$\times$};
+\node[align=center, anchor=north] at (3,-0.3) {tegel $(ii, jj)$};
+\node[align=center, anchor=north] at (13,-0.3) {rij van tegels $ii$,\\ tegel $kk$ donker};
+\node[align=center, anchor=north] at (21,-0.3) {kolom van tegels $jj$,\\ tegel $kk$ donker};
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b2:caches:blocking}{Blocking} van het product. De tegel van $C$ op $(ii, jj)$ verzamelt de producten van de tegels van
+$A$ in rij $ii$ met de tegels van $B$ in kolom $jj$; bij elke stap $kk$ zijn er maar drie tegels in gebruik, $3 \times 64 \times
+64$ doubles, 96 KiB, die in de L2 blijven terwijl ze 64 keer worden hergebruikt.}
+\end{omfigure}
+
+Records roepen op een andere schaal dezelfde vraag op. Een catalogus van boeken die is opgeslagen als een array van structuren legt
+de velden van elk boek bij elkaar; een structuur van arrays slaat elk veld in een eigen array op. Een lus die één veld van
+elk record leest, gebruikt in de tweede indeling elke regel volledig en in de eerste slechts een achtste ervan.
+
+\omcode{code/bachelor-2/12-caches/listings/aos_soa.c}{9}{11}{Dezelfde records in twee indelingen}
+
+\omcode{code/bachelor-2/12-caches/listings/aos_soa.c}{32}{40}{De gemiddelde prijs, gelezen uit elke indeling}
+
+\omoutput{code/bachelor-2/12-caches/outputs/aos_soa.txt}{Eén uitvoering op de laptop van de auteur, voor $2^{22}$ boeken.}
+
+Elke structuur neemt 64 bytes in beslag, precies één regel, waarvan de lus er 8 leest: hij verplaatst acht keer zoveel bytes uit het
+geheugen als de indeling met arrays, en de gemeten verhouding is ongeveer vier. De lus over de arrays wordt tegengehouden door zijn eigen keten
+van optellingen die elk wachten op de vorige (de compiler mag een drijvendekommasom niet herordenen), en niet door het
+geheugen: 2.85\,ms voor $2^{22}$ optellingen is ongeveer 0.7\,ns per optelling, terwijl de lus over de structuren 256\,MiB verplaatst in
+12.39\,ms, ongeveer 22\,GB/s, een bandbreedtecijfer. De array van structuren is de juiste indeling wanneer elk gebruik van een record het grootste deel van zijn velden leest,
+zoals bij het tonen van een boek; de structuur van arrays wanneer lussen één veld van veel records lezen.
+
+Een programma dat zichzelf op de \omterm{def:b2:caches:cache}{cache} afstemt, heeft zijn parameters nodig, en op Linux rapporteert de C-bibliotheek ze.
+
+\begin{dated}{2026}
+De \omterm{def:b2:caches:cache}{caches} van de laptop van de auteur, zoals de C-bibliotheek ze rapporteert (groottes in bytes):
+\omoutput{code/bachelor-2/12-caches/outputs/cache_params.txt}{De cacheparameters, via
+\code{getconf}.}\label{out:b2:caches:getconf}
+Volgens \cref{prop:b2:caches:fields} heeft de L1-datacache $49\,152 / (12 \times 64) = 64$ sets, dus 6 offsetbits en
+6 indexbits; de L2 heeft 2048 sets en de L3 32\,768. Een andere processor heeft andere getallen; het commando toont ze.
+\end{dated}
+
+\begin{inpractice}[Meten vóór het afstemmen]
+Een lus die traag is door de \omterm{def:b2:caches:cache}{caches}, ziet er in de broncode precies uit als een lus die dat niet is. Meet eerst, met de
+echte datagrootte: het matrixproduct hierboven had \omterm{def:b2:caches:blocking}{blocking} nodig bij de ene grootte en niet bij de andere. Probeer daarna de goedkope
+veranderingen in volgorde: doorloop arrays in de volgorde waarin ze zijn opgeslagen, houd de data die een lus leest klein en bij elkaar, en
+snijd het werk pas daarna in tegels, waarvan de beste grootte van de machine afhangt.
+\end{inpractice}
+
+\section{Gemiddelde geheugentoegangstijd}\label{sec:b2:caches:amat}
+
+\begin{definition}[Miss-straf, gemiddelde geheugentoegangstijd]\label{def:b2:caches:amat}
+De \emph{hit-tijd}\index{hit-tijd} van een niveau is de tijd van een toegang die het bedient; zijn \emph{miss
+straf}\index{miss-straf} is de extra tijd van een toegang die het mist, de tijd om de regel uit de
+lagere niveaus op te halen. De \emph{gemiddelde geheugentoegangstijd}\index{gemiddelde geheugentoegangstijd} (AMAT) van een uitvoering is de totale tijd
+die aan geheugentoegangen is besteed, gedeeld door hun aantal.
+\end{definition}
+
+\begin{proposition}[AMAT over meerdere niveaus]\label{prop:b2:caches:amat}
+Neem een hiërarchie met cacheniveaus $1, \dots, k$ boven het hoofdgeheugen. Laat $h_i$ de extra tijd zijn om niveau
+$i$ te bereiken wanneer niveau $i - 1$ miste ($h_1$ is de \omterm{def:b2:caches:amat}{hit-tijd} van L1), $m_i$ de \emph{lokale} missratio van niveau $i$, de
+fractie van de toegangen die niveau $i$ bereiken en daar missen, en $T$ de extra tijd van het hoofdgeheugen. Dan geldt
+\[
+\mathrm{AMAT} = h_1 + m_1\bigl(h_2 + m_2\bigl(h_3 + \cdots + m_{k-1}(h_k + m_k T)\cdots\bigr)\bigr).
+\]
+\end{proposition}
+
+\begin{proof}
+Met inductie op $k$. Laat $P_i$ de gemiddelde extra tijd zijn van een toegang die niveau $i$ bereikt, gerekend vanaf dat
+niveau, met $P_{k+1} = T$. Elke toegang die niveau $i$ bereikt, betaalt $h_i$, en de fractie $m_i$ ervan die missen
+betaalt daar $P_{i+1}$ bovenop; gemiddeld geeft dat $P_i = h_i + m_i P_{i+1}$. Elke toegang bereikt niveau 1, dus $\mathrm{AMAT} = P_1$,
+en het uitwerken van de recursie vanaf $P_1$ tot $P_{k+1} = T$ geeft de formule.
+\end{proof}
+
+Met de plateaus van \cref{out:b2:caches:sweep} afgerond op 1, 4, 20 en 150\,ns zijn de extra tijden $h_1 = 1$,
+$h_2 = 3$, $h_3 = 16$ en $T = 130$\,ns. Voor lokale missratio's van 5\,\%, 20\,\% en 30\,\%:
+\[
+\mathrm{AMAT} = 1 + 0.05\,\bigl(3 + 0.2\,(16 + 0.3 \times 130)\bigr) = 1 + 0.05\,(3 + 0.2 \times 55) = 1.7\ \text{ns}.
+\]
+Zonder \omterm{def:b2:caches:cache}{cache} zou elke toegang 150\,ns duren, ongeveer negentig keer zo lang. De formule wijst ook aan waar
+winst te behalen valt: $m_1$ halveren levert hier $0.35$\,ns op, ongeveer evenveel als het helemaal wegnemen van de reis
+naar het hoofdgeheugen ($T = 0$ levert $0.39$\,ns op), en meer dan twee keer zoveel als het wegnemen van de eigen extra tijd $h_3$ van de L3 zou opleveren ($0.16$\,ns).
+
+\section{Oefeningen}\label{sec:b2:caches:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:caches:1}
+Een \omterm{def:b2:caches:mapping}{direct-mapped cache} van 128 bytes heeft \omterm{def:b2:caches:cache}{cacheregels} van 16 bytes. Geef het aantal sets en de velden van een adres, en
+volg de toegangen \code{0x00}, \code{0x04}, \code{0x08}, \code{0x10}, \code{0x80}, \code{0x00}, \code{0x14},
+\code{0x90}, \code{0x1C}, \code{0x84} met \cref{met:b2:caches:trace}. Welke zijn de verplichte misses?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:caches:2}
+Deze simulator haalt de index uit de bovenste bits van het adres in plaats van uit de bits net boven de offset. Verklaar
+de uitvoer ervan bij een array van 512 bytes die twee keer wordt gelezen via een \omterm{def:b2:caches:cache}{cache} van 1 KiB met \omterm{def:b2:caches:cache}{cacheregels} van 32 bytes.
+\omcode{code/bachelor-2/12-caches/listings/exo_wrong_bits.py}{5}{19}{De index uit de verkeerde bits}
+\omoutput{code/bachelor-2/12-caches/outputs/run_wrong_bits.txt}{Juiste en foute toewijzing.}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:caches:3}
+Schrijf \code{dirty_lines(cache)}, het aantal \omterm{def:b2:caches:cache}{cacheregels} dat een \omterm{def:b2:caches:write}{write-back} \code{Cache} nog naar het geheugen zou moeten schrijven als
+het nu geleegd zou worden, en \code{total_writes(cache)}. Hoeveel geheugenschrijfacties veroorzaken tien schrijfopdrachten naar hetzelfde woord in een
+\omterm{def:b2:caches:write}{write-back} \omterm{def:b2:caches:cache}{cache}, en in een \omterm{def:b2:caches:write}{write-through} \omterm{def:b2:caches:cache}{cache}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:caches:4}
+Geef de velden van een adres van 32 bits voor een 8-way \omterm{def:b2:caches:cache}{cache} van 32 KiB met \omterm{def:b2:caches:cache}{cacheregels} van 64 bytes, en voor de L2 van de laptop
+uit \cref{out:b2:caches:getconf}. Hoeveel bits van het \omterm{def:b2:caches:fields}{tagveld} slaat elke \omterm{def:b2:caches:cache}{cacheregel} van die L2 op?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:caches:5}
+Een 2-way \omterm{def:b2:caches:cache}{cache} van 256 bytes met LRU als \omterm{def:b2:caches:lru}{vervangingsbeleid} heeft \omterm{def:b2:caches:cache}{cacheregels} van 16 bytes. Volg \code{0x000}, \code{0x100}, \code{0x000}, \code{0x200},
+\code{0x100}, \code{0x084}, \code{0x000}, \code{0x300}, \code{0x004}, en geef de inhoud van set 0 na elke
+toegang. Volg daarna dezelfde adressen door een \omterm{def:b2:caches:mapping}{direct-mapped cache} van 256 bytes. Welke van de twee doet het beter, en waarom?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:caches:6}
+Deze functie somt elke kolom op van een raster met uitleentellingen, één rij per dag en één kolom per boek. Wissel
+de lussen om en meet het resultaat.
+\omcode{code/bachelor-2/12-caches/listings/exo_colsums.c}{17}{24}{Kolomsommen, kolom per kolom}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:caches:7}
+Schrijf \code{classify(addresses, size, line, ways)}, die het aantal misses van een adresreeks teruggeeft en de splitsing ervan in
+verplichte misses, capaciteitsmissen en conflictmissen, door naast de \omterm{def:b2:caches:cache}{cache} een volledig associatieve schaduwcache te laten draaien.
+Controleer dat de drie aantallen samen het aantal misses opleveren.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:caches:8}
+Bewijs \cref{prop:b2:caches:cyclic}. Geldt die nog voor een doorloop over $C + 2$ \omterm{def:b2:caches:cache}{cacheregels}? Over $C$ \omterm{def:b2:caches:cache}{cacheregels}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:caches:9}
+Een transpositie schrijft $b_{ji} = a_{ij}$. Verklaar waarom de gewone versie traag is, welke lus er ook binnenin staat, en schrijf
+een versie met \omterm{def:b2:caches:blocking}{tiling} en meet die voor verschillende tilegroottes.
+\omcode{code/bachelor-2/12-caches/listings/transpose.c}{16}{21}{De gewone transpositie van een $8192 \times 8192$-matrix
+van \code{int}}
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:caches:10}
+In de \omterm{def:b2:caches:mapping}{direct-mapped cache} van \cref{out:b2:caches:trace} is $C = N = 32$, en toch mist de kolomvolgorde elke keer.
+Veralgemeen: voor een matrix van $N \times N$ woorden van 4 bytes, met $N$ een tweemacht van minstens 8, die in kolomvolgorde wordt gelezen door een
+\omterm{def:b2:caches:mapping}{direct-mapped cache} van $C$ \omterm{def:b2:caches:cache}{cacheregels} van $B$ bytes, met $C$ en $B$ tweemachten, $B \le 4N$, hoeveel sets gebruikt een kolom,
+en wanneer mist de kolomvolgorde bij elke lezing? Vergelijk met \cref{prop:b2:caches:traversal}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:caches:11}
+De simulator hieronder telt de misses van een transpositie met \omterm{def:b2:caches:blocking}{tiling} van een matrix van $128 \times 128$ van \code{int}, via een
+4 KiB 4-way \omterm{def:b2:caches:cache}{cache} met \omterm{def:b2:caches:cache}{cacheregels} van 64 bytes, voor tilegroottes van 1 tot 128. Verklaar elke regel van de uitvoer, in het bijzonder waarom de
+misses dalen tot tilegrootte 8 en bij 16 weer omhoog springen. Wat is het kleinst mogelijke aantal misses?
+\omcode{code/bachelor-2/12-caches/listings/exo_block_size.py}{8}{16}{De misses van één tilegrootte}
+\omoutput{code/bachelor-2/12-caches/outputs/run_block_size.txt}{Misses per tilegrootte; tilegrootte 1 is de gewone transpositie.}
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:caches:12}
+Een machine heeft een L1 met \omterm{def:b2:caches:amat}{hit-tijd} 1\,ns en missratio 5\,\%, en een hoofdgeheugen 100\,ns verder weg. Er wordt een L2 toegevoegd,
+met een extra tijd van 4\,ns. Onder welke lokale missratio verlaagt de L2 de AMAT? Bij een lokale missratio van
+25\,\%, wordt daarna een L3 met een extra tijd van 15\,ns toegevoegd: onder welke lokale missratio loont die zich? Bereken de drie
+AMAT-waarden bij een lokale L3-missratio van 40\,\%.
+\end{exercise}
+
+\section{Probleem: Waarom het beeldfilter traag is}\label{sec:b2:caches:problem}
+
+\begin{problem}[{Weekendprobleem --- Waarom het beeldfilter traag is}]\label{pb:b2:caches:1}
+Een \omterm{def:b2:rust-enums-and-errors:recursive}{box} blur vervangt elke pixel van een grijs beeld door het gemiddelde van de $3 \times 3$ pixels eromheen. Het beeld is een
+vierkant van $N \times N$ pixels van 4 bytes, rij na rij opgeslagen; de blur leest het invoerbeeld en schrijft een apart uitvoerbeeld,
+en laat de rand ongewijzigd. \omterm{def:b2:caches:cache}{Cacheregels} zijn 64 bytes, dus een \omterm{def:b2:caches:cache}{cacheregel} bevat 16 pixels van een rij.
+\omcode{code/bachelor-2/12-caches/listings/blur.c}{17}{38}{Eén pixel van de blur, en twee doorloopvolgordes}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel I --- Tellen met de hand.}\par\nopagebreak
+\begin{enumerate}
+\item Hoeveel lezingen van de invoer voert de blur van een beeld van $N \times N$ uit? Geef het aantal voor $N = 256$.
+\item In rijvolgorde, welke invoerrijen leest de berekening van uitvoerrij $y$? Welke daarvan zijn al gelezen voor rij
+$y - 1$?
+\item Toon aan dat als de \omterm{def:b2:caches:cache}{cache} drie rijen van het beeld bevat, elke \omterm{def:b2:caches:cache}{cacheregel} van de invoer precies één keer mist in rijvolgorde.
+\item Leid af dat de rijvolgorde elke 16 pixels één keer mist: een missratio van $1/16$ per pixel van het beeld, en
+$1/144$ per lezing.
+\item Voor $N = 256$ en een \omterm{def:b2:caches:cache}{cache} van 4 KiB: hoeveel \omterm{def:b2:caches:cache}{cacheregels} neemt één rij in, en passen er drie rijen in?
+\item In kolomvolgorde, hoeveel verschillende \omterm{def:b2:caches:cache}{cacheregels} leest één kolom van de uitvoer? Kan de \omterm{def:b2:caches:cache}{cache} ze bewaren tot de volgende
+kolom ze nodig heeft?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel II --- De simulator.}\par\nopagebreak
+\omcode{code/bachelor-2/12-caches/listings/blur_sim.py}{19}{26}{De lezingen van de blur via een 4 KiB 4-way \omterm{def:b2:caches:cache}{cache}}
+\omoutput{code/bachelor-2/12-caches/outputs/run_blur_sim.txt}{De misses van vier doorloopvolgordes, $N = 256$; de
+laatste kolom deelt door de $254^2$ uitvoerpixels.}\label{out:b2:caches:blur-sim}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Controleer het aantal lezingen.
+\item Verklaar precies de 4096 misses van de rijvolgorde, en waarom de laatste kolom $0.0635$ geeft en niet $1/16$.
+\item Toon in kolomvolgorde aan dat elke nieuwe uitvoerpixel één nieuwe \omterm{def:b2:caches:cache}{cacheregel} oplevert, behalve waar $x - 1$ en $x + 1$
+in andere \omterm{def:b2:caches:cache}{cacheregels} vallen dan $x$. Leid af dat dit neerkomt op ongeveer $1 + 2/16$ misses per pixel, en vergelijk dat met $1.1269$.
+\item Welke soort misses, in de zin van \cref{def:b2:caches:three-c}, zijn die van de kolomvolgorde?
+\item Zou een \omterm{def:b2:caches:mapping}{volledig associatieve cache} van 4 KiB het beter doen in kolomvolgorde? Gebruik \cref{prop:b2:caches:traversal}.
+\item Wat is het kleinste aantal misses dat elke volgorde hier kan hebben?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel III --- Stroken.}\par\nopagebreak
+Sommige filters moeten langs de kolommen lopen, bijvoorbeeld een verticale doorgang voor een beeld dat kolomsgewijs is opgeslagen. De
+oplossing is om een strook van $w$ kolommen tegelijk af te lopen, rij voor rij binnen de strook.
+\omcode{code/bachelor-2/12-caches/listings/blur.c}{40}{46}{Het vervagen per strook van $w$ kolommen}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Hoeveel regels leest één rij van een strook bij $w = 16$, als de stroken op regels zijn uitgelijnd?
+\item Leid de misses van de stroken van 16 af als functie van $N$, en controleer de 11\,776 van de simulator.
+\item Doe hetzelfde voor $w = 64$, en verklaar waarom de simulator $0.0873$ per pixel vindt.
+\item Geef de misses per pixel van stroken van $w$ kolommen, $w$ een veelvoud van 16, wanneer de \omterm{def:b2:caches:cache}{cache} drie rijen van een strook bevat,
+en hun limiet als $w$ groeit.
+\item Hoeveel regels moet de \omterm{def:b2:caches:cache}{cache} bevatten om drie rijen van een strook van $w$ te bevatten? Wat is de breedste strook die 64 regels toelaten?
+De \omterm{def:b2:caches:cache}{cache} heeft 16 verzamelingen van 4 wegen, en een rij van het beeld is 16 regels lang, dus de regels van een strook vallen
+op elke rij in dezelfde verzamelingen: wat is dan de breedste strook die het zo bedient?
+\item Waarom is een strook van 16 slechter dan een strook van 64, hoewel beide hele regels gebruiken?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel IV --- Gemeten op de laptop.}\par\nopagebreak
+\omoutput{code/bachelor-2/12-caches/outputs/blur.txt}{Eén run op de laptop van de auteur: het vervagen van een $4096 \times 4096$
+gegenereerd beeld in vier volgordes.}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Voor $N = 4096$, hoeveel KiB neemt één rij in beslag? Passen drie rijen in de L1 van 48 KiB van de laptop? En de regels van één kolom?
+\item Hoeveel keer meer misses heeft de kolomvolgorde dan de rijvolgorde, volgens de simulator? Hoeveel keer
+langzamer is die op de laptop?
+\item Verklaar het verschil tussen de twee verhoudingen met de hiërarchie van \cref{sec:b2:caches:hierarchy}: welk niveau
+bedient de misses van de kolomvolgorde?
+\item Vergelijk de gemeten tijden van de stroken van 16 en van 64 met de rijvolgorde. Is de volgorde van de vier tijden
+dezelfde als de volgorde van de voorspelde missratio's?
+\item Schat, uit de tijd van de rijvolgorde, de tijd van één pixel en de tijd van één \omterm{def:b2:caches:cache}{miss} van de kolomvolgorde,
+met de aanname dat de tijd van de rijvolgorde volledig rekenwerk is.
+\item Geef het resultaat van het probleem.
+\end{enumerate}
+\end{problem}

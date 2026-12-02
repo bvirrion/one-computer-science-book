@@ -1,0 +1,353 @@
+% Provenance (never printed): NSI terminale "Architectures materielles, systemes d'exploitation et reseaux:
+% protocoles de routage (identifier, suivant le protocole de routage utilise, la route empruntee par un paquet);
+% RIP (distance vector, hop count) et OSPF (link state, cost from bandwidth)". See sources/book2/BRIEFS.md.
+\chapter{路由}\label{ch:g12:routing}
+
+一台挖掘机挖断了网络中两台路由器之间的线缆。原来经过它的数据包并不会消失：几秒
+或几分钟之内，线缆两端的路由器察觉到联系\omterm{def:g12:processes-and-scheduling:interrupt}{中断}，告知各自的邻居，数据包便改走另一条路。
+没有人手动配置过这另一条路，路由器是通过相互通信自己找到的。
+
+本章介绍路由器的两种做法。第一种做法中，每台路由器只知道距离，并从邻居处获知这些距离；
+第二种做法中，每台路由器获知整张图，并借助\omterm{met:g12:graph-algorithms:dijkstra}{迪杰斯特拉算法}计算自己的路由。
+两种做法都在一个虚构的七台路由器网络上模拟，分别考察链接故障前后的情况，其中第一种做法还会
+出现一个自身特有的奇怪问题：\omterm{def:g12:routing:convergence}{无穷计数问题}。
+
+\begin{recall}
+路由器把每个数据包交给其\omterm{def:g11:network-protocols:routing-table}{路由表}中查到的\emph{\omterm{def:g11:network-protocols:routing-table}{下一跳}}；整条路由就是这些
+局部选择的链条（第~\ref{ch:g11:network-protocols}~章）。\omterm{def:g10:graphs-first-look:directed}{加权图}的每条边上都标有一个数
+（第~\ref{ch:g10:graphs-first-look}~章）。\omterm{met:g12:graph-algorithms:dijkstra}{迪杰斯特拉算法}可求出从一个顶点出发的最短路径，
+前提是权重不为负（第~\ref{ch:g12:graph-algorithms}~章）。
+\end{recall}
+
+\section{用加权图表示网络}\label{sec:g12:routing:graph}
+
+网络中的路由器是图的顶点，路由器之间的链接是图的边。每条链接都有一个
+\emph{速率}，即每秒传输的位数。为选择路由，每条链接还会被赋予一个数，即它的代价。
+
+\begin{definition}[跳数，路由代价]\label{def:g12:routing:metric}
+路由的\emph{跳数}\index{跳数}是其包含的链接数。若每条链接都有代价，则\emph{路由
+代价}\index{路由代价}是其所经各链接代价之和。路由方法为每个目的地选择一条
+跳数或代价最小的路由。
+\end{definition}
+
+\omterm{def:g12:routing:metric}{跳数}对每条链接一视同仁。代价则可以偏好快速的链接：本章把每条链接的代价设为
+$10\,000$ 除以其速率（以兆比特每秒计），因此速率为 $10\,000$ Mbit/s 的链接代价为 $1$，速率为 $1000$ 的链接代价
+为 $10$，速率为 $10$ 的链接代价为 $1000$。使用这类代价的协议把各链接的代价交由网络
+管理员决定；用一个参考速率除以链接的速率，是设定这些代价的一种办法。
+% ledger: g12:ospf-2328
+
+\omcode{code/grade-12/11-routing/listings/network.py}{1}{33}{本章的网络，以及为
+各条链接设定代价的两种方法。}\label{lst:g12:routing:network}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, r/.style={circle, draw, thick, fill=omDef!12, minimum size=8mm},
+    l/.style={thick}, lab/.style={fill=white, inner sep=1.5pt, align=center, font=\scriptsize}]
+  \node[r] (A) at (0,0) {A};
+  \node[r] (B) at (3,1.5) {B};
+  \node[r] (C) at (3,-1.5) {C};
+  \node[r] (D) at (6.5,1.5) {D};
+  \node[r] (E) at (6.5,-1.5) {E};
+  \node[r] (F) at (10,1.5) {F};
+  \node[r] (G) at (10,-1.5) {G};
+  \foreach \u/\v/\rate/\cost/\w in {A/B/1000/10/very thick, A/C/100/100/thick, B/C/1000/10/very thick,
+      B/D/100/100/thick, C/E/10/1000/thin, D/E/1000/10/very thick, D/F/1000/10/very thick,
+      E/G/100/100/thick, F/G/1000/10/very thick}
+    \draw[\w] (\u) -- node[lab] {\rate\\[-1pt] 代价 \cost} (\v);
+\end{tikzpicture}
+
+{\small 虚构的网络：七台路由器，九条链接，每条链接标注其速率（Mbit/s）和代价。较粗的
+线条表示更快的链接。按\omterm{def:g12:routing:metric}{跳数}计，从 A 到 E 的最佳路由经过 C，走的是所有链接中最慢的那一条。}
+\end{omfigure}
+
+\omcode{code/grade-12/11-routing/listings/ospf_costs.py}{1}{14}{各条链接的代价，以及按
+每种度量从 A 到 E 的路由。}\label{lst:g12:routing:costs}
+
+\omoutput{code/grade-12/11-routing/outputs/ospf_costs.txt}{按\omterm{def:g12:routing:metric}{跳数}计，流量走的是一条 10 Mbit/s 的链接；
+按速率计算的代价使流量多经过一条链接，但在其
+最慢的一段上快了十倍。}\label{out:g12:routing:costs}
+
+\begin{definition}[路由协议，距离向量路由，链路状态路由]\label{def:g12:routing:routing-protocol}
+一个\emph{路由协议}\index{路由协议}是一组规则，路由器依此交换消息，以使每台
+路由器都能填写自己的\omterm{def:g11:network-protocols:routing-table}{路由表}。在\emph{距离向量路由}\index{距离向量路由}中，每台路由器向
+其邻居发送自己的距离表，并据此算出自己的表。在\emph{链路状态
+路由}\index{链路状态路由}中，每台路由器向所有其他路由器发送自己全部链接的列表及各自的代价；
+于是每台路由器都知道整张图，并据此计算自己的路由。
+\end{definition}
+
+\section{距离向量}\label{sec:g12:routing:dv}
+
+路由器起初只知道自己。每一\emph{轮}中，每台路由器都接收其邻居的表。若邻居
+$n$（经代价 $c$ 相连）声称它到目的地 $d$ 的距离为 $x$，则该路由器可以到达 $d$，其距离为 $c + x$，
+途经 $n$。对每个目的地，它保留这些和中的最小值，并以 $n$ 为\omterm{def:g11:network-protocols:routing-table}{下一跳}。这正是
+贝尔曼–福特算法的更新步骤，由每台路由器各自对自己的数据同时执行。
+
+\omcode{code/grade-12/11-routing/listings/dv_rounds.py}{1}{37}{从一无所知的表出发，
+逐轮给出距离向量。}\label{lst:g12:routing:dv}
+
+\omoutput{code/grade-12/11-routing/outputs/dv_rounds.txt}{A 的各轮距离。消息每轮只沿一条
+链接传递；最初的答案（例如到 E 的 $1100$）之后可能被改进。}\label{out:g12:routing:dv}
+
+第 $k$ 轮后，路由器在至多经过 $k$ 条链接的路由中，找到到每个目的地的最短路由
+（见练习~\ref{exo:g12:routing:12}）。本例中的路由至多经过四条链接，因此四轮即已足够；第五轮
+不再改变任何内容，各表已稳定。
+
+\begin{definition}[收敛，无穷计数问题]\label{def:g12:routing:convergence}
+当没有任何表再发生改变、且每条路由都是
+最短路由时，\omterm{def:g12:routing:routing-protocol}{路由协议}即称为\emph{收敛}\index{收敛}。\emph{无穷计数问题}\index{无穷计数问题}是\omterm{def:g12:routing:routing-protocol}{距离向量路由}
+在故障后的一种缓慢收敛：路由器彼此得知经过自身的距离，并在每一轮中把它们略微增大，
+直到达到表示“不可达”的数值。
+\end{definition}
+
+\section{坏消息传播得很慢}\label{sec:g12:routing:infinity}
+
+考虑一条线上的三台路由器 A -- B -- C，按\omterm{def:g12:routing:metric}{跳数}计。稳定时的表显示：B 到 C 需 $1$ 跳，到
+A 需 $2$ 跳，经由 B。随后链接 B -- C 故障。B 不再从 C 收到消息；但 A 仍然说“我到 C 需 $2$ 跳”。B 无法
+得知 A 的路由经过 B 自身，于是信以为真：经由 A 需 $3$ 跳。A 接着从其\omterm{def:g11:network-protocols:routing-table}{下一跳} B 得知 $3$，
+于是必须更新为 $4$。两者同步往上数。
+
+为了阻止计数继续，基于\omterm{def:g12:routing:metric}{跳数}的\omterm{def:g12:routing:routing-protocol}{路由协议}设定了上限：距离为 $16$ 即表示不可达，因此路由
+至多只能经过 $15$ 跳。
+% ledger: g12:rip-2453-metric
+
+\omcode{code/grade-12/11-routing/listings/count_to_infinity.py}{1}{39}{A -- B -- C 这条线，链接
+B -- C 故障前后的情况。}\label{lst:g12:routing:infinity}
+
+\omoutput{code/grade-12/11-routing/outputs/count_to_infinity.txt}{每一轮，两者中的一方用另一方的旧值，
+把自己的距离增加二。}\label{out:g12:routing:infinity}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, r/.style={circle, draw, thick, fill=omDef!12, minimum size=7mm}]
+  \node[r] (A) at (0,0) {A}; \node[r] (B) at (2,0) {B}; \node[r] (C) at (4,0) {C};
+  \draw[thick] (A) -- (B);
+  \draw[thick, dashed, omThm] (B) -- node[omThm] {$\times$} (C);
+  \draw[->, omMeth, thick] (A) to[bend left=35] node[above, font=\scriptsize] {“到 C 为 2”} (B);
+  \draw[->, omThm, thick] (B) to[bend left=35] node[below, font=\scriptsize] {“到 C 为 3”} (A);
+  \node[anchor=west] at (5.2,0) {
+    \begin{tabular}{l*{9}{c}}
+      轮次 & 0 & 1 & 2 & 3 & 4 & \dots & 13 & 14 & 15 \\ \hline
+      A & 2 & 2 & 4 & 4 & 6 & \dots & 14 & 16 & 16 \\
+      B & 1 & 3 & 3 & 5 & 5 & \dots & 15 & 15 & 16
+    \end{tabular}};
+\end{tikzpicture}
+
+{\small \omterm{def:g12:routing:convergence}{无穷计数问题}。故障发生后，每台路由器把对方的距离加一，作为自己的距离；
+数值每两轮增加二，直至两者都达到 $16$（即不可达），这发生在第 $15$ 轮。}
+\end{omfigure}
+
+针对这种情况的办法，是阻止 A 把经过 B 的路由告诉 B。采用\emph{水平分割}时，路由器
+在发给某个邻居的表中，省去\omterm{def:g11:network-protocols:routing-table}{下一跳}恰为该邻居的路由。一种\omterm{def:g11:proving-algorithms-correct:variant}{变式}\emph{毒性
+逆转}，则改以距离 $16$ 发送这些路由。
+% ledger: g12:rip-2453-split
+
+\omcode{code/grade-12/11-routing/listings/split_horizon.py}{1}{3}{同一故障，采用
+水平分割。}\label{lst:g12:routing:split}
+
+\omoutput{code/grade-12/11-routing/outputs/split_horizon.txt}{B 不再得知关于 C 的任何信息，
+并立即将 C 标记为不可达；A 晚一轮跟进。}\label{out:g12:routing:split}
+
+水平分割能防止两台路由器之间的循环。三台或更多台路由器组成的循环仍会出现\omterm{def:g12:routing:convergence}{无穷计数问题}，
+而上限 $16$ 才最终使其停止。
+
+\section{链路状态}\label{sec:g12:routing:link-state}
+
+在\omterm{def:g12:routing:routing-protocol}{链路状态路由}中，每台路由器把自己的链接列表及其代价发给邻居。一台路由器
+收到一份尚未见过的列表时，保留一份副本，并转发给除来源邻居外的所有邻居；
+已见过的列表则丢弃。这就是\emph{洪泛}：每份列表都会到达每台路由器。
+于是每台路由器都持有相同的地图，并以自己为起点运行\omterm{met:g12:graph-algorithms:dijkstra}{迪杰斯特拉算法}；每条最短路径上的
+第一台路由器即为\omterm{def:g11:network-protocols:routing-table}{下一跳}。
+% ledger: g12:ospf-2328
+
+\omcode{code/grade-12/11-routing/listings/link_state.py}{1}{20}{洪泛链接列表：每台路由器转发
+它尚未见过的列表。}\label{lst:g12:routing:flood}
+
+\omcode{code/grade-12/11-routing/listings/link_state.py}{23}{44}{从每台路由器出发运行\omterm{met:g12:graph-algorithms:dijkstra}{迪杰斯特拉算法}，并保留
+每条路径上的第一台路由器。}\label{lst:g12:routing:link-state}
+
+\omoutput{code/grade-12/11-routing/outputs/link_state.txt}{与距离向量得出的距离相同，
+由每台路由器各自独立算出。}\label{out:g12:routing:link-state}
+
+洪泛一份列表时，每条链接的每个方向各传一条消息，但路由器首次收到该列表所经的链接除外。
+此处每份列表需 $2 \times 9 - 6 = 12$ 条消息，七份共 $84$ 条。这比距离向量一轮的流量多，
+但只在链接变化时才发送。
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize, r/.style={circle, draw, thick, fill=omDef!12, minimum size=8mm},
+    lab/.style={fill=white, inner sep=1pt, font=\scriptsize}]
+  \node[r, fill=omMeth!25] (A) at (0,0) {A};
+  \node[r] (B) at (3,1.5) {B};
+  \node[r] (C) at (3,-1.5) {C};
+  \node[r] (D) at (6.5,1.5) {D};
+  \node[r] (E) at (6.5,-1.5) {E};
+  \node[r] (F) at (10,1.5) {F};
+  \node[r] (G) at (10,-1.5) {G};
+  \foreach \u/\v/\c in {A/C/100, C/E/1000, E/G/100}
+    \draw[black!35, dashed] (\u) -- node[lab, text=black!50] {\c} (\v);
+  \foreach \u/\v/\c in {A/B/10, B/C/10, B/D/100, D/E/10, D/F/10, F/G/10}
+    \draw[->, ultra thick, omMeth] (\u) -- node[lab, text=black] {\c} (\v);
+  \foreach \v/\d in {B/10, D/110, F/120} \node[above=4mm, font=\scriptsize] at (\v) {\d};
+  \foreach \v/\d in {C/20, E/120, G/130} \node[below=4mm, font=\scriptsize] at (\v) {\d};
+\end{tikzpicture}
+
+{\small A 的最短路径树，标出每条链接的代价及 A 到各路由器的距离。A 发出的每条路由都
+经由 B 离开，因此 A 表中每个目的地的\omterm{def:g11:network-protocols:routing-table}{下一跳}都是 B。虚线链接不被
+A 的任何最短路由所采用。}
+\end{omfigure}
+
+\begin{omfigure}
+\small
+\begin{tabular}{lrc@{\hspace{3em}}lrc}
+  \multicolumn{3}{c}{\textbf{A 的\omterm{def:g11:network-protocols:routing-table}{路由表}}} & \multicolumn{3}{c}{\textbf{E 的\omterm{def:g11:network-protocols:routing-table}{路由表}}} \\
+  目的地 & 代价 & \omterm{def:g11:network-protocols:routing-table}{下一跳} & 目的地 & 代价 & \omterm{def:g11:network-protocols:routing-table}{下一跳} \\ \hline
+  B & 10 & B & A & 120 & D \\
+  C & 20 & B & B & 110 & D \\
+  D & 110 & B & C & 120 & D \\
+  E & 120 & B & D & 10 & D \\
+  F & 120 & B & F & 20 & D \\
+  G & 130 & B & G & 30 & D
+\end{tabular}
+
+\medskip
+{\small 两张\omterm{def:g11:network-protocols:routing-table}{路由表}并排列出，来自上面的输出。从 A 发往 G 的数据包先到 B；B 的表将其转给
+D，D 的表转给 F，F 的表转给 G。E 甚至发往 C 的数据包也经由 D，避开了它通往 C 的慢链接。}
+\end{omfigure}
+
+\section{链接故障}\label{sec:g12:routing:failure}
+
+下面的程序切断链接 D -- F，然后让两种方法各自寻找新路由。距离向量从
+故障前稳定的\omterm{def:g11:network-protocols:routing-table}{路由表}出发；\omterm{def:g12:routing:routing-protocol}{链路状态路由}器洪泛这一变化，并再次运行\omterm{met:g12:graph-algorithms:dijkstra}{迪杰斯特拉算法}。
+
+\omcode{code/grade-12/11-routing/listings/failure.py}{1}{17}{链接 D -- F 故障。}\label{lst:g12:routing:failure}
+
+\omoutput{code/grade-12/11-routing/outputs/failure.txt}{两种方法最终一致，都选定
+经由 E、代价为 $220$ 的路由。距离向量需要 $13$ 轮，每次增加 $20$。}\label{out:g12:routing:failure}
+
+缓慢攀升又是\omterm{def:g12:routing:convergence}{无穷计数问题}，只是这一次由一条真实的路由使其停止。链路切断后，D 立即听到 E 说
+“到 F 的代价为 $20$”，这条路由经过 D 自身，D 便采纳了它，代价为 $30$，经由 E。E 随后从其\omterm{def:g11:network-protocols:routing-table}{下一跳} D 听到 $30$，于是
+把自己的代价改为 $40$。九轮之中，D 与 E 各自都以对方为通往 F 的\omterm{def:g11:network-protocols:routing-table}{下一跳}，发往 F 的数据包会
+在两者之间来回弹跳。只有当 E 的代价超过 $110$（即其经由 G 的真实路由的代价）时，E 才改用该路由；这一消息
+还需再经过几轮才能传到 A。
+
+\omterm{def:g12:routing:routing-protocol}{链路状态路由}器不做计数。每台路由器都得知该链路已经消失，将其从拓扑图中删去，并
+一次性算出新的树。代价在于，每台路由器都要存储整张拓扑图并运行\omterm{met:g12:graph-algorithms:dijkstra}{迪杰斯特拉算法}，而
+\omterm{def:g12:routing:routing-protocol}{距离向量路由}器每个目的地只存一行，只做加法。\omterm{def:g12:routing:metric}{跳数}协议
+其上限为 $15$ 跳，仅为小型网络而设计。
+% ledger: g12:rip-2453-diameter
+
+\section{练习}\label{sec:g12:routing:exercises}
+
+\begin{exercise}[$\star$]\label{exo:g12:routing:1}
+从只知道自身路由器的表出发，求本章网络中经过一轮距离向量更新后 D 的
+\omterm{def:g11:network-protocols:routing-table}{路由表}，代价由速率给出。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:g12:routing:2}
+求从 A 到 G \omterm{def:g12:routing:metric}{跳数}最少的路由。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:g12:routing:3}
+求从 A 到 G 代价最小的路由及其代价。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:g12:routing:4}
+先利用 E 的\omterm{def:g11:network-protocols:routing-table}{路由表}，再依次利用途经各路由器的\omterm{def:g11:network-protocols:routing-table}{路由表}，写出从 E 到 A 的数据包所走的路由。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:g12:routing:5}
+编写 \code{dv_update(table, neighbour, neighbour_table, cost)}，返回路由器在听取
+一个邻居后的\omterm{def:g11:network-protocols:routing-table}{路由表}。\omterm{def:g11:network-protocols:routing-table}{路由表}将每个目的地映射为一对（距离，\omterm{def:g11:network-protocols:routing-table}{下一跳}）。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:g12:routing:6}
+在 \code{dv_round} 中，把比较运算 \code{<} 改为 \code{>}。本章的网络上会发生什么？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:g12:routing:7}
+从一无所知的\omterm{def:g11:network-protocols:routing-table}{路由表}出发，由 $n$ 台路由器组成的一条线，需要多少轮，其
+\omterm{def:g11:network-protocols:routing-table}{路由表}才会停止变化？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:g12:routing:8}
+编写 \code{cost_from_rate(rate, ref)}。对于比参考速率更快的链路，它应返回什么，为什么？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:g12:routing:9}
+假设链路 B -- D 故障而非 D -- F，则从 A 到 G 的新路由是什么，代价为多少？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:g12:routing:10}
+一根电缆可能只在一个方向上故障：D 仍能收到 E 的信息，但 E 不再收到 D 的信息。D 仍在
+其链路列表中保留链路 D -- E，而 E 则将其删除。\omterm{def:g12:routing:routing-protocol}{链路状态路由}器根据收到的每一份列表构建拓扑图，只要链路的
+任一端列出了它，就保留该链路。出了什么问题？应如何修正？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:g12:routing:11}
+在由 $n$ 台路由器组成的环上，洪泛所有链路列表共发送多少条消息？
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:g12:routing:12}
+证明：从只知道自身路由器的\omterm{def:g11:network-protocols:routing-table}{路由表}出发，经过 $k$ 轮 \code{dv_round} 之后，每台路由器到每个目的地的
+距离都等于经过至多 $k$ 条链路的路由的最小代价，并且没有此类路由的目的地
+不出现在表中。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:g12:routing:13}
+在本章的计数中，A 的初值为 $2$，B 的初值为 $1$。证明两者都达到上限 $M$，所需轮数为 $M - 1$。
+若上限为 $64$，需要多少轮？若每轮耗时为\omterm{def:g12:routing:metric}{跳数}协议两次周期性更新之间的
+$30$ 秒，则本章的计数会持续多久？
+% ledger: g12:rip-2453-update
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:g12:routing:14}
+将 \code{dv_round} 改为使用毒性逆转，并统计三台路由器组成的线状网络中故障之后
+所需的轮数，以及四台路由器组成的线 R1 -- R2 -- R3 -- R4 在 R3 -- R4 故障后所需的轮数。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:g12:routing:15}
+解释为何上限 $16$ 把\omterm{def:g12:routing:metric}{跳数}协议所能服务的网络限于\omterm{def:g12:routing:metric}{跳数}至多为
+$15$ 的路由，并说明其设计者为何没有选择大得多的上限。
+\end{exercise}
+
+\section{问题：无穷计数问题}\label{sec:g12:routing:problem}
+
+\begin{problem}[{周末问题——坏消息要传多久？}]\label{pb:g12:routing:1}
+本题沿用第~\ref{sec:g12:routing:infinity}~节的线状网络 A -- B -- C，以\omterm{def:g12:routing:metric}{跳数}计，
+考察一次故障：先分别在有、无水平分割的情况下计算，再用链路状态方法计算。程序
+输出 \ref{out:g12:routing:infinity} 与 \ref{out:g12:routing:split} 给出了各轮的结果。
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——线状网络。}
+\begin{enumerate}
+  \item 协议\omterm{def:g12:routing:convergence}{收敛}后，写出每台路由器的\omterm{def:g11:network-protocols:routing-table}{路由表}（目的地、距离、\omterm{def:g11:network-protocols:routing-table}{下一跳}）。
+  \item 从一无所知的\omterm{def:g11:network-protocols:routing-table}{路由表}出发，需要多少轮才能\omterm{def:g12:routing:convergence}{收敛}？
+  \item 为何 A 需要 B 了解 C 的任何信息？
+  \item 故障后第 $1$ 轮，B 从 A 听到“到 C 的代价为 $2$”。这个 $2$ 实际描述的是什么？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——不使用水平分割。}
+\begin{enumerate}[resume]
+  \item 解释故障后的第一轮：为何 B 变为 $3$，而 A 仍为 $2$？
+  \item 解释第二轮：为何 A 变为 $4$，尽管 $4$ 大于其原来的 $2$？
+  \item 计数过程中，从 A 发往 C 的数据包会走向哪里？
+  \item 为何数值每两轮增加 2？
+  \item 两者在第几轮都达到 $16$？对照输出加以检验。
+  \item 若每 $30$ 秒更新一次，计数会持续多久？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——使用水平分割。}
+\begin{enumerate}[resume]
+  \item A 向 B 发送信息时，会省略其\omterm{def:g11:network-protocols:routing-table}{路由表}中的哪一行？为什么？
+  \item 为何 B 在第 $1$ 轮将 C 标记为不可达？
+  \item 为何 A 还需要第二轮？
+  \item 增加一台路由器 D，它同时与 A 和 B 相连，形成三角形 A -- B -- D，C 接在 B 上。描述故障之后，B
+    仍可能经由 D 学到一条通往 C 的错误路由。
+  \item 毒性逆转会改变线状网络的结果吗？三角形网络的结果呢？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——使用链路状态。}
+\begin{enumerate}[resume]
+  \item 故障之后，哪些路由器发送新的列表？列表中写了什么？
+  \item 在线状网络上，这些列表的洪泛共需要多少条消息？
+  \item 为何\omterm{def:g12:routing:routing-protocol}{链路状态路由}器不会出现\omterm{def:g12:routing:convergence}{无穷计数问题}？
+  \item \omterm{def:g12:routing:routing-protocol}{链路状态路由}器为此在内存和工作量方面付出什么代价？
+  \item 给出结论：两种方法各需要多少轮，A 和 B 才能知道 C 不可达？
+\end{enumerate}
+\end{problem}

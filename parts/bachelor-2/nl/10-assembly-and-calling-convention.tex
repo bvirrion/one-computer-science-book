@@ -1,0 +1,547 @@
+% Book 4, Year 2, chapter 10 -- Assembly language and the calling convention.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 10.
+\chapter{Assemblertaal en de aanroepconventie}\label{ch:b2:assembly-and-calling-convention}
+
+Wat wordt de C-opdracht \code{x = a[i] + 1;} binnenin de processor? Vier instructies, elk met één kleine
+handeling, hier stap voor stap gevolgd, met één regel per instructie, zoals de RISC-V-machine van dit boek ze uitvoert.
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/hook.S}{6}{11}{\code{x = a[i] + 1} in
+RISC-V}\label{lst:b2:assembly-and-calling-convention:hook}
+
+\omoutput[1-2,6-9]{code/bachelor-2/10-assembly-and-calling-convention/outputs/hook.txt}{Verschuiving, optelling, laden, optelling: het
+adres van \code{a[i]} wordt berekend, daarna wordt de waarde opgehaald.}\label{out:b2:assembly-and-calling-convention:hook}
+
+De C-regel verborg een adresberekening, een geheugentoegang en het feit dat rekenkundige bewerkingen alleen tussen
+registers plaatsvinden. Dit hoofdstuk leest en schrijft zulke code: de instructies van een echte instructieset, hoe ze
+gecodeerd in 32-bitwoorden, hoe de \code{if}, lussen, arrays en structuren van C daarin terechtkomen, en de conventie
+die het mogelijk maakt dat afzonderlijk gecompileerde functies elkaar aanroepen.
+
+\begin{recall}
+Boek~2: de speelgoedmachine heeft registers, vlaggen, sprongen en \code{CALL}/\code{RET} via een stack. Boek~3: een programma
+wordt omgezet in objectbestanden, daarna in een proces waarvan het geheugen tekst, data, heap en stack bevat; elke
+aanroep zet een stackframe op de stack; waarden zijn uitgelijnd op hun grootte; Boek~3 behandelt ook bytevolgorde, tekenuitbreiding en het returnadres. Het
+tweecomplement stelt negatieve gehele getallen voor.
+\end{recall}
+
+\section{De machine en haar instructies}\label{sec:b2:assembly-and-calling-convention:isa}
+
+\begin{definition}[Instructiesetarchitectuur]\label{def:b2:assembly-and-calling-convention:isa}
+Een \emph{instructiesetarchitectuur}\index{instructiesetarchitectuur} (ISA) is het contract tussen een processor
+en haar programma's: de registers, de instructies met hun codering en effecten, het geheugenmodel, en wat
+er bij een fout gebeurt. Elke processor die de ISA implementeert voert dezelfde programma's uit, ongeacht hoe hij is gebouwd
+(zie \cref{ch:b2:processor-and-pipelining}).
+\end{definition}
+
+Dit boek gebruikt RISC-V, een open ISA waarvan de specificatie publiek, klein en regelmatig is.
+De machine \code{rv} van dit boek implementeert de basisset RV32I voor gehele getallen, met de extensie M voor vermenigvuldigen en delen, op 32-bitwoorden.
+
+% ledger: b2:rv-origin
+\begin{history}[Een open instructieset]
+RISC-V begon in mei 2010 als onderzoeksproject over instructiesets in een universitair laboratorium, aanvankelijk bedoeld
+voor onderwijs en experimenten. De auteurs publiceerden de specificatie openlijk; een stichting nam hem in 2015 over,
+en sinds 2020 onderhoudt een internationale vereniging hem. Iedereen mag zonder licentie een RISC-V-processor bouwen, wat
+verklaart waarom hij vandaag in microcontrollers, opslagcontrollers en onderzoekschips te vinden is.
+\end{history}
+
+\begin{definition}[Registers voor algemeen gebruik, registerbestand]\label{def:b2:assembly-and-calling-convention:register}
+Een \emph{register voor algemeen gebruik}\index{register voor algemeen gebruik} is een opslagcel binnen de processor die één
+woord bevat en die instructies direct als operand noemen. Het \emph{registerbestand}\index{registerbestand} is de verzameling ervan:
+in RV32 zijn er 32 registers \code{x0} tot en met \code{x31} van 32 bits, waarbij \code{x0} altijd 0 leest en schrijfopdrachten negeert.
+\end{definition}
+
+\begin{definition}[Onmiddellijk]\label{def:b2:assembly-and-calling-convention:immediate}
+Een \emph{onmiddellijke waarde}\index{onmiddellijke waarde} is een constante operand die in het instructiewoord zelf is opgeslagen, zoals de
+\code{1} van \code{addi a2, t1, 1}. In RV32I hebben de meeste onmiddellijke waarden 12 bits, die met teken worden gelezen: $-2048$ tot $2047$.
+\end{definition}
+
+% ledger: b2:rv-abi-names
+% ledger: b2:rv-cc-saved
+\begin{omfigure}
+\centering\footnotesize
+\begin{tabular}{@{}llll@{}}
+\hline
+register & ABI-naam & rol & behouden over aanroepen \\
+\hline
+\code{x0} & \code{zero} & altijd 0 & --- \\
+\code{x1} & \code{ra} & returnadres & nee \\
+\code{x2} & \code{sp} & stapelwijzer & ja \\
+\code{x3}, \code{x4} & \code{gp}, \code{tp} & globale en thread-pointers & niet toegewezen \\
+\code{x5}--\code{x7}, \code{x28}--\code{x31} & \code{t0}--\code{t6} & tijdelijke waarden & nee (door aanroeper bewaard) \\
+\code{x8}, \code{x9}, \code{x18}--\code{x27} & \code{s0}--\code{s11} & bewaarde registers & ja (door aanroepe bewaard) \\
+\code{x10}--\code{x17} & \code{a0}--\code{a7} & \omterm{def:b2:assembly-and-calling-convention:convention}{argumentregisters}; \code{a0}, \code{a1} \omterm{def:b2:assembly-and-calling-convention:convention}{returnwaarde-registers} & nee (door aanroeper bewaard) \\
+\hline
+\end{tabular}
+\par\smallskip{\small Het \omterm{def:b2:assembly-and-calling-convention:register}{registerbestand} onder zijn ABI-namen, de namen die programma's gebruiken. De laatste kolom is de
+\omterm{def:b2:assembly-and-calling-convention:convention}{aanroepconventie} van \cref{sec:b2:assembly-and-calling-convention:convention}.}
+\end{omfigure}
+
+De rekenkundige en logische instructies nemen twee registers, of een register en een \omterm{def:b2:assembly-and-calling-convention:immediate}{onmiddellijke waarde}, en schrijven naar een derde:
+\code{add}, \code{sub}, \code{and}, \code{or}, \code{xor}, de verschuivingen \code{sll}, \code{srl} (logisch, nullen erin) en
+\code{sra} (rekenkundig, kopieën van het tekenbit erin), de vergelijkingen \code{slt} en \code{sltu} (zetten op 1 als kleiner,
+met of zonder teken), en \code{mul}, \code{div}, \code{rem} uit de M-extensie; elk heeft een onmiddellijke vorm met een
+suffix \code{i}. Een eerste programma somt $1$ tot en met $100$ op:
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/first.S}{3}{15}{De som van de eerste honderd
+gehele getallen}\label{lst:b2:assembly-and-calling-convention:first}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/first.txt}{$100 \cdot 101 / 2$.}
+
+\begin{definition}[Assemblerdirectief, label, pseudo-instructie]\label{def:b2:assembly-and-calling-convention:directive}
+Een bronregel in assemblertaal bevat hoogstens één statement. Een \emph{assemblerdirectief}\index{assemblerdirectief}, een
+woord dat begint met een punt (\code{.text}, \code{.data}, \code{.word}, \code{.asciz}), vertelt de assembler waar wat erop volgt
+moet komen, of welke bytes hij moet wegschrijven. Een \emph{label}\index{label (assemblertaal)}, \code{loop:}, noemt het adres van het
+volgende statement. Een \emph{pseudo-instructie}\index{pseudo-instructie} (\code{li}, \code{la}, \code{mv}, \code{j},
+\code{ret}, \code{call}) is een handige naam die de assembler uitbreidt tot één of twee echte instructies.
+\end{definition}
+
+\code{ecall} vraagt de omgeving om een dienst: het getal in \code{a7} kiest deze (1 drukt een geheel getal af, 11 een
+teken, 93 beëindigt het programma), \code{a0} draagt het argument. \code{li} laadt elke 32-bitconstante; hoe dat gebeurt is het onderwerp van
+de paragraaf over codering.
+
+\section{Geheugen}\label{sec:b2:assembly-and-calling-convention:memory}
+
+\begin{definition}[Load-store-architectuur, adressering met basis plus offset]\label{def:b2:assembly-and-calling-convention:load-store}
+In een \emph{load-store-architectuur}\index{load-store-architectuur} hebben alleen laad- en opslaginstructies toegang tot het geheugen; elke andere
+instructie werkt op registers. RISC-V adresseert het geheugen met
+\emph{basis plus offset}\index{basis plus offset adressering}: \code{lw t1, 8(t0)} laadt het woord op het adres $\code{t0} + 8$, waarbij de offset een \omterm{def:b2:assembly-and-calling-convention:immediate}{onmiddellijke waarde} van 12 bits met teken is.
+\end{definition}
+
+Laadinstructies komen in drie groottes: \code{lw} voor een woord, \code{lh} voor een halfwoord (16 bits) en \code{lb} voor een byte, de laatste twee
+met tekenuitbreiding tot 32 bits, terwijl \code{lhu} en \code{lbu} met nulluitbreiding werken; opslaginstructies zijn \code{sw}, \code{sh},
+\code{sb}. RISC-V is little-endian, en \code{rv} vereist dat een woordtoegang op een veelvoud van 4 ligt en een halfwoord op een
+veelvoud van 2.
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/memory.S}{2}{20}{Bytes van een woord, met teken en
+zonder teken}\label{lst:b2:assembly-and-calling-convention:memory}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/memory.txt}{De laagste byte komt eerst; de
+dezelfde byte \code{0xff} is $-1$ of 255.}\label{out:b2:assembly-and-calling-convention:memory}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/misaligned.txt}{\code{misaligned.S} laadt een woord
+op een adres $\equiv 2 \pmod 4$.}\label{out:b2:assembly-and-calling-convention:misaligned}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, r/.style={draw, minimum width=50mm, align=center}]
+\node[r, minimum height=11mm, fill=omThm!10] (s) at (0,0) {stack, 8 MiB onder \texttt{0x80000000}\\ groeit omlaag vanaf \texttt{sp = 0x7ffffff0}};
+\node[r, minimum height=8mm] (g) at (0,-0.95) {(niet toegewezen)};
+\node[r, minimum height=8mm, fill=omDef!10] (h) at (0,-1.75) {heap, groeit omhoog (\texttt{sbrk})};
+\node[r, minimum height=6mm, fill=omDef!20] (d) at (0,-2.45) {\texttt{.data}};
+\node[r, minimum height=8mm] (g2) at (0,-3.15) {(niet toegewezen)};
+\node[r, minimum height=7mm, fill=omProp!15] (t) at (0,-3.9) {\texttt{.text}: instructies, alleen-lezen};
+\node[r, minimum height=6mm, fill=black!8] (z) at (0,-4.55) {niet toegewezen (een null-pointer geeft een fout)};
+\foreach \n/\a in {s.north west/0x80000000, d.south west/0x10000000, t.south west/0x00010000, z.south west/0x00000000}
+  \node[anchor=east, font=\scriptsize\ttfamily] at ([xshift=-2mm]\n) {\a};
+\draw[ptr] ([xshift=-12mm]g.north) -- ++(0,-0.3);
+\draw[ptr] ([xshift=12mm]g.south) -- ++(0,0.3);
+\end{tikzpicture}
+\par\smallskip{\small Het geheugen van een \code{rv}-programma, met adressen die naar boven oplopen. Elk adres buiten de gearceerde
+gebieden geeft een fout.}
+\end{omfigure}
+
+Arrays en strings worden doorlopen met een pointer die een lus telkens met de elementgrootte laat opschuiven; een structuur is een basisadres
+en vaste offsets, opvulling inbegrepen.
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/array_sum.S}{6}{20}{Een pointerdoorloop: de lus
+eindigt wanneer de pointer het einde bereikt}\label{lst:b2:assembly-and-calling-convention:array}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/array_sum.txt}{De som van de zes
+paginatellingen.}
+
+Een C-string heeft nergens een opgeslagen lengte: de code doorloopt bytes totdat ze de NUL tegenkomt, en de lengte is het
+verschil van twee pointers.
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/strlen.S}{5}{15}{\code{strlen}: één byte per
+keer, \code{lbu} omdat een byte boven 127 geen negatieve tekst is}\label{lst:b2:assembly-and-calling-convention:strlen}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/strlen.txt}{De lengte van de
+straatnaam.}
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/struct_access.S}{1}{24}{Velden op offsets 0, 4
+en 6 van een structuur van 8 byte}\label{lst:b2:assembly-and-calling-convention:struct}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/struct_access.txt}{De pagina's van de twee boeken op
+plank B, $65 + 412$.}
+
+\section{Besturingsstroom}\label{sec:b2:assembly-and-calling-convention:control}
+
+In assemblertaal zijn er geen gestructureerde statements: er zijn alleen voorwaardelijke takken (\code{beq}, \code{bne}, \code{blt},
+\code{bge}, en \code{bltu}, \code{bgeu} voor vergelijkingen zonder teken), die naar een \omterm{def:b2:assembly-and-calling-convention:directive}{label} springen als hun twee registers
+vergelijken zoals gevraagd, en onvoorwaardelijke sprongen, \code{jal} en \code{jalr}. Het compileren van een statement is een methode.
+
+\begin{method}[Een if compileren]\label{met:b2:assembly-and-calling-convention:compile-if}
+Voor \code{if (c) A else B}: evalueer de operanden van \code{c}; spring bij de \emph{tegenovergestelde} conditie naar een \omterm{def:b2:assembly-and-calling-convention:directive}{label}
+\code{else}; schrijf \code{A}, dan \code{j end}; schrijf \code{else:} en \code{B}; schrijf \code{end:}. Zonder een
+\code{else}, gaat de tak direct naar \code{end}.
+\end{method}
+
+\begin{method}[Een lus compileren]\label{met:b2:assembly-and-calling-convention:compile-loop}
+Voor \code{while (c) B}: schrijf een \omterm{def:b2:assembly-and-calling-convention:directive}{label} \code{test:}, spring bij het tegenovergestelde van \code{c} naar \code{out}, schrijf \code{B},
+\code{j test}, en \code{out:}. Als bekend is dat de body minstens één keer wordt uitgevoerd (\code{do B while (c)}), zet men de test
+onderaan: \code{loop:}, \code{B}, spring bij \code{c} naar \code{loop}, één tak per keer in plaats van twee. Een
+\code{for}-lus is de initialisatie gevolgd door een \code{while}.
+\end{method}
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/if_while.S}{3}{27}{Een absolute waarde, en de
+doorloop van $3n + 1$ vanaf 27}\label{lst:b2:assembly-and-calling-convention:if-while}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/if_while.txt}{$|-42|$, en de 111 stappen van de doorloop vanaf 27 terug naar 1.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, b/.style={draw, rounded corners=2pt, fill=omDef!10, align=left, minimum width=30mm}]
+\node[b] (t) at (0,0) {\texttt{test:} \texttt{beq t0, t2, out}};
+\node[b] (p) at (0,-1.2) {\texttt{andi t1, t0, 1}\\ \texttt{bnez t1, odd}};
+\node[b] (e) at (-2.6,-2.6) {\texttt{srli t0, t0, 1}\\ \texttt{j step}};
+\node[b] (o) at (2.6,-2.6) {\texttt{odd:} \texttt{slli}, \texttt{add},\\ \texttt{addi}: $3n + 1$};
+\node[b] (s) at (0,-3.9) {\texttt{step:} \texttt{addi a0, a0, 1}\\ \texttt{j test}};
+\node[b, fill=omThm!10] (x) at (4.6,0) {\texttt{out:} afdrukken \texttt{a0}};
+\draw[ptr] (t) -- node[left] {$n \ne 1$} (p);
+\draw[ptr] (t) -- node[above] {$n = 1$} (x);
+\draw[ptr] (p) -- node[left, xshift=-1mm] {even} (e);
+\draw[ptr] (p) -- node[right, xshift=1mm] {oneven} (o);
+\draw[ptr] (e) -- (s); \draw[ptr] (o) -- (s);
+\draw[ptr] (s.west) -- ++(-3.6,0) |- (t.west);
+\end{tikzpicture}
+\par\smallskip{\small De besturingsstroomgraaf van de \code{while}-lus van \cref{lst:b2:assembly-and-calling-convention:if-while}:
+elk blok is een rechte reeks instructies die alleen bovenaan wordt binnengegaan, elke pijl een tak of een fall-through.}
+\end{omfigure}
+
+Een \code{switch} op een dicht bereik van waarden wordt gecompileerd naar een tabel met adressen.
+
+\begin{definition}[Sprongtabel]\label{def:b2:assembly-and-calling-convention:jump-table}
+Een \emph{sprongtabel}\index{sprongtabel} is een array van codeadressen, één per casewaarde; een \code{switch} op $v$
+controleert of $v$ binnen het bereik ligt, laadt het element op index $v$, en springt ernaar met \code{jr}: één indirecte sprong,
+ongeacht het aantal cases.
+\end{definition}
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/switch_table.S}{2}{37}{Een tabel met vier adressen van
+cases, de grenscontrole, de case-code en de afdruklus}\label{lst:b2:assembly-and-calling-convention:switch}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/switch_table.txt}{De soorten 1, 0, 3, 7 en 2;
+soort 7 faalt de grenscontrole.}\label{out:b2:assembly-and-calling-convention:switch}
+
+\section{Codering}\label{sec:b2:assembly-and-calling-convention:encoding}
+
+\begin{definition}[Instructieformaat, opcode]\label{def:b2:assembly-and-calling-convention:format}
+Elke RV32I-instructie is één 32-bitswoord. Haar \emph{opcode}\index{opcode}, de laagste 7 bits, met de velden
+\code{funct3} en \code{funct7} bepaalt de bewerking. Een \emph{instructieformaat}\index{instructieformaat} is
+de indeling van de overige velden; RV32I heeft er zes, elk aangeduid met een letter.
+\end{definition}
+
+% ledger: b2:rv-formats
+% ledger: b2:rv-encodings
+\begin{omfigure}
+\begin{tikzpicture}[font=\tiny, x=3.5mm, y=6mm]
+\def\fld#1#2#3#4{\draw[fill=#4] (#1,0) rectangle (#2,1); \node at ({(#1+#2)/2},0.5) {#3};}
+\foreach \y/\name in {0/R, -1/I, -2/S, -3/B, -4/U, -5/J} \node[anchor=east, font=\scriptsize\bfseries] at (-0.4,\y+0.5) {\name};
+\begin{scope}[yshift=0cm]
+\fld{0}{7}{funct7}{black!8}\fld{7}{12}{rs2}{omDef!10}\fld{12}{17}{rs1}{omDef!10}\fld{17}{20}{f3}{black!8}\fld{20}{25}{rd}{omThm!10}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-6mm]
+\fld{0}{12}{imm[11:0]}{omProp!15}\fld{12}{17}{rs1}{omDef!10}\fld{17}{20}{f3}{black!8}\fld{20}{25}{rd}{omThm!10}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-12mm]
+\fld{0}{7}{imm[11:5]}{omProp!15}\fld{7}{12}{rs2}{omDef!10}\fld{12}{17}{rs1}{omDef!10}\fld{17}{20}{f3}{black!8}\fld{20}{25}{imm[4:0]}{omProp!15}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-18mm]
+\fld{0}{7}{imm[12|10:5]}{omProp!15}\fld{7}{12}{rs2}{omDef!10}\fld{12}{17}{rs1}{omDef!10}\fld{17}{20}{f3}{black!8}\fld{20}{25}{imm[4:1|11]}{omProp!15}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-24mm]
+\fld{0}{20}{imm[31:12]}{omProp!15}\fld{20}{25}{rd}{omThm!10}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\begin{scope}[yshift=-30mm]
+\fld{0}{20}{imm[20|10:1|11|19:12]}{omProp!15}\fld{20}{25}{rd}{omThm!10}\fld{25}{32}{opcode}{black!8}
+\end{scope}
+\foreach \b/\x in {31/0.5, 25/6.5, 20/11.5, 15/16.5, 12/19.5, 7/24.5, 0/31.5}
+  \node[font=\tiny, text=black!60] at (\x, 1.3) {\b};
+\end{tikzpicture}
+\par\smallskip{\small De zes formaten, met bit 31 links. De registervelden blijven op dezelfde plaats in elk formaat,
+zodat de processor de registers al kan lezen voordat hij de instructie kent; de \omterm{def:b2:assembly-and-calling-convention:immediate}{onmiddellijke waarden} zijn daarom verspreid om dat
+mogelijk te maken. B en J slaan een even offset op zonder zijn bit 0.}
+\end{omfigure}
+
+De listing van de assembler toont elk woord naast de bijbehorende bron. Hier \code{li} in actie:
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/constants.txt}{\code{constants.S} geassembleerd:
+adres, woord, disassemblage, bron.}\label{out:b2:assembly-and-calling-convention:constants}
+
+% ledger: b2:rv-lui
+\begin{proposition}[Een 32-bitsconstante opbouwen]\label{prop:b2:assembly-and-calling-convention:li}
+Laat $c$ een 32-bitswoord zijn. Laat $\mathit{hi} = \lfloor (c + 2^{11}) / 2^{12} \rfloor \bmod 2^{20}$ en laat
+$\mathit{lo}$ de laagste 12 bits van $c$ zijn, gelezen als getal met teken, in $[-2048, 2047]$. Dan \code{lui rd, hi}
+gevolgd door \code{addi rd, rd, lo} laat $c$ in \code{rd} staan (modulo $2^{32}$).
+\end{proposition}
+
+\begin{proof}
+\code{lui} plaatst $\mathit{hi} \cdot 2^{12}$ in \code{rd}; \code{addi} telt $\mathit{lo}$ erbij, met tekenuitbreiding. Men schrijft $c = 2^{12} q
++ r$ met $0 \le r < 2^{12}$. Als $r < 2^{11}$, dan $c + 2^{11} = 2^{12} q + (r + 2^{11})$ met $r + 2^{11} < 2^{12}$,
+dus $\mathit{hi} = q$; bit 11 van $c$ is 0, dus $\mathit{lo} = r$, en $2^{12} q + r = c$. Als $r \ge 2^{11}$, dan $c +
+2^{11} = 2^{12} (q + 1) + (r - 2^{11})$, dus $\mathit{hi} = q + 1$; bit 11 is 1, dus $\mathit{lo} = r - 2^{12}$, negatief,
+en $2^{12}(q + 1) + r - 2^{12} = c$. Alle sommen worden modulo $2^{32}$ genomen, zoals \code{lui} en \code{addi} ook doen.
+\end{proof}
+
+De term $2^{11}$ is de afronding: als het lage deel negatief wordt gelezen, moet het hoge deel één groter zijn.
+\code{0x12345fff} wordt \code{lui 0x12346} en \code{addi -1} in \cref{out:b2:assembly-and-calling-convention:constants}.
+De verspreide \omterm{def:b2:assembly-and-calling-convention:immediate}{onmiddellijke waarden} van B en J bepalen ook hoe ver de besturing kan reiken.
+
+\begin{proposition}[Bereik van takken en sprongen]\label{prop:b2:assembly-and-calling-convention:ranges}
+Een voorwaardelijke tak bereikt de adressen van $\mathit{pc} - 4096$ tot $\mathit{pc} + 4094$, en \code{jal} de
+adressen van $\mathit{pc} - 2^{20}$ tot $\mathit{pc} + 2^{20} - 2$: ongeveer $\pm 4$\,KiB en $\pm 1$\,MiB.
+\end{proposition}
+
+\begin{proof}
+Een \omterm{def:b2:assembly-and-calling-convention:immediate}{onmiddellijke waarde} van het B-type heeft 12 opgeslagen bits, de bits 12 tot 1 van een even offset, waarvan bit 0 gelijk is aan 0: een 13-bits getal in
+tweecomplement, van $-2^{12}$ tot $2^{12} - 2$. Een \omterm{def:b2:assembly-and-calling-convention:immediate}{onmiddellijke waarde} van het J-type slaat bits 20 tot 1 op: een even getal van 21 bits, van $-2^{20}$ tot
+$2^{20} - 2$. Het doel is $\mathit{pc}$ plus de offset.
+\end{proof}
+
+Decoderen keert het proces om: lees de \omterm{def:b2:assembly-and-calling-convention:format}{opcode}, kies het formaat, haal de velden eruit. \code{rv dis} doet dat voor een bestand met
+woorden, zoals een debugger dat doet voor een geheugendump:
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/decode.txt}{Vijf woorden van
+\code{words.hex}, gedisassembleerd.}\label{out:b2:assembly-and-calling-convention:decode}
+
+\section{De aanroepconventie}\label{sec:b2:assembly-and-calling-convention:convention}
+
+Een vandaag gecompileerde functie moet aanroepbaar zijn vanuit code die jaren geleden door een andere compiler is gecompileerd.
+De compilers spreken een contract af.
+
+% ledger: b2:rv-cc-args
+\begin{definition}[Aanroepconventie, argumentregister, returnwaarde-register]\label{def:b2:assembly-and-calling-convention:convention}
+Een \emph{aanroepconventie}\index{aanroepconventie} legt vast hoe functies argumenten en resultaten doorgeven, welke
+registers een aanroep mag wijzigen, en hoe de stack wordt gebruikt. In RISC-V gaan de gehele argumenten naar de
+\emph{argumentregisters}\index{argumentregisters} \code{a0} tot \code{a7}, in volgorde (meer op de stack), en het resultaat komt terug in
+de \emph{returnwaarde-registers}\index{returnwaarde-registers} \code{a0} en \code{a1}. \code{jal ra, f}
+(\code{call f}) springt en zet het returnadres in \code{ra}; \code{jalr zero, 0(ra)} (\code{ret}) keert terug.
+\end{definition}
+
+\begin{definition}[Door aanroeper bewaard register, door aanroepe bewaard register]\label{def:b2:assembly-and-calling-convention:saved}
+Een \emph{door aanroeper bewaard register}\index{door aanroeper bewaard register} (\code{t0}--\code{t6}, \code{a0}--\code{a7},
+\code{ra}) mag door elke aanroep worden gewijzigd: een aanroeper die de waarde na de aanroep nodig heeft, moet die eerst opslaan. Een
+\emph{door aanroepe bewaard register}\index{door aanroepe bewaard register} (\code{s0}--\code{s11}, \code{sp}) moet na de aanroep dezelfde
+waarde hebben als ervoor: een functie die er een gebruikt, slaat het bij binnenkomst op en herstelt het vóór het terugkeren.
+\end{definition}
+
+\begin{definition}[Bladfunctie, prologue, epiloog]\label{def:b2:assembly-and-calling-convention:prologue}
+Een \emph{bladfunctie}\index{bladfunctie} roept geen andere functie aan. Een niet-bladfunctie, of een functie die
+door aanroepe bewaarde registers gebruikt, begint met een \emph{prologue}\index{prologue}, die het stackframe reserveert en
+slaat \code{ra} op en de door aanroepe bewaarde registers die het gaat gebruiken, en eindigt met een \emph{epiloog}\index{epiloog}, die
+ze herstelt, het frame vrijmaakt en terugkeert.
+\end{definition}
+
+% ledger: b2:rv-sp-align
+\begin{method}[Een prologue en een epiloog schrijven]\label{met:b2:assembly-and-calling-convention:frame}
+\begin{enumerate}
+\item Maak een lijst van wat een aanroep moet overleven: \code{ra} als de functie aanroept; elke waarde die na een aanroep nog nodig is, te bewaren in
+een \code{s}-register.
+\item Framegrootte: 4 byte per bewaard register plus lokale variabelen, naar boven afgerond op een veelvoud van 16 (de stapelwijzer blijft
+op 16 byte uitgelijnd bij elke aanroep).
+\item \omterm{def:b2:assembly-and-calling-convention:prologue}{Prologue}: \code{addi sp, sp, -size}; \code{sw ra, size-4(sp)}; \code{sw s0, size-8(sp)}, enzovoort.
+\item \omterm{def:b2:assembly-and-calling-convention:prologue}{Epiloog}, in omgekeerde volgorde: de loads, dan \code{addi sp, sp, size}, dan \code{ret}. Elk pad uit de
+functie gaat via de \omterm{def:b2:assembly-and-calling-convention:prologue}{epiloog}.
+\end{enumerate}
+\end{method}
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/factorial.S}{14}{28}{Een recursieve functie onder de
+\omterm{def:b2:assembly-and-calling-convention:convention}{aanroepconventie}}\label{lst:b2:assembly-and-calling-convention:fact}
+
+\omoutput[1-2,5-13,26-30,33-39]{code/bachelor-2/10-assembly-and-calling-convention/outputs/factorial.txt}{Het spoor
+van \code{fact(3)}: de eerste aanroep, de diepste en de eerste terugkeer.}\label{out:b2:assembly-and-calling-convention:fact}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, w/.style={draw, minimum width=34mm, anchor=north west, inner sep=1pt}]
+\foreach \i/\who/\ra/\so/\a in {0/main/{ra = 0xffff0000}/{(ongebruikt)}/0x7fffffe0,
+    1/{fact(3)}/{ra = 0x00010010}/{s0 = 0 (die van main)}/0x7fffffd0, 2/{fact(2)}/{ra = 0x0001004c}/{s0 = 3}/0x7fffffc0,
+    3/{fact(1)}/{ra = 0x0001004c}/{s0 = 2}/0x7fffffb0, 4/{fact(0)}/{ra = 0x0001004c}/{s0 = 1}/0x7fffffa0} {
+  \node[w, minimum height=4.5mm, fill=omDef!10] at (0,-1.3*\i) {\texttt{\ra}};
+  \node[w, minimum height=4.5mm, fill=omThm!10] at (0,-1.3*\i-0.45) {\texttt{\so}};
+  \node[w, minimum height=4mm, text=black!50] at (0,-1.3*\i-0.9) {8 bytes ongebruikt};
+  \node[anchor=west] at (4.3,-1.3*\i-0.65) {\who};
+  \node[anchor=east, font=\scriptsize\ttfamily] at (-0.15,-1.3*\i-1.3) {\a};
+  \node[anchor=west, font=\tiny, text=black!60] at (3.5,-1.3*\i-0.22) {+12};
+  \node[anchor=west, font=\tiny, text=black!60] at (3.5,-1.3*\i-0.67) {+8};
+}
+\draw[ptr] (6.0,-6.5) node[anchor=west, text=black!70] {\texttt{sp} bij stap 28} -- (3.5,-6.5);
+\end{tikzpicture}
+\par\smallskip{\small De stapel nadat \code{fact(0)} zijn registers heeft bewaard (stap 28), getekend op basis van het spoor: vijf
+16-byte frames, elk met de bewaarde \code{ra} op offset 12 en de bewaarde \code{s0} op offset 8 (de overige 8 bytes
+ongebruikt). Elke \code{fact(n)} bewaarde de \code{n} van zijn aanroeper, die hij bij de terugweg herstelt.}
+\end{omfigure}
+
+De \omterm{def:b2:assembly-and-calling-convention:convention}{aanroepconventie} is een belofte die elke functie aan zijn aanroepers doet; wie haar breekt, breekt code ver weg in het programma. Hier gebruikt een hulpfunctie
+\code{s0} zonder het te bewaren:
+
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/clobber_bug.S}{5}{31}{Een aangeroepen functie die
+\code{s0} overschrijft}\label{lst:b2:assembly-and-calling-convention:clobber}
+
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/clobber_bug.txt}{61 in plaats van
+130.}\label{out:b2:assembly-and-calling-convention:clobber}
+
+\code{fine} zet \code{s0} bij elke aanroep op 21, waardoor het lopend totaal van de aanroeper opnieuw begint bij 21: $21 + 0$, daarna $21 +
+40 = 61$. Geen van beide functies is op zichzelf verkeerd voor zijn eigen doel; de bug is het gebroken contract, en dat is de reden waarom
+het zo moeilijk te vinden is in een groot programma. \code{fine} zou \code{t0} moeten gebruiken, dat het vrij mag wijzigen.
+
+Deze \code{main} gebruikt, net als de korte voorbeelden ervoor, \code{s0}, \code{s1} en \code{s2} zonder ze te bewaren,
+wat de conventie een aangeroepen functie verbiedt. Hier is het alleen onschadelijk, omdat \code{rv} \code{main} start met
+\code{ra} op zijn uitgangsadres: na het terugkeren van \code{main} draait niets meer, dus niets heeft die registers nodig. Een
+\code{main} die door echte opstartcode wordt aangeroepen, is een aangeroepen functie als elke andere en moet de \code{s}-registers die hij gebruikt bewaren, zoals
+\code{count.S} dat in het probleem doet.
+
+\section{Lezen van de uitvoer van een compiler}\label{sec:b2:assembly-and-calling-convention:compiler}
+
+Een compiler doet hetzelfde werk. \code{gcc -O1 -S} schrijft de assemblercode van een C-bestand voor de machine in kwestie, hier
+x86-64, een oudere en grotere ISA met 16 registers, instructies met twee operanden en geheugenoperanden binnen rekenkundige bewerkingen.
+
+\omoutput[3-21]{code/bachelor-2/10-assembly-and-calling-convention/outputs/compiled.txt}{\code{sum(a, n)} gecompileerd
+door gcc voor x86-64, directives verwijderd (\code{compiled.sh}).}\label{out:b2:assembly-and-calling-convention:gcc-sum}
+
+% ledger: b2:x86-64-args
+De ideeën zijn hetzelfde. De \omterm{def:b2:assembly-and-calling-convention:convention}{aanroepconventie} van x86-64 geeft de eerste argumenten van het type geheel getal door in \code{rdi}, \code{rsi},
+\code{rdx}, \code{rcx}, \code{r8}, \code{r9} en de teruggegeven waarde komt in \code{rax} (\code{eax} is de lage helft ervan): hier \code{a} in
+\code{rdi}, \code{n} in \code{esi}. De lus loopt met een pointer, net als \cref{lst:b2:assembly-and-calling-convention:array},
+met de eindpointer één keer berekend (\code{leaq}) en de test onderaan; het geval $n \le 0$ wordt afgehandeld door een
+tak om de lus heen. De eerste instructie, \code{endbr64}, markeert alleen een geldig doel voor indirecte sprongen, een
+beveiliging van recente x86-64-processors. En de \code{switch} met vijf gevallen werd een \omterm{def:b2:assembly-and-calling-convention:jump-table}{sprongtabel}:
+
+\omoutput[22-36]{code/bachelor-2/10-assembly-and-calling-convention/outputs/compiled.txt}{\code{fine_per_day}: één
+ongetekende vergelijking (\code{ja}), daarna een indirecte sprong via \code{.L9}.}\label{out:b2:assembly-and-calling-convention:gcc-switch}
+
+\begin{inpractice}[Assemblercode lezen]
+Lees de uitvoer van de compiler om na te gaan wat de optimalisator heeft gedaan, niet om hem te schrijven: compileer met \code{-O1} of \code{-O2} en
+\code{-S}, of gebruik \code{objdump -d} op een objectbestand. Zoek eerst de argumenten in hun registers, dan de lus
+(een terugwaartse tak), dan de schrijfbewerkingen. Wanneer een programma crasht onder een debugger, zijn de disassemblage en de registers
+de grondwaarheid; de \omterm{def:b2:assembly-and-calling-convention:convention}{aanroepconventie} laat zien welke waarden de aanroeper nog kan vertrouwen.
+\end{inpractice}
+
+\section{Oefeningen}\label{sec:b2:assembly-and-calling-convention:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:assembly-and-calling-convention:1}
+Voorspel, in decimaal, de waarden van \code{a1} tot en met \code{a5} na deze instructies, en controleer dat daarna
+met de registerdump in de uitwerking.
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/exo_regs.S}{3}{10}{Verschuivingen, vergelijkingen en
+\code{xori}}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:assembly-and-calling-convention:2}
+Dit programma drukt 1 af. Leg uit waarom, met \cref{met:b2:assembly-and-calling-convention:compile-loop}, en herstel de
+tak.
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/exo_bge.S}{2}{11}{Een lus die één keer loopt}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:assembly-and-calling-convention:3}
+Schrijf \code{max(a0 = address, a1 = n)}, een \omterm{def:b2:assembly-and-calling-convention:prologue}{bladfunctie} die het grootste van $n \ge 1$ getekende woorden teruggeeft, en test die op
+de temperaturen $-12, 4, -3, 19, 7, -40$. Welke tak zou fout zijn voor ongetekende woorden?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:assembly-and-calling-convention:4}
+Codeer met de hand, in hexadecimaal, met de formaten van dit hoofdstuk: \code{addi a0, a0, -1}; \code{sw ra, 12(sp)};
+en \code{beq a0, zero, main} die 8 bytes na \code{main} staat. (\code{a0} is \code{x10}, \code{ra} \code{x1},
+\code{sp} \code{x2}; de \omterm{def:b2:assembly-and-calling-convention:format}{opcodes} zijn \code{0010011}, \code{0100011} en \code{1100011}; \code{funct3} is 0, 2 en 0.)
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:5}
+Decodeer met de hand de vijf woorden \code{00b50633}, \code{00452283}, \code{fe0518e3}, \code{00c000ef} en
+\code{0005a503}, alsof ze op adres \code{0x00010000} begonnen. Geef voor de tak en de sprong het doel.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:6}
+Dit programma eindigt nooit; \code{rv} stopt het bij de stapgrens. Leg uit, door \code{ra} te volgen, waar elke \code{ret}
+naartoe gaat, en herstel \code{double_plus_two}.
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/exo_ra.S}{3}{19}{Een \omterm{def:b2:assembly-and-calling-convention:prologue}{niet-bladfunctie}}
+\omoutput[2]{code/bachelor-2/10-assembly-and-calling-convention/outputs/exo_ra.txt}{De stapgrens.}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:7}
+Schrijf \code{strcmp(a0, a1)} volgens de \omterm{def:b2:assembly-and-calling-convention:convention}{aanroepconventie}: negatief, nul of positief al naargelang de eerste string kleiner, gelijk of
+groter is, waarbij bytes als ongetekend worden vergeleken. Test het met \code{Mill Lane} tegen \code{Mill Row}, een string tegen zichzelf,
+en \code{Mill} tegen \code{Mill Lane}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:8}
+(a) Toon aan dat het paar $(\mathit{hi}, \mathit{lo})$ van \cref{prop:b2:assembly-and-calling-convention:li} het enige is
+met $\mathit{lo} \in [-2048, 2047]$ en $\mathit{hi} \in [0, 2^{20})$. (b) Voor welke constanten heeft \code{li}
+slechts één instructie nodig, \code{addi} of \code{lui}? (c) Bereken $\mathit{hi}$ voor \code{0x7ffff800} en controleer,
+modulo $2^{32}$, dat het paar nog steeds werkt.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:assembly-and-calling-convention:9}
+Stel met de hand \code{int fine(const struct loan *l)} samen, waarbij \code{struct loan { int days; short rate; char lost; }},
+die 2000 teruggeeft als \code{lost} waar is, anders $(\mathit{days} - 21) \cdot \mathit{rate}$ als dat positief is, anders 0. Geef
+eerst de offsets en de grootte van de structuur.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:assembly-and-calling-convention:10}
+Schrijf een recursieve functie voor binair zoeken \code{find(a0 = array, a1 = lo, a2 = hi, a3 = key)} die de index van
+\code{key} in het gesorteerde bereik \code{a[lo..hi)} teruggeeft, of $-1$, volgens de \omterm{def:b2:assembly-and-calling-convention:convention}{aanroepconventie}, en test haar met de zeven gesorteerde paginaantallen
+voor sleutels die aanwezig zijn, afwezig zijn, kleiner zijn dan alle andere en groter dan alle andere. Welke registers moet zij bewaren, en waarom zijn haar
+recursieve aanroepen eigenlijk \omterm{def:b2:functional-programming:tail}{staartaanroepen} in vermomming?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:assembly-and-calling-convention:11}
+Een naïeve recursieve \code{fib(n)} bewaart \code{ra}, \code{s0} en \code{s1} in een frame van 16 bytes en keert meteen terug,
+zonder frame, voor $n < 2$. (a) Bewijs dat hij $C(n) = 2F_{n+1} - 1$ aanroepen doet, waarbij $F$ de Fibonaccireeks is.
+(b) Wat is de diepste stapel, in frames en in bytes? (c) De test van de oplossing telt de uitgevoerde \code{jal} en
+\code{jalr}: welk aantal moet hij verwachten?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:assembly-and-calling-convention:12}
+Stel \code{switch (shelf) { case 3: 'A'; case 4: case 5: 'B'; case 7: 'D'; default: '?' }} samen met een \omterm{def:b2:assembly-and-calling-convention:jump-table}{sprongtabel}.
+Gebruik één ongetekende vergelijking voor de grenscontrole, en leg uit waarom die ook waarden onder 3 en negatieve waarden afwijst.
+\end{exercise}
+
+\section{Probleem: Het controlecijfer van de bibliotheek met de hand compileren}\label{sec:b2:assembly-and-calling-convention:problem}
+
+\begin{problem}[{Weekendprobleem --- Het controlecijfer van de bibliotheek met de hand compileren}]\label{pb:b2:assembly-and-calling-convention:1}
+De boekcodes van de bibliotheek eindigen op een controlecijfer dat uit de andere cijfers wordt berekend, zodat een verkeerd
+getypt cijfer aan de balie wordt opgemerkt. Dit probleem compileert de functie met de hand, roept een hulpfunctie volgens de \omterm{def:b2:assembly-and-calling-convention:convention}{aanroepconventie} aan en bewijst precies hoeveel
+instructies de functie uitvoert.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel I --- De C-functie.}\par\nopagebreak
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/check_digit.c}{4}{18}{Het controlecijfer in C}
+\begin{enumerate}[beginpenalty=10000]
+\item Bereken met de hand het controlecijfer van 4006 en vergelijk het met de uitvoer in de oplossing.
+\item Waarom een \code{do}--\code{while} in plaats van een \code{while}? Wat zou \code{check_digit(0)} teruggeven?
+\item Toon aan dat het veranderen van één cijfer van een code altijd het controlecijfer verandert. (Beschouw de gewichten 1 en 3
+modulo 10.)
+\item Het verwisselen van twee aangrenzende cijfers $x$ en $y$ verandert de gewogen som met $\pm 2(x - y)$. Wanneer blijft de verwisseling
+onopgemerkt?
+\item Welke waarden moeten de aanroep van \code{weigh} overleven? Welke mogen verloren gaan?
+\item Hoe groot is een code die in een 32-bits ongetekend woord past, in cijfers?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel II --- Met de hand gecompileerd.}\par\nopagebreak
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/count.S}{5}{22}{De proloog en de lus}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Welke registers bevatten \code{code}, \code{i} en \code{sum}, en waarom \code{s}-registers?
+\item Het frame is 16 bytes voor vier bewaarde registers. Schrijf de \omterm{def:b2:assembly-and-calling-convention:prologue}{epiloog} en controleer die tegen \code{count.S}.
+\item Welke instructies berekenen \code{code} modulo 10 en \code{code / 10}? Waarom de ongetekende vormen?
+\item Waar staat de test van de lus, en welke methode uit dit hoofdstuk is toegepast?
+\item Herschrijf de lus zodat \code{sum} in \code{a2} wordt bijgehouden in plaats van in \code{s2}. Wat breekt er?
+\item De slotexpressie gebruikt \code{remu} twee keer. Kan de eerste worden vermeden?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel III --- Een hulpfunctie volgens de aanroepconventie.}\par\nopagebreak
+\omcode{code/bachelor-2/10-assembly-and-calling-convention/listings/count.S}{40}{46}{\code{weigh}, een \omterm{def:b2:assembly-and-calling-convention:prologue}{bladfunctie}}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Waarom heeft \code{weigh} helemaal geen proloog nodig?
+\item \code{weigh} berekent het gewicht zonder vertakking. Bewijs dat \code{3 - 2 * (i & 1)} voor even $i$ de waarde 3 heeft en
+voor oneven $i$ de waarde 1.
+\item \code{weigh} wijzigt \code{t0} en \code{t1}. Is dat toegestaan? Welke aanroeper zou daardoor breken, en hoe wordt
+de fout van die aanroeper vermeden?
+\item Integreer \code{weigh} in de lus. Hoeveel instructies per cijfer worden zo bespaard?
+\item Een echte assembler genereert \code{call} als twee instructies, \code{auipc} en \code{jalr}, voor een doel dat ver weg kan liggen.
+Hoe zou dat het aantal instructies veranderen?
+\item De test van het hoofdstuk draait ook de codes 12, 123456789 en 100000000. Voorspel hun aantal instructies.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Deel IV --- Elke instructie geteld.}\par\nopagebreak
+\omoutput{code/bachelor-2/10-assembly-and-calling-convention/outputs/run_count.txt}{\code{rv --stats} op codes van
+1, 4 en 9 cijfers.}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Tel de instructies die per cijfer worden uitgevoerd, van \code{digit:} tot en met \code{bnez}, inclusief \code{weigh}.
+\item Tel de instructies die eenmaal worden uitgevoerd, voor en na de lus.
+\item Bewijs dat een code van $n$ cijfers precies $an + b$ instructies uitvoert, en geef $a$ en $b$.
+\item Controleer de formule aan de hand van de drie aantallen uit de uitvoer.
+\item Waarom hangt het aantal alleen van $n$ af en niet van de cijfers zelf?
+\item Formuleer het resultaat van het probleem.
+\end{enumerate}
+\end{problem}

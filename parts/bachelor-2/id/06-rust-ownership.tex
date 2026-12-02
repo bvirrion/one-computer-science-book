@@ -1,0 +1,518 @@
+% Book 4, Year 2, chapter 6 -- Rust: ownership and borrowing.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 6.
+\chapter{Rust: Kepemilikan dan Peminjaman}\label{ch:b2:rust-ownership}
+
+Kesalahan yang paling sering muncul tahun lalu, dalam lima baris C: sebuah blok dibebaskan melalui satu pointer dan dibaca melalui pointer lain.
+Kompilator menerima kode itu; hanya sanitizer, saat program dijalankan, pada masukan yang mencapai baris tersebut, yang mendeteksinya.
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/use_after_free.c}{9}{13}{Dibebaskan melalui satu pointer, dibaca melalui
+pointer lain}\label{lst:b2:rust-ownership:uaf-c}
+
+\omoutput[1-5,7-7]{code/bachelor-2/06-rust-ownership/outputs/run_use_after_free.txt}{Sebuah use after free, ditemukan oleh
+sanitizer saat program berjalan.}\label{out:b2:rust-ownership:uaf-c}
+
+Program yang sama dalam Rust, bahasa yang dipakai pada bagian buku ini:
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/use_after_free.rs}{3}{8}{Program yang sama dalam
+Rust}\label{lst:b2:rust-ownership:uaf-rs}
+
+\omoutput[1-12,22-22]{code/bachelor-2/06-rust-ownership/outputs/use_after_free.txt}{Ditolak oleh kompilator: tidak ada
+program yang dihasilkan.}\label{out:b2:rust-ownership:uaf-rs}
+
+Kompilator menemukan, tanpa menjalankan apa pun, bahwa string dibebaskan padahal sebuah referensi ke string itu masih
+akan dipakai, dan ia menyebut ketiga baris yang terlibat. Ia melakukannya dengan menerapkan beberapa aturan tentang siapa \omterm{def:b2:rust-ownership:ownership}{pemilik} setiap nilai dan
+siapa yang boleh memakainya dan kapan. Bab ini memaparkan aturan-aturan itu; semuanya melarang use after free, double free, dan
+data race, seperti ditunjukkan \cref{ch:b2:threads-and-synchronisation}, dalam setiap program yang berhasil dikompilasi.
+
+\begin{recall}
+Buku~3: sebuah blok di heap diperoleh dengan \code{malloc} dan dikembalikan dengan \code{free}; memakainya sesudah itu
+(use after free) atau membebaskannya dua kali (double free) adalah undefined behaviour, yang dideteksi address sanitizer pada
+saat program berjalan. Lihat \cref{ch:b2:cpp-classes-raii,ch:b2:cpp-copy-move}: di C++, objek yang memiliki sumber daya membebaskannya di dalam
+\omterm{def:b2:cpp-classes-raii:constructor}{destruktornya} (RAII), dan \omterm{def:b2:rust-ownership:move}{move} memindahkan sumber daya itu, meninggalkan sumber yang kosong tetapi masih dapat dipakai.
+\end{recall}
+
+\section{Rust dalam beberapa halaman}\label{sec:b2:rust-ownership:basics}
+
+Rust adalah bahasa terkompilasi, seperti C dan C++: \code{rustc file.rs} menghasilkan berkas executable, tanpa garbage collector
+dan tanpa sistem run-time melebihi milik C. Sintaksisnya akan terasa familier.
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/hello.rs}{2}{19}{Binding, tipe, fungsi, sebuah perulangan, dan sebuah
+vektor}\label{lst:b2:rust-ownership:hello}
+
+\omoutput{code/bachelor-2/06-rust-ownership/outputs/hello.txt}{Denda dari empat pinjaman, dan integer overflow yang dibuat
+terlihat.}\label{out:b2:rust-ownership:hello}
+
+Beberapa hal berbeda dengan C. \code{let} memperkenalkan sebuah \emph{binding}, yang bersifat immutable kecuali dideklarasikan dengan \code{mut}. Tipe
+ditulis setelah nama (\code{total: u32}) dan disimpulkan jika memungkinkan: \code{u8} sampai \code{u64} dan \code{i8} sampai
+\code{i64} adalah integer dengan ukurannya dalam bit, \code{usize} ukuran pointer, \code{f64} setara dengan
+\code{double}. Tidak ada konversi implisit antar tipe numerik; \code{as} melakukan konversi. Sebuah blok adalah ekspresi
+yang nilainya adalah ekspresi terakhirnya, ditulis tanpa titik koma, begitulah \code{fine_cents} mengembalikan nilai. Overflow
+aritmetika menghentikan program dalam build debug; \code{checked_add} mengembalikan \code{None} alih-alih
+meluap, dan \code{wrapping_add} membungkus modulo $2^8$ dengan sengaja. \code{println!} adalah sebuah \emph{macro}, itulah sebabnya ada
+tanda \code{!}, yang \code{{}}-nya diganti dengan argumen atau variabel yang disebut di dalamnya. Tes berada dalam sebuah
+\emph{crate}, unit kompilasi Rust, dikelola oleh alat \code{cargo}; tes bab ini membentuk crate
+\code{tests/ownership}. Rust 2021 adalah edisi bahasa yang dipakai sepanjang buku ini, yang hadir bersama Rust
+1.56 pada Oktober 2021.
+% ledger: b2:rust-2021
+
+\section{Kepemilikan}\label{sec:b2:rust-ownership:ownership}
+
+\begin{definition}[Pemilik, kepemilikan]\label{def:b2:rust-ownership:ownership}
+Dalam Rust, setiap nilai memiliki tepat satu \emph{pemilik}\index{pemilik (Rust)}, yaitu variabel (atau field, atau elemen dari
+sebuah koleksi) yang menyimpannya. Saat pemilik keluar dari scope, nilai itu \omterm{def:b2:rust-ownership:drop}{di-drop}. Yang disebut
+\emph{kepemilikan}\index{kepemilikan} adalah relasi tersebut, beserta aturan bahwa relasi itu unik pada setiap saat.
+\end{definition}
+
+\begin{definition}[Pelepasan]\label{def:b2:rust-ownership:drop}
+Men-\emph{drop}\index{drop (Rust)} sebuah nilai berarti menjalankan kode pembersihannya, implementasi \code{Drop}-nya bila ada,
+lalu men-drop field-nya, dan akhirnya membebaskan memorinya. Kompilator menyisipkan pemanggilan drop di akhir scope \omterm{def:b2:rust-ownership:ownership}{pemilik},
+dalam urutan kebalikan deklarasi; \code{drop(x)} men-drop \code{x} lebih awal.
+\end{definition}
+
+Sebuah \code{String} berisi tiga word di stack, yaitu pointer, panjang, dan kapasitas, serta buffer di heap yang
+dimilikinya. Penugasan string itu ke variabel lain tidak menyalin buffer-nya.
+
+\begin{definition}[Perpindahan]\label{def:b2:rust-ownership:move}
+Sebuah \emph{move}\index{move (Rust)} memindahkan \omterm{def:b2:rust-ownership:ownership}{kepemilikan} sebuah nilai: penugasan \code{let b = a;}, pengiriman
+\code{a} sebagai argumen secara by value, atau pengembaliannya dari fungsi, menyalin byte dari bagian stack \code{a} ke
+tujuan, yang menjadi \omterm{def:b2:rust-ownership:ownership}{pemilik}. Sumbernya kemudian \emph{dipindahkan dari}: kompilator menolak setiap pemakaian berikutnya terhadapnya,
+dan tidak \omterm{def:b2:rust-ownership:drop}{men-drop-nya}.
+\end{definition}
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/move_string.rs}{2}{19}{Sebuah \omterm{def:b2:rust-ownership:move}{move}, sebuah salinan, dan sebuah
+clone}\label{lst:b2:rust-ownership:move}
+
+\omoutput{code/bachelor-2/06-rust-ownership/outputs/move_string.txt}{Setelah \code{clone}, ada dua
+buffer.}\label{out:b2:rust-ownership:move}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize]
+\begin{scope}
+\node[font=\footnotesize\bfseries, anchor=west] at (-0.2,1.5) {sebelum \texttt{let b = a;}};
+\node[cell, minimum width=12mm] (ap) at (0.8,0.6) {ptr};
+\node[cell, minimum width=12mm, below=0mm of ap] (al) {len 11};
+\node[cell, minimum width=12mm, below=0mm of al] (ac) {cap 11};
+\node[left=1mm of al, font=\scriptsize\ttfamily] {a};
+\node[cell, minimum width=30mm, fill=omDef!10, font=\scriptsize\ttfamily] (buf) at (3.6,-2.0) {Quay Street};
+\draw[ptr] (ap.east) to[out=0, in=90] (buf.north);
+\node[font=\scriptsize, text=black!60] at (0.8,-2.0) {tumpukan};
+\node[font=\scriptsize, text=black!60] at (3.6,-2.65) {heap};
+\end{scope}
+\begin{scope}[xshift=7.0cm]
+\node[font=\footnotesize\bfseries, anchor=west] at (-0.2,1.5) {sesudah};
+\node[cell, minimum width=12mm, fill=black!8, text=black!45] (ap) at (0.8,0.6) {ptr};
+\node[cell, minimum width=12mm, fill=black!8, text=black!45, below=0mm of ap] (al) {len 11};
+\node[cell, minimum width=12mm, fill=black!8, text=black!45, below=0mm of al] (ac) {cap 11};
+\node[left=1mm of al, font=\scriptsize\ttfamily, text=black!45] {a};
+\node[cell, minimum width=12mm] (bp) at (3.0,0.6) {ptr};
+\node[cell, minimum width=12mm, below=0mm of bp] (bl) {len 11};
+\node[cell, minimum width=12mm, below=0mm of bl] (bc) {cap 11};
+\node[left=1mm of bl, font=\scriptsize\ttfamily] {b};
+\node[cell, minimum width=30mm, fill=omDef!10, font=\scriptsize\ttfamily] (buf) at (5.0,-2.0) {Quay Street};
+\draw[ptr] (bp.east) to[out=0, in=90] (buf.north);
+\node[align=center, font=\scriptsize, text=black!60] at (0.8,-2.1) {dipindahkan dari: tidak dapat dipakai,\\ tidak di-drop};
+\end{scope}
+\end{tikzpicture}
+\par\smallskip{\small Sebuah \omterm{def:b2:rust-ownership:move}{move} pada \code{String}. Tiga word milik \code{a} disalin ke \code{b}; buffer
+tetap di tempatnya, dengan satu \omterm{def:b2:rust-ownership:ownership}{pemilik}, \code{b}. Kompilator melarang pemakaian apa pun atas \code{a} sesudahnya dan hanya \omterm{def:b2:rust-ownership:drop}{men-drop}
+\code{b}, sehingga buffer dibebaskan tepat sekali. Di C++, \omterm{def:b2:rust-ownership:move}{move} juga akan mengosongkan \code{a}, dan menjalankan
+\omterm{def:b2:cpp-classes-raii:constructor}{destruktornya} kemudian; di Rust tidak ada yang dijalankan sama sekali pada \code{a}.}
+\end{omfigure}
+
+\omoutput[2-10,20-20]{code/bachelor-2/06-rust-ownership/outputs/use_after_move.txt}{Memakai \code{a} setelah
+\code{let b = a;} ditolak.}\label{out:b2:rust-ownership:use-after-move}
+
+\begin{definition}[Tipe yang dapat disalin]\label{def:b2:rust-ownership:copy-type}
+Yang disebut \emph{tipe yang dapat disalin}\index{tipe yang dapat disalin (Rust)} adalah tipe yang nilainya digandakan dengan menyalin byte-nya, tanpa
+sumber daya yang perlu dibebaskan, dan yang mengimplementasikan trait \code{Copy}: integer, \code{f64}, \code{bool}, \code{char},
+referensi bersama, serta tuple dan array dari tipe yang dapat disalin. Pada tipe yang dapat disalin, penugasan dan pengiriman by value menyalin nilainya, dan
+sumbernya tetap dapat dipakai. Tipe yang memiliki sumber daya, seperti \code{String} atau \code{Vec}, tidak dapat menjadi \code{Copy}.
+\end{definition}
+
+Salinan yang disengaja dari \code{String} adalah \code{clone}: buffer baru dengan byte yang sama. Clone terlihat jelas dalam
+kode, dan itulah intinya: salinan C++ berjalan diam-diam pada inisialisasi atau penugasan (\omterm{def:b2:cpp-copy-move:copy}{konstruktor salinan}, penugasan salinan), sedangkan clone di Rust
+harus ditulis.
+
+\section{Peminjaman}\label{sec:b2:rust-ownership:borrowing}
+
+Memindahkan setiap nilai ke setiap fungsi yang membacanya tidak praktis. Sebagai gantinya, sebuah fungsi dapat
+\emph{meminjam} nilai itu.
+
+\begin{definition}[Peminjaman]\label{def:b2:rust-ownership:borrow}
+Yang disebut \emph{peminjaman}\index{peminjaman (Rust)} adalah referensi ke nilai yang tidak mengambil \omterm{def:b2:rust-ownership:ownership}{kepemilikannya}. Sebuah \emph{peminjaman
+bersama} \code{&x}, bertipe \code{&T}, memungkinkan pembacaan nilai; sebuah \emph{peminjaman yang dapat diubah}, atau \emph{peminjaman eksklusif},
+\code{&mut x}, bertipe \code{&mut T}, memungkinkan pengubahan nilai itu. \emph{Aturan peminjaman}: pada setiap titik program, sebuah
+nilai memiliki sejumlah peminjaman bersama yang sedang dipakai, atau tepat satu peminjaman eksklusif yang sedang dipakai, tetapi tidak keduanya; dan tidak ada
+peminjaman yang dipakai sesudah nilai itu dipindahkan atau \omterm{def:b2:rust-ownership:drop}{di-drop}.
+\end{definition}
+
+Sebuah \omterm{def:b2:rust-ownership:borrow}{peminjaman} \emph{sedang dipakai} sejak dibuat sampai pemakaian terakhirnya, bukan sampai ujung bloknya: kompilator mengikuti
+jalur program, baris demi baris.
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/borrow_rules.rs}{2}{23}{\omterm{def:b2:rust-ownership:borrow}{Peminjaman} bersama untuk membaca, satu \omterm{def:b2:rust-ownership:borrow}{peminjaman} eksklusif untuk
+mengubah}\label{lst:b2:rust-ownership:borrow-rules}
+
+\omoutput{code/bachelor-2/06-rust-ownership/outputs/borrow_rules.txt}{Setiap \omterm{def:b2:rust-ownership:borrow}{peminjaman} berakhir sebelum \omterm{def:b2:rust-ownership:borrow}{peminjaman} eksklusif berikutnya
+dimulai.}\label{out:b2:rust-ownership:borrow-rules}
+
+\omoutput[2-10]{code/bachelor-2/06-rust-ownership/outputs/two_mut.txt}{Dua \omterm{def:b2:rust-ownership:borrow}{peminjaman} eksklusif yang dipakai sekaligus: ditolak
+(program ini adalah \code{two_mut.rs}).}\label{out:b2:rust-ownership:two-mut}
+
+\begin{definition}[Pemeriksa peminjaman]\label{def:b2:rust-ownership:checker}
+Yang disebut \emph{pemeriksa peminjaman}\index{pemeriksa peminjaman} adalah bagian dari kompilator Rust yang memeriksa, untuk setiap fungsi,
+bahwa setiap nilai hanya dipakai selama dimiliki dan tidak dipindahkan, dan bahwa aturan \omterm{def:b2:rust-ownership:borrow}{peminjaman} berlaku pada setiap titik, dengan memakai
+tipe parameter dan hasil fungsi itu, dan bukan badan fungsi-fungsi yang dipanggilnya.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, v/.style={draw, rounded corners=3pt, fill=omDef!12, minimum width=18mm, minimum height=7mm},
+    r/.style={draw, rounded corners=2pt, fill=black!4, minimum width=12mm, minimum height=5mm}]
+\node[font=\footnotesize\bfseries] at (1.3,1.9) {diizinkan};
+\node[v] (s) at (0,0) {\texttt{street}};
+\node[r] (r1) at (2.6,0.9) {\texttt{\&street}};
+\node[r] (r2) at (2.6,0) {\texttt{\&street}};
+\node[r] (r3) at (2.6,-0.9) {\texttt{\&street}};
+\foreach \r in {r1,r2,r3} \draw[ptr] (\r.west) -- (s.east);
+\node[align=center, text=black!60] at (1.3,-1.7) {berapa pun jumlah pembaca};
+\begin{scope}[xshift=4.9cm]
+\node[font=\footnotesize\bfseries] at (1.3,1.9) {diizinkan};
+\node[v] (s) at (0,0) {\texttt{street}};
+\node[r, fill=omThm!12] (m) at (2.6,0) {\texttt{\&mut street}};
+\draw[ptr, thick] (m.west) -- (s.east);
+\node[align=center, text=black!60] at (1.3,-1.7) {satu penulis, sendirian};
+\end{scope}
+\begin{scope}[xshift=9.8cm]
+\node[font=\footnotesize\bfseries] at (1.3,1.9) {ditolak};
+\node[v] (s) at (0,0) {\texttt{street}};
+\node[r, fill=omThm!12] (m) at (2.6,0.5) {\texttt{\&mut street}};
+\node[r] (r) at (2.6,-0.5) {\texttt{\&street}};
+\draw[ptr, thick] (m.west) -- (s.east);
+\draw[ptr] (r.west) -- (s.east);
+\draw[red!70!black, very thick] (0.9,-0.95) -- (3.6,0.95) (0.9,0.95) -- (3.6,-0.95);
+\node[align=center, text=black!60] at (1.3,-1.7) {satu penulis dan siapa pun lainnya};
+\end{scope}
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b2:rust-ownership:borrow}{Aturan peminjaman}, untuk \omterm{def:b2:rust-ownership:borrow}{peminjaman} yang sedang dipakai pada satu titik program. Dua penulis, seperti
+penulis dan pembaca, ditolak: \cref{out:b2:rust-ownership:two-mut}.}
+\end{omfigure}
+
+Aturan inilah yang membuat use after free pada contoh pembuka mustahil terjadi: \omterm{def:b2:rust-ownership:drop}{men-drop} \code{name} perlu memindahkannya, dan pemindahan
+adalah pemakaian yang tidak cocok dengan \omterm{def:b2:rust-ownership:borrow}{peminjaman} apa pun yang sedang dipakai, dan \code{shown} masih dipakai hingga \code{println!}. Aturan ini juga mencegah
+seluruh keluarga galat yang tidak berkaitan dengan pembebasan memori.
+
+% ledger: b2:rustbelt-2018
+\begin{proposition}[Aliasing mencegah mutasi]\label{prop:b2:rust-ownership:no-race}
+Dalam program yang diterima \omterm{def:b2:rust-ownership:checker}{pemeriksa peminjaman}, tanpa kode \code{unsafe}, jika pada suatu titik sebuah nilai diubah melalui
+sebuah jalur (\omterm{def:b2:rust-ownership:ownership}{pemiliknya}, atau \omterm{def:b2:rust-ownership:borrow}{peminjaman} eksklusif), maka tidak ada jalur lain ke nilai itu yang sedang dipakai pada titik tersebut. Secara khusus,
+di luar tipe yang dibangun untuk mutasi bersama (\code{Cell}, atomik, \code{Mutex}, semuanya dibangun di atas \code{UnsafeCell};
+lihat \cref{ch:b2:threads-and-synchronisation}), dua akses ke satu nilai, salah satunya penulisan, tidak akan pernah
+dipakai pada saat yang sama: dalam satu thread, nilai tidak berubah di balik pembaca; lintas thread, tidak ada data race. Tipe-tipe tersebut
+mengubah nilai melalui referensi bersama, namun tetap mencegah data race.
+\end{proposition}
+
+\begin{proof}
+Penulisan dilakukan lewat \omterm{def:b2:rust-ownership:ownership}{pemilik}, yang mensyaratkan tidak ada \omterm{def:b2:rust-ownership:borrow}{peminjaman} yang sedang dipakai, atau lewat \omterm{def:b2:rust-ownership:borrow}{peminjaman} eksklusif, yang menurut
+aturan \omterm{def:b2:rust-ownership:borrow}{peminjaman} adalah satu-satunya \omterm{def:b2:rust-ownership:borrow}{peminjaman} yang sedang dipakai; dan selama \omterm{def:b2:rust-ownership:borrow}{peminjaman} eksklusif sedang dipakai, \omterm{def:b2:rust-ownership:ownership}{pemilik} itu sendiri tidak boleh dipakai,
+karena memakainya akan mengakhiri atau bertentangan dengan \omterm{def:b2:rust-ownership:borrow}{peminjaman} itu. Akses kedua yang sedang dipakai pada titik yang sama akan menjadi
+\omterm{def:b2:rust-ownership:borrow}{peminjaman} kedua, atau pemakaian \omterm{def:b2:rust-ownership:ownership}{pemilik}, yang melanggar aturan itu. Thread hanya menerima nilai lewat pemindahan atau \omterm{def:b2:rust-ownership:borrow}{peminjaman}, sehingga
+penghitungan yang sama berlaku lintas thread. Argumen ini mengandaikan bahwa kompilator menerapkan aturan dengan benar pada seluruh
+bahasa dan bahwa kode pustaka yang ditulis dengan \code{unsafe} mematuhinya. Bahwa aturan-aturan itu memang membuat bahasa
+aman telah dibuktikan secara formal untuk himpunan bagian Rust yang realistis pada 2018, dalam bukti yang diperiksa mesin dan juga mencakup
+beberapa tipe pustaka; kita terima begitu saja.
+\end{proof}
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/race.rs}{6}{11}{Dua thread yang menambah satu
+penghitung}\label{lst:b2:rust-ownership:race}
+
+\omoutput[2-16]{code/bachelor-2/06-rust-ownership/outputs/race.txt}{Data race itu ditolak seperti setiap \omterm{def:b2:rust-ownership:borrow}{peminjaman}
+eksklusif kedua.}\label{out:b2:rust-ownership:race}
+
+Setiap closure, \code{|| count += 1}, mengubah \code{count}, sehingga memegang \omterm{def:b2:rust-ownership:borrow}{peminjaman} eksklusif atasnya; kedua thread dapat
+berjalan pada saat yang sama, sehingga kedua \omterm{def:b2:rust-ownership:borrow}{peminjaman} dipakai sekaligus. \cref{ch:b2:threads-and-synchronisation} memperlihatkan tipe-tipe
+yang membuat penghitung semacam itu mungkin: integer atomik dan mutex.
+
+\begin{method}[Memperbaiki kesalahan peminjaman]\label{met:b2:rust-ownership:fix-borrow}
+Ketika \omterm{def:b2:rust-ownership:checker}{pemeriksa peminjaman} menolak sebuah program, baca tiga tempat yang disebut pesannya: di mana \omterm{def:b2:rust-ownership:borrow}{peminjaman} dimulai,
+penggunaan yang bertentangan, dan di mana \omterm{def:b2:rust-ownership:borrow}{peminjaman} itu dipakai nanti. Lalu, sesuai urutan preferensi:
+\begin{enumerate}
+\item \emph{persingkat} \omterm{def:b2:rust-ownership:borrow}{peminjaman} pertama: selesaikan pemakaiannya sebelum penggunaan yang bertentangan, misalnya dengan menyalin keluar
+nilai kecil yang dibutuhkan (sebuah panjang, sebuah indeks);
+\item \emph{pisahkan} \omterm{def:b2:rust-ownership:borrow}{peminjaman}: pinjam dua bagian yang tidak tumpang tindih dari nilai itu, bukan seluruhnya, dua field, atau dua separuh
+dari \omterm{def:b2:rust-ownership:slice}{slice} dengan \code{split_at_mut};
+\item \emph{clone}, jika nilainya kecil atau salinan memang dibutuhkan, dan hitung biayanya;
+\item \emph{susun ulang}: ubah siapa yang menjadi \omterm{def:b2:rust-ownership:ownership}{pemilik} apa, misalnya kembalikan nilai milik sendiri alih-alih referensi, atau simpan
+indeks alih-alih referensi.
+\end{enumerate}
+\end{method}
+
+\section{Lifetime}\label{sec:b2:rust-ownership:lifetimes}
+
+\begin{definition}[Referensi menggantung]\label{def:b2:rust-ownership:dangling}
+Sebuah \emph{referensi menggantung}\index{referensi menggantung} adalah referensi yang dipakai setelah nilai yang dirujuknya \omterm{def:b2:rust-ownership:drop}{di-drop},
+atau dipindahkan: yang dalam C disebut dangling pointer, dan yang pada bacaan pembuka tadi disebut use after free.
+\end{definition}
+
+\begin{definition}[Masa hidup referensi]\label{def:b2:rust-ownership:lifetime}
+Yang disebut \emph{masa hidup referensi}\index{masa hidup (Rust)}, ditulis \code{'a}, adalah wilayah program tempat
+referensi itu boleh dipakai. Ia harus berada dalam lifetime objek yang dirujuk, yakni rentang dari pembuatannya
+sampai \omterm{def:b2:rust-ownership:drop}{di-drop} atau dipindahkan (lifetime objek dalam pengertian Buku~3). Fungsi yang hasilnya referensi menyebutkan, lewat
+parameter lifetime dalam tanda tangannya, argumen yang mungkin dipinjam hasilnya.
+\end{definition}
+
+Fungsi yang mengembalikan referensi harus meminjamnya dari salah satu argumennya: referensi ke variabel lokalnya sendiri
+akan menggantung begitu fungsi itu kembali.
+
+\omoutput[2-8,13-16]{code/bachelor-2/06-rust-ownership/outputs/dangling.txt}{Referensi yang dikembalikan tanpa apa pun untuk
+dipinjam dari (programnya \code{dangling.rs}).}\label{out:b2:rust-ownership:dangling}
+
+Ketika fungsi menerima dua referensi dan mengembalikan salah satunya, kompilator tidak dapat menebak yang mana; tanda tangan
+yang menyatakannya.
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/longest.rs}{2}{29}{Sebuah parameter lifetime, dan lifetime yang
+dihilangkan}\label{lst:b2:rust-ownership:longest}
+
+\omoutput{code/bachelor-2/06-rust-ownership/outputs/longest.txt}{Kedua pemakaian tetap berada dalam lifetime
+argumen masing-masing.}\label{out:b2:rust-ownership:longest}
+
+\code{fn longest<'a>(x: &'a str, y: &'a str) -> &'a str} dibaca: untuk suatu wilayah \code{'a} tempat kedua argumen
+valid, hasilnya valid dalam \code{'a}. Oleh karena itu pemanggil hanya boleh memakai hasilnya selama kedua argumen masih hidup.
+\code{first_letter} tidak memerlukan anotasi: menurut \emph{aturan elisi}, fungsi dengan tepat satu parameter referensi
+mengembalikan referensi yang dipinjam darinya, dan metode dengan \code{&self} mengembalikan satu yang dipinjam dari \code{self}. Pemanggil
+hanya memeriksa tanda tangan, tidak pernah badannya: \code{longest_scope.rs} menyimpan hasil \code{longest} setelah \code{b}
+\omterm{def:b2:rust-ownership:drop}{di-drop}, dan ditolak meskipun, dengan string ini, \code{longest} mengembalikan \code{a}.
+
+\omoutput[2-12]{code/bachelor-2/06-rust-ownership/outputs/longest_scope.txt}{Tanda tangan menjanjikan paling banyak
+lifetime yang lebih pendek.}\label{out:b2:rust-ownership:longest-scope}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize\ttfamily, x=1cm, y=0.5cm]
+\foreach \l/\t in {1/let a = String::from(\textquotedbl Orchard Way\textquotedbl);, 2/let result;, 3/\{, 4/{\ \ \ \ let b = String::from(\textquotedbl Mill Row\textquotedbl);},
+  5/{\ \ \ \ result = longest(\&a, \&b);}, 6/\}, 7/println!(\textquotedbl\{result\}\textquotedbl);}
+  \node[anchor=west] at (0,-\l) {\t};
+\draw[very thick, omDef] (6.4,-1) -- (6.4,-7.3);
+\node[above, font=\scriptsize\rmfamily, text=omDef] at (6.4,-0.9) {a};
+\draw[very thick, omMeth] (6.9,-4) -- (6.9,-6);
+\node[above, font=\scriptsize\rmfamily, text=omMeth] at (6.9,-3.9) {b};
+\draw[very thick, omThm] (7.4,-5) -- (7.4,-7.3);
+\node[above, font=\scriptsize\rmfamily, text=omThm] at (7.6,-4.9) {result};
+\draw[red!70!black, thick, dashed] (6.1,-6.3) -- (7.8,-6.3);
+\node[font=\scriptsize\rmfamily, text=red!70!black, anchor=west, align=left] at (8.0,-6.3) {b di-drop: hasil, yang mungkin meminjam dari b,\\ masih akan dipakai};
+\end{tikzpicture}
+\par\smallskip{\small Lifetime dari \code{longest_scope.rs}, sebagai batang vertikal di atas baris sumbernya. Hasil
+harus valid pada \code{println!}, baris 7, tetapi ia mungkin meminjam dari \code{b}, yang \omterm{def:b2:rust-ownership:drop}{di-drop} di akhir
+baris 6: tidak ada wilayah \code{'a} yang berada di dalam keduanya, dan programnya ditolak.}
+\end{omfigure}
+
+\section{Slice dan string}\label{sec:b2:rust-ownership:slices}
+
+\begin{definition}[Irisan, irisan string]\label{def:b2:rust-ownership:slice}
+Sebuah \emph{slice}\index{slice (Rust)} \code{&[T]} adalah tampilan pinjaman dari rangkaian nilai yang contiguous bertipe \code{T},
+di dalam array, vector, atau slice lain: sebuah pointer ke elemen pertamanya dan sejumlah elemen. Sebuah \emph{string
+slice} \code{&str} adalah tampilan pinjaman dari rangkaian byte yang valid UTF-8; sebuah \code{String} memiliki byte seperti itu dan dapat
+bertambah, sebuah \code{&str} hanya meminjamnya. \code{&v[i..j]} adalah slice dari elemen mulai dari \code{i} sampai, tetapi tidak
+termasuk \code{j}.
+\end{definition}
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/slices.rs}{2}{20}{\omterm{def:b2:rust-ownership:slice}{Slice} dari sebuah array, sebuah vector, dan sebuah
+string}\label{lst:b2:rust-ownership:slices}
+
+\omoutput{code/bachelor-2/06-rust-ownership/outputs/slices.txt}{Satu fungsi untuk setiap rangkaian contiguous dari
+\code{u32}.}\label{out:b2:rust-ownership:slices}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize]
+\foreach \v [count=\i from 0] in {65,133,412,98,251} {
+  \node[cell, minimum width=11mm, fill=omDef!10] (p\i) at (1.1*\i,0) {\v};
+  \node[below=0.5mm of p\i, text=black!60] {\i};
+}
+\node[left=2mm of p0, font=\scriptsize\ttfamily] {pages};
+\node[cell, minimum width=12mm] (sp) at (1.1,2.0) {ptr};
+\node[cell, minimum width=12mm, right=0mm of sp] (sl) {len 3};
+\node[left=1mm of sp, font=\scriptsize\ttfamily] {middle};
+\draw[ptr] (sp.south) -- (p1.north);
+\draw[decorate, decoration={brace, mirror, amplitude=4pt}] ($(p1.south west)+(0,-0.45)$) -- ($(p3.south east)+(0,-0.45)$)
+  node[midway, below=5pt, font=\scriptsize] {elemen dari \texttt{\&pages[1..4]}};
+\end{tikzpicture}
+\par\smallskip{\small \omterm{def:b2:rust-ownership:slice}{Slice} \code{middle} dari \cref{lst:b2:rust-ownership:slices}: dua word, sebuah pointer ke
+elemen 1 dan panjang 3, tanpa salinan elemen-elemennya. Selama masih dipakai, \code{pages} dipinjam: ia tidak dapat
+diubah atau \omterm{def:b2:rust-ownership:drop}{di-drop}.}
+\end{omfigure}
+
+Sebuah \code{&str} adalah \omterm{def:b2:rust-ownership:slice}{slice} dari byte, tetapi batasnya adalah indeks byte, dan UTF-8 mengodekan é dalam dua byte: pada
+string Café Lane, byte 3 dan 4 adalah satu karakter. \omterm{def:b2:rust-ownership:slice}{Slice} yang memotong karakter menjadi dua bukanlah
+string, dan operasi indeks menolaknya, pada run time ketika indeksnya baru diketahui saat itu.
+
+\omcode{code/bachelor-2/06-rust-ownership/listings/char_boundary.rs}{8}{10}{Indeks byte yang dihitung saat
+run time}\label{lst:b2:rust-ownership:char-boundary}
+
+\omoutput{code/bachelor-2/06-rust-ownership/outputs/char_boundary.txt}{Sebuah panic, bukan string yang rusak: program
+berhenti (baris pertamanya mencetak panic tanpa nomor thread, yang berbeda-beda dari satu
+kali jalan ke jalan lain).}\label{out:b2:rust-ownership:char-boundary}
+
+Sebuah panic, yang didefinisikan pada \cref{ch:b2:rust-enums-and-errors}, menghentikan program secara tertib: ia adalah bug yang dilaporkan,
+bukan memori yang rusak. Cara yang aman untuk memotong string, \code{s.get(0..n)}, yang mengembalikan \code{None}, atau
+\code{char_indices}, menjadi pokok bahasan \cref{ch:b2:rust-enums-and-errors}.
+
+\begin{inpractice}[Pemilik atau dipinjam?]
+Terimalah parameter sebagai \code{&str} dan \code{&[T]}, bukan \code{&String} dan \code{&Vec<T>}: setiap string dan setiap
+vektor dapat dipinjam sebagai \omterm{def:b2:rust-ownership:slice}{slice}, sehingga fungsi itu melayani semuanya. Kembalikan nilai milik sendiri (\code{String},
+\code{Vec<T>}) ketika fungsi itu yang membuatnya, dan referensi hanya ketika hasilnya merupakan bagian dari argumen. Simpan
+nilai milik sendiri di dalam struktur, kecuali struktur itu jelas hanyalah tampilan singkat atas data lain.
+\end{inpractice}
+
+\section{Latihan}\label{sec:b2:rust-ownership:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:rust-ownership:1}
+Untuk masing-masing dari kelima cuplikan a sampai e, katakan apakah ia dapat dikompilasi, dan jika tidak, aturan mana yang dilanggarnya. Lalu periksa dengan
+sesi di solusi, yang membangun masing-masing cuplikan satu per satu.
+\omcode{code/bachelor-2/06-rust-ownership/listings/exo_compile.rs}{4}{43}{Kelima cuplikan}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:rust-ownership:2}
+Jelaskan galatnya dengan \cref{def:b2:rust-ownership:borrow}, lalu perbaiki program dengan dua cara
+dari \cref{met:b2:rust-ownership:fix-borrow}.
+\omcode{code/bachelor-2/06-rust-ownership/listings/exo_e0502.rs}{3}{8}{Nama terpendek, lalu satu lagi}
+\omoutput[2-10]{code/bachelor-2/06-rust-ownership/outputs/exo_e0502.txt}{Galatnya.}
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:rust-ownership:3}
+Tulis \code{fn first_word(s: &str) -> &str}, yang mengembalikan bagian dari \code{s} sebelum karakter spasi kosong pertamanya,
+atau seluruh \code{s}. Mengapa tanda tangannya tidak memerlukan anotasi lifetime? Mengapa \omterm{def:b2:rust-ownership:slice}{slice} yang dikembalikannya tidak pernah
+dapat memotong karakter menjadi dua? Uji dengan kata yang mengandung é.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:rust-ownership:4}
+Berapa banyak alokasi heap yang dibuat \code{main} di bawah ini, dan berapa kali sebuah buffer diperbesar? Hitung baris demi baris
+sebelum membaca keluaran di solusi: \code{Vec} kosong tidak mengalokasikan apa pun, dan \code{push} pertama mengalokasikan
+ruang untuk empat \code{String}.
+\omcode{code/bachelor-2/06-rust-ownership/listings/exo_clones.rs}{19}{32}{Klon dan alokasi}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:rust-ownership:5}
+\code{Noisy} mencetak namanya ketika ia \omterm{def:b2:rust-ownership:drop}{di-drop}. Prediksi sepuluh baris yang dicetak program, dengan
+\cref{def:b2:rust-ownership:drop}, lalu periksa di solusi. Jelaskan baris \code{drop c} dan
+\code{drop a2}.
+\omcode{code/bachelor-2/06-rust-ownership/listings/exo_drop.rs}{2}{27}{Siapa \omterm{def:b2:rust-ownership:drop}{di-drop} dan kapan?}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:rust-ownership:6}
+Fungsi ini mengembalikan referensi ke lokal miliknya sendiri. Jelaskan galatnya, dan berikan perbaikan yang disarankan kompilator di
+\cref{out:b2:rust-ownership:dangling}. Apa yang akan dikembalikan oleh fungsi C yang setara, dan kapan bug itu akan tampak?
+\omcode{code/bachelor-2/06-rust-ownership/listings/exo_return_local.rs}{3}{6}{Nama-nama yang digabung}
+\omoutput[2-6]{code/bachelor-2/06-rust-ownership/outputs/exo_return_local.txt}{Galatnya.}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:rust-ownership:7}
+\code{let (l, r) = (&mut v[..m], &mut v[m..]);} ditolak: dua \omterm{def:b2:rust-ownership:borrow}{peminjaman} eksklusif atas \code{v}. Tulis \code{add_halves},
+yang menjumlahkan setiap elemen paruh pertama dari \omterm{def:b2:rust-ownership:slice}{slice} yang dapat diubah ke elemen yang bersesuaian di paruh kedua, dengan
+\code{split_at_mut}. Mengapa pustaka boleh memberikan dua \omterm{def:b2:rust-ownership:borrow}{peminjaman} eksklusif di sini, padahal kompilator tidak? Lalu
+tulis \code{largest_first}, yang menukar elemen terbesar ke depan, dengan \code{split_first_mut}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:rust-ownership:8}
+Jelaskan mengapa \code{fn f<'a>(x: &'a str, y: &str) -> &'a str} boleh mengembalikan \code{x} tetapi tidak \code{y}. Apa yang dijanjikan
+tanda tangan itu kepada pemanggil, dan panggilan mana yang akan menjadi tidak aman jika \code{y} dapat dikembalikan? Tulis ulang
+tanda tangannya agar keduanya dapat dikembalikan, dan katakan apa yang hilang bagi pemanggil.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:rust-ownership:9}
+Tulis \code{fn reverse_words(s: String) -> String}, yang membalik urutan kata (dipisahkan oleh satu spasi)
+di dalam buffer milik string itu sendiri, tanpa alokasi baru: balik semua byte, lalu setiap kata. Buktikan bahwa
+hasilnya adalah UTF-8 yang valid bahkan ketika kata-katanya mengandung karakter multi-byte, dan uji bahwa buffer yang dikembalikan
+adalah buffer yang asli.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:rust-ownership:10}
+Tulis stack generik \code{Stack<T>} sebagai rantai simpul, masing-masing berupa \code{Box<Node<T>>} yang memiliki simpul berikutnya, dengan
+\code{push}, \code{pop}, \code{peek} dan \code{peek_mut}. Mengapa \code{push} memerlukan \code{Option::take}? Tunjukkan bahwa
+\omterm{def:b2:rust-ownership:drop}{drop} bawaan dari rantai berisi satu juta simpul adalah rekursi sedalam satu juta pemanggilan, dan tulis \code{Drop} yang
+membebaskannya dengan perulangan. Uji stack itu terhadap \code{Vec}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:rust-ownership:11}
+Perulangan di \cref{lst:b2:cpp-standard-library:invalidation} membaca memori yang sudah dibebaskan setelah \code{push_back}. (a) Buktikan,
+dengan \cref{def:b2:rust-ownership:borrow}, bahwa tidak ada program Rust tanpa \code{unsafe} yang dapat menambahkan elemen ke vektor selagi sebuah
+perulangan mengiterasinya. (b) Periksa argumenmu terhadap pesan kompilator untuk perulangan yang sama dalam Rust, di
+solusi. (c) Tulis perulangan dengan cara yang diterima Rust, dan bandingkan dengan perbaikan di bab C++.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:rust-ownership:12}
+Agar memenuhi \omterm{def:b2:rust-ownership:checker}{pemeriksa peminjaman}, sebuah port dari program C menulis \code{distinct} seperti di bawah. Keluarannya menghitung
+alokasi heap untuk $n$ nama, masing-masing muncul dua kali. Temukan biaya tersembunyinya, hitung alokasinya secara tepat sebagai fungsi dari
+$n$, dan perbaiki fungsi itu tanpa klon dari \code{seen}; lalu berikan versi dengan waktu harapan $O(n)$.
+\omcode{code/bachelor-2/06-rust-ownership/listings/exo_quadratic.rs}{13}{23}{Nama-nama berbeda}
+\omoutput{code/bachelor-2/06-rust-ownership/outputs/exo_quadratic.txt}{Alokasi untuk 100, 200, dan 400 nama.}
+\end{exercise}
+
+\section{Soal: Porting kamus yang crash}\label{sec:b2:rust-ownership:problem}
+
+\begin{problem}[{Soal akhir pekan --- Porting kamus yang crash}]\label{pb:b2:rust-ownership:1}
+Sebuah penghitung kata dalam C, berupa tabel hash dengan pengalamatan terbuka di \code{dict.h}, bekerja selama bertahun-tahun, lalu crash tiga kali,
+dalam tiga versi, masing-masing setelah perubahan yang tampak tidak berbahaya. Soal ini menemukan ketiga galat itu, mem-porting
+penghitung ke Rust, dan mengukur berapa biaya port itu.
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian I --- Tiga galat memori dalam C.}\par\nopagebreak
+Fungsi \code{dict_count(d, word)} mengembalikan penunjuk ke penghitung \code{word}, dengan membuatnya bernilai 0; sebuah
+penyisipan dapat memperbesar tabel, yang memindahkan setiap slot ke blok baru dan membebaskan blok lama. Setiap versi di bawah
+dibangun dengan \code{-DBUG=1}, 2, atau 3, dan dijalankan pada buku-buku di kota itu.
+\omcode{code/bachelor-2/06-rust-ownership/listings/dict.c}{9}{36}{\code{dict.c}: program utama dan ketiga
+versinya}
+\omoutput[2-4,6-8,14-18,61-64,66-67,73-75,86-86,88-89,93-93,99-101]{code/bachelor-2/06-rust-ownership/outputs/run_dict_c.txt}{Baris-baris
+kunci dari keempat kali jalan.}
+\begin{enumerate}[beginpenalty=10000]
+\item Tanpa galat, program mencetak 34 kata; bab sebelumnya menghitung 33 dalam judul-judul yang sama. Mengapa?
+\item Versi 1: penunjuk mana yang dibaca setelah bloknya dibebaskan, dan oleh pemanggilan mana blok itu dibebaskan?
+\item Mengapa versi 1 tidak crash pada setiap masukan? Berikan masukan yang membuat ia tidak membaca apa pun yang sudah dibebaskan.
+\item Versi 2: siapa \omterm{def:b2:rust-ownership:ownership}{pemilik} string yang ditunjuk \code{best}? Jelaskan double free itu.
+\item Versi 3: \code{dict_count} menyimpan penunjuk milik pemanggil, bukan salinannya. Ke buffer mana ia menunjuk, dan
+mengapa beberapa hitungan sudah salah sebelum crash?
+\item Tanpa sanitizer, apa yang mungkin dicetak oleh masing-masing versi? Yang mana dari ketiganya yang paling berbahaya?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian II --- Desain kepemilikan dalam Rust.}\par\nopagebreak
+\omcode{code/bachelor-2/06-rust-ownership/listings/dict_table.rs}{40}{52}{\code{Dict::count}, dari
+\code{dict_table.rs}}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Slot-slotnya bertipe \code{Vec<Option<(String, u32)>>}. Siapa \omterm{def:b2:rust-ownership:ownership}{pemilik} setiap kata, siapa yang membebaskannya, dan kapan?
+\item \code{grow} mengganti vektor dengan \code{std::mem::replace}, lalu memindahkan setiap pasangan ke vektor baru. Mengapa tidak ada
+kata yang disalin, dan mengapa \code{grow} tidak bisa begitu saja membaca \code{self.slots} sambil mengisi vektor baru yang
+disimpan di \code{self.slots}?
+\item \code{count} mengembalikan \code{&mut u32}. Apa yang dinyatakan oleh masa hidup yang dihilangkan itu?
+\item Mengapa tidak ada \code{dict_free} dalam Rust, dan apa yang mengambil perannya?
+\item \code{dict.rs} membaca setiap baris ke dalam \code{String} baru. Mengapa kata-kata dalam baris itu dapat diteruskan ke
+\code{count} sebagai \code{&str} meskipun baris tersebut dihapus di akhir setiap iterasi?
+\item Tuliskan urutan ketika memori sebuah \code{Dict} yang memuat 34 kata dibebaskan di akhir \code{main}.
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian III --- Tiga kesalahan, ditolak.}\par\nopagebreak
+\code{dict_bugs.rs} menulis setiap bug dalam Rust; sesi tersebut membangunnya tiga kali.
+\omoutput[2-13,15-19,25-34]{code/bachelor-2/06-rust-ownership/outputs/run_dict_rs.txt}{Program
+tanpa bug, lalu tiga penolakan.}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Galat E0499: kaitkan dengan versi 1, dan dengan aturan \emph{penunjuk berlaku sampai penyisipan berikutnya}
+yang tertulis dalam komentar \code{dict.h}.
+\item Galat E0507: kaitkan dengan versi 2. Siapa yang boleh membebaskan \code{String}?
+\item Galat E0597: kaitkan dengan versi 3, tempat \code{HashMap<&str, u32>} menyimpan kata-kata yang dipinjam.
+\item Untuk masing-masing dari ketiganya, berikan perbaikannya: kode Rust yang melakukan apa yang dimaksud programmer.
+\item Manakah dari ketiganya yang juga akan ditangkap oleh C++ dengan \code{std::string} dan \code{std::unordered_map}, dan
+manakah yang tidak?
+\item Komentar C mendokumentasikan aturan versi 1, tetapi bug tetap terjadi. Apa yang dilakukan tanda tangan Rust
+dari \code{count} yang tidak dilakukan komentar itu?
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{Bagian IV --- Dua versi diukur.}\par\nopagebreak
+Sebanyak 4 juta kata yang sama, diambil dari 100\,000 oleh generator yang sama, dihitung oleh \code{dict.h} dan oleh
+\code{dict_table.rs}, masing-masing tiga kali, di laptop penulis.
+\omoutput{code/bachelor-2/06-rust-ownership/outputs/run_bench.txt}{Tiga kali jalan untuk masing-masing, di laptop penulis.}
+\begin{enumerate}[resume, beginpenalty=10000]
+\item Periksa bahwa kedua program menghitung hal yang sama.
+\item Hitung rata-rata waktu tiap program, dan rentang antara jalan-jalan dari satu program. Apakah selisih antara
+rata-rata kedua program lebih besar daripada rentangnya?
+\item Rust memeriksa indeks setiap \code{self.slots[i]}. Mengapa itu hanya memakan sedikit biaya di sini?
+\item Versi Rust membuat satu alokasi heap untuk setiap kata baru, versi C membuat satu \code{strdup}. Di mana lagi
+keduanya dapat berbeda biayanya?
+\item Apa yang perlu dimiliki perbandingan yang adil, tetapi tidak dimiliki pengukuran ini?
+\item Nyatakan hasil soal ini: ketiga galat memori beserta apa yang terjadi padanya, dan kecepatan terukur
+dari kedua versi.
+\end{enumerate}
+\end{problem}

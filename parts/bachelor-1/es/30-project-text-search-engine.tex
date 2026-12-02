@@ -1,0 +1,483 @@
+% Book 3, Year 1, chapter 30 -- project: a search engine for a folder of texts, in C.
+% Provenance (never printed): sources/book3/BRIEFS.md, chapter 30.
+% ledger: b1:tfidf, b1:zipf
+\chapter{Proyecto: un motor de búsqueda para una carpeta de textos}\label{ch:b1:project-text-search-engine}
+
+Una carpeta contiene cuatrocientos textos, 1.9 megabytes en total, y alguien quiere saber cuáles de ellos mencionan
+\emph{quartzite}. Leer cada archivo responde a la pregunta en unos pocos milisegundos. Ahora la misma persona plantea una segunda
+pregunta, luego cien, luego mil, y cada vez el programa vuelve a leer toda la carpeta, aunque los textos
+no han cambiado. Un motor de búsqueda los lee una sola vez, anota dónde aparece cada palabra y responde a cada pregunta a partir de
+ese registro. Este capítulo construye uno en C, en seis hitos, desde una especificación hasta una medición. Nada en él es
+nuevo: reúne los archivos del \cref{ch:b1:c-strings-structs-files}, los módulos y las pruebas del
+\cref{ch:b1:c-modules-make-tests}, el historial del \cref{ch:b1:version-control}, los \omterm{def:b1:dynamic-arrays:dynamic-array}{arreglos dinámicos} del
+\cref{ch:b1:dynamic-arrays}, las tablas de hash del \cref{ch:b1:hash-tables} y los montículos del \cref{ch:b1:heaps}. Lo nuevo es
+hacer que trabajen en conjunto, y mostrar que así es.
+
+\begin{recall}
+Un archivo se lee a través de un flujo, en modo binario cuando importa cada byte, y un lector robusto comprueba cada llamada
+(véase la \cref{sec:b1:c-strings-structs-files:robust}). Un módulo es una cabecera (su interfaz) y un \omterm{def:b1:compilation-pipeline:source-file}{archivo fuente}; un \omterm{def:b1:c-modules-make-tests:makefile}{makefile}
+reconstruye lo que está desactualizado (la \cref{def:b1:c-modules-make-tests:makefile}). Un \omterm{def:b1:dynamic-arrays:dynamic-array}{arreglo dinámico} duplica su capacidad cuando
+está lleno, con un costo constante amortizado por cada apilado (la \cref{def:b1:dynamic-arrays:amortised}). Una tabla de hash con
+\omterm{def:b1:hash-tables:collisions}{encadenamiento separado} encuentra una clave en tiempo constante esperado mientras su \omterm{def:b1:hash-tables:load-factor}{factor de carga} se mantiene acotado
+(\cref{lst:b1:heaps:topk}) Los $k$ elementos más grandes de un flujo se mantienen en un montículo mínimo de tamaño $k$
+(véase el \cref{lst:b1:heaps:topk}).
+\end{recall}
+
+\section{Especificación y corpus}\label{sec:b1:project-text-search-engine:spec}
+
+El programa se llama \code{search}. Se invoca como \code{search DIR WORD...}, lee cada archivo de la carpeta \code{DIR}
+cuyo nombre termina en \code{.txt}, e imprime cuántos de ellos contienen \emph{cada} palabra de la consulta, y luego los diez mejores de
+ellos, del mejor al peor, cada uno con su puntuación; una palabra se compara sin distinguir mayúsculas de minúsculas. Si se ejecuta con una carpeta y sin palabras, imprime el
+tamaño de lo que construyó. Su \omterm{def:b1:the-shell:exit-status}{código de salida} indica lo sucedido: 0 si algún documento coincide, 1 si ninguno, 2 cuando el
+comando se usa mal, la carpeta no puede leerse o se agota la memoria, de modo que un script distinga «nada encontrado» de «algo falló».
+Se construye con un \omterm{def:b1:c-modules-make-tests:makefile}{makefile}, se prueba con \omterm{def:b1:c-modules-make-tests:unit-test}{pruebas unitarias} y con una comparación frente a un programa más sencillo, y se guarda en un \omterm{def:b1:version-control:repository}{repositorio} de Git,
+y se mide frente a ese programa más sencillo, que lee cada archivo en cada consulta.
+
+\omimg{book3/ai/b1-project-text-search-engine-desk.jpg}{0.5\linewidth}{Cuatrocientos textos son un escritorio de carpetas:
+buscar una vez leyéndolo todo está bien; buscar mil veces, no.}
+
+\paragraph{El corpus.} Los textos se generan, no se descargan, mediante un script con semilla fija para que cada ejecución escriba los mismos
+400 archivos. Cada documento tiene entre 200 y 2000 palabras extraídas de un vocabulario inventado de 5000 palabras formado por
+sílabas. La palabra de rango $r$ se extrae con probabilidad proporcional a $1/r$, de modo que un puñado de palabras cortas llena
+la mayor parte de cada texto y la mayoría de las palabras son raras, como en la prosa real. Tres palabras que el vocabulario no puede producir (sus
+sílabas no tienen \emph{q}, \emph{x}, \emph{y} ni \emph{z}) se insertan en documentos conocidos, de modo que las pruebas conozcan la
+respuesta de antemano: \emph{quixotic} en dos documentos, \emph{xylograph} en uno y \emph{quartzite} en cuatro. Un
+documento de cada cincuenta comienza con \emph{Café}, cuya última letra no es ASCII, y uno de cada cuarenta no tiene salto de línea final.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/make_corpus.py}{22}{39}{Un documento: palabras extraídas con
+pesos $1/r$, las palabras insertadas, las trampas y líneas de diez palabras}\label{lst:b1:project-text-search-engine:corpus}
+
+\omoutput{code/bachelor-1/30-project-text-search-engine/outputs/make_corpus.txt}{El corpus: la palabra de rango $r$
+aparece unas $47\,500 / r$ veces, de modo que el producto rango por frecuencia es casi constante.}\label{out:b1:project-text-search-engine:corpus}
+
+El producto de la última columna es la ley que George Kingsley Zipf popularizó en su libro de 1949 sobre las palabras de los textos reales:
+en un texto extenso, la frecuencia de una palabra es aproximadamente inversamente proporcional a su rango. El script lo impone aquí a
+propósito; importa para el motor, porque indica que unas pocas palabras aparecen en cada documento y la mayoría en muy
+pocos.
+
+\paragraph{La primera versión.} Antes de cualquier índice, la especificación se cumple con el programa más sencillo que podría cumplirla,
+\code{naive}: para cada consulta, lee cada archivo, cuenta en él cada palabra de la consulta y puntúa los archivos que contienen todas ellas.
+Es lento, pero es lo bastante corto para comprobarlo con la simple lectura, y servirá como \emph{oráculo} de las pruebas: el
+programa rápido debe imprimir, para cada consulta, exactamente lo que imprime el lento.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/scan.c}{11}{47}{El recorrido ingenuo: cada archivo, cada palabra,
+comparada con cada término}\label{lst:b1:project-text-search-engine:scan}
+
+Ambos programas comparten el código que divide un texto en palabras, el cálculo de la puntuación y la impresión de resultados, de modo que una diferencia entre
+ellos solo puede venir del índice. Todo el diseño cabe en una figura.
+
+\begin{omfigure}
+\begin{tikzpicture}[>={Stealth[length=1.8mm]}, font=\small,
+  m/.style={draw, rounded corners=2pt, fill=omCode!8, minimum height=8mm, align=center, inner sep=3pt},
+  d/.style={draw, dashed, minimum height=8mm, align=center, inner sep=3pt}]
+\node[d] (dir) at (0,0) {carpeta\\\code{*.txt}};
+\node[m] (fold) at (2.4,0) {\code{folder}\\listar, ordenar};
+\node[m] (tok) at (5.0,0) {\code{tokenize}\\palabras};
+\node[m] (ix) at (8.2,0) {\code{index}\\tabla de hash};
+\node[d] (q) at (0,-2.0) {consulta\\palabras};
+\node[m] (qr) at (5.0,-2.0) {\code{query}\\Y, tf--idf};
+\node[m] (tk) at (8.7,-2.0) {\code{topk}\\montículo de 10};
+\node[m] (out) at (11.3,-2.0) {\code{main}\\imprimir};
+\draw[->] (dir) -- (fold);
+\draw[->] (fold) -- (tok);
+\draw[->] (tok) -- node[above, font=\scriptsize] {palabras} (ix);
+\draw[->] (q) -- node[above, font=\scriptsize] {\code{split_words}} (qr);
+\draw[->] (ix) -- node[left, font=\scriptsize] {listas de posting} (qr.north east);
+\draw[->] (qr) -- node[above, font=\scriptsize] {resultados} (tk);
+\draw[->] (tk) -- (out);
+\node[m, fill=omThm!10] (sc) at (2.4,-3.6) {\code{scan}\\(el oráculo)};
+\draw[->, omThm] (fold) to[bend right=30] (sc.north west);
+\draw[->, omThm] (sc.east) -| (tk.south);
+\end{tikzpicture}
+\par\smallskip{\small Los módulos del motor de búsqueda y los datos que circulan entre ellos. Los textos se leen una vez,
+para construir el índice; cada consulta toca entonces solo las \omterm{def:b1:project-text-search-engine:inverted-index}{listas de posting} de sus palabras. El recorrido ingenuo reutiliza el \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizador}
+y el montículo, pero lee cada archivo en cada consulta.}
+\end{omfigure}
+
+\section{Dividir archivos en palabras}\label{sec:b1:project-text-search-engine:tokenize}
+
+\begin{definition}[Tokenizador]\label{def:b1:project-text-search-engine:tokenizer}
+Un \emph{tokenizador}\index{tokenizador} es una función que divide un texto en una secuencia de \emph{tokens}, las unidades con las que
+el resto del programa trabaja, mediante una regla que indica qué caracteres pertenecen a un token y cuáles separan tokens.
+\end{definition}
+
+Aquí un token es una palabra, y la regla es breve: una palabra es una secuencia máxima de letras ASCII, en minúsculas; todo otro byte
+separa palabras. La regla opera sobre bytes, así que nunca tiene que decodificar el texto. Su costo es una decisión documentada sobre
+los otros alfabetos. En UTF-8 la letra \emph{é} son los dos bytes \code{0xC3 0xA9}, ninguno de los cuales es una
+letra ASCII, así que \emph{Café} se convierte en la palabra \emph{caf}. Eso es erróneo para quien lee en francés, y un motor real decodifica el
+texto y normaliza los acentos. Es coherente, eso sí: la consulta \emph{Café} se divide con la misma función en el mismo
+\emph{caf}, así que sigue encontrando sus documentos. Una palabra de más de 63 letras se corta a sus primeras 63, de modo que quepa en un
+búfer fijo sin desbordarlo.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/tokenize.c}{8}{24}{El \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizador}: salta los separadores y luego
+copia las letras, en minúsculas, hasta el siguiente separador}\label{lst:b1:project-text-search-engine:next-word}
+
+El truco de bits de la línea 18 convierte a minúscula una letra ASCII: \emph{A} es \code{0x41} y \emph{a} es \code{0x61}, así que activar el bit
+5 lleva cada mayúscula a su minúscula y deja intactas las minúsculas. Obsérvese qué hace la función al final del
+texto: el segundo bucle se detiene en \code{len} además de en un separador, así que la última palabra de un archivo sin salto de línea final
+se conserva (en el \cref{exo:b1:project-text-search-engine:5} se muestra un \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizador} que la pierde).
+
+El archivo se lee completo en memoria, en modo binario, duplicando un búfer hasta que \code{fread} ya no devuelve nada, y
+cualquier fallo devuelve \code{NULL} sin dejar nada reservado.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/tokenize.c}{26}{48}{Lectura de un archivo completo en un
+búfer que crece}\label{lst:b1:project-text-search-engine:read-file}
+
+El \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizador} tiene sus propias \omterm{def:b1:c-modules-make-tests:unit-test}{pruebas unitarias}, con entradas elegidas por sus casos límite: un apóstrofo, dos guiones, mayúsculas, una
+letra no ASCII, un dígito dentro de una palabra, una palabra demasiado larga para el búfer, y un texto cuyo último byte es una letra.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/units_test.c}{14}{29}{\omterm{def:b1:c-modules-make-tests:unit-test}{Pruebas unitarias} del \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizador} con
+entradas complicadas}\label{lst:b1:project-text-search-engine:tok-test}
+
+\section{El índice invertido}\label{sec:b1:project-text-search-engine:index}
+
+\begin{definition}[Índice invertido, lista de posting]\label{def:b1:project-text-search-engine:inverted-index}
+Sea una colección de documentos numerados $0, 1, \dots, N - 1$. La \emph{lista de posting}\index{lista de posting} de una palabra
+es la lista de los documentos que la contienen, en orden creciente, cada uno con el número de veces que aparece en
+ella; cada elemento es un \emph{posting}. Un \emph{índice invertido}\index{indice invertido@índice invertido} de la colección es un \omterm{def:b1:hash-tables:dictionary}{diccionario}
+que asocia cada palabra que aparece en ella con su lista de posting.
+\end{definition}
+
+Un documento es una lista de palabras; el índice invierte esa relación y da, para cada palabra, sus documentos, de ahí el nombre.
+Se construye en una sola pasada. Los documentos se leen en orden de sus nombres, así que los números son los mismos en cada ejecución, y
+cada palabra del documento $d$ añade un posting $(d, 1)$ al final de su lista o, si el último posting ya es
+$(d, c)$, lo convierte en $(d, c + 1)$. Como $d$ solo crece, cada lista se mantiene ordenada sin necesidad de ordenarla. El \omterm{def:b1:hash-tables:dictionary}{diccionario} es
+una tabla de hash con \omterm{def:b1:hash-tables:collisions}{encadenamiento separado}, dispersada mediante FNV-1a, cuyo número de \omterm{def:b1:hash-tables:hash-table}{cubetas} se duplica cuando hay más palabras que
+\omterm{def:b1:hash-tables:hash-table}{cubetas}; cada \omterm{def:b1:project-text-search-engine:inverted-index}{lista de posting} es un \omterm{def:b1:dynamic-arrays:dynamic-array}{arreglo dinámico} de postings.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/index.h}{6}{28}{Los tipos del índice: un posting, una
+\omterm{def:b1:project-text-search-engine:inverted-index}{lista de posting}, una entrada de \omterm{def:b1:hash-tables:hash-table}{cubeta}, el índice}\label{lst:b1:project-text-search-engine:index-h}
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/index.c}{44}{77}{Búsqueda de la entrada de una palabra y adición de una
+ocurrencia}\label{lst:b1:project-text-search-engine:index}
+
+Toda reserva se comprueba, según la regla del \cref{ch:b1:dynamic-memory}. Una \omterm{def:b1:project-text-search-engine:inverted-index}{lista de posting} llena crece a través de un \omterm{def:b1:pointers-and-arrays:pointer}{puntero} temporal
+de modo que un \code{realloc} fallido deje la lista como estaba, y el fallo se devuelve a quien llama, que
+se rinde: \code{search} termina entonces con \omterm{def:b1:the-shell:exit-status}{código de salida} 2. Solo el crecimiento de la tabla puede fallar en silencio, ya que una tabla que
+conserva su tamaño anterior es más lenta pero sigue siendo correcta.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/index.c}{79}{101}{Indexación de un texto, una palabra a
+la vez}\label{lst:b1:project-text-search-engine:index-text}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >={Stealth[length=1.6mm]},
+  b/.style={draw, minimum width=8mm, minimum height=6mm},
+  e/.style={draw, rounded corners=1.5pt, fill=omCode!8, minimum height=6mm, inner sep=2pt},
+  p/.style={draw, minimum width=10mm, minimum height=6mm, font=\scriptsize, fill=omThm!8}]
+\foreach \i in {0,...,4} {\node[b] (k\i) at (0,-\i*0.8) {}; \node[font=\scriptsize, anchor=east] at (-0.5,-\i*0.8) {\i};}
+\node[font=\scriptsize, anchor=east] at (-0.5,-4.4) {$\vdots$};
+\node[e] (e1) at (2.2,-0.8) {\emph{cat}};
+\node[e] (e2) at (4.0,-0.8) {\emph{hat}};
+\node[e] (e3) at (2.2,-2.4) {\emph{the}};
+\node[e] (e4) at (2.2,-3.2) {\emph{a}};
+\draw[->] (k1.center) -- (e1);
+\draw[->] (e1) -- (e2);
+\draw[->] (k3.center) -- (e3);
+\draw[->] (k4.center) -- (e4);
+\foreach \t/\x in {0\,{,}\,1/0, 1\,{,}\,1/1, 2\,{,}\,1/2} {\node[p] at (6.8+\x*1.05,0.1) {(\t)};}
+\node[font=\scriptsize, anchor=east] (lc) at (6.2,0.1) {lista de \emph{cat}};
+\draw[->, omThm] (e1.north) to[bend left=25] (lc.west);
+\foreach \t/\x in {0\,{,}\,2/0, 1\,{,}\,2/1} {\node[p] at (6.8+\x*1.05,-2.4) {(\t)};}
+\draw[->, omThm] (e3.east) -- (6.25,-2.4);
+\foreach \t/\x in {2\,{,}\,3/0} {\node[p] at (6.8+\x*1.05,-3.2) {(\t)};}
+\draw[->, omThm] (e4.east) -- (6.25,-3.2);
+\node[font=\scriptsize, align=left, anchor=west] at (6.25,-1.2) {postings (documento, cuenta),\\ordenados por documento};
+\end{tikzpicture}
+\par\smallskip{\small Parte del \omterm{def:b1:project-text-search-engine:inverted-index}{índice invertido} de tres documentos pequeños (los
+del \cref{exo:b1:project-text-search-engine:2}). El \omterm{def:b1:pointers-and-arrays:array}{arreglo} de \omterm{def:b1:hash-tables:hash-table}{cubetas} guarda \omterm{def:b1:pointers-and-arrays:pointer}{punteros} a cadenas de entradas; \emph{cat} y
+\emph{hat} comparten una \omterm{def:b1:hash-tables:hash-table}{cubeta} (los números de \omterm{def:b1:hash-tables:hash-table}{cubeta} son inventados). Cada entrada posee su palabra y su \omterm{def:b1:project-text-search-engine:inverted-index}{lista de posting}, un \omterm{def:b1:dynamic-arrays:dynamic-array}{arreglo dinámico} de pares (documento,
+cuenta) pares.}
+\end{omfigure}
+
+¿Cuánto ocupa? La función \code{index_memory} suma lo que reservó el índice: el \omterm{def:b1:pointers-and-arrays:array}{arreglo} de \omterm{def:b1:hash-tables:hash-table}{cubetas}, las entradas,
+las copias de las palabras, los \omterm{def:b1:pointers-and-arrays:array}{arreglos} de postings con su capacidad (no con su tamaño, ya que el espacio sobrante también se reserva) y los
+nombres de archivo. Sobre el corpus, el motor imprime sus estadísticas cuando no se le da ninguna palabra:
+
+\omoutput[24-25]{code/bachelor-1/30-project-text-search-engine/outputs/build.txt}{El índice del corpus: 5004 palabras distintas,
+193\,455 postings, 2.46 millones de bytes.}\label{out:b1:project-text-search-engine:stats}
+
+El corpus tiene 434\,742 palabras, y el índice tiene 193\,455 postings: cada posting representa todas las ocurrencias de una palabra
+en un documento, y por eso hay menos de la mitad de ellos. El índice es algo mayor que los textos: nueve décimas partes de él
+son \omterm{def:b1:pointers-and-arrays:array}{arreglos} de postings, de cuya capacidad casi un tercio es el espacio sobrante que deja la duplicación (véase el \cref{exo:b1:project-text-search-engine:11}).
+Las 5004 palabras son el vocabulario de 5000, cada una de las cuales aparece en algún lugar, las tres palabras introducidas a propósito y el
+fragmento \emph{caf}.
+
+\section{Respuesta a consultas}\label{sec:b1:project-text-search-engine:queries}
+
+Una consulta de $k$ palabras pide los documentos que contienen todas ellas: la intersección de sus \omterm{def:b1:project-text-search-engine:inverted-index}{listas de posting}. Dos
+listas ordenadas se intersecan mezclándolas, como en la \omterm{def:b1:sorting:merge-sort}{ordenación por mezcla}: se recorren ambas con un índice cada una, se avanza la que
+apunta al documento menor, y se conserva un documento cuando ambas apuntan a él. Cada paso avanza al menos un índice, así que
+la \omterm{def:b1:sorting:merge-sort}{mezcla} de listas de longitudes $\ell$ y $m$ cuesta a lo sumo $\ell + m$ pasos. Para $k$ palabras, las listas se toman
+primero las más cortas. El resultado parcial nunca es más largo que la lista más corta y se reduce a medida que avanzan las \omterm{def:b1:sorting:merge-sort}{mezclas}.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, c/.style={draw, minimum width=7mm, minimum height=6mm},
+  k/.style={c, fill=omThm!25}, >={Stealth[length=1.5mm]}]
+\node[anchor=east] at (-0.45,0) {palabra 1};
+\node[anchor=east] at (-0.45,-1.3) {palabra 2};
+\node[anchor=east] at (-0.45,-2.6) {ambas};
+\foreach \v/\x/\s in {3/0/k, 8/1/c, 12/2/k, 19/3/k, 27/4/c} {\node[\s] (a\x) at (\x*0.85,0) {\v};}
+\foreach \v/\x/\s in {1/0/c, 3/1/k, 4/2/c, 12/3/k, 15/4/c, 19/5/k, 30/6/c} {\node[\s] (b\x) at (\x*0.85,-1.3) {\v};}
+\foreach \v/\x in {3/0, 12/1, 19/2} {\node[k] (r\x) at (\x*0.85,-2.6) {\v};}
+\draw[<->, omCode] (a0.south) -- (b1.north);
+\draw[<->, omCode] (a2.south) -- (b3.north);
+\draw[<->, omCode] (a3.south) -- (b5.north);
+\node[font=\scriptsize, align=left, anchor=west] at (6.6,-0.65) {8 pasos: cada uno avanza\\una lista, o ambas si coinciden};
+\end{tikzpicture}
+\par\smallskip{\small La operación AND de dos palabras como una \omterm{def:b1:sorting:merge-sort}{mezcla} de sus listas ordenadas de números de documento. Los documentos sombreados
+están en las dos. El documento 8 se salta en la primera lista porque la segunda ha saltado de 4 a 12; los documentos 1, 4 y 15
+se saltan en la segunda. Tras comparar 27 con 30, se agota la primera lista y la \omterm{def:b1:sorting:merge-sort}{mezcla} termina.}
+\end{omfigure}
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/query.c}{33}{67}{La consulta AND: busca cada término, ordena las
+listas por longitud y las \omterm{def:b1:sorting:merge-sort}{mezcla} en el resultado acumulado}\label{lst:b1:project-text-search-engine:merge}
+
+Una palabra que no aparece en ningún documento no tiene ninguna \omterm{def:b1:project-text-search-engine:inverted-index}{lista de posting}; por tanto, ningún documento puede contener todas las palabras, y la función
+se detiene de inmediato (línea 43); una asignación fallida también la detiene, con la respuesta $-1$. ¿Cuáles de los supervivientes son los mejores? Un documento que usa con frecuencia una palabra de la consulta es probablemente sobre ese tema, y
+una palabra rara dice más sobre un documento que una palabra que usan todos los documentos. La puntuación habitual
+combina los dos factores.
+
+\begin{definition}[Frecuencia del término, frecuencia documental, puntuación tf-idf]\label{def:b1:project-text-search-engine:tfidf}
+En una colección de $N$ documentos, la \emph{frecuencia del término}\index{frecuencia del término} $\mathrm{tf}(t, d)$ de una palabra $t$ en un
+documento $d$ es el número de veces que $t$ aparece en $d$, y su \emph{frecuencia documental}\index{frecuencia documental}
+$\mathrm{df}(t)$ es el número de documentos que lo contienen. La \emph{puntuación tf-idf}\index{puntuación tf-idf} de un documento
+$d$ para una consulta de palabras $t_1, \dots, t_k$ es
+\[
+  \mathrm{score}(d) = \sum_{i=1}^{k} \mathrm{tf}(t_i, d) \cdot \ln \frac{N}{\mathrm{df}(t_i)} .
+\]
+\end{definition}
+
+La expresión $\ln (N / \mathrm{df})$ es la \emph{\omterm{def:b1:project-text-search-engine:tfidf}{frecuencia documental} inversa}: vale cero para una palabra presente en todos los documentos, que por eso
+no puede distinguir documentos entre sí, y es máxima para una palabra que aparece en un solo documento. Es una elección, no un teorema. Otros motores
+atenúan la \omterm{def:b1:project-text-search-engine:tfidf}{frecuencia del término} (una palabra usada diez veces no es diez veces más relevante) o dividen por la longitud del
+documento, y sus resultados difieren; esta es la forma clásica de los libros de texto. Ambos factores ya están en el índice: la
+\omterm{def:b1:project-text-search-engine:tfidf}{frecuencia del término} es el conteo de un posting, y la \omterm{def:b1:project-text-search-engine:tfidf}{frecuencia documental} es la longitud de la \omterm{def:b1:project-text-search-engine:inverted-index}{lista de posting}.
+
+\begin{history}[Frecuencia documental inversa]
+% ledger: b1:tfidf
+En 1972, Karen Spärck Jones publicó en el \emph{Journal of Documentation} «A statistical interpretation of term
+specificity and its application in retrieval». Sostuvo que un término que coincide con muchos documentos debía contar
+menos que uno que coincide con pocos, y ponderó cada término mediante una función del número de documentos en que aparece. El
+peso logarítmico pasó a conocerse como \omterm{def:b1:project-text-search-engine:tfidf}{frecuencia documental} inversa. Combinado con la \omterm{def:b1:project-text-search-engine:tfidf}{frecuencia del término}, sigue siendo
+el punto de partida de la mayoría de las funciones de clasificación de los motores de búsqueda.
+\end{history}
+
+La consulta calcula la puntuación de cada documento superviviente, hallando el conteo de cada término en su \omterm{def:b1:project-text-search-engine:inverted-index}{lista de posting} ordenada mediante
+búsqueda binaria, y conserva los diez mejores en un montículo mínimo de tamaño diez, el método del \cref{lst:b1:heaps:topk}: una nueva coincidencia solo
+tiene que compararse con la peor coincidencia conservada, en la raíz.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/topk.c}{34}{46}{Conservar las $k$ mejores coincidencias: \omterm{def:b1:heaps:sift}{flotación}
+mientras quede espacio, y después reemplazar la raíz solo por una coincidencia mejor}\label{lst:b1:project-text-search-engine:topk}
+
+«Mejor» se define mediante \code{hit_better}: una puntuación mayor o, con puntuaciones iguales, un número de documento menor. Los empates son
+frecuentes aquí, ya que dos documentos en los que las palabras de la consulta aparecen con la misma frecuencia obtienen la misma puntuación, y sin esta regla
+el orden de las coincidencias iguales dependería del orden de las operaciones del montículo. El recorrido exhaustivo imprimiría entonces los mismos
+documentos en otro orden, y la prueba que los compara fallaría por una razón que no es un error.
+Con la regla, el orden de las coincidencias es una propiedad de las coincidencias en sí.
+
+\omoutput[26-41]{code/bachelor-1/30-project-text-search-engine/outputs/build.txt}{Dos consultas. Quixotic está en dos
+documentos, una vez en cada uno: $\ln(400/2) = 5.2983$. De los 34 documentos con nodo y beli, el mejor usa nodo dos veces y beli
+cuatro veces.}\label{out:b1:project-text-search-engine:queries}
+
+La primera puntuación puede comprobarse a mano: \emph{nodo} está en 45 documentos y \emph{beli} en 265, así que el mejor documento
+obtiene $2 \ln(400/45) + 4 \ln(400/265) = 4.3697 + 1.6469 = 6.0165$. La consulta \emph{Quixotic}, con la mayúscula incluida, es
+troceada por el mismo \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizador} y encontrada.
+
+\section{Pruebas, makefile e historial de Git}\label{sec:b1:project-text-search-engine:tests}
+
+El proyecto tiene cinco módulos, tres programas y un programa de prueba, así que el \omterm{def:b1:c-modules-make-tests:makefile}{makefile} del
+\cref{lst:b1:c-modules-make-tests:makefile} crece un poco: una variable enumera los módulos básicos que
+enlaza cada programa, y cada programa añade lo que necesita.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/Makefile}{1}{35}{El
+\omterm{def:b1:c-modules-make-tests:makefile}{makefile} del proyecto}\label{lst:b1:project-text-search-engine:makefile}
+
+\omoutput[1-18]{code/bachelor-1/30-project-text-search-engine/outputs/build.txt}{Una \omterm{def:b1:compilation-pipeline:compiler}{compilación} desde cero y, después, las
+\omterm{def:b1:c-modules-make-tests:unit-test}{pruebas unitarias}.}\label{out:b1:project-text-search-engine:make}
+
+Las \omterm{def:b1:c-modules-make-tests:unit-test}{pruebas unitarias} comprueban cada módulo por separado, con entradas pequeñas cuyas respuestas se conocen: el \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizador} con la línea del
+\cref{lst:b1:project-text-search-engine:tok-test}; el índice con cuatro documentos de unas pocas palabras, y después con otras 3000
+palabras, que hacen crecer la tabla; el montículo con un flujo de siete puntuaciones con un empate. Detectan un error cerca de donde está.
+No pueden demostrar que los módulos encajan entre sí, que el programa lee la carpeta que se le indica, ni que su
+salida es la que pide la especificación. Eso corresponde a otro tipo de prueba.
+
+\begin{definition}[Prueba de extremo a extremo]\label{def:b1:project-text-search-engine:end-to-end}
+Una \emph{prueba de extremo a extremo}\index{prueba de extremo a extremo} ejecuta un programa completo como lo usarían sus usuarios, desde sus entradas reales (aquí
+una carpeta y una línea de comandos) hasta sus salidas reales (el texto impreso y el \omterm{def:b1:the-shell:exit-status}{código de salida}), y comprueba esas salidas,
+sin mirar dentro del programa.
+\end{definition}
+
+Aquí la \omterm{def:b1:project-text-search-engine:end-to-end}{prueba de extremo a extremo} tiene un oráculo: el recorrido exhaustivo, que comparte con el motor el \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizador}, la puntuación y la impresión,
+pero no el índice. La prueba construye ambos programas con el \omterm{def:b1:c-modules-make-tests:makefile}{makefile} en una carpeta temporal nueva, genera el corpus y
+ejecuta los dos sobre las 200 consultas generadas con semilla, de una a tres palabras, además de las palabras plantadas, una consulta con una
+mayúscula y un signo de puntuación, y una palabra que no aparece en ninguna parte. Para cada consulta, las dos salidas y los dos \omterm{def:b1:the-shell:exit-status}{códigos de salida} deben
+ser idénticos, byte a byte.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/tests/test_end_to_end.py}{15}{44}{La \omterm{def:b1:project-text-search-engine:end-to-end}{prueba de extremo a extremo}: construir,
+generar y comparar con el oráculo en cada consulta}\label{lst:b1:project-text-search-engine:e2e}
+
+Las puntuaciones se imprimen con cuatro decimales, así que la comparación es exacta solo porque ambos programas suman los mismos
+términos en el mismo orden, a través de la misma función \code{tfidf}; dos órdenes de suma distintos pueden redondear
+de forma diferente en el último bit. La prueba también construye el motor con los sanitizadores de dirección y de \omterm{def:b1:c-types-and-control:ub}{comportamiento indefinido}, y exige que permanezcan en silencio
+con veinte consultas, una consulta vacía y una palabra que no aparece en ninguna parte. Eso cubre los caminos que
+liberan memoria pronto, como la palabra sin \omterm{def:b1:project-text-search-engine:inverted-index}{lista de posting}. He aquí una ejecución de ese tipo hecha a mano:
+
+\omoutput{code/bachelor-1/30-project-text-search-engine/outputs/asan.txt}{El motor construido con los sanitizadores: las mismas
+respuestas, y ni una palabra en el flujo de errores.}\label{out:b1:project-text-search-engine:asan}
+
+\omoutput[42-49]{code/bachelor-1/30-project-text-search-engine/outputs/build.txt}{Los dos programas coinciden en una consulta, y los
+\omterm{def:b1:the-shell:exit-status}{códigos de salida} 1 (no se encontró nada) y 2 (no existe tal carpeta).}\label{out:b1:project-text-search-engine:status}
+
+\paragraph{El historial.} El proyecto se guardó en Git desde el principio, en cuatro \omterm{def:b1:version-control:commit}{commits}, cada uno una versión que hace una
+cosa más: la especificación con el corpus y el recorrido exhaustivo, el índice, las consultas, y después el \omterm{def:b1:c-modules-make-tests:makefile}{makefile}, las pruebas
+y la medición. La sesión de abajo reproduce ese historial en un \omterm{def:b1:version-control:repository}{repositorio} nuevo: copia
+los archivos de cada versión y los confirma con \omterm{def:b1:version-control:commit}{commit}; después muestra el registro, el contenido de un \omterm{def:b1:version-control:commit}{commit} y un \omterm{def:b1:version-control:staging}{árbol de trabajo} con
+nada pendiente de confirmar tras una \omterm{def:b1:compilation-pipeline:compiler}{compilación}, ya que el \code{.gitignore} enumera los programas, los archivos objeto y el
+corpus generado.
+
+\omoutput{code/bachelor-1/30-project-text-search-engine/outputs/history.txt}{El historial del proyecto en cuatro \omterm{def:b1:version-control:commit}{commits},
+y el \omterm{def:b1:version-control:staging}{árbol de trabajo} limpio tras una \omterm{def:b1:compilation-pipeline:compiler}{compilación}.}\label{out:b1:project-text-search-engine:history}
+
+Los archivos generados quedan fuera del \omterm{def:b1:version-control:repository}{repositorio}: el corpus ocupa 1.9 megabytes y el script lo reescribe en un segundo, y una
+copia confirmada podría desviarse del script que se supone que lo genera.
+
+\section{Medido frente al recorrido ingenuo}\label{sec:b1:project-text-search-engine:measure}
+
+¿Merece la pena el costo del índice? Construirlo lee cada archivo una vez, como lo hace una consulta ingenua, y además llena una tabla de hash.
+Después de eso, una consulta solo recorre las \omterm{def:b1:project-text-search-engine:inverted-index}{listas de posting} de sus palabras. Un pequeño programa, \code{measure}, mide el tiempo de construcción del
+índice, las 200 consultas respondidas diez veces cada una a partir del índice, y las primeras veinte consultas respondidas mediante el recorrido.
+Comprueba que los dos métodos coinciden en esas veinte y muestra el número de consultas a partir del cual el índice ya se ha
+amortizado.
+
+\omoutput{code/bachelor-1/30-project-text-search-engine/outputs/timing.txt}{El índice frente al recorrido ingenuo, medido en
+la portátil del autor.}\label{out:b1:project-text-search-engine:timing}
+
+Una consulta sobre el índice tarda unos tres microsegundos, frente a casi seis milisegundos del recorrido, que lee
+1.9 megabytes y compara cada palabra de ellos con cada término: casi dos mil veces más rápido. El índice cuesta unos
+dos recorridos y medio para construirlo (más de uno, porque además aplica una función de hash a cada palabra y hace crecer la tabla), así que se amortiza a partir de la
+tercera consulta.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.8\linewidth, height=5.6cm, xlabel={número de consultas $q$}, ylabel={tiempo total (ms)},
+  xmin=0, xmax=10, ymin=0, ymax=60, legend pos=north west, legend style={font=\small, draw=none},
+  tick label style={font=\small}, label style={font=\small}, grid=major, grid style={black!10}]
+\addplot[omCode, very thick, mark=*, mark size=1.4pt] table[x=q, y=scan]
+  {code/bachelor-1/30-project-text-search-engine/figures/measure.dat};
+\addlegendentry{recorre cada archivo en cada consulta}
+\addplot[omThm, very thick, mark=square*, mark size=1.4pt] table[x=q, y=index]
+  {code/bachelor-1/30-project-text-search-engine/figures/measure.dat};
+\addlegendentry{construir el índice una vez y luego consultarlo}
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Tiempo total de $q$ consultas sobre el corpus, a partir de la salida medida de arriba. La línea del recorrido sube
+casi seis milisegundos por consulta; la línea del índice parte de su tiempo de construcción y se mantiene plana, pues sus consultas son demasiado
+rápidas para verse a esta escala. Las líneas se cruzan entre la segunda y la tercera consulta.}
+\end{omfigure}
+
+El ahorro crece con el corpus. El costo del recorrido es proporcional al tamaño total de los textos, mientras que una consulta sobre el
+índice cuesta en proporción a las longitudes de las \omterm{def:b1:project-text-search-engine:inverted-index}{listas de posting} de sus palabras. Para las palabras raras que hacen buenas consultas,
+esas listas son cortas, y la ley de Zipf dice que la mayoría de las palabras son raras. El costo del índice es la memoria, algo más que
+los textos aquí, y el tiempo de reconstruirlo cuando cambia un texto. Un motor real lo actualiza por partes, algo que
+este no puede hacer.
+
+\paragraph{Lo que vendría después.} Hay tres mejoras clásicas. \emph{Stemming} permitiría que \emph{index} coincidiera con
+\emph{indexes}, reduciendo las palabras a una raíz común, una regla que depende del idioma. \emph{Consultas de frase}, como
+las cinco palabras de un título en ese orden, necesitan las posiciones de las palabras en los postings, y
+el \cref{exo:b1:project-text-search-engine:10} las añade. \emph{Comprimir los postings} haría el índice más pequeño
+que los textos: los huecos entre números de documento consecutivos son pequeños, y los números pequeños caben en un byte o menos. Los
+algoritmos sobre textos del volumen siguiente van más lejos, y el \cref{exo:b1:project-text-search-engine:12} hace que el índice
+sobreviva al final del programa escribiéndolo en un archivo.
+
+\section{Ejercicios}\label{sec:b1:project-text-search-engine:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b1:project-text-search-engine:1}
+Indíquense las palabras que \code{next_word} (\cref{lst:b1:project-text-search-engine:next-word}) encuentra en la línea UTF-8
+\texttt{It's 9:30-{}-{}Ünal's "e-{}mail" (v2.0)!}, en orden. ¿Cuáles de ellas no llamaría palabras un lector, y por qué
+la consulta \emph{Ünal} sigue encontrando esta línea?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b1:project-text-search-engine:2}
+Se indexan tres documentos en este orden: el documento 0, \emph{the cat sat on the mat}; el documento 1, \emph{The Cat and
+the Hat}; el documento 2, \emph{a cat, a hat; a bat}. Escríbanse las \omterm{def:b1:project-text-search-engine:inverted-index}{listas de posting} de \emph{the}, \emph{cat}, \emph{hat} y
+\emph{a}, e indíquense el número de palabras distintas y el número de postings del índice.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b1:project-text-search-engine:3}
+Mézclense las \omterm{def:b1:project-text-search-engine:inverted-index}{listas de posting} de los documentos $[2, 5, 9, 14, 20, 31]$ y $[1, 5, 6, 14, 31, 40, 41]$ como lo hace el
+\cref{lst:b1:project-text-search-engine:merge}. Indíquense el resultado y el número de veces que se ejecuta el cuerpo del bucle.
+¿Por qué se detiene el bucle antes del final de la segunda lista?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b1:project-text-search-engine:4}
+Un montículo de tamaño $k = 3$ (\cref{lst:b1:project-text-search-engine:topk}) recibe aciertos con puntuaciones 4, 8, 1, 6, 9, 3, 7, para
+los documentos del 0 al 6 en este orden. Indíquese el \omterm{def:b1:pointers-and-arrays:array}{arreglo} del montículo después de cada apilado, y los tres aciertos que
+devuelve \code{topk_sorted}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:5}
+Un colega cuenta palabras con la función de abajo, entendiendo por palabra un tramo continuo de letras ASCII. Sobre los tres textos de la
+salida imprime 4, 4 y 3. Explíquese el 3, indíquese la \omterm{def:b1:c-modules-make-tests:input-class}{clase de entrada} en la que falla, y corríjase la función con una
+línea. ¿Por qué \code{next_word} no tiene este error?
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/exo_last_word.c}{5}{18}{Conteo de palabras en los
+separadores}
+\omoutput[2-4]{code/bachelor-1/30-project-text-search-engine/outputs/exo_last_word.txt}{Tres textos, el último sin
+salto de línea final.}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:6}
+El programa de abajo construye la \omterm{def:b1:project-text-search-engine:inverted-index}{lista de posting} de \emph{cat} para el documento 0, \emph{cat cat the}, y el documento 1, \emph{dog
+cat}. Explíquese su salida, incluida la \omterm{def:b1:project-text-search-engine:tfidf}{frecuencia documental} inversa negativa, e indíquese qué línea del
+\cref{lst:b1:project-text-search-engine:index} evita el error en el motor. ¿Qué haría el error en las
+respuestas de la \omterm{def:b1:project-text-search-engine:end-to-end}{prueba de extremo a extremo}?
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/exo_twice.c}{9}{20}{Una \omterm{def:b1:project-text-search-engine:inverted-index}{lista de posting} que nunca mira
+su último posting}
+\omoutput[2-3]{code/bachelor-1/30-project-text-search-engine/outputs/exo_twice.txt}{La \omterm{def:b1:project-text-search-engine:inverted-index}{lista de posting} de cat.}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:7}
+Escríbase una función \code{query_or}, con los mismos argumentos que \code{query_and}, que encuentre los documentos que contienen
+\emph{al menos uno} de los términos, puntuados por la suma de los términos tf--idf de las palabras que contienen. Pruébese contra un
+conteo por \omterm{def:b1:backtracking:exhaustive}{fuerza bruta} sobre documentos pequeños. ¿Cómo se compara su costo con el de \code{query_and}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:8}
+Añádase una opción \texttt{-{}-{}count} a \code{search}: \texttt{search DIR -{}-{}count WORD}\dots{} imprime solo el número de documentos
+que contienen todas las palabras, con el mismo \omterm{def:b1:the-shell:exit-status}{código de salida}. Escríbase la función de conteo de modo que no reserve memoria y no
+calcule ni una sola puntuación.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:9}
+Una consulta AND tiene $k \ge 2$ palabras cuyas \omterm{def:b1:project-text-search-engine:inverted-index}{listas de posting} tienen longitudes $\ell_1 \le \ell_2 \le \dots \le \ell_k$.
+\begin{enumerate}
+\item Demuéstrese que las \omterm{def:b1:sorting:merge-sort}{mezclas} del \cref{lst:b1:project-text-search-engine:merge}, empezando por la lista más corta, ejecutan el cuerpo de su bucle
+como mucho $(k - 1)\ell_1 + \ell_2 + \dots + \ell_k$ veces en total.
+\item Otro método toma cada documento de la lista más corta y lo busca en cada una de las otras listas por búsqueda binaria.
+Muéstrese que cuesta $\Oh{\ell_1 \log \ell_k \cdot k}$ comparaciones.
+\item Compárense los dos para la consulta \emph{xylograph ba}, donde \emph{ba} aparece en los 400 documentos.
+\end{enumerate}
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b1:project-text-search-engine:10}
+Añádanse consultas de frase: los documentos en los que las palabras $w_1, \dots, w_k$ aparecen consecutivas, en este orden. Guárdese con
+cada aparición su posición en el documento (su rango entre las palabras del documento), y búsquense las posiciones $p$ tales
+que $w_i$ aparece en $p + i - 1$ para cada $i$, mezclando listas de pares (documento, posición). Pruébese con documentos donde las palabras
+aparezcan en ambos órdenes.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b1:project-text-search-engine:11}
+Escríbase la memoria que cuenta \code{index_memory} en función del número de \omterm{def:b1:hash-tables:hash-table}{cubetas} $B$, el número de
+palabras distintas $W$, su longitud total $L$, las capacidades $c_t$ de las \omterm{def:b1:project-text-search-engine:inverted-index}{listas de posting} y los nombres de los documentos, en una máquina
+donde los \omterm{def:b1:pointers-and-arrays:pointer}{punteros} ocupan 8 bytes y \code{int} 4. Sobre el corpus, $W = 5004$, $L = 30\,203$, $\sum_t c_t = 274\,086$, y los
+400 nombres tienen 10 caracteres cada uno. Búsquese $B$ a partir de la regla de crecimiento de la tabla, compruébese el total de la
+\cref{out:b1:project-text-search-engine:stats}, y dígase qué fracción de los \omterm{def:b1:pointers-and-arrays:array}{arreglos} de posting es holgura.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b1:project-text-search-engine:12}
+Hágase persistente el índice: escríbase \code{index_save}, que escribe el índice en un fichero binario, y \code{index_load},
+que lo lee de nuevo en un índice que da las mismas \omterm{def:b1:project-text-search-engine:inverted-index}{listas de posting}, conteos y números de documento. Especifíquese el formato del archivo,
+hágase que el cargador rechace un archivo truncado o corrupto en lugar de fallar, y escríbase una prueba de ida y vuelta. ¿Por qué el
+archivo no es portable entre máquinas tal como está?
+\end{exercise}

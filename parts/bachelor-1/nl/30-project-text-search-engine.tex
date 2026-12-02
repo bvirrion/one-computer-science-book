@@ -1,0 +1,483 @@
+% Book 3, Year 1, chapter 30 -- project: a search engine for a folder of texts, in C.
+% Provenance (never printed): sources/book3/BRIEFS.md, chapter 30.
+% ledger: b1:tfidf, b1:zipf
+\chapter{Project: een zoekmachine voor een map met teksten}\label{ch:b1:project-text-search-engine}
+
+Een map bevat vierhonderd teksten, samen 1.9 megabyte, en iemand wil weten welke ervan
+\emph{kwartsiet} noemen. Elk bestand lezen beantwoordt de vraag in enkele milliseconden. Nu stelt dezelfde persoon een tweede
+vraag, dan honderd, dan duizend, en elke keer leest het programma de hele map opnieuw, hoewel de teksten
+niet zijn veranderd. Een zoekmachine leest ze één keer, schrijft op waar elk woord voorkomt, en beantwoordt elke vraag
+met behulp van die registratie. Dit hoofdstuk bouwt er een in C, in zes mijlpalen, van een specificatie tot een meting. Niets erin is
+nieuw: het brengt de bestanden van \cref{ch:b1:c-strings-structs-files}, de modules en tests van
+\cref{ch:b1:c-modules-make-tests}, de geschiedenis van \cref{ch:b1:version-control}, de dynamische \omterm{def:b1:pointers-and-arrays:array}{arrays} van
+\cref{ch:b1:dynamic-arrays}, de hashtabellen van \cref{ch:b1:hash-tables} en de heaps van \cref{ch:b1:heaps}. Wat
+nieuw is, is het om ze samen te laten werken en te laten zien dat dat lukt.
+
+\begin{recall}
+Een bestand wordt gelezen via een stroom, in binaire modus wanneer elke byte telt, en een robuuste lezer controleert elke aanroep
+(zie \cref{sec:b1:c-strings-structs-files:robust}). Een module is een header (haar interface) en een \omterm{def:b1:compilation-pipeline:source-file}{broncodebestand}; een \omterm{def:b1:c-modules-make-tests:makefile}{makefile} bouwt opnieuw op wat verouderd is
+(zie \cref{def:b1:c-modules-make-tests:makefile}). Een dynamische \omterm{def:b1:pointers-and-arrays:array}{array} verdubbelt haar capaciteit wanneer
+ze vol is, tegen geamortiseerde constante \omterm{def:b1:greedy-proofs:prefix-code}{kosten} per push (zie \cref{def:b1:dynamic-arrays:amortised}). Een \omterm{def:b1:hash-tables:hash-table}{hashtabel} met \omterm{def:b1:hash-tables:collisions}{separate
+chaining} vindt een sleutel in verwachte constante tijd zolang de \omterm{def:b1:hash-tables:load-factor}{beladingsfactor} begrensd blijft
+(zie \cref{def:b1:hash-tables:load-factor}). De $k$ grootste elementen van een stroom worden bewaard in een min-heap van grootte $k$
+(zie \cref{lst:b1:heaps:topk}).
+\end{recall}
+
+\section{Specificatie en corpus}\label{sec:b1:project-text-search-engine:spec}
+
+Het programma heet \code{search}. Aangeroepen als \code{search DIR WORD...}, leest het elk bestand van de map \code{DIR}
+waarvan de naam eindigt op \code{.txt}, en drukt af hoeveel ervan \emph{elk} woord van de zoekopdracht bevatten, daarna de tien beste
+ervan, de beste eerst, elk met zijn score; een woord wordt gevonden, ongeacht hoofd- of kleine letters. Aangeroepen met een map en zonder woord,
+drukt het de grootte af van wat het heeft opgebouwd. Zijn \omterm{def:b1:the-shell:exit-status}{exitstatus} zegt wat er gebeurde: 0 wanneer een document overeenkomt, 1 wanneer geen enkel document overeenkomt, 2 wanneer
+het commando verkeerd wordt gebruikt, de map niet gelezen kan worden of het geheugen opraakt, zodat een script ``niets gevonden'' kan onderscheiden van ``er ging iets mis''.
+Het wordt gebouwd met een \omterm{def:b1:c-modules-make-tests:makefile}{makefile}, getest met \omterm{def:b1:c-modules-make-tests:unit-test}{unittests} en met een vergelijking met een eenvoudiger programma, bewaard in een \omterm{def:b1:version-control:repository}{Git-repository},
+en gemeten tegen dat eenvoudiger programma, dat voor elke zoekopdracht elk bestand leest.
+
+\omimg{book3/ai/b1-project-text-search-engine-desk.jpg}{0.5\linewidth}{Vierhonderd teksten zijn een bureau vol mappen:
+het één keer doorzoeken door alles te lezen is prima; het duizend keer doorzoeken is dat niet.}
+
+\paragraph{Het corpus.} De teksten worden gegenereerd, niet gedownload, door een script met een vaste startwaarde, zodat elke run dezelfde
+400 bestanden schrijft. Elk document telt tussen 200 en 2000 woorden, getrokken uit een verzonnen woordenschat van 5000 woorden die uit
+lettergrepen zijn opgebouwd. Het woord met rang $r$ wordt getrokken met een kans evenredig aan $1/r$, zodat een handvol korte woorden
+het grootste deel van elke tekst vult en de meeste woorden zeldzaam zijn, zoals in echte tekst. Drie woorden die de woordenschat niet kan voortbrengen (haar
+lettergrepen hebben geen \emph{q}, \emph{x}, \emph{y} of \emph{z}) worden geplant in bekende documenten, zodat tests
+het antwoord vooraf kennen: \emph{quixotic} in twee documenten, \emph{xylograph} in één en \emph{kwartsiet} in vier. Eén
+document op de vijftig begint met \emph{Café}, waarvan de laatste letter geen ASCII is, en één op de veertig heeft geen afsluitende regeleinde.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/make_corpus.py}{22}{39}{Eén document: woorden getrokken met
+gewichten $1/r$, de geplante woorden, de valkuilen en regels van tien woorden}\label{lst:b1:project-text-search-engine:corpus}
+
+\omoutput{code/bachelor-1/30-project-text-search-engine/outputs/make_corpus.txt}{Het corpus: het woord met rang $r$
+komt ongeveer $47\,500 / r$ keer voor, zodat rang maal aantal bijna constant is.}\label{out:b1:project-text-search-engine:corpus}
+
+Het product in de laatste kolom is de wet die George Kingsley Zipf beroemd maakte in zijn boek uit 1949 over de woorden van echte teksten:
+in een grote tekst is de frequentie van een woord ruwweg omgekeerd evenredig met zijn rang. Het script legt die hier met opzet op;
+het is belangrijk voor de zoekmachine, want het betekent dat een paar woorden in elk document voorkomen en de meeste in heel
+weinig.
+
+\paragraph{De eerste versie.} Vóór enige index wordt de specificatie vervuld door het eenvoudigste programma dat eraan kan voldoen,
+\code{naive}: voor elke zoekopdracht wordt elk bestand gelezen, elk woord van de zoekopdracht erin geteld, en de bestanden die ze alle bevatten gescoord.
+Het is traag, maar kort genoeg om door lezen te worden gecontroleerd, en het dient als \emph{orakel} van de tests: het
+snelle programma moet voor elke zoekopdracht precies afdrukken wat het trage afdrukt.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/scan.c}{11}{47}{De naïeve scan: elk bestand, elk woord,
+vergeleken met elke term}\label{lst:b1:project-text-search-engine:scan}
+
+Beide programma's delen de code die een tekst in woorden hakt, de score en het afdrukken, zodat een verschil tussen hen
+alleen uit de index kan komen. Het hele ontwerp past in één plaatje.
+
+\begin{omfigure}
+\begin{tikzpicture}[>={Stealth[length=1.8mm]}, font=\small,
+  m/.style={draw, rounded corners=2pt, fill=omCode!8, minimum height=8mm, align=center, inner sep=3pt},
+  d/.style={draw, dashed, minimum height=8mm, align=center, inner sep=3pt}]
+\node[d] (dir) at (0,0) {map\\\code{*.txt}};
+\node[m] (fold) at (2.4,0) {\code{folder}\\lijst, sorteren};
+\node[m] (tok) at (5.0,0) {\code{tokenize}\\woorden};
+\node[m] (ix) at (7.7,0) {\code{index}\\hashtabel};
+\node[d] (q) at (0,-2.0) {zoek\\woorden};
+\node[m] (qr) at (5.0,-2.0) {\code{query}\\EN, tf--idf};
+\node[m] (tk) at (7.7,-2.0) {\code{topk}\\heap van 10};
+\node[m] (out) at (10.2,-2.0) {\code{main}\\afdrukken};
+\draw[->] (dir) -- (fold);
+\draw[->] (fold) -- (tok);
+\draw[->] (tok) -- node[above, font=\scriptsize] {woorden} (ix);
+\draw[->] (q) -- node[above, font=\scriptsize] {\code{split_words}} (qr);
+\draw[->] (ix) -- node[left, font=\scriptsize] {postinglijsten} (qr.north east);
+\draw[->] (qr) -- node[above, font=\scriptsize] {treffers} (tk);
+\draw[->] (tk) -- (out);
+\node[m, fill=omThm!10] (sc) at (2.4,-3.6) {\code{scan}\\(het orakel)};
+\draw[->, omThm] (fold) to[bend right=30] (sc.north west);
+\draw[->, omThm] (sc.east) -| (tk.south);
+\end{tikzpicture}
+\par\smallskip{\small De modules van de zoekmachine en de gegevens die er tussen stromen. De teksten worden één keer gelezen,
+om de index op te bouwen; elke zoekopdracht raakt daarna alleen de \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijsten} van haar woorden. De naïeve scan hergebruikt de \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizer}
+en de heap, maar leest voor elke zoekopdracht elk bestand.}
+\end{omfigure}
+
+\section{Bestanden in woorden splitsen}\label{sec:b1:project-text-search-engine:tokenize}
+
+\begin{definition}[Segmentator]\label{def:b1:project-text-search-engine:tokenizer}
+Een \emph{tokenizer}\index{tokenizer} is een functie die een tekst hakt in een reeks \emph{tokens}, de eenheden waarmee de
+rest van een programma werkt, volgens een regel die bepaalt welke tekens bij een token horen en welke tokens scheiden.
+\end{definition}
+
+Hier is een token een woord, en de regel is kort: een woord is een maximale reeks ASCII-letters, omgezet in kleine letters; elke andere byte
+scheidt woorden. De regel werkt op bytes, dus hij hoeft de tekst nooit te \omterm{def:b1:combinational-circuits:mux}{decoderen}. Zijn prijs is een gedocumenteerde keuze over de
+andere alfabetten. In UTF-8 is de letter \emph{é} de twee bytes \code{0xC3 0xA9}, geen van beide een ASCII-letter, dus
+wordt \emph{Café} het woord \emph{caf}. Dat is fout voor een lezer van het Frans, en een echte zoekmachine decodeert de
+tekst en vouwt accenten weg. Het is wel consistent: de zoekopdracht \emph{Café} wordt door dezelfde functie in hetzelfde
+\emph{caf} gehakt, dus die vindt nog steeds haar documenten. Een woord van meer dan 63 letters wordt afgekapt tot zijn eerste 63, zodat het past in een
+vaste buffer zonder hem te laten overlopen.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/tokenize.c}{8}{24}{De \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizer}: sla scheidingstekens over, daarna
+kopieer letters, in kleine letters, tot het volgende scheidingsteken}\label{lst:b1:project-text-search-engine:next-word}
+
+De bittruc op regel 18 zet een ASCII-letter in kleine letters: \emph{A} is \code{0x41} en \emph{a} is \code{0x61}, dus door bit
+5 zet elke hoofdletter om in de bijbehorende kleine letter, en kleine letters blijven ongewijzigd. Let op wat de functie aan het eind van de
+tekst doet: de tweede lus stopt bij \code{len} en ook bij een scheidingsteken, zodat het laatste woord van een bestand zonder afsluitende nieuwe regel
+behouden blijft (\cref{exo:b1:project-text-search-engine:5} laat een \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizer} zien die het verliest).
+
+Het bestand wordt in binaire modus in één keer in het geheugen gelezen, door een buffer telkens te verdubbelen totdat \code{fread} niets meer teruggeeft,
+en elke fout geeft \code{NULL} terug, zonder dat er iets gealloceerd blijft.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/tokenize.c}{26}{48}{Een heel bestand inlezen in een groeiende
+groeiende buffer}\label{lst:b1:project-text-search-engine:read-file}
+
+De \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizer} krijgt zijn eigen \omterm{def:b1:c-modules-make-tests:unit-test}{unittests}, met invoer die is gekozen om de randgevallen te testen: een apostrof, twee streepjes, hoofdletters, een
+niet-ASCII-letter, een cijfer binnen een woord, een woord dat te lang is voor de buffer, en een tekst waarvan de laatste byte een letter is.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/units_test.c}{14}{29}{\omterm{def:b1:c-modules-make-tests:unit-test}{Unittests} van de \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizer} op
+lastige invoer}\label{lst:b1:project-text-search-engine:tok-test}
+
+\section{De geïnverteerde index}\label{sec:b1:project-text-search-engine:index}
+
+\begin{definition}[Geïnverteerde index, postinglijst]\label{def:b1:project-text-search-engine:inverted-index}
+Stel een verzameling documenten genummerd $0, 1, \dots, N - 1$. De \emph{postinglijst}\index{postinglijst} van een woord
+is de lijst van de documenten die het bevatten, in oplopende volgorde, elk met het aantal keer dat het woord
+erin voorkomt; elk element is een \emph{posting}. Een \emph{geïnverteerde index}\index{geïnverteerde index} van de verzameling is een \omterm{def:b1:hash-tables:dictionary}{woordenboek}
+dat elk erin voorkomend woord afbeeldt op zijn postinglijst.
+\end{definition}
+
+Een document is een lijst van woorden; de index keert dat om en geeft voor elk woord zijn documenten, vandaar de naam.
+Hij wordt in één doorgang opgebouwd. De documenten worden gelezen in de volgorde van hun namen, zodat de nummers bij elke uitvoering hetzelfde zijn, en
+elk woord van document $d$ voegt ofwel een posting $(d, 1)$ toe aan het eind van zijn lijst, of, als de laatste posting al
+$(d, c)$ is, maakt die $(d, c + 1)$. Omdat $d$ alleen groeit, blijft elke lijst gesorteerd zonder dat ze ooit gesorteerd hoeft te worden. Het \omterm{def:b1:hash-tables:dictionary}{woordenboek} is
+een \omterm{def:b1:hash-tables:hash-table}{hashtabel} met \omterm{def:b1:hash-tables:collisions}{separate chaining}, gehasht met FNV-1a, waarvan het aantal buckets verdubbelt als er meer woorden zijn dan
+buckets; elke \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijst} is een dynamische \omterm{def:b1:pointers-and-arrays:array}{array} van postings.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/index.h}{6}{28}{De typen van de index: een posting, een
+\omterm{def:b1:project-text-search-engine:inverted-index}{postinglijst}, een bucket-item, de index}\label{lst:b1:project-text-search-engine:index-h}
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/index.c}{44}{77}{Een woord zijn item opzoeken en een
+voorkomen toevoegen}\label{lst:b1:project-text-search-engine:index}
+
+Elke allocatie wordt gecontroleerd, volgens de regel van \cref{ch:b1:dynamic-memory}. Een volle \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijst} groeit via een tijdelijke
+\omterm{def:b1:pointers-and-arrays:pointer}{pointer}, zodat een mislukte \code{realloc} de lijst laat zoals hij was, en de fout gaat terug naar de aanroeper, die
+opgeeft: \code{search} eindigt dan met \omterm{def:b1:the-shell:exit-status}{exitstatus} 2. Alleen het groeien van de tabel mag stilletjes mislukken, omdat een tabel die
+zijn oude grootte behoudt, is trager maar nog steeds correct.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/index.c}{79}{101}{Een tekst indexeren, één woord
+tegelijk}\label{lst:b1:project-text-search-engine:index-text}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >={Stealth[length=1.6mm]},
+  b/.style={draw, minimum width=8mm, minimum height=6mm},
+  e/.style={draw, rounded corners=1.5pt, fill=omCode!8, minimum height=6mm, inner sep=2pt},
+  p/.style={draw, minimum width=10mm, minimum height=6mm, font=\scriptsize, fill=omThm!8}]
+\foreach \i in {0,...,4} {\node[b] (k\i) at (0,-\i*0.8) {}; \node[font=\scriptsize, anchor=east] at (-0.5,-\i*0.8) {\i};}
+\node[font=\scriptsize, anchor=east] at (-0.5,-4.4) {$\vdots$};
+\node[e] (e1) at (2.2,-0.8) {\emph{cat}};
+\node[e] (e2) at (4.0,-0.8) {\emph{hat}};
+\node[e] (e3) at (2.2,-2.4) {\emph{the}};
+\node[e] (e4) at (2.2,-3.2) {\emph{a}};
+\draw[->] (k1.center) -- (e1);
+\draw[->] (e1) -- (e2);
+\draw[->] (k3.center) -- (e3);
+\draw[->] (k4.center) -- (e4);
+\foreach \t/\x in {0\,{,}\,1/0, 1\,{,}\,1/1, 2\,{,}\,1/2} {\node[p] at (6.8+\x*1.05,0.1) {(\t)};}
+\node[font=\scriptsize, anchor=east] (lc) at (6.2,0.1) {lijst van \emph{cat}};
+\draw[->, omThm] (e1.north) to[bend left=25] (lc.west);
+\foreach \t/\x in {0\,{,}\,2/0, 1\,{,}\,2/1} {\node[p] at (6.8+\x*1.05,-2.4) {(\t)};}
+\draw[->, omThm] (e3.east) -- (6.25,-2.4);
+\foreach \t/\x in {2\,{,}\,3/0} {\node[p] at (6.8+\x*1.05,-3.2) {(\t)};}
+\draw[->, omThm] (e4.east) -- (6.25,-3.2);
+\node[font=\scriptsize, align=left, anchor=west] at (6.25,-1.2) {postings (document, aantal),\\gesorteerd op document};
+\end{tikzpicture}
+\par\smallskip{\small Een deel van de \omterm{def:b1:project-text-search-engine:inverted-index}{geïnverteerde index} van drie kleine documenten (die van
+\cref{exo:b1:project-text-search-engine:2}). De \omterm{def:b1:pointers-and-arrays:array}{array} van buckets bevat \omterm{def:b1:pointers-and-arrays:pointer}{pointers} naar ketens van items; \emph{cat} en
+\emph{hat} delen een bucket (de bucketnummers zijn verzonnen). Elk item bezit zijn woord en zijn \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijst}, een dynamische \omterm{def:b1:pointers-and-arrays:array}{array} van (document,
+aantal)-paren.}
+\end{omfigure}
+
+Hoe groot is hij? De functie \code{index_memory} telt op wat de index heeft gealloceerd: de \omterm{def:b1:pointers-and-arrays:array}{array} van buckets, de elementen,
+de kopieën van de woorden, de postingarrays op hun capaciteit (niet hun grootte, want de reserveruimte is ook gealloceerd) en de
+bestandsnamen. Op het corpus print de engine zijn statistieken wanneer er geen woord wordt gegeven:
+
+\omoutput[24-25]{code/bachelor-1/30-project-text-search-engine/outputs/build.txt}{De index van het corpus: 5004 verschillende
+woorden, 193\,455 postings, 2.46 miljoen bytes.}\label{out:b1:project-text-search-engine:stats}
+
+Het corpus heeft 434\,742 woorden, en de index heeft 193\,455 postings: elke posting staat voor alle voorkomens van een woord
+in een document, en daarom zijn het er minder dan de helft. De index is iets groter dan de teksten, negen tiende ervan
+postingarrays, waarvan bijna een derde van de capaciteit de reserveruimte is die het verdubbelen overlaat (\cref{exo:b1:project-text-search-engine:11}).
+De 5004 woorden zijn het vocabulaire van 5000, waarvan elk ergens voorkomt, de drie geplante woorden, en
+het fragment \emph{caf}.
+
+\section{Queries beantwoorden}\label{sec:b1:project-text-search-engine:queries}
+
+Een query van $k$ woorden vraagt naar de documenten die alle woorden bevatten: de doorsnede van hun \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijsten}. Twee
+gesorteerde lijsten worden doorsneden door \omterm{def:b1:version-control:merge}{samenvoegen}, zoals bij \omterm{def:b1:sorting:merge-sort}{samenvoegsortering}: loop met één index per lijst door beide, en schuif de index op die
+naar het kleinere document wijst, en houd een document vast wanneer beide ernaar wijzen. Elke stap verschuift ten minste één index, dus
+het \omterm{def:b1:version-control:merge}{samenvoegen} van lijsten van lengtes $\ell$ en $m$ \omterm{def:b1:asymptotic-analysis:cost}{kost} hoogstens $\ell + m$ stappen. Voor $k$ woorden worden de lijsten
+eerst op lengte gesorteerd, de kortste eerst. Het lopende resultaat is dan nooit langer dan de kortste lijst, en het wordt steeds kleiner naarmate de samenvoegingen doorgaan.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, c/.style={draw, minimum width=7mm, minimum height=6mm},
+  k/.style={c, fill=omThm!25}, >={Stealth[length=1.5mm]}]
+\node[anchor=east] at (-0.45,0) {woord 1};
+\node[anchor=east] at (-0.45,-1.3) {woord 2};
+\node[anchor=east] at (-0.45,-2.6) {beide};
+\foreach \v/\x/\s in {3/0/k, 8/1/c, 12/2/k, 19/3/k, 27/4/c} {\node[\s] (a\x) at (\x*0.85,0) {\v};}
+\foreach \v/\x/\s in {1/0/c, 3/1/k, 4/2/c, 12/3/k, 15/4/c, 19/5/k, 30/6/c} {\node[\s] (b\x) at (\x*0.85,-1.3) {\v};}
+\foreach \v/\x in {3/0, 12/1, 19/2} {\node[k] (r\x) at (\x*0.85,-2.6) {\v};}
+\draw[<->, omCode] (a0.south) -- (b1.north);
+\draw[<->, omCode] (a2.south) -- (b3.north);
+\draw[<->, omCode] (a3.south) -- (b5.north);
+\node[font=\scriptsize, align=left, anchor=west] at (6.6,-0.65) {8 stappen: elke stap schuift\\één lijst op, of beide bij een match};
+\end{tikzpicture}
+\par\smallskip{\small De AND van twee woorden als een samenvoeging van hun gesorteerde lijsten van documentnummers. De gearceerde documenten
+staan in beide. Document 8 wordt op de eerste lijst overgeslagen, omdat de tweede van 4 naar 12 is gesprongen; de documenten 1, 4 en 15
+worden op de tweede overgeslagen. Nadat 27 is vergeleken met 30, is de eerste lijst op en stopt de samenvoeging.}
+\end{omfigure}
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/query.c}{33}{67}{De AND-query: zoek elke term op, sorteer
+de lijsten op lengte en voeg ze samen in het lopende resultaat}\label{lst:b1:project-text-search-engine:merge}
+
+Een woord dat in geen enkel document voorkomt heeft helemaal geen \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijst}; dan kan geen document alle woorden bevatten, en
+stopt de functie meteen (regel 43); een mislukte allocatie stopt haar eveneens, met als antwoord $-1$. Welke van de overgebleven documenten zijn de beste? Een document dat een zoekwoord vaak gebruikt, gaat er
+waarschijnlijk over, en een zeldzaam woord zegt meer over een document dan een woord dat elk document gebruikt. De gebruikelijke score
+combineert de twee.
+
+\begin{definition}[Termfrequentie, documentfrequentie, tf-idf-score]\label{def:b1:project-text-search-engine:tfidf}
+In een verzameling van $N$ documenten is de \emph{termfrequentie}\index{termfrequentie} $\mathrm{tf}(t, d)$ van een woord $t$ in een
+document $d$ het aantal keren dat $t$ in $d$ voorkomt, en is de \emph{documentfrequentie}\index{documentfrequentie}
+$\mathrm{df}(t)$ het aantal documenten dat het bevat. De \emph{tf-idf-score}\index{tf-idf-score} van een document
+$d$ voor een zoekopdracht van woorden $t_1, \dots, t_k$ is
+\[
+  \mathrm{score}(d) = \sum_{i=1}^{k} \mathrm{tf}(t_i, d) \cdot \ln \frac{N}{\mathrm{df}(t_i)} .
+\]
+\end{definition}
+
+De factor $\ln (N / \mathrm{df})$ is de \emph{inverse \omterm{def:b1:project-text-search-engine:tfidf}{documentfrequentie}}: nul voor een woord in elk document, dat
+daardoor geen documenten kan onderscheiden, en het grootst voor een woord in slechts één document. Het is een keuze, geen stelling. Andere zoekmachines
+dempen de \omterm{def:b1:project-text-search-engine:tfidf}{termfrequentie} (een woord dat tien keer voorkomt is niet tien keer zo relevant) of delen door de lengte van het
+document, en hun resultaten verschillen; deze is de gewone leerboekvorm. Beide factoren zitten al in de index: de
+\omterm{def:b1:project-text-search-engine:tfidf}{termfrequentie} is het aantal in een posting, en de \omterm{def:b1:project-text-search-engine:tfidf}{documentfrequentie} is de lengte van de \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijst}.
+
+\begin{history}[Inverse documentfrequentie]
+% ledger: b1:tfidf
+In 1972 publiceerde Karen Spärck Jones in het \emph{Journal of Documentation} ``A statistical interpretation of term
+specificity and its application in retrieval''. Zij betoogde dat een term die veel documenten raakt, minder moet tellen
+dan een term die er weinig raakt, en ze woog elke term met een functie van het aantal documenten waarin die voorkomt. Het
+logaritmische gewicht werd bekend als de inverse \omterm{def:b1:project-text-search-engine:tfidf}{documentfrequentie}. Gecombineerd met de \omterm{def:b1:project-text-search-engine:tfidf}{termfrequentie} is het nog steeds het
+uitgangspunt van de meeste rangschikkingsfuncties in zoekmachines.
+\end{history}
+
+Het programma berekent de score van elk overgebleven document, zoekt de telling van elke term op in de gesorteerde \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijst} met
+binair zoeken, en houdt de beste tien bij in een min-heap van grootte tien, de methode van \cref{lst:b1:heaps:topk}: een nieuwe treffer hoeft alleen
+te worden vergeleken met de slechtste bewaarde treffer, in de wortel.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/topk.c}{34}{46}{De $k$ beste treffers bewaren: \omterm{def:b1:heaps:sift}{omhoog zeven} zolang er ruimte is,
+daarna de wortel alleen door een betere treffer te vervangen}\label{lst:b1:project-text-search-engine:topk}
+
+``Beter'' wordt gedefinieerd door \code{hit_better}: een hogere score of, bij gelijke scores, een kleiner documentnummer. Gelijkspelen komen hier vaak voor,
+want twee documenten waarin de zoekwoorden even vaak voorkomen, krijgen dezelfde score, en zonder deze regel zou de volgorde van gelijke treffers
+afhangen van de volgorde van de bewerkingen op de heap. De naïeve scan zou de documenten dan in een andere volgorde afdrukken, en de test die ze vergelijkt,
+zou falen om een reden die geen fout is.
+Met de regel is de volgorde van de treffers een eigenschap van de treffers alleen.
+
+\omoutput[26-41]{code/bachelor-1/30-project-text-search-engine/outputs/build.txt}{Twee zoekopdrachten. Quixotic staat in twee
+documenten, elk één keer: $\ln(400/2) = 5.2983$. Van de 34 documenten met nodo en beli gebruikt het beste nodo twee keer en beli
+vier keer.}\label{out:b1:project-text-search-engine:queries}
+
+De eerste score is met de hand na te rekenen: \emph{nodo} staat in 45 documenten en \emph{beli} in 265, dus het beste document
+scoort $2 \ln(400/45) + 4 \ln(400/265) = 4.3697 + 1.6469 = 6.0165$. De zoekopdracht \emph{Quixotic}, met hoofdletter, wordt
+door dezelfde \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizer} verwerkt en gevonden.
+
+\section{Tests, makefile en Git-geschiedenis}\label{sec:b1:project-text-search-engine:tests}
+
+Het project heeft vijf modules, drie programma's en één testprogramma, dus de \omterm{def:b1:c-modules-make-tests:makefile}{makefile} van
+\cref{lst:b1:c-modules-make-tests:makefile} wordt iets groter: één variabele somt de kernmodules op die elk programma
+linkt, en elk programma voegt toe wat het zelf nodig heeft.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/Makefile}{1}{35}{De \omterm{def:b1:c-modules-make-tests:makefile}{makefile} van
+het project}\label{lst:b1:project-text-search-engine:makefile}
+
+\omoutput[1-18]{code/bachelor-1/30-project-text-search-engine/outputs/build.txt}{Een build vanaf nul, daarna de
+\omterm{def:b1:c-modules-make-tests:unit-test}{unittests}.}\label{out:b1:project-text-search-engine:make}
+
+De \omterm{def:b1:c-modules-make-tests:unit-test}{unittests} controleren elke module afzonderlijk, met kleine invoer waarvan het antwoord bekend is: de \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizer} op de regel van
+\cref{lst:b1:project-text-search-engine:tok-test}; de index op vier documenten van enkele woorden, daarna na 3000 extra
+woorden, die de tabel laten groeien; de heap op een stroom van zeven scores met een gelijkspel. Ze vangen een fout dicht bij de plek waar
+hij zit. Ze kunnen niet aantonen dat de modules goed samenwerken, dat het programma de map leest die het krijgt, of dat
+de uitvoer is die de specificatie vraagt. Dat is het werk van een ander soort test.
+
+\begin{definition}[End-to-end-test]\label{def:b1:project-text-search-engine:end-to-end}
+Een \emph{end-to-end test}\index{end-to-end test} draait een heel programma zoals de gebruikers het doen, van de echte invoer (hier een
+map en een commandoregel) tot de echte uitvoer (de afgedrukte tekst en de \omterm{def:b1:the-shell:exit-status}{exitstatus}), en controleert die uitvoer,
+zonder in het programma te kijken.
+\end{definition}
+
+Hier heeft de \omterm{def:b1:project-text-search-engine:end-to-end}{end-to-end test} een orakel: de naïeve scan, die de \omterm{def:b1:project-text-search-engine:tokenizer}{tokenizer}, de score en het afdrukken met de engine deelt,
+maar niet de index. De test bouwt beide programma's met de \omterm{def:b1:c-modules-make-tests:makefile}{makefile} in een nieuwe tijdelijke map, genereert
+het corpus, en draait beide op de 200 gezaaide zoekopdrachten van één tot drie woorden, plus de geplante woorden, een zoekopdracht met een
+hoofdletter en een leesteken, en een woord dat nergens wordt gevonden. Voor elke zoekopdracht moeten de twee uitvoeren en de twee exitstatussen
+identiek zijn, byte voor byte.
+
+\omcode{code/bachelor-1/30-project-text-search-engine/tests/test_end_to_end.py}{15}{44}{De \omterm{def:b1:project-text-search-engine:end-to-end}{end-to-end test}: bouwen,
+genereren, en vergelijken met het orakel bij elke zoekopdracht}\label{lst:b1:project-text-search-engine:e2e}
+
+De scores worden met vier decimalen afgedrukt, dus de vergelijking is alleen exact omdat beide programma's dezelfde termen
+in dezelfde volgorde optellen, via dezelfde functie \code{tfidf}; twee verschillende optelvolgordes kunnen in het laatste bit anders afronden. De test bouwt de engine ook
+met de adres- en undefined-behaviour-sanitizers en eist dat ze stil blijven bij twintig zoekopdrachten, een lege zoekopdracht en een woord dat nergens wordt gevonden.
+Dat dekt de paden die geheugen vroeg vrijgeven, zoals het woord zonder
+\omterm{def:b1:project-text-search-engine:inverted-index}{postinglijst}. Hier is zo'n run met de hand:
+
+\omoutput{code/bachelor-1/30-project-text-search-engine/outputs/asan.txt}{De engine gebouwd met de sanitizers: dezelfde
+antwoorden, en geen enkel woord op de foutstroom.}\label{out:b1:project-text-search-engine:asan}
+
+\omoutput[42-49]{code/bachelor-1/30-project-text-search-engine/outputs/build.txt}{De twee programma's zijn het eens over een zoekopdracht, en
+de exitstatussen 1 (niets gevonden) en 2 (geen zodanige map).}\label{out:b1:project-text-search-engine:status}
+
+\paragraph{De geschiedenis.} Het project is vanaf het begin in Git bijgehouden, in vier \omterm{def:b1:version-control:commit}{commits}, elk een versie die één
+ding meer doet: de specificatie met het corpus en de naïeve scan, de index, de zoekopdrachten, daarna de \omterm{def:b1:c-modules-make-tests:makefile}{makefile}, de tests
+en de meting. De sessie hieronder speelt die geschiedenis opnieuw af in een nieuwe \omterm{def:b1:version-control:repository}{repository}: ze kopieert
+de bestanden van elke versie en \omterm{def:b1:version-control:commit}{commit} ze, en toont daarna het logboek, de inhoud van één \omterm{def:b1:version-control:commit}{commit}, en een \omterm{def:b1:version-control:staging}{werkboom}
+waarin na een build niets meer te committen valt, omdat de \code{.gitignore} de programma's, de \omterm{def:b1:compilation-pipeline:compiler}{objectbestanden} en
+het gegenereerde corpus opsomt.
+
+\omoutput{code/bachelor-1/30-project-text-search-engine/outputs/history.txt}{De projectgeschiedenis in vier \omterm{def:b1:version-control:commit}{commits},
+en de schone \omterm{def:b1:version-control:staging}{werkboom} na een build.}\label{out:b1:project-text-search-engine:history}
+
+Gegenereerde bestanden blijven uit de \omterm{def:b1:version-control:repository}{repository}: het corpus is 1.9 megabyte dat het script in een seconde opnieuw schrijft, en
+een gecommitte kopie zou kunnen afdrijven van het script dat het moet maken.
+
+\section{Gemeten tegen de naïeve scan}\label{sec:b1:project-text-search-engine:measure}
+
+Is de index de \omterm{def:b1:greedy-proofs:prefix-code}{kosten} waard? Het bouwen ervan leest elk bestand eenmaal, net als één naïeve query, en vult bovendien een \omterm{def:b1:hash-tables:hash-table}{hashtabel}.
+Daarna raakt een query alleen de \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijsten} van zijn woorden. Een klein programma, \code{measure}, meet de tijd van het bouwen van
+de index, de 200 queries die tien keer achter elkaar uit de index worden beantwoord, en de eerste twintig queries die door de scan worden beantwoord.
+Het controleert of de twee methoden bij die twintig tot dezelfde uitkomst komen, en drukt het aantal queries af vanaf
+welk aantal queries de index zichzelf heeft terugverdiend.
+
+\omoutput{code/bachelor-1/30-project-text-search-engine/outputs/timing.txt}{De index tegenover de naïeve scan, gemeten op
+de laptop van de auteur.}\label{out:b1:project-text-search-engine:timing}
+
+Eén query uit de index duurt ongeveer drie microseconden, tegenover bijna zes milliseconden voor de scan, die
+1.9 megabyte leest en elk woord ervan met elke term vergelijkt: bijna tweeduizend keer sneller. Het bouwen van de index \omterm{def:b1:asymptotic-analysis:cost}{kost} ongeveer
+tweeënhalve scan om te bouwen (meer dan één, omdat ook elk woord gehasht wordt en de tabel groeit), dus hij verdient zichzelf terug vanaf de
+derde query.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.8\linewidth, height=5.6cm, xlabel={aantal queries $q$}, ylabel={totale tijd (ms)},
+  xmin=0, xmax=10, ymin=0, ymax=60, legend pos=north west, legend style={font=\small, draw=none},
+  tick label style={font=\small}, label style={font=\small}, grid=major, grid style={black!10}]
+\addplot[omCode, very thick, mark=*, mark size=1.4pt] table[x=q, y=scan]
+  {code/bachelor-1/30-project-text-search-engine/figures/measure.dat};
+\addlegendentry{scan elk bestand voor elke query}
+\addplot[omThm, very thick, mark=square*, mark size=1.4pt] table[x=q, y=index]
+  {code/bachelor-1/30-project-text-search-engine/figures/measure.dat};
+\addlegendentry{bouw de index eenmaal en bevraag hem daarna}
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small Totale tijd van $q$ queries op het corpus, uit de gemeten uitvoer hierboven. De lijn van de scan stijgt met
+bijna zes milliseconden per query; de lijn van de index begint bij zijn bouwtijd en blijft vlak, zijn queries zijn op deze schaal veel te
+snel om op deze schaal te tonen. De lijnen kruisen tussen de tweede en de derde query.}
+\end{omfigure}
+
+De besparing groeit met het corpus. De \omterm{def:b1:greedy-proofs:prefix-code}{kosten} van de scan zijn evenredig met de totale omvang van de teksten, terwijl een query op de
+index is evenredig met de lengten van de \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijsten} van zijn woorden. Voor de zeldzame woorden die goede queries opleveren,
+die lijsten zijn kort, en de wet van Zipf zegt dat de meeste woorden zeldzaam zijn. De \omterm{def:b1:greedy-proofs:prefix-code}{kosten} van de index zijn geheugen, iets meer dan
+de teksten hier, en de tijd om hem opnieuw te bouwen wanneer een tekst verandert. Een echte zoekmachine werkt hem stuk voor stuk bij, iets wat
+deze niet kan.
+
+\paragraph{Wat er daarna zou komen.} Drie verbeteringen zijn klassiek. \emph{Stemming} zou \emph{index} laten overeenkomen met
+\emph{indexes}, door woorden terug te brengen tot een gemeenschappelijke stam, een regel die van de taal afhangt. \emph{Zinsqueries}, zoals
+de vijf woorden van een titel in die volgorde, hebben de posities van de woorden in de postings nodig, en
+zie \cref{exo:b1:project-text-search-engine:10}, die ze toevoegt. \emph{Het comprimeren van de postings} zou de index kleiner maken dan
+de teksten: de sprongen tussen opeenvolgende documentnummers zijn klein, en kleine getallen passen in een byte of minder. De
+algoritmen op teksten in het volgende deel gaan verder, en
+zie \cref{exo:b1:project-text-search-engine:12}, die ervoor zorgt dat de index het einde van het programma overleeft door hem naar een bestand te schrijven.
+
+\section{Oefeningen}\label{sec:b1:project-text-search-engine:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b1:project-text-search-engine:1}
+Geef de woorden die \code{next_word} (\cref{lst:b1:project-text-search-engine:next-word}) vindt in de UTF-8-regel
+\texttt{It's 9:30-{}-{}Ünal's "e-{}mail" (v2.0)!}, in volgorde. Welke daarvan zou een lezer niet woorden noemen, en waarom
+vindt de query \emph{Ünal} deze regel toch?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b1:project-text-search-engine:2}
+Drie documenten worden in deze volgorde geïndexeerd: document 0, \emph{the cat sat on the mat}; document 1, \emph{The Cat and
+the Hat}; document 2, \emph{a cat, a hat; a bat}. Schrijf de \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijsten} van \emph{the}, \emph{cat}, \emph{hat} en
+\emph{a}, en geef het aantal verschillende woorden en het aantal postings van de index.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b1:project-text-search-engine:3}
+Voeg de \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijsten} van de documenten $[2, 5, 9, 14, 20, 31]$ en $[1, 5, 6, 14, 31, 40, 41]$ samen zoals de lus van
+\cref{lst:b1:project-text-search-engine:merge} doet. Geef het resultaat en het aantal keren dat het lichaam van de lus wordt doorlopen.
+Waarom stopt de lus voordat het einde van de tweede lijst is bereikt?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b1:project-text-search-engine:4}
+Een heap van grootte $k = 3$ (\cref{lst:b1:project-text-search-engine:topk}) ontvangt treffers met scores 4, 8, 1, 6, 9, 3, 7, voor
+de documenten 0 tot en met 6 in deze volgorde. Geef de \omterm{def:b1:pointers-and-arrays:array}{array} van de heap na elke push, en de drie treffers die \code{topk_sorted}
+teruggeeft.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:5}
+Een collega telt woorden met de onderstaande functie, waarbij een woord een reeks ASCII-letters is. Op de drie teksten van de
+uitvoer drukt die 4, 4 en 3 af. Verklaar de 3, geef de klasse van invoer waarop de functie faalt, en corrigeer de functie met één
+regel. Waarom heeft \code{next_word} deze fout niet?
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/exo_last_word.c}{5}{18}{Woorden tellen bij de
+scheidingstekens}
+\omoutput[2-4]{code/bachelor-1/30-project-text-search-engine/outputs/exo_last_word.txt}{Drie teksten, de laatste zonder
+afsluitende newline.}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:6}
+Het onderstaande programma bouwt de \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijst} van \emph{cat} voor document 0, \emph{cat cat the}, en document 1, \emph{dog
+cat}. Verklaar de uitvoer, inclusief de negatieve inverse \omterm{def:b1:project-text-search-engine:tfidf}{documentfrequentie}, en zeg welke regel van
+\cref{lst:b1:project-text-search-engine:index} de fout in de engine voorkomt. Wat zou de fout doen met de
+antwoorden van de \omterm{def:b1:project-text-search-engine:end-to-end}{end-to-end test}?
+
+\omcode{code/bachelor-1/30-project-text-search-engine/listings/exo_twice.c}{9}{20}{Een \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijst} die nooit naar
+zijn laatste posting kijkt}
+\omoutput[2-3]{code/bachelor-1/30-project-text-search-engine/outputs/exo_twice.txt}{De \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijst} van cat.}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:7}
+Schrijf een functie \code{query_or}, met dezelfde argumenten als \code{query_and}, die de documenten vindt die
+\emph{minstens één} van de termen bevatten, gescoord door de som van de tf-idf-termen van de woorden die ze bevatten. Test haar tegen een
+brute-force telling op kleine documenten. Hoe verhoudt haar \omterm{def:b1:greedy-proofs:prefix-code}{kosten} zich tot die van \code{query_and}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:8}
+Voeg een optie \texttt{-{}-{}count} toe aan \code{search}: \texttt{search DIR -{}-{}count WORD}\dots{} drukt alleen het aantal documenten af
+die elk woord bevatten, met dezelfde \omterm{def:b1:the-shell:exit-status}{exitstatus}. Schrijf de telfunctie zo dat ze niets alloceert en
+geen enkele score berekent.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b1:project-text-search-engine:9}
+Een AND-query heeft $k \ge 2$ woorden waarvan de \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijsten} lengten $\ell_1 \le \ell_2 \le \dots \le \ell_k$ hebben.
+\begin{enumerate}
+\item Bewijs dat de samenvoegingen van \cref{lst:b1:project-text-search-engine:merge}, kortste lijst eerst, het lichaam van de lus
+in totaal hoogstens $(k - 1)\ell_1 + \ell_2 + \dots + \ell_k$ keer doorlopen.
+\item Een andere methode neemt elk document van de kortste lijst en zoekt het in elke andere lijst met binair zoeken.
+Toon aan dat die $\Oh{\ell_1 \log \ell_k \cdot k}$ vergelijkingen \omterm{def:b1:asymptotic-analysis:cost}{kost}.
+\item Vergelijk de twee voor de query \emph{xylograph ba}, waarbij \emph{ba} in alle 400 documenten voorkomt.
+\end{enumerate}
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b1:project-text-search-engine:10}
+Voeg zinsqueries toe: de documenten waarin de woorden $w_1, \dots, w_k$ na elkaar voorkomen, in deze volgorde. Sla bij
+elk voorkomen zijn positie in het document op (zijn rang onder de woorden van het document), en vind de posities $p$ waarvoor
+$w_i$ voorkomt op $p + i - 1$ voor elke $i$, door lijsten van (document, positie)-paren samen te voegen. Test haar op documenten
+waarin de woorden in beide volgorden voorkomen.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b1:project-text-search-engine:11}
+Schrijf het geheugen dat \code{index_memory} telt als functie van het aantal buckets $B$, het aantal verschillende
+woorden $W$, hun totale lengte $L$, de capaciteiten $c_t$ van de \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijsten} en de namen van de documenten, op een machine
+waar \omterm{def:b1:pointers-and-arrays:pointer}{pointers} 8 bytes innemen en \code{int} 4. Voor het corpus geldt $W = 5004$, $L = 30\,203$, $\sum_t c_t = 274\,086$, en de
+400 namen hebben elk 10 tekens. Bepaal $B$ uit de groeiregel van de tabel, controleer het totaal van
+\cref{out:b1:project-text-search-engine:stats}, en zeg welk deel van de postingarrays ruimte is.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b1:project-text-search-engine:12}
+Maak de index persistent: schrijf \code{index_save}, die de index naar een \omterm{def:b1:c-strings-structs-files:text-binary}{binair bestand} schrijft, en \code{index_load},
+die hem weer inleest tot een index die dezelfde \omterm{def:b1:project-text-search-engine:inverted-index}{postinglijsten}, tellingen en documentnummers geeft. Specificeer het
+formaat van het bestand, laat de loader een afgekapt of beschadigd bestand weigeren in plaats van te crashen, en schrijf een round-trip-test. Waarom is het
+bestand zoals het nu is niet overdraagbaar tussen machines?
+\end{exercise}

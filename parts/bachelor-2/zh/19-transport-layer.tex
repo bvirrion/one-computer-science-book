@@ -1,0 +1,496 @@
+% Book 4, Year 2, chapter 19 -- The transport layer: UDP and TCP.
+% Provenance (never printed): sources/book4/BRIEFS.md, chapter 19.
+\chapter{传输层：UDP 与 TCP}\label{ch:b2:transport-layer}
+
+镇上的人员表通过一条\omterm{def:b2:link-layer:frame}{链路}发送，每个数据包 100 字节。该\omterm{def:b2:link-layer:frame}{链路}会丢失其中的五分之一，
+还会复制一些数据包，并使另一些数据包乱序送达：
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/file_copy.txt}{经坏\omterm{def:b2:link-layer:frame}{链路}传输的文件（
+一次固定种子的仿真）。}\label{out:b2:transport-layer:hook}
+
+途中丢失了十二个数据包，但副本仍然完全正确。\cref{ch:b2:network-layer}中的网络层
+不作任何保证：数据包可能丢失、被复制或乱序。\emph{传输层}在其之上构建了程序所需的功能：
+两个程序（而不仅仅是两台机器）之间的会话；对 TCP 而言，是一条完整且有序到达的字节流，
+正如\cref{ch:b2:sockets}中的\omterm{def:b2:sockets:socket}{套接字}所假定的那样。本章推导实现这些功能的协议，衡量它们的代价，
+并以 TCP 如何与其他所有流量共享网络作结。
+
+\begin{recall}
+第~2~册：发送方为其消息编号，接收方对其进行确认，发送方则重发确认迟迟未到的消息；
+当同一时刻只有一条消息在途中时，一位编号就已足够（交替位协议）。
+\cref{ch:b2:sockets}：\omterm{def:b2:sockets:port}{端口号}标识一台机器上的某个程序；TCP \omterm{def:b2:sockets:socket}{套接字}承载字节流，
+UDP \omterm{def:b2:sockets:socket}{套接字}承载数据报。\cref{ch:b2:network-layer}：IP 仅在机器之间尽力传递数据包。
+\end{recall}
+
+\section{端口与 UDP}\label{sec:b2:transport-layer:udp}
+
+% ledger: b2:udp-header
+% ledger: b2:port-ranges
+IP 把数据包送到一台机器；传输层则把它送到一个程序。
+
+\begin{definition}[多路复用与多路分用]\label{def:b2:transport-layer:demux}
+传输协议把许多程序的消息\emph{多路复用}\index{多路复用}到一台机器的数据包中，
+为每个数据包标明源\omterm{def:b2:sockets:port}{端口号}和目的\emph{\omterm{def:b2:sockets:port}{端口号}}，并对收到的数据包进行\emph{多路分用}，
+把每个数据包交给拥有其目的端口的程序。一次会话由四个数字确定：
+即两个地址与两个端口。
+\end{definition}
+
+ 端口 0 至 1023 是知名服务的\emph{系统端口}，
+1024 至 49151 登记给应用程序，49152 至 65535 留给客户端所用的临时端口（
+注册机构推荐的范围；Linux 使用自己的范围，即 32\,768 至 60\,999，如
+\cref{ch:b2:sockets}所指出的）。UDP 没有其他附加内容：其头部为 8 字节，
+包括两个端口、一个同时计入头部与数据的长度，以及一个\omterm{def:b2:link-layer:edc}{校验和}。
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/udp_header.txt}{一个 5 字节请求的 UDP 头部。}
+
+UDP 数据报与承载它的数据包一样，可能丢失、被复制或乱序。更重视速度而非完整性的程序
+（语音通话、游戏、可以简单地重新查询的名字解析）原样使用它；其他程序则
+需要可靠传输。
+
+\section{可靠传输}\label{sec:b2:transport-layer:reliable}
+
+\begin{definition}[可靠数据传输]\label{def:b2:transport-layer:rdt}
+在可能丢失、复制或乱序数据包的信道上，若接收方能把发送方交给它的每个元素，
+恰好一次、按给定顺序交给其程序，则称该协议提供\emph{可靠数据传输}\index{可靠数据传输}。
+\emph{停等}\index{停等}协议是指发送方至多有一个未被确认数据包的
+协议。
+\end{definition}
+
+本节的协议在一个小型仿真器中运行：\omterm{def:b2:link-layer:frame}{链路}的单向时延为 50 ms，把数据包送上线路需要 1 ms，
+并带有按随机种子设定的丢失、复制与乱序。
+
+\subsection{停等}
+
+\begin{definition}[序号、确认与超时]\label{def:b2:transport-layer:seq}
+\emph{序号}\index{序号}是发送方放在每个数据包中的编号，使接收方能够区分新数据包与重复的数据包，
+并将它们按序排列。\emph{确认}是接收方发出的数据包，
+其中注明它已收到的某个序号；若它确认了直到该序号为止的每一个数据包，则称其为\emph{累积确认}\index{累积确认}。
+\emph{往返时间}（RTT）是从发送数据包开始，
+到收到其确认为止的时间，\emph{重传超时}是发送方等待确认的时长，
+超过后便重新发送该数据包。
+\end{definition}
+
+\omterm{def:b2:transport-layer:rdt}{停等}协议发送一个数据包并等待其确认；若超时前没有收到确认，便
+重新发送该数据包。用 1 位\omterm{def:b2:transport-layer:seq}{序号}即可区分新数据包与重复的数据包。
+
+\omcode{code/bachelor-2/19-transport-layer/listings/stop_and_wait.py}{5}{24}{\omterm{def:b2:transport-layer:rdt}{停等}协议的发送方}
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/stop_and_wait.txt}{200 个数据包，其中 5~\% 被复制，分别在
+三种丢失率下。}\label{out:b2:transport-layer:sw}
+
+该协议是正确的，但很慢：即使没有丢包，200 个数据包也需要 20 秒，因为\omterm{def:b2:link-layer:frame}{链路}只在 1 ms 内承载一个数据包，
+之后便空闲，等待 100 ms 的往返时间。
+
+\begin{proposition}[利用率]\label{prop:b2:transport-layer:utilisation}
+设一个 $L$ 位的数据包发送需要 $L/R$ 的时间（速率为 $R$），并设 RTT 为往返时间。无丢包时，
+\omterm{def:b2:transport-layer:rdt}{停等}发送方使\omterm{def:b2:link-layer:frame}{链路}保持忙碌的时间比例为
+\[
+U = \frac{L/R}{\mathrm{RTT} + L/R} ,
+\]
+而允许同时在途 $W$ 个数据包的发送方可达到 $\min\bigl(1, W U\bigr)$。
+\end{proposition}
+
+\begin{proof}
+一个周期从数据包开始发送时刻起算。该数据包占用\omterm{def:b2:link-layer:frame}{链路} $L/R$；
+其确认在数据包完整发送之后经过 RTT 才返回，下一个数据包此时开始，因此一个周期持续 $\mathrm{RTT} + L/R$，而\omterm{def:b2:link-layer:frame}{链路}在其中忙碌
+$L/R$ 的时间。若\omterm{def:b2:transport-layer:window}{窗口}为 $W$，则发送方在每个周期中背靠背地发送 $W$ 个数据包，
+除非在第一个确认返回之前\omterm{def:b2:link-layer:frame}{链路}已被占满，这发生在 $W L/R \ge \mathrm{RTT} + L/R$ 时。
+\end{proof}
+
+这里 $U = 1/101$，约为 1~\%。解决办法是让多个数据包同时在途中。
+
+\subsection{滑动窗口}
+
+\begin{definition}[窗口与序号]\label{def:b2:transport-layer:window}
+在一个\emph{滑动窗口}协议\index{滑动窗口}中，发送方可以有至多 $W$ 个已发送但尚未
+确认的数据包，这一组数据包称为\emph{窗口}。数据包携带 $k$ 位的\omterm{def:b2:transport-layer:seq}{序号}，因此\omterm{def:b2:transport-layer:seq}{序号}按 $2^k$ 取模计数。当
+窗口中最早的数据包被确认时，窗口向前滑动。在\emph{回退N步}\index{回退N步}协议中，接收方只按序接收数据包，
+并进行\omterm{def:b2:transport-layer:seq}{累积确认}，超时则使发送方把整个窗口重新发送一遍；在
+\emph{选择重传}\index{选择重传}协议中，接收方还保留提前到达的数据包，对每个数据包分别确认，
+而发送方只重发那些自身计时器已到期的数据包。
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, c/.style={draw, minimum width=6mm, minimum height=6mm, inner sep=0pt}]
+\foreach \i/\f in {0/omDef!45,1/omDef!45,2/omDef!45,3/omThm!25,4/omThm!25,5/omThm!25,6/white,7/white,8/white,
+  9/white,10/white,11/white} {\node[c, fill=\f] at (0.6*\i,0) {};}
+\foreach \i in {0,...,11} {\pgfmathtruncatemacro{\s}{mod(\i,8)} \node at (0.6*\i,0) {\s};}
+\draw[very thick, omThm] (1.5,-0.42) rectangle (5.7,0.42);
+\node[above, text=omThm] at (3.6,0.45) {窗口大小 $W = 7$};
+\node[below, align=center] at (0.6,-0.4) {已确认};
+\node[below, align=center] at (2.7,-0.4) {已发送，等待 \\ 确认};
+\node[below, align=center] at (4.8,-0.4) {现在可以 \\ 发送};
+\node[below, align=center] at (6.3,-0.4) {尚未发送};
+\end{tikzpicture}
+\par\smallskip{\small 发送方所见的\omterm{def:b2:transport-layer:seq}{序号}空间（$k = 3$）：\omterm{def:b2:transport-layer:seq}{序号}每隔 8 便重复一次。当
+数据包 3 的确认到达时，\omterm{def:b2:transport-layer:window}{窗口}右移一格，又可以多发出一个数据包。}
+\end{omfigure}
+
+两种重传方法的区别，在于各自保留多少状态。\omterm{def:b2:transport-layer:window}{回退N步}的接收方
+按序接收的最后一个数据包进行确认；发送方只保留一个计时器，用于最早的那个数据包。
+
+\omcode{code/bachelor-2/19-transport-layer/listings/go_back_n.py}{13}{37}{\omterm{def:b2:transport-layer:window}{回退N步}的发送方：填满\omterm{def:b2:transport-layer:window}{窗口}，超时后
+回退，收到确认后\omterm{def:b2:transport-layer:window}{滑动窗口}}\label{lst:b2:transport-layer:gbn}
+
+\omcode{code/bachelor-2/19-transport-layer/listings/go_back_n.py}{45}{51}{\omterm{def:b2:transport-layer:window}{回退N步}的接收方}
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/go_back_n.txt}{\omterm{def:b2:transport-layer:window}{窗口}下的利用率，随后是有损
+\omterm{def:b2:link-layer:frame}{链路}的情况。}\label{out:b2:transport-layer:gbn}
+
+无丢包时，实测利用率符合\cref{prop:b2:transport-layer:utilisation}。丢包率为 5~\%时，\omterm{def:b2:transport-layer:window}{回退N步}
+共发送 13\,408 个数据包以传送 5\,000 个：每次丢包都会丢弃其后的整个\omterm{def:b2:transport-layer:window}{窗口}。\omterm{def:b2:transport-layer:window}{选择重传}则保留这些数据包：
+其接收方接受自身\omterm{def:b2:transport-layer:window}{窗口}（大小为 $W$）内的任何数据包并加以缓存，发送方
+为每个数据包各设一个计时器（见\cref{exo:b2:transport-layer:7}）。
+
+\omcode{code/bachelor-2/19-transport-layer/listings/selective_repeat.py}{41}{52}{\omterm{def:b2:transport-layer:window}{选择重传}的接收方：
+缓存、按序交付，并逐个确认数据包}\label{lst:b2:transport-layer:sr}
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/selective_repeat.txt}{同一\omterm{def:b2:link-layer:frame}{链路}上多出的数据包为 531 个，而非
+8\,408 个。}
+
+\omterm{def:b2:transport-layer:seq}{序号}为 $k$ 位时，\omterm{def:b2:transport-layer:window}{窗口}最大可以取多大？接收方决不能把重发的旧数据包
+误当作\omterm{def:b2:transport-layer:seq}{序号}相同的新数据包。
+
+\begin{proposition}[回退N步的窗口]\label{prop:b2:transport-layer:gbn-window}
+在可能丢失和重复数据包、但不会打乱其顺序的信道上，\omterm{def:b2:transport-layer:seq}{序号}为 $k$ 位的\omterm{def:b2:transport-layer:window}{回退N步}
+协议是正确的，当且仅当 $W \le 2^k - 1$。
+\end{proposition}
+
+证明见\cref{exo:b2:transport-layer:8}。对于\omterm{def:b2:transport-layer:window}{选择重传}，接收方的\omterm{def:b2:transport-layer:window}{窗口}也会移动，因此
+界限减半。
+
+\begin{theorem}[选择重传的窗口]\label{thm:b2:transport-layer:sr-window}
+在这样的信道上，\omterm{def:b2:transport-layer:seq}{序号}为 $k$ 位、两端\omterm{def:b2:transport-layer:window}{窗口}大小均为 $W$ 的\omterm{def:b2:transport-layer:window}{选择重传}协议正确，当且
+仅当 $W \le 2^{k-1}$。
+\end{theorem}
+
+\begin{proof}
+设接收方期待数据包 $b$（其之前的数据包均已交付）。发送方已收到
+\omterm{def:b2:transport-layer:seq}{序号}在 $b - W$ 之前的每个数据包的确认，否则它不可能已发送数据包 $b - 1$。因此它仍可能发送的数据包，无论新的还是重发的，
+其\omterm{def:b2:transport-layer:seq}{序号}都在 $b - W$ 到 $b + W - 1$ 之间。这 $2W$ 个数对 $2^k$ 取模互不相同（只要 $2W \le 2^k$）。
+所以接收方能够区分自身\omterm{def:b2:transport-layer:window}{窗口}内的数据包（\omterm{def:b2:transport-layer:seq}{序号}从 $b$ 到 $b + W - 1$）与旧的数据包（\omterm{def:b2:transport-layer:seq}{序号}从 $b - W$ 到 $b - 1$），
+对后者它只是重新确认。这证明了充分性。反之，若 $W \ge 2^{k-1} + 1$，设发送方发出数据包
+$0$ 至 $W - 1$，全部被接收而所有确认丢失。接收方现在期待 $W$ 至 $2W - 1$，而 $2W - 1 \ge
+2^k$，因此其\omterm{def:b2:transport-layer:window}{窗口}包含\omterm{def:b2:transport-layer:seq}{序号} $2^k \equiv 0$。发送方超时后重发数据包 0，接收方将其
+当作数据包 $2^k$ 存下来：错误的数据于是被交付。
+\end{proof}
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/sr_too_wide.txt}{证明后半部分的演示，取 $k =
+2$ 和 $W = 3$。}\label{out:b2:transport-layer:too-wide}
+
+在会打乱数据包顺序的信道上，旧数据包可能迟到很久，因此只有\omterm{def:b2:transport-layer:seq}{序号}空间远大于
+在途数据包的数量，任何\omterm{def:b2:transport-layer:window}{窗口}才是安全的。正因如此，TCP 用 32 位为字节编号。
+
+\section{TCP 协议}\label{sec:b2:transport-layer:tcp}
+
+% ledger: b2:tcp-header
+TCP 是基于字节流的\omterm{def:b2:transport-layer:window}{滑动窗口}协议。每个\emph{报文段}携带一个 32 位\omterm{def:b2:transport-layer:seq}{序号}，即
+该报文段首字节在流中的位置；还携带一个 32 位确认号，即期望收到的下一个字节。确认采用累积方式，
+与\omterm{def:b2:transport-layer:window}{回退N步}相同，但接收方像\omterm{def:b2:transport-layer:window}{选择重传}那样保留提前到达的报文段。
+TCP 首部至少 20 字节，还包含两个端口、\omterm{def:b2:transport-layer:window}{窗口}大小、\omterm{def:b2:link-layer:edc}{校验和}，以及 SYN、ACK、FIN 等标志。
+
+\subsection{连接}
+
+% ledger: b2:tcp-states
+\begin{definition}[TCP连接]\label{def:b2:transport-layer:tcp}
+\emph{TCP连接}\index{TCP连接}是两端对每个方向上的一个字节流所保持的状态：
+已发送与已确认的\omterm{def:b2:transport-layer:seq}{序号}、\omterm{def:b2:transport-layer:window}{窗口}，以及\emph{连接状态}，例如 ESTABLISHED。该连接
+通过\emph{三次握手}\index{三次握手}建立：客户端发送带有初始\omterm{def:b2:transport-layer:seq}{序号}的 SYN，
+服务器用自己的初始\omterm{def:b2:transport-layer:seq}{序号}回复 SYN+ACK，客户端再对其确认。之后，每一端各自用 FIN
+分别关闭自己的那一方向。
+\end{definition}
+
+连接的各种状态构成一个有限自动机：
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/tcp_states.txt}{握手与关闭，以 TCP 状态机的
+转移表示。}\label{out:b2:transport-layer:states}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, w/.style={-{Stealth[length=1.8mm]}, thick}]
+\node[font=\small\bfseries] at (0,0.3) {客户端}; \node[font=\small\bfseries] at (6,0.3) {服务器};
+\draw[gray] (0,0) -- (0,-6.2); \draw[gray] (6,0) -- (6,-6.2);
+\draw[w, omDef] (0,-0.4) -- node[above, sloped] {SYN，序号 $x$} (6,-1.0);
+\draw[w, omDef] (6,-1.2) -- node[above, sloped] {SYN+ACK，序号 $y$，确认号 $x + 1$} (0,-1.8);
+\draw[w, omDef] (0,-2.0) -- node[above, sloped] {ACK，确认号 $y + 1$} (6,-2.6);
+\node[anchor=west] at (6.1,-0.4) {监听}; \node[anchor=east] at (-0.1,-0.4) {已发送 SYN};
+\node[anchor=west] at (6.1,-1.1) {已接收 SYN}; \node[anchor=east] at (-0.1,-1.9) {已建立};
+\node[anchor=west] at (6.1,-2.6) {已建立};
+\node at (3,-3.0) {\dots\ 双向传输数据 \dots};
+\draw[w, omThm] (0,-3.4) -- node[above, sloped] {FIN} (6,-4.0);
+\draw[w, omThm] (6,-4.1) -- node[above, sloped] {ACK} (0,-4.7);
+\draw[w, omThm] (6,-4.9) -- node[above, sloped] {FIN} (0,-5.5);
+\draw[w, omThm] (0,-5.6) -- node[above, sloped] {ACK} (6,-6.2);
+\node[anchor=east] at (-0.1,-3.4) {FIN 等待 1}; \node[anchor=west] at (6.1,-4.0) {关闭等待};
+\node[anchor=east] at (-0.1,-4.7) {FIN 等待 2}; \node[anchor=west] at (6.1,-4.9) {最后确认};
+\node[anchor=east, align=right] at (-0.1,-5.6) {时间等待，\\ 然后已关闭}; \node[anchor=west] at (6.1,-6.2)
+{已关闭};
+\end{tikzpicture}
+\par\smallskip{\small 由客户端发起的握手与关闭，以及两端各自进入的状态（时间向下
+流逝）。先关闭的一方在忘记该连接前，会先停留在 TIME-WAIT 状态。}
+\end{omfigure}
+
+% ledger: b2:tcp-time-wait
+先关闭的一方会在 TIME-WAIT 状态中停留两倍的报文段最长生存期（标准规定为 4 分钟，
+实际中要短得多），以免该连接的一个迟到的段被误认为同一对端口之间新连接的一部分；
+这正是在\cref{ch:b2:sockets}中使 \code{SO_REUSEADDR} 成为必需的那个状态。
+
+\subsection{重传超时}
+
+定时器设得过短会发送多余的副本；设得过长，则丢包后\omterm{def:b2:link-layer:frame}{链路}会闲置。TCP 依据
+所测得的往返时间来设置它，并对其均值与变化量同时进行平滑。
+
+\begin{method}[重传超时]\label{met:b2:transport-layer:rto}
+% ledger: b2:rto-rules
+对第一个往返时间样本 $R$，令 $\mathrm{SRTT} = R$，$\mathrm{RTTVAR} = R/2$。对之后的每个样本，
+依次令 $\mathrm{RTTVAR} \leftarrow \frac34 \mathrm{RTTVAR} + \frac14 |\mathrm{SRTT} - R|$，再令 $\mathrm{SRTT} \leftarrow
+\frac78 \mathrm{SRTT} + \frac18 R$。超时时间为 $\mathrm{RTO} = \mathrm{SRTT} + 4\,\mathrm{RTTVAR}$，且至少为 1
+秒，并且每次超时后都会加倍。
+\end{method}
+
+\omcode{code/bachelor-2/19-transport-layer/listings/rto.py}{5}{14}{估计器}
+
+\omoutput[1-9]{code/bachelor-2/19-transport-layer/outputs/rto.txt}{接近 100
+ms 的样本中混有一个 400 ms 的样本。}\label{out:b2:transport-layer:rto}
+
+尖峰会立即拉高变化量、缓慢拉高均值，因此超时时间先跃升再衰减。在快速网络上，
+1 秒的下限占主导地位。
+
+\subsection{流量控制}
+
+接收程序读取数据的速度可能慢于网络投递数据的速度。
+
+\begin{definition}[流量控制]\label{def:b2:transport-layer:flow-control}
+每个 TCP 确认都携带接收方缓冲区中剩余的空闲空间，即\emph{接收窗口}\index{接收窗口}，
+发送方在途的未确认字节数永远不会超过它。
+这就是\emph{流量控制}\index{流量控制}：它保护接收方，正如\omterm{def:b2:transport-layer:congestion}{拥塞}控制保护网络。
+\end{definition}
+
+ 因此，即使在回环连接上，较小的
+接收缓冲区也会限制吞吐率：
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/bulk_transfer.txt}{在笔记本电脑上，经 TCP 在 127.0.0.1 上传输 256 MiB，
+接收方的缓冲区以三种方式设置。}\label{out:b2:transport-layer:bulk}
+
+\section{拥塞控制}\label{sec:b2:transport-layer:congestion}
+
+能够填满发送方\omterm{def:b2:link-layer:frame}{链路}的\omterm{def:b2:transport-layer:window}{窗口}，对于更远处一条与其他连接共享的较慢\omterm{def:b2:link-layer:frame}{链路}，
+仍可能过大。数据包随后在\omterm{def:b2:network-layer:routing}{路由器}中排队，直到缓冲区溢出而被丢弃。TCP 把丢包视为
+\omterm{def:b2:transport-layer:congestion}{拥塞}的信号，并随之降速。
+
+\begin{definition}[拥塞、拥塞窗口]\label{def:b2:transport-layer:congestion}
+当数据包到达\omterm{def:b2:network-layer:routing}{路由器}的速度快于其\omterm{def:b2:network-layer:routing}{转发}速度时，网络即处于\emph{拥塞}\index{拥塞}状态，
+此时其队列不断增长，数据包被丢弃。TCP 发送方通过\emph{拥塞窗口}\index{拥塞窗口}限制自身的发送速率，
+即允许在途的字节数，在确认陆续到达时增大，在丢包表明出现拥塞时减小。
+将其每个往返时间增加一个常数，丢包时乘以一个小于 1 的常数，
+这一做法称为\emph{加性增、乘性减}\index{加性增、乘性减}，
+（AIMD）。
+\end{definition}
+
+\begin{method}[TCP 拥塞控制]\label{met:b2:transport-layer:cc}
+% ledger: b2:congestion-control
+发送方维护一个\emph{\omterm{def:b2:transport-layer:congestion}{拥塞窗口}} cwnd，发送量至多为 $\min(\text{cwnd}, \text{接收窗口})$。
+\emph{慢启动}：cwnd 从若干报文段开始（最简单的形式取一个，本章模拟器即采用此形式），每收到一个确认增加一个报文段，每个往返
+时间翻倍，直至阈值 ssthresh。\emph{\omterm{def:b2:transport-layer:congestion}{拥塞}避免}：超过阈值后，cwnd 大约每个往返
+时间增加一个报文段。收到三个重复确认（\emph{快速重传}）时，发送方立即重传丢失的报文段，
+并将 cwnd 减半（\emph{快速恢复}）；若发生超时，则将 ssthresh 设为在途数据的一半，并把 cwnd 设为一个
+报文段，然后重新慢启动。
+\end{method}
+
+每个往返时间增加一个报文段、丢包时减半，即为 AIMD。其\omterm{def:b2:transport-layer:window}{窗口}呈锯齿形变化：
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[omrecord, width=0.72\linewidth, height=4.6cm, xlabel={往返时间}, ylabel={窗口（报文段）},
+    ymin=0, xmin=0, xmax=120]
+  \addplot[const plot, omDef, thick] table[x=round, y=w] {code/bachelor-2/19-transport-layer/figures/sawtooth.dat};
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small \code{aimd.py} 的\omterm{def:b2:transport-layer:congestion}{拥塞窗口}，每 500 个数据包丢失一个：慢启动使\omterm{def:b2:transport-layer:window}{窗口}
+翻倍直至阈值 64，\omterm{def:b2:transport-layer:congestion}{拥塞}避免每个往返时间增加一个报文段，直到\omterm{def:b2:transport-layer:window}{窗口}达到 70 时首次丢包并使其减半，
+之后便是加性增与减半交替形成的锯齿。}
+\end{omfigure}
+
+锯齿形给出了 TCP 吞吐率随丢包率变化的函数关系。
+
+\begin{proposition}[吞吐率定律]\label{prop:b2:transport-layer:mathis}
+% ledger: b2:mathis-1997
+若周期性地每 $1/p$ 个数据包丢失一个，且\omterm{def:b2:transport-layer:window}{窗口}每个往返时间增加一个报文段、
+每次丢包时减半，则平均吞吐率为
+\[
+\frac{\mathrm{MSS}}{\mathrm{RTT}} \sqrt{\frac{3}{2p}}
+\]
+其中 MSS 为报文段长度。
+\end{proposition}
+
+该式由单个锯齿下的面积推导，见\cref{exo:b2:transport-layer:10}。模拟器对此进行了验证：
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/aimd.txt}{每个往返时间的数据包数，模拟
+200\,000 个往返时间，与该定律对照。}\label{out:b2:transport-layer:law}
+
+周期性丢包时，一旦 $p \le 0.001$，仿真结果便落在定律值的 3~\% 以内；当 $p = 0.01$ 时，
+\omterm{def:b2:transport-layer:window}{窗口}仅约 16 个报文段，而且只能按整数个报文段计算。随机丢包时，吞吐率会高出几个百分点：丢包
+没有规律，\omterm{def:b2:transport-layer:window}{窗口}有时增长得更长。
+
+\section{公平}\label{sec:b2:transport-layer:fairness}
+
+当若干连接共享同一\omterm{def:b2:link-layer:frame}{链路}时，AIMD 同样能将其\omterm{def:b2:transport-layer:fairness}{公平}地分配。
+
+\begin{definition}[公平、Jain指数]\label{def:b2:transport-layer:fairness}
+% ledger: b2:jain-index
+在 $n$ 个流之间对一条\omterm{def:b2:link-layer:frame}{链路}的分配中，若所有需要多于均等份额的流
+都获得相同份额，则称该分配为\emph{公平}\index{公平}。\emph{Jain指数}\index{Jain指数}（份额为 $x_1, \dots, x_n$）由下式给出：
+\[
+J = \frac{(\sum_i x_i)^2}{n \sum_i x_i^2} ,
+\]
+份额均等时其值为 1，某个流独占全部时其值为 $1/n$。
+\end{definition}
+
+\begin{theorem}[AIMD 是公平的]\label{thm:b2:transport-layer:aimd-fair}
+设两个流共享容量为 $C$ 的一条\omterm{def:b2:link-layer:frame}{链路}。每一轮中，若 $x_1 + x_2 \le C$，则两者都加上 $a > 0$，否则两者都
+乘以 $b \in (0, 1)$。则 $x_1 - x_2 \to 0$：两者的份额趋于相等。
+\end{theorem}
+
+\begin{proof}
+加性增不改变 $x_1 - x_2$，乘性减则使其乘以 $b$。减少操作无穷次地发生：在
+连续至多 $\lceil C / (2a) \rceil + 1$ 次增加之后，$x_1 + x_2$ 就超过 $C$。因此 $|x_1 - x_2|$ 被无穷次地乘以
+$b$，且从不增大：它趋于 0。
+\end{proof}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[omrecord, width=0.5\linewidth, height=0.5\linewidth, xlabel={$x_1$}, ylabel={$x_2$}, xmin=0, xmax=52,
+    ymin=0, ymax=52, legend style={font=\scriptsize}, legend pos=north east]
+  \addplot[omDef, thin, mark=*, mark size=0.8pt] table[x=x1, y=x2]
+    {code/bachelor-2/19-transport-layer/figures/phase.dat};
+  \addlegendentry{AIMD}
+  \addplot[gray, dashed, domain=0:52] {x}; \addlegendentry{公平线：$x_1 = x_2$}
+  \addplot[omThm, domain=0:50] {50 - x}; \addlegendentry{满载线：$x_1 + x_2 = C$}
+\end{axis}
+\end{tikzpicture}
+\par\smallskip{\small 两个 AIMD 流分别从 4 和 40 出发，$C = 50$。增加沿平行于\omterm{def:b2:transport-layer:fairness}{公平}线的方向移动；
+每次减少都朝原点移动，使到原点的距离减半。}
+\end{omfigure}
+
+\omoutput{code/bachelor-2/19-transport-layer/outputs/fairness.txt}{每 25
+轮的份额与\omterm{def:b2:transport-layer:fairness}{Jain指数}。}\label{out:b2:transport-layer:fair}
+
+\omterm{def:b2:transport-layer:fairness}{Jain指数}衡量份额的均等程度。\omterm{def:b2:transport-layer:fairness}{公平}只对看到相同
+往返时间的流成立；往返时间较长的流增加报文段的频率较低，所得份额也较少（见\cref{exo:b2:transport-layer:11}）。
+若在增加时采用乘法而非加法，则份额之比将永远保持不变（见\cref{exo:b2:transport-layer:12}）。
+
+\begin{dated}{2026}
+% ledger: b2:quic
+TCP 不再是唯一的可靠传输协议。QUIC 于 2021 年 5 月标准化，运行在 UDP 之上，并在一条加密连接中提供若干
+独立的流，连接建立更快，并且能够
+在手机更换网络时保持连接；它承载了大量网页流量。其丢失恢复与\omterm{def:b2:transport-layer:congestion}{拥塞}
+控制遵循本章的原理。
+\end{dated}
+
+\section{练习}\label{sec:b2:transport-layer:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b2:transport-layer:1}
+取 $W = 4$ 的\omterm{def:b2:transport-layer:window}{回退N步}协议发送编号 0 到 9 的数据包，2 号数据包丢失一次，5 号数据包的确认丢失。请按顺序
+列出所发送的数据包，直到全部被确认为止，假设计时器仅在需要时超时。
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:transport-layer:2}
+在\cref{out:b2:transport-layer:too-wide}中，接收方交付了哪些数据包，其中哪些是错误的，以及
+在 $k = 2$ 时，何种\omterm{def:b2:transport-layer:window}{窗口}本可避免这一错误？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:transport-layer:3}
+为\cref{out:b2:transport-layer:sw}中的发送方编写\omterm{def:b2:transport-layer:rdt}{停等}协议的接收方：它必须将每个数据项
+恰好交付一次，并确认每一个数据包（包括重复的数据包）。为什么必须确认重复的数据包？
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b2:transport-layer:4}
+一条 1 Gbit/s 的\omterm{def:b2:link-layer:frame}{链路}连接相距 3000 km 的两座城镇（往返时间为 30 ms）。数据包长 1500 字节。计算
+\omterm{def:b2:transport-layer:rdt}{停等}协议的利用率，以及填满该\omterm{def:b2:link-layer:frame}{链路}所需的\omterm{def:b2:transport-layer:window}{窗口}大小。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:transport-layer:5}
+对采样值 800、800、1600 和 800 ms，计算 SRTT、RTTVAR 与超时时间，并
+用 \code{rto.py} 进行检验，其第二组数据即为这些采样值。为什么第三个采样值对应的超时时间超过了 1600？
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:transport-layer:6}
+该接收方对收到的每个数据包都发出确认，无论其是否按序到达。请解释输出结果。
+\omcode{code/bachelor-2/19-transport-layer/listings/exo_gbn_ack.py}{5}{12}{错误的确认}
+\omoutput{code/bachelor-2/19-transport-layer/outputs/exo_gbn_ack.txt}{丢包率为 5~\%。}
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:transport-layer:7}
+为\cref{lst:b2:transport-layer:sr}中的接收方编写\omterm{def:b2:transport-layer:window}{选择重传}协议的发送方，每个数据包配备一个计时器。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:transport-layer:8}
+证明\cref{prop:b2:transport-layer:gbn-window}。
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b2:transport-layer:9}
+为\omterm{def:b2:transport-layer:window}{回退N步}协议的发送方加入快速重传：收到第三个重复确认时立即回退，而不是
+等待计时器超时，并以 2~\% 的丢包率测量其效果。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:transport-layer:10}
+证明\cref{prop:b2:transport-layer:mathis}：在稳态下，\omterm{def:b2:transport-layer:window}{窗口}在两次
+丢包之间由 $W/2$ 增长到 $W$；统计一个锯齿中发送的数据包数，并令其等于 $1/p$。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:transport-layer:11}
+模拟两个共享同一\omterm{def:b2:link-layer:frame}{链路}的 AIMD 流，其往返时间分别为 1 和 2 个时间单位，且丢包同时影响两者。测量
+它们在\omterm{def:b2:link-layer:frame}{链路}上的份额和\omterm{def:b2:transport-layer:fairness}{Jain指数}，并解释这一比值。
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b2:transport-layer:12}
+证明：在乘性增与乘性减（$x_i \leftarrow c\,x_i$，$c > 1$，且 $x_i
+\leftarrow b\,x_i$）下，比值 $x_1/x_2$ 永远不变，因此两个流永远不会收敛到\omterm{def:b2:transport-layer:fairness}{公平}。加性增与
+加性减的情形又如何？
+\end{exercise}
+
+\section{问题：在糟糕的链路上发送小镇档案}\label{sec:b2:transport-layer:problem}
+
+\begin{problem}[{周末问题——在糟糕的链路上发送小镇档案}]\label{pb:b2:transport-layer:1}
+小镇要把它的档案发送到灯塔，共 10\,000 个数据包，每个 1000 字节，经由一条 8 Mbit/s 的\omterm{def:b2:link-layer:frame}{链路}，该\omterm{def:b2:link-layer:frame}{链路}的往返时间
+为 100 ms，且每 100 个数据包丢失 1 个。
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第一部分——\omterm{def:b2:transport-layer:rdt}{停等}协议。}\par\nopagebreak
+\begin{enumerate}
+\item 发送一个数据包需要多长时间？\omterm{def:b2:transport-layer:rdt}{停等}协议的利用率是多少？
+\item 估计在无丢包的情况下，用\omterm{def:b2:transport-layer:rdt}{停等}协议发送完整个档案需要多长时间。
+\item 若丢包率为 1~\%，超时时间为 300 ms，则期望时间增加多少？
+\item \omterm{def:b2:transport-layer:rdt}{停等}协议为什么需要\omterm{def:b2:transport-layer:seq}{序号}？为什么一位\omterm{def:b2:transport-layer:seq}{序号}就足够了？
+\item 若信道可能对数据包重新排序，会出现什么问题？
+\item 为什么超时时间要选得比往返时间长？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第二部分——\omterm{def:b2:transport-layer:window}{窗口}。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 哪个\omterm{def:b2:transport-layer:window}{窗口}会填满\omterm{def:b2:link-layer:frame}{链路}？
+\item 若\omterm{def:b2:transport-layer:seq}{序号}为 4 位，则回退 N 步和\omterm{def:b2:transport-layer:window}{选择重传}各自的最大\omterm{def:b2:transport-layer:window}{窗口}是多少？
+\item 对每种协议及其\omterm{def:b2:transport-layer:window}{窗口}，估计每次丢包平均发送的数据包数。
+\item 利用\cref{out:b2:transport-layer:gbn}，比较两种协议在丢包率为 5~\% 时的表现。
+\item 为什么 TCP 用 32 位给字节编号，而不是用 4 位给数据包编号？
+\item 灯塔的程序读取得很慢。哪一种机制可以保护它？如何保护？
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第三部分——\omterm{def:b2:transport-layer:congestion}{拥塞}。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 从一个报文段开始，慢启动需要多少个往返时间才能达到第 7 题中的\omterm{def:b2:transport-layer:window}{窗口}？
+\item 在丢包率为 1~\% 的\omterm{def:b2:transport-layer:congestion}{拥塞}避免阶段，该定律预测的平均吞吐率是多少（以 Mbit/s 为单位）？
+\item 档案传输受限于\omterm{def:b2:link-layer:frame}{链路}，还是受限于丢包？
+\item 丢包率为多少时，TCP 才能填满\omterm{def:b2:link-layer:frame}{链路}？
+\item 为什么 TCP 在丢包后将\omterm{def:b2:transport-layer:window}{窗口}减半，而不是只减少一个报文段？
+\item 在\cref{out:b2:transport-layer:law}中，当 $p = 0.01$ 时，该定律的近似程度如何？请说明原因。
+\end{enumerate}
+
+\needspace{4\baselineskip}\medskip\noindent\textbf{第四部分——两个传输共享\omterm{def:b2:link-layer:frame}{链路}。}\par\nopagebreak
+\begin{enumerate}[resume, beginpenalty=10000]
+\item 第二个传输在同一\omterm{def:b2:link-layer:frame}{链路}上开始。利用\cref{thm:b2:transport-layer:aimd-fair}，它们最终收敛到怎样的份额？
+收敛到？
+\item 在\cref{out:b2:transport-layer:fair}中，经过多少轮后 Jain 指数超过 0.99？
+\item 虽然指数达到 1，为什么份额仍然持续振荡？
+\item 若第二个传输的往返时间是原来的两倍，它将获得多少份额？
+\item 为什么一个同时打开十个连接的程序会获得超过其应得份额的带宽？
+\item 陈述结论：经仿真验证，$\sqrt{3/(2p)}$ 定律的误差在百分之几以内。
+\end{enumerate}
+\end{problem}

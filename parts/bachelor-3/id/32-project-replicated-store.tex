@@ -1,0 +1,304 @@
+% Book 5, Year 3, chapter 32 -- project: a replicated key-value store in Rust.
+% Provenance (never printed): sources/book5/BRIEFS.md, chapter 32.
+\chapter{Proyek: Penyimpanan Kunci-Nilai Tereplikasi}\label{ch:b3:project-replicated-store}
+
+Server kunci-nilai pada volume Tahun~2 menyimpan petanya di satu mesin: ketika mesin itu berhenti, layanannya ikut berhenti, dan ketika disknya rusak, datanya ikut hilang. Bab ini membangun kembali server jenis yang sama dalam Rust dengan pustaka standar saja, dan menjalankannya sebagai tiga replika yang menyepakati setiap penulisan melalui \omterm{def:b3:replication-and-consensus:raft}{Raft}. Server ini bertahan dari crash pada satu replika mana pun, crash di tengah penulisan ke disk, dan pemimpin yang dimatikan saat klien sedang menulis; riwayat operasi klien yang tercatat kemudian diperiksa untuk linearisabilitas. Pekerjaannya dibagi menjadi enam milestone, masing-masing dengan kode, keluaran, dan pengujiannya, dan diakhiri dengan pengukuran.
+
+\begin{recall}
+\omterm{def:b3:replication-and-consensus:raft}{Raft} (\cref{def:b3:replication-and-consensus:raft}): \omterm{def:b3:replication-and-consensus:raft}{term pemilihan}, \omterm{def:b3:replication-and-consensus:raft}{pemilihan pemimpin}, \omterm{def:b3:replication-and-consensus:raft}{log replikasi}, aturan commit untuk entri dari term \omterm{def:b3:replication-and-consensus:raft}{pemilihan pemimpin} itu sendiri, pencocokan log (\cref{thm:b3:replication-and-consensus:log-matching}), dan kelengkapan pemimpin. Linearisabilitas dan pemeriksa brute force yang mencoba setiap urutan yang diizinkan (\cref{def:b3:concurrency:linearisability}). \omterm{def:b3:transactions-and-recovery:wal}{Write-ahead log}, yang rekamannya sampai ke disk sebelum perubahan yang dijelaskannya diandalkan (\cref{def:b3:transactions-and-recovery:wal}). Kegagalan crash pada \cref{def:b3:distributed-systems:failures}. Dari volume Tahun~2: protokol kunci-nilai berbasis baris di atas TCP, yang harus membingkai pesannya karena TCP membawa aliran byte; thread dan channel di Rust; CRC-32, yang mendeteksi setiap burst galat hingga 32 bit panjangnya.
+\end{recall}
+
+\textbf{Spesifikasi.} Penyimpanan ini menyimpan peta dari kunci ke nilai, keduanya kata tanpa spasi. Klien membuka koneksi TCP ke sebuah replika dan mengirim satu perintah per baris, \code{SET key value}, \code{GET key} atau \code{DEL key}, dan menerima satu baris untuk setiap perintah: \code{OK}, \code{VALUE v}, \code{NOTFOUND}, \code{ERR} dengan alasan, atau \code{REDIRECT n} ketika replika $n$ sebaiknya ditanya; dua perintah lagi, \code{STATUS} dan \code{DUMP}, melaporkan peran sebuah replika dan seluruh petanya, untuk pengujian. Ketiga replika mendengarkan di \code{127.0.0.1:24321} sampai \code{24323}. Setiap penulisan melewati pemimpin \omterm{def:b3:replication-and-consensus:raft}{Raft} dan baru diakui setelah di-commit, sehingga penulisan bersifat \omterm{def:b3:concurrency:linearisability}{linearisabel}; pembacaan dijawab oleh pemimpin dari petanya. Setiap replika memaksa keadaan \omterm{def:b3:replication-and-consensus:raft}{Raft-nya} ke \omterm{def:b3:transactions-and-recovery:wal}{write-ahead log} sebelum bertindak atas keadaan itu, sehingga replika yang dimulai ulang setelah crash di byte mana pun dari sebuah penulisan memulihkan semua yang pernah diakuinya. Replika mana pun boleh mengalami crash kapan saja; penyimpanan tetap menjawab, dan replika itu menyusul ketika kembali.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small, >={Stealth[length=1.8mm]},
+  b/.style={draw, rounded corners=2pt, align=center, minimum height=13mm, minimum width=34mm},
+  w/.style={draw, font=\scriptsize, fill=omMeth!12, minimum width=20mm, minimum height=5mm}]
+\node[b, fill=omDef!8] (n1) at (0,0) {simpul 1, pemimpin\\[-1pt]{\scriptsize\code{127.0.0.1:24321}}\\[-1pt]{\scriptsize Raft, peta, thread}};
+\node[b] (n2) at (7,1.6) {simpul 2, pengikut\\[-1pt]{\scriptsize\code{127.0.0.1:24322}}};
+\node[b] (n3) at (7,-1.6) {simpul 3, pengikut\\[-1pt]{\scriptsize\code{127.0.0.1:24323}}};
+\foreach \n in {1,2,3} \node[w, below=1.5mm of n\n] (w\n) {\texttt{node\n/wal.log}};
+\foreach \n in {1,2,3} \draw[->, omMeth] (n\n) -- (w\n);
+\node[draw, rounded corners=2pt, minimum width=15mm, minimum height=9mm] (c) at (-4.4,0) {klien};
+\draw[->] ([yshift=1.8mm]c.east) -- node[above, font=\scriptsize] {\code{SET k v}} ([yshift=1.8mm]n1.west);
+\draw[<-] ([yshift=-1.8mm]c.east) -- node[below, font=\scriptsize] {\code{OK}} ([yshift=-1.8mm]n1.west);
+\draw[->, omProp] ([yshift=1.2mm]n1.east) -- node[above, sloped, font=\scriptsize] {\code{APPEND}} ([yshift=1.2mm]n2.west);
+\draw[<-, omProp] ([yshift=-1.2mm]n1.east) -- node[below, sloped, font=\scriptsize] {\code{APPENDED}} ([yshift=-1.2mm]n2.west);
+\draw[->, omProp] ([yshift=1.2mm]n1.east) -- node[above, sloped, font=\scriptsize] {\code{APPEND}} ([yshift=1.2mm]n3.west);
+\draw[<-, omProp] ([yshift=-1.2mm]n1.east) -- node[below, sloped, font=\scriptsize] {\code{APPENDED}} ([yshift=-1.2mm]n3.west);
+\draw[->, dashed] (c.south) to[bend right=22] node[below, font=\scriptsize, pos=0.6] {\code{GET k} ke simpul 3: \code{REDIRECT 1}} (n3.south west);
+\end{tikzpicture}
+\par\smallskip{\small Penyimpanan saat bekerja. Klien menulis ke pemimpin, yang menambahkan perintah itu ke log-nya, memaksanya ke berkas log, dan mengirimkannya ke kedua pengikut; setiap pengikut memaksanya ke berkasnya sendiri lalu menjawab. Dengan satu jawaban pengikut, entri itu sudah ada di mayoritas disk, dan pemimpin menerapkannya ke petanya lalu membalas \code{OK}. Pengikut yang ditanya klien mengarahkannya ke pemimpin.}
+\end{omfigure}
+
+Kodenya adalah satu crate Cargo, \code{store}, sekitar 1\,400 baris dalam delapan modul: \code{protocol} (protokol klien), \code{wal} (berkas log), \code{raft} (algoritma konsensus), \code{sim} (jaringan simulasi untuk menguji \code{raft}), \code{node} (sebuah replika sebagai proses), \code{client}, \code{lincheck} (pemeriksa linearisabilitas), dan \code{main} (baris perintah). Satu biner, \code{store}, menjalankan replika dengan \code{store node 2} dan berfungsi sebagai klien serta alat dengan subperintahnya yang lain.
+
+\section{Milestone 1: satu simpul dan protokolnya}\label{sec:b3:project-replicated-store:protocol}
+
+Sebuah perintah adalah satu baris teks: kata-kata dipisahkan spasi dan diakhiri newline. Newline berperan sebagai pembingkai: TCP dapat mengirim satu baris dalam beberapa \omterm{def:b3:distributed-systems:cuts}{potongan} atau beberapa baris sekaligus dalam satu \omterm{def:b3:distributed-systems:cuts}{potongan}, sehingga server membaca byte sampai ia memiliki satu baris utuh sebelum mengurai apa pun. Parser mengubah baris menjadi perintah, atau menjadi alasan mengapa baris itu bukan perintah; alasan itu dikembalikan ke klien setelah \code{ERR}.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/protocol.rs}{26}{47}{Parser. Kunci tidak boleh memuat \code{=}, karena \code{DUMP} mencetak pasangannya sebagai \code{key=value}; baris yang lebih panjang dari 1\,024 byte ditolak sebelum dipecah.}\label{lst:b3:project-replicated-store:parse}
+
+Setiap koneksi dilayani oleh thread sendiri, yang membaca baris, mengurainya, dan menyerahkan setiap perintah yang valid ke loop utama replika bersama sebuah channel untuk menerima balasan. Thread itu tidak pernah menyentuh peta; hanya loop utama yang melakukannya, sehingga peta tidak memerlukan kunci. Port yang sama juga menerima pesan dari replika lain: koneksi yang baris pertamanya \code{PEER n} berasal dari replika $n$, dan sejak itu membawa pesan \omterm{def:b3:replication-and-consensus:raft}{Raft}.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{87}{118}{Sebuah koneksi. \code{read_line} hanya kembali pada newline atau pada akhir stream; baris klien diteruskan ke loop utama sebagai peristiwa, dan thread menunggu balasan di channel-nya sendiri.}\label{lst:b3:project-replicated-store:serve}
+
+Klaster dengan satu replika sudah menjadi klaster \omterm{def:b3:replication-and-consensus:raft}{Raft}: mayoritasnya adalah satu, sehingga ia memilih dirinya sendiri begitu timeout pemilihannya habis, dan ia mengomit sebuah entri begitu entri itu ada di berkas log-nya sendiri. Sesi di bawah ini memulai replika seperti itu dan berbicara dengannya dua kali: pertama melalui koneksi TCP mentah yang dibuka dari shell, kemudian dengan klien \code{store send}.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m1_session.txt}{Satu replika. Enam baris yang ditulis sekaligus kembali sebagai enam balasan, berurutan, dua di antaranya galat. Log replika menunjukkan bahwa ia menemukan berkas log kosong saat mulai dan memimpin \omterm{def:b3:replication-and-consensus:raft}{term pemilihan}~1.}\label{out:b3:project-replicated-store:m1}
+
+Klien \code{store send} membuka koneksi, menulis perintah, membaca satu baris, lalu mencetak replika mana yang menjawab. Ketika jawabannya \code{REDIRECT n}, ia bertanya kepada replika $n$ secara bergantian, paling banyak empat kali; keluaran kemudian menampilkan setiap replika yang dilalui. Pengujian milestone ini mencetak setiap perintah dan setiap balasan, lalu mengurainya kembali, serta memeriksa pesan galat untuk baris yang salah bentuk.
+
+\section{Milestone 2: write-ahead log}\label{sec:b3:project-replicated-store:wal}
+
+\omterm{def:b3:replication-and-consensus:raft}{Raft} menyimpan tiga hal melewati crash: \omterm{def:b3:replication-and-consensus:raft}{term pemilihan} saat ini, server yang dipilih pada term itu, dan log-nya; makalah \omterm{def:b3:replication-and-consensus:raft}{Raft} mensyaratkan ketiganya diperbarui pada penyimpanan stabil sebelum server menanggapi pesan apa pun. % ledger: b3:raft-persist
+Penyimpanan ini menulisnya sebagai rekaman yang ditambahkan ke satu berkas per replika, \code{wal.log}. Rekaman suara memuat sebuah \omterm{def:b3:replication-and-consensus:raft}{term pemilihan} dan sebuah suara; rekaman entri memuat sebuah indeks, sebuah \omterm{def:b3:replication-and-consensus:raft}{term pemilihan}, dan sebuah perintah. Setiap rekaman diawali dengan panjang muatannya dan CRC-32 dari muatan itu, keduanya sebagai integer little-endian 4 byte.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=4.6mm, y=1cm,
+  f/.style={draw, minimum height=9mm, inner sep=1pt, align=center, anchor=south west}]
+\foreach \x/\n/\top/\val in {0/4/length/13, 4/4/CRC-32/{\tiny 0x85028524}, 8/1/V/{}, 9/8/election term/1, 17/4/voted for/1} {
+  \node[f, minimum width=\n*4.6mm, fill=omDef!8] at (\x,1.3) {\top\\\val};
+  \node[anchor=north] at (\x+\n/2,1.3) {\n};
+}
+\node[anchor=east, align=right, font=\small] at (-0.3,1.75) {suara\\[-2pt]{\scriptsize 21 byte, pada 0}};
+\foreach \x/\n/\top/\val in {0/4/length/21, 4/4/CRC-32/{\tiny 0xDA839FBB}, 8/1/E/{}, 9/8/index/1, 17/8/election term/1, 25/4/command/\code{NOOP}} {
+  \node[f, minimum width=\n*4.6mm, fill=omMeth!10] at (\x,-0.2) {\top\\\val};
+  \node[anchor=north] at (\x+\n/2,-0.2) {\n};
+}
+\node[anchor=east, align=right, font=\small] at (-0.3,0.25) {entri\\[-2pt]{\scriptsize 29 byte, pada 21}};
+\end{tikzpicture}
+\par\smallskip{\small Dua rekaman pertama dari berkas log yang ditampilkan pada \cref{out:b3:project-replicated-store:m2}, dengan ukuran setiap bidang dalam byte. Panjang hanya menghitung muatan, mulai dari huruf tipe; checksum dihitung atas byte yang sama. Perintah entri mengambil sisa muatan, sehingga panjangnya adalah panjang muatan dikurangi 17.}
+\end{omfigure}
+
+\omcodes{code/bachelor-3/32-project-replicated-store/listings/store/src/wal.rs}{28-47,68-86}{Mengodekan sebuah rekaman dan mendekode seluruh berkas. Dekode berhenti pada rekaman pertama yang terpotong atau checksum-nya gagal, lalu mengembalikan panjang bagian yang baik.}\label{lst:b3:project-replicated-store:decode}
+
+Crash di tengah penambahan meninggalkan rekaman terpotong di ujung berkas: headernya, sebagian muatannya, atau tidak sama sekali. Field panjang saja tidak akan mendeteksi kasus rekaman yang muatannya utuh tetapi byte-nya bukan yang ditulis, misalnya setelah sebuah \omterm{def:b3:file-systems:disk}{sektor} hanya tertulis sebagian; checksum yang mendeteksinya (latihan~\ref{exo:b3:project-replicated-store:5} merusak dekoder dengan cara lain).
+
+\begin{proposition}[Pemutaran ulang log terpotong]\label{prop:b3:project-replicated-store:replay}
+Misalkan sebuah berkas log adalah encoding $e_1 e_2 \cdots e_n$ dari rekaman $r_1, \ldots, r_n$, dan misalkan $P$ sebarang awalan darinya, dengan panjang $L$. Maka \code{decode_all} pada $P$ mengembalikan $r_1, \ldots, r_k$ dan panjang $|e_1 \cdots e_k|$, dengan $k$ adalah bilangan terbesar sehingga $|e_1 \cdots e_k| \leq L$.
+\end{proposition}
+
+\begin{proof}
+Fakta yang dipakai: \code{decode_payload} membalik bagian muatan dari \code{encode}; checksum dari muatan yang tidak berubah akan cocok. Dengan induksi pada $j \leq k$, setelah $j$ langkah dekoder telah mengembalikan $r_1, \ldots, r_j$ dan berada pada offset $|e_1 \cdots e_j|$: untuk $j < k$, rekaman $e_{j+1}$ seluruhnya berada di dalam $P$, sehingga headernya dan muatannya dibaca penuh, checksum-nya cocok, dan muatannya didekode menjadi $r_{j+1}$. Pada offset $|e_1 \cdots e_k|$, salah satu dari dua hal terjadi: kurang dari 8 byte tersisa sehingga header tidak dapat dibaca, atau header dari $e_{k+1}$ ada tetapi $len$ byte muatannya tidak semuanya berada di dalam $P$, karena $e_{k+1}$ tidak berakhir di dalam $P$; dalam kedua kasus loop berhenti.
+\end{proof}
+
+Saat dimulai, \code{Wal::open} membaca berkas, menyimpan rekaman yang baik, dan memotong berkas di akhir rekaman terakhir itu, agar rekaman berikutnya ditambahkan tepat setelahnya, bukan setelah byte yang terpotong, tempat pemutaran ulang tidak akan pernah mencapainya. Sebuah penambahan adalah satu \code{write_all} untuk semua rekaman dari satu langkah, diikuti \code{sync_all}, yang kembali hanya setelah data dan metadata berkas dikirim ke disk. % ledger: b3:rust-sync-all
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/wal.rs}{92}{117}{Membuka berkas log dan menambahkan ke dalamnya: satu penulisan dan satu flush paksa untuk semua rekaman dari satu langkah.}\label{lst:b3:project-replicated-store:wal}
+
+Sesi berikut menulis dua kali, menampilkan awal berkas log dalam heksadesimal, menghentikan replika, dan memotong 5 byte terakhir dari berkas. Crash sungguhan hanya dapat memotong rekaman yang \code{sync_all}-nya belum kembali, yaitu rekaman yang kliennya tidak pernah menerima \code{OK}; sesi ini memotong rekaman yang sudah diakui hanya karena shell tidak dapat membuat sebuah proses crash di tengah penulisan sesuai keinginan.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m2_session.txt}{Berkas log setelah dua penulisan: sebuah suara, entri kosong \code{NOOP} milik pemimpin, lalu kedua penulisan, 21, 29, 40 dan 42 byte, 132 byte seluruhnya. Dipotong menjadi 127 byte, berkas itu diputar ulang menjadi tiga rekaman; replika memotongnya menjadi 90 byte, memenangkan \omterm{def:b3:replication-and-consensus:raft}{term pemilihan}~2, dan menambahkan sebuah suara dan sebuah entri kosong baru: $90 + 21 + 29 = 140$. Penulisan yang terpotong sudah hilang dan penulisan sebelumnya dibaca kembali.}\label{out:b3:project-replicated-store:m2}
+
+Pengujian milestone ini memotong berkas enam rekaman pada setiap byte-nya dan memeriksa bahwa \code{Wal::open} mengembalikan tepat seluruh rekaman utuh sebelum \omterm{def:b3:distributed-systems:cuts}{potongan}, membiarkan berkas sepanjang rekaman-rekaman itu, dan menerima rekaman baru setelahnya; mereka membalik setiap byte berkas secara bergantian dan memeriksa bahwa pemutaran ulang berhenti pada rekaman yang memuat byte itu; dan mereka memeriksa CRC-32 terhadap nilai uji baku-nya, \code{0xCBF43926} untuk string ASCII \code{123456789}.
+
+\section{Milestone 3: Raft sebagai mesin keadaan murni}\label{sec:b3:project-replicated-store:raft}
+
+Sebuah simpul \omterm{def:b3:replication-and-consensus:raft}{Raft} bereaksi terhadap tiga hal: waktu yang berlalu, pesan yang tiba, dan perintah klien. Di \code{raft.rs} masing-masing berupa pemanggilan metode, \code{tick}, \code{receive} dan \code{propose}, dan tidak satu pun dari ketiganya membaca jam, socket, atau berkas. Masing-masing mengisi sebuah \code{Output} dengan apa yang harus dilakukan simpul itu berikutnya: rekaman yang harus dipaksa ke berkas log, pesan yang harus dikirim, dan entri yang baru di-commit untuk diterapkan. Urutan itu bagian dari kontrak: rekaman dulu, lalu pesan. Karena modul ini tidak melakukan hal lain, ia dapat berjalan tanpa perubahan di dalam pengujian, pada jaringan simulasi, atau di dalam proses pada jaringan sungguhan.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{151}{188}{Waktu. Pengikut atau kandidat yang timer-nya habis memulai pemilihan pada term baru, dengan menyimpan suaranya untuk dirinya sendiri sebelum meminta suara yang lain; pemimpin mengirim append-nya setiap \code{HEARTBEAT} tick. Pemimpin baru segera mengusulkan entri kosong.}\label{lst:b3:project-replicated-store:tick}
+
+Entri kosong \code{NOOP} adalah perangkat dari makalah \omterm{def:b3:replication-and-consensus:raft}{Raft}: pemimpin baru tidak tahu entri mana di log-nya yang sudah di-commit, dan aturan commit hanya membolehkannya mengomit entri dari \omterm{def:b3:replication-and-consensus:raft}{term pemilihannya} sendiri, sehingga ia mengomit satu entri kosong dan entri-entri sebelumnya ikut terkomit. % ledger: b3:raft-noop
+Suara mengikuti batasan pemilihan pada \cref{ch:b3:replication-and-consensus}: kandidat mendapat suara hanya jika log-nya setidaknya sama mutakhir dengan log pemilih, dibandingkan dengan \omterm{def:b3:replication-and-consensus:raft}{term pemilihan} dari entri terakhir lebih dulu, lalu dengan panjangnya.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{236}{255}{Permintaan suara. Pesan dengan \omterm{def:b3:replication-and-consensus:raft}{term pemilihan} yang lebih besar sudah menjadikan simpul itu pengikut pada term tersebut. Suara itu disimpan sebelum jawaban dikirim.}\label{lst:b3:project-replicated-store:vote}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{309}{345}{Pengikut yang menerima entri, setelah menolak pesan apa pun dari \omterm{def:b3:replication-and-consensus:raft}{term pemilihan} yang lebih tua. Ia menolak ketika tidak punya entri pada \code{prev_index} dengan term \omterm{def:b3:replication-and-consensus:raft}{pemilihan pemimpin} di sana, dan jawabannya memberi tahu pemimpin di mana harus mencoba berikutnya; jika tidak, ia membuang sufiks yang bertentangan dan menambahkan entri baru.}\label{lst:b3:project-replicated-store:append}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/raft.rs}{347}{358}{Aturan commit pemimpin, diperiksa setelah setiap jawaban berhasil dari pengikut.}\label{lst:b3:project-replicated-store:commit}
+
+Menguji kode ini pada proses sungguhan hanya akan menemukan sedikit bug: jaringan sungguhan jarang kehilangan pesan, dan kegagalan terjadi ketika penguji memutuskan. Simulator di \code{sim.rs} menjalankan tiga simpul dalam satu proses, pada jaringan miliknya sendiri. Waktu maju dalam tick. Sebuah pesan dikirim 1 sampai 3 tick setelah dikirim, atau hilang dengan peluang tertentu; pada setiap tick setiap simpul gagal dengan peluang tertentu, tetap mati selama 20 sampai 59 tick, dan dimulai ulang dari rekaman yang pernah ia paksa tulis ke disk simulasinya, tidak ada yang lain. Pemimpin mengusulkan perintah baru setiap 2 tick. Setiap pilihan acak berasal dari satu generator yang diberi seed dengan nomor run, sehingga run yang gagal dapat diputar ulang persis.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/sim.rs}{173}{210}{Satu tick simulator: mulai ulang, gagal, lalu tick setiap simpul yang berjalan dan perintah berikutnya dari pemimpin. Kegagalan menyimpan disk simpul dan menghilangkan semua yang lain.}\label{lst:b3:project-replicated-store:sim}
+
+Setelah setiap langkah, simulator memeriksa \omterm{def:b3:concurrency:properties}{properti keamanan} \omterm{def:b3:replication-and-consensus:raft}{Raft}. Keamanan pemilihan: tidak ada \omterm{def:b3:replication-and-consensus:raft}{term pemilihan} yang memiliki dua pemimpin. Kelengkapan pemimpin: simpul yang menjadi pemimpin memegang setiap entri yang sudah diterapkan di mana pun. Keamanan mesin keadaan: tidak ada indeks yang diterapkan dengan dua entri berbeda. Pada akhir run, pencocokan log: dua log yang sepakat pada \omterm{def:b3:replication-and-consensus:raft}{term pemilihan} di suatu indeks sepakat pada semua yang ada hingga indeks itu.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m3_session.txt}{Satu run diceritakan peristiwa demi peristiwa, dan seribu run dengan 5\,\% pesan hilang serta peluang gagal 0.2\,\% per simpul dan tick: 2\,217 kegagalan, 1\,699 pemilihan, 182\,137 entri terkomit, dan tidak ada properti yang rusak.}\label{out:b3:project-replicated-store:m3}
+
+Run tanpa pelanggaran tidak membuktikan apa pun tentang run berikutnya, tetapi simulator memang menangkap implementasi yang rusak. Dua kesalahan dapat dinyalakan di dalamnya, dan kegagalan dibuat lebih sering, 0.5\,\% per simpul dan tick: sebuah simpul yang kehilangan catatan suaranya saat dimulai ulang, dan sebuah kegagalan yang menghilangkan catatan langkah terakhir simpul, seolah-olah simpul sudah mengirim pesannya sebelum memaksa log-nya ditulis. Dari 2\,000 run, yang pertama merusak keamanan pada 107 run dan yang kedua pada 18, sedangkan kode yang benar tidak merusaknya sama sekali (latihan~\ref{exo:b3:project-replicated-store:11}).
+
+\section{Tonggak 4: tiga proses}\label{sec:b3:project-replicated-store:network}
+
+Sebuah replika adalah proses dengan tiga jenis thread. Listener menerima koneksi dan memulai satu thread untuk setiap koneksi (\cref{lst:b3:project-replicated-store:serve}). Untuk setiap replika lain, sebuah thread pengirim memiliki koneksi ke replika itu: ia menerima pesan \omterm{def:b3:replication-and-consensus:raft}{Raft} pada channel, menuliskannya, dan menyambung ulang ketika koneksi putus; pesan yang tidak bisa dituliskan dibuang, yang dapat ditoleransi \omterm{def:b3:replication-and-consensus:raft}{Raft}, karena pemimpin mengirim ulang pada heartbeat berikutnya. Loop utama memegang semua yang lain: simpul \omterm{def:b3:replication-and-consensus:raft}{Raft}, peta, dan berkas log. Setiap masukan sampai kepadanya sebagai peristiwa pada satu channel, sehingga ia menangani satu masukan pada satu waktu dan tidak memerlukan kunci.
+
+Pesan \omterm{def:b3:replication-and-consensus:raft}{Raft} berpindah sebagai baris teks, seperti perintah klien:
+
+\begin{center}
+\small
+\begin{tabular}{p{0.45\linewidth}p{0.45\linewidth}}
+\hline
+baris & pesan \\
+\hline
+\texttt{VOTE?\ t last\_index last\_term} & permintaan suara pada \omterm{def:b3:replication-and-consensus:raft}{term pemilihan} $t$ \\
+\code{VOTE t g} & jawabannya, $g = 1$ jika diberikan \\
+\code{APPEND t prev prev_term commit n} & entri setelah indeks \code{prev}; $n$ baris berikutnya adalah entri, masing-masing \code{term command} \\
+\code{APPENDED t s match} & jawabannya, $s = 1$ jika berhasil; \code{match} adalah indeks terakhir yang diketahui sepakat \\
+\hline
+\end{tabular}
+\end{center}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{192}{211}{Loop utama menunggu peristiwa hingga tick berikutnya tiba; tick tiba setiap 10 ms, apakah peristiwa terus datang atau tidak. Dengan \code{--batch} ia juga mengambil setiap peristiwa lain yang sudah menunggu, untuk pengukuran di akhir bab.}\label{lst:b3:project-replicated-store:loop}
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{212}{243}{Peristiwa-peristiwa. Tulisan klien diusulkan ke \omterm{def:b3:replication-and-consensus:raft}{Raft} dan channel balasannya disimpan di \code{pending} di bawah indeks entri; bacaan dijawab seketika dari peta; pengikut menjawab dengan pemimpin yang ia ketahui.}\label{lst:b3:project-replicated-store:events}
+
+Timeout pemilihan sebuah replika diambil acak antara 15 dan 30 tick dari 10 ms, yaitu 150 sampai 300 ms, interval yang diberikan makalah \omterm{def:b3:replication-and-consensus:raft}{Raft} sebagai contoh. % ledger: b3:raft-timeouts
+Untuk sesi-sesi dalam bab ini, flag \code{--stagger} memberi replika $n$ timeout sekitar $100 + 200(n - 1)$ ms, sehingga replika~1 yang pertama mencalonkan diri dan sesi dapat diulang dengan pemimpin yang sama. Setiap replika menulis ke direktorinya sendiri, \code{node1} sampai \code{node3}, berkas log-nya, dan sebuah berkas \code{pid} yang berisi nomor prosesnya, yang digunakan sesi untuk menghentikannya.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m4_session.txt}{Tiga replika. Replika~1 terpilih pada \omterm{def:b3:replication-and-consensus:raft}{term pemilihan}~1; ketika diminta klien, para pengikut mengarahkannya ulang. Replika~3 menerapkan tulisan hanya ketika ia mengetahui bahwa tulisan itu terkomit, dari append berikutnya, sehingga sesi menunggu hingga petanya sama dengan milik pemimpin sebelum mencetaknya.}\label{out:b3:project-replicated-store:m4}
+
+\section{Tonggak 5: membunuh pemimpin}\label{sec:b3:project-replicated-store:kill}
+
+Sesi tonggak ini menulis lima kunci melalui replika~1 lalu membunuhnya dengan \code{kill -9}, yang tidak memberi proses itu kesempatan melakukan apa pun lagi: thread-nya, koneksinya, dan petanya lenyap, dan hanya berkas log-nya yang tersisa.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m5_session.txt}{Pemimpin dibunuh. Replika~2 terpilih pada \omterm{def:b3:replication-and-consensus:raft}{term pemilihan}~2 dan melayani lima kunci yang ditulis melalui replika~1; setelah dimulai ulang, replika~1 memutar ulang log-nya, enam entri, dan pemimpin baru mengirimkan dua yang terlewat.}\label{out:b3:project-replicated-store:m5}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1.12cm, y=1cm, >={Stealth[length=1.6mm]},
+  ev/.style={fill, circle, inner sep=1.2pt}]
+\foreach \n/\y in {1/2.8, 2/1.4, 3/0} \node[anchor=east, font=\small] at (-0.2,\y) {node \n};
+\draw[thick] (0,2.8) -- (3.2,2.8); \draw[thick, dashed, black!40] (3.2,2.8) -- (8.8,2.8); \draw[thick] (8.8,2.8) -- (12,2.8);
+\draw[thick] (0,1.4) -- (12,1.4); \draw[thick] (0,0) -- (12,0);
+\node[ev] at (0.4,2.8) {}; \node[above, align=center] at (0.4,2.8) {pemimpin,\\term 1};
+\node[above, align=center] at (1.8,2.8) {\code{SET} a ke e,\\terkomit};
+\draw[->, omProp] (1.5,2.8) -- (1.7,1.4); \draw[->, omProp] (1.9,2.8) -- (2.3,0);
+\node[font=\normalsize, red!70!black] at (3.2,2.8) {$\times$}; \node[above=1.5mm] at (3.2,2.8) {\code{kill -9}};
+\node[ev] at (4.2,1.4) {}; \node[above, align=center] at (4.2,1.4) {calon,\\term 2};
+\draw[->] (4.2,1.4) -- node[left] {\code{VOTE?}} (4.5,0);
+\draw[->] (4.9,0) -- node[right] {\code{VOTE}} (5.2,1.4);
+\node[ev] at (5.6,1.4) {}; \node[above, align=center] at (5.7,1.4) {pemimpin,\\term 2};
+\node[ev] at (6.8,0) {}; \node[below, align=center] at (6.8,0) {\code{GET c}:\\\code{REDIRECT 2}};
+\node[ev] at (7.1,1.4) {}; \node[below] at (7.1,1.4) {\code{VALUE 1}};
+\node[ev] at (8.0,1.4) {}; \node[above, align=center] at (8.0,1.4) {\code{SET f 2}:\\\code{OK}};
+\node[ev] at (8.8,2.8) {}; \node[above, align=center] at (8.8,2.8) {naik: 6 entri,\\term 1};
+\draw[->, omProp] (9.6,1.4) -- node[right, align=left] {\code{APPEND}, prev 6,\\entri 7 dan 8} (9.9,2.8);
+\node[ev] at (11.3,2.8) {}; \node[above, align=center] at (11.3,2.8) {6 kunci,\\sudah terkejar};
+\end{tikzpicture}
+\par\smallskip{\small Peristiwa-peristiwa \cref{out:b3:project-replicated-store:m5}, sesuai urutannya, tidak dalam skala. Selama replika~1 mati, replika 2 dan 3 membentuk mayoritas: mereka memilih pemimpin dan mengomit. Entri 7 adalah \code{NOOP} pemimpin baru, entri 8 tulisan \code{f}.}
+\end{omfigure}
+
+Tidak satu pun dari lima tulisan yang diakui dapat hilang. Setiap tulisan hanya diakui setelah berada di berkas log mayoritas, yaitu replika~1 dan setidaknya satu dari yang lain; pemimpin baru mana pun memerlukan suara dari salah satu dari dua replika itu selain miliknya sendiri, dan pembatasan pemilihan membuat replika tersebut menolak calon yang log-nya tidak memuat entri itu. Ini adalah kelengkapan pemimpin, yang disebut di atas; sesi hanya menunjukkan satu kasus darinya, dan tes \code{kill_the_leader} dalam crate mengulanginya dengan dua puluh tulisan yang tersebar di ketiga replika.
+
+Klien yang tulisannya masih dalam perjalanan ketika pemimpin mati berada dalam posisi yang berbeda: koneksinya putus, atau balasannya tidak pernah datang, dan ia tidak dapat mengetahui apakah tulisannya terkomit. Pemimpin baru mungkin memegang entri itu dan mengomitnya, atau tidak memegangnya. Ketika replika yang tadinya pemimpin kehilangan perannya, ia menjawab setiap tulisan yang masih tertunda dengan \code{ERR unknown outcome}, satu-satunya jawaban yang jujur; hal yang sama terjadi pada tulisan yang indeksnya kemudian diisi oleh entri pemimpin lain.
+
+\omcode{code/bachelor-3/32-project-replicated-store/listings/store/src/node.rs}{244}{272}{Akhir loop utama: rekaman yang dipaksa tulis sebelum pesan mana pun keluar, lalu pesan-pesan, lalu entri terkomit diterapkan berurutan, masing-masing menjawab kliennya jika replika ini yang mengusulkannya.}\label{lst:b3:project-replicated-store:apply}
+
+\section{Tonggak 6: pemeriksaan konsistensi}\label{sec:b3:project-replicated-store:check}
+
+Perintah \code{store load} menjalankan empat thread klien, masing-masing mengirim 150 perintah acak pada tiga kunci dan mencatat setiap perintah sebagai satu baris: klien, waktu saat permintaan dikirim dan balasan diterima, dalam mikrodetik pada satu jam bersama yang dipakai thread-thread itu, kuncinya, dan hasilnya. Permintaan yang balasannya tidak pernah datang, atau datang sebagai galat, dicatat dengan \code{?} di tempat ujungnya dan hasil apa pun yang seharusnya dimilikinya: ia mungkin sudah berlaku atau mungkin belum, pada waktu mana pun setelah ia dimulai.
+
+Pemeriksa memperlakukan setiap kunci sebagai register, sebuah nilai yang digantikan oleh tulisan, dikembalikan oleh bacaan, dan dikosongkan oleh hapus, dan mencari seperti pada \cref{ch:b3:concurrency}: pilih operasi yang boleh datang pertama, yaitu operasi yang dimulai sebelum setiap operasi lain yang masih memiliki balasan telah selesai; terapkan pada register jika hasil yang tercatat cocok; lalu lanjutkan secara rekursif. Ia mengingat keadaan yang sudah ia tolak, yaitu himpunan operasi yang tersisa dengan sebuah nilai register, sehingga ia tidak pernah menjelajahinya dua kali. Operasi tanpa balasan boleh dibiarkan di luar pada akhir.
+
+\omcodes{code/bachelor-3/32-project-replicated-store/listings/store/src/lincheck.rs}{46-55,57-86}{Pencarian untuk satu kunci. \code{step} menyatakan bagaimana register berubah jika operasi berlaku sekarang, atau bahwa ia tidak dapat, karena hasilnya akan berbeda.}\label{lst:b3:project-replicated-store:lincheck}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize, x=1.05cm, y=0.75cm, >={Stealth[length=1.6mm]},
+  op/.style={draw, fill=omDef!10, minimum height=4mm, inner sep=0pt}]
+\draw[->] (0,-0.6) -- (12,-0.6) node[right] {ms};
+\foreach \t in {0,2,...,10} { \draw (\t,-0.65) -- (\t,-0.55); \node[below] at (\t,-0.65) {\t}; }
+\foreach \c/\y in {1/4, 2/3, 3/2, 4/1} \node[anchor=east, font=\small] at (-0.2,\y) {klien \c};
+\newcommand{\hop}[4]{\node[op, minimum width=#3*1.05cm-0.4pt, anchor=west] at (#1,#2) {}; \node at (#1+#3/2,#2+0.45) {#4};}
+\hop{0}{4}{4}{\code{SET a}}
+\hop{2}{3}{4}{\code{GET}: \code{a}}
+\hop{3}{2}{5}{\code{SET b}}
+\hop{7}{3}{2}{\code{GET}: \code{b}}
+\hop{10}{4}{1}{\code{GET}: ?}
+\node[op, minimum width=5.6cm, anchor=west, fill=omDef!4, dashed] at (5,1) {}; \node at (7.5,1.45) {\code{DEL}, tanpa balasan};
+\draw[dashed, ->] (10.4,1) -- (11.8,1);
+\foreach \x/\y/\k in {1/4/1, 3.5/3/2, 5/2/3, 8/3/4, 9.5/1/5} { \fill[omProp] (\x,\y) circle (2pt); \node[omProp, below=1pt] at (\x,\y-0.15) {\k}; }
+\end{tikzpicture}
+\par\smallskip{\small Sebuah riwayat kecil satu kunci, setiap permintaan digambar dari pengirimannya sampai balasannya. Titik-titik bernomor adalah satu linearisasi: tulisan \code{a}, bacaan \code{a}, tulisan \code{b}, bacaan \code{b}, lalu hapus, yang juga mungkin tidak pernah berlaku. Bacaan terakhir karenanya boleh mengembalikan \code{b} atau tidak sama sekali, dan pemeriksa menerima keduanya; ia menolak \code{a}, yang sudah ditimpa sebelum bacaan itu dimulai.}
+\end{omfigure}
+
+Memeriksa setiap kunci secara terpisah sudah cukup, karena linearisabilitas bersifat lokal.
+
+\begin{proposition}[Lokalitas]\label{prop:b3:project-replicated-store:local}
+Riwayat operasi pada beberapa kunci adalah \omterm{def:b3:concurrency:linearisability}{linearisabel} jika operasi pada setiap kunci, jika diambil sendiri, membentuk riwayat yang \omterm{def:b3:concurrency:linearisability}{linearisabel}.
+\end{proposition}
+
+\begin{proof}
+Fakta yang dipakai: \cref{def:b3:concurrency:linearisability}. Untuk setiap kunci $k$ tetapkan satu linearisasi, yaitu urutan $o_1, o_2, \ldots$ dari operasinya yang merupakan riwayat register yang benar dan menjaga urutan waktu nyata. Berikan setiap operasi $o_j$ waktu $t(o_j) = \max_{i \leq j} \mathrm{start}(o_i)$. Maka $t(o_j) \geq \mathrm{start}(o_j)$, dan $t(o_j) \leq \mathrm{end}(o_j)$: jika ada $o_i$ dengan $i \leq j$ yang dimulai setelah $o_j$ selesai, maka $o_j$ mendahului $o_i$ dalam waktu nyata dan datang sebelumnya dalam urutan, sehingga $i > j$, suatu kontradiksi. Waktu tidak pernah menurun di sepanjang urutan. Sekarang urutkan semua operasi dari semua kunci menurut waktu, dan operasi pada satu kunci dengan waktu yang sama menurut tempatnya dalam urutan kunci itu. Hasilnya menjaga urutan setiap kunci, sehingga setiap kunci melihat riwayat register yang benar, dan operasi pada kunci yang berbeda tidak saling memengaruhi. Ia menjaga urutan waktu nyata: jika $a$ selesai sebelum $b$ dimulai, maka $t(a) \leq \mathrm{end}(a) < \mathrm{start}(b) \leq t(b)$.
+\end{proof}
+
+Sesi ini menjalankan beban kerja terhadap tiga replika dan mematikan pemimpin 0.4 detik setelahnya, lalu memeriksa riwayatnya.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/m6_session.txt}{Enam ratus operasi; operasi yang sedang berjalan saat pemimpin dimatikan hasilnya tidak diketahui; riwayatnya memiliki linearisasi pada masing-masing dari ketiga kunci.}\label{out:b3:project-replicated-store:m6}
+
+Riwayat yang ternyata \omterm{def:b3:concurrency:linearisability}{linearisabel} hanya menunjukkan bahwa eksekusi ini tidak melakukan kesalahan. Pembacaan pada penyimpanan ini sebenarnya tidak selalu \omterm{def:b3:concurrency:linearisability}{linearisabel}: pemimpin menjawab pembacaan dari petanya sendiri, dan dalam dua situasi petanya tertinggal dari keadaan yang sudah di-commit (latihan~\ref{exo:b3:project-replicated-store:7}). Obat yang diusulkan makalah \omterm{def:b3:replication-and-consensus:raft}{Raft} adalah pemimpin harus memastikan dirinya belum digulingkan sebelum menjawab pembacaan, dengan terlebih dahulu bertukar heartbeat dengan mayoritas; sewa berbasis heartbeat menghindari pertukaran itu, tetapi membuat keamanannya bergantung pada selisih jam yang terbatas. % ledger: b3:raft-reads
+Tes pada crate ini \omterm{def:b3:database-storage:index}{mencakup} keenam milestone:
+
+\begin{center}
+\small
+\begin{tabular}{p{0.22\linewidth}p{0.68\linewidth}}
+\hline
+berkas tes & apa yang diperiksa \\
+\hline
+\code{lincheck.rs} & protokol yang dicetak lalu diurai kembali; pemeriksa pada riwayat buatan tangan, di antaranya riwayat pada gambar di atas, sebuah pembacaan usang, serta tulisan dan penghapusan yang tidak dijawab \\
+\code{wal_crash.rs} & pemotongan pada setiap byte (\cref{prop:b3:project-replicated-store:replay}); setiap byte yang dibalik menghentikan pemutaran ulang pada rekamannya; nilai pemeriksaan CRC-32 \\
+\code{raft_sim.rs} & 2\,000 eksekusi simulasi tanpa pelanggaran keamanan; ringkasan dari \cref{out:b3:project-replicated-store:m3}; kedua kesalahan tertangkap; pembatasan pemilihan; pembacaan usang oleh pemimpin yang digulingkan \\
+\code{cluster.rs} & tiga proses: pemimpin dimatikan, setiap penulisan yang diakui dibaca kembali dari pemimpin baru, pemimpin lama tersusul; riwayat saat pemimpin dimatikan diperiksa \omterm{def:b3:concurrency:linearisability}{linearisabel} \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{Pengukuran}\label{sec:b3:project-replicated-store:measure}
+
+\omterm{def:b3:replication-and-consensus:replication}{Replikasi} punya harga. Perintah \code{store bench} menjalankan 16 klien yang masing-masing mengirim perintah \code{SET} ke pemimpin selama 3 detik, menunggu balasannya sebelum mengirim yang berikutnya, lalu menghitung penulisan yang diakui. Flag \code{--batch} membuat perulangan utama mengambil setiap peristiwa yang sudah menunggu, hingga 256, sebelum memaksa log, sehingga satu \code{sync_all} \omterm{def:b3:database-storage:index}{mencakup} penulisan dari banyak klien.
+
+\omoutput{code/bachelor-3/32-project-replicated-store/outputs/bench.txt}{Penulisan per detik pada laptop penulis, satu replika dan tiga pada mesin yang sama, masing-masing tanpa dan dengan batching.}\label{out:b3:project-replicated-store:bench}
+
+Tanpa batching, setiap penulisan memerlukan satu flush paksa log di pemimpin, dan dengan tiga replika ada satu flush lagi di pengikut sebelum pemimpin dapat menghitung mayoritas: satu replika mengakui sekitar 260 penulisan per detik, tiga replika sekitar 150. Dengan batching, penulisan yang menunggu pada saat yang sama berbagi flush-nya, dan keuntungannya besar, lebih dari enam kali lipat untuk satu replika dan lebih dari dua kali lipat untuk tiga. Latihan~\ref{exo:b3:project-replicated-store:12} membangun model untuk angka-angka ini.
+
+\begin{inpractice}
+Tiga hal yang dibutuhkan penyimpanan untuk penggunaan nyata tidak disertakan di sini. Pipelining: pemimpin boleh mengirim entri baru ke pengikut sebelum entri sebelumnya diakui, sehingga jaringan dan diska bekerja sekaligus. Batas pada log, yang di sini terus bertambah tanpa henti: replika dapat menulis snapshot dari petanya sewaktu-waktu lalu menghapus log sebelumnya, dan mengirim snapshot itu juga ke pengikut yang terlalu tertinggal (latihan~\ref{exo:b3:project-replicated-store:9} hanya memadatkan berkas). Perubahan pada himpunan replika, yang disinggung pada \cref{ch:b3:replication-and-consensus}: menambahkan replika tidak boleh pernah membuat himpunan lama dan baru membentuk dua mayoritas sekaligus.
+\end{inpractice}
+
+\section{Latihan}\label{sec:b3:project-replicated-store:exercises}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:1}
+Tulis byte yang dikirim klien untuk mengatur kunci \code{ferry} menjadi \code{8h15}, lalu hitung jumlahnya. Kemudian berikan balasan server untuk setiap baris \code{SET a=b 1}, \code{SET a b=c}, \code{GET a b}, \code{DEL}\,\textvisiblespace\,\textvisiblespace\code{a} (dua spasi), \code{status}, dan untuk tiga byte \code{GET} yang dikirim tanpa baris baru tepat sebelum klien menutup koneksi.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:2}
+Replika dari \cref{out:b3:project-replicated-store:m2} mogok ketika tepat 100 byte dari berkas log-nya sudah sampai ke diska. Rekaman apa yang ditemukannya saat restart, berapa panjang berkas setelah \code{Wal::open}, dan nilai \code{bridge} apa yang dapat dibaca klien? Klien mana saja yang mungkin sudah menerima \code{OK}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:3}
+Tiga replika menyimpan log yang entrinya memiliki \omterm{def:b3:replication-and-consensus:raft}{term pemilihan} S1: 1, 1, 2; S2: 1, 1, 3; S3: 1, 1. Ketiganya berada di \omterm{def:b3:replication-and-consensus:raft}{term pemilihan} 3 dan belum ada yang memberikan suara di dalamnya. Manakah di antaranya yang dapat memenangkan \omterm{def:b3:replication-and-consensus:raft}{term pemilihan} 4? Jika S1 menang, apa yang terjadi pada entri ketiga S2, dan mengapa itu tidak menghilangkan penulisan yang diakui?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:b3:project-replicated-store:4}
+Tiga replika dijalankan dengan \code{--stagger}, dan sesi menjalankan \code{store send 1 SET x 1}, mematikan replika~2 dengan \code{kill -9}, menjalankan \code{store send 3 SET y 2}, mematikan replika~3 dengan cara yang sama, lalu menjalankan \code{store send 1 SET z 3}, \code{store send 1 GET x}, dan \code{store send 1 STATUS}. Prediksi setiap baris yang dicetak perintah-perintah itu, dan jelaskan yang ketiga.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:5}
+Versi pertama \code{decode_all} mempercayai kolom panjang: ia mengambil byte dari akhir header sampai \code{min(at + 8 + len, bytes.len())} sebagai muatan, tanpa memeriksa checksum. Potong berkas log dari dua penulisan \code{SET bridge open} dan \code{SET bridge closed} 5 byte sebelum akhirnya, lalu tunjukkan apa yang diputar ulang oleh versi ini. Perbaiki, dan uji perbaikannya pada setiap pemotongan.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:6}
+Tambahkan perintah \code{CAS key old new}, yang mengatur \code{key} menjadi \code{new} jika nilainya \code{old}, membalas \code{OK} jika berhasil, \code{VALUE v} dengan nilai yang ditemukan jika tidak berhasil, dan \code{NOTFOUND} jika kunci tidak ada. Haruskah pemimpin memutuskannya ketika menerimanya, atau ketika menerapkannya? Implementasikan keputusan itu dan uji bahwa setiap replika memberikan jawaban yang sama pada log empat perintah.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:7}
+Tunjukkan dua eksekusi ketika \code{GET} yang dijawab oleh penyimpanan mengembalikan nilai yang tidak dapat dilinearisasi oleh riwayat: satu dengan pemimpin yang terputus dari dua replika lainnya, satu dengan pemimpin yang baru saja terpilih. Lalu jelaskan indeks pembacaan: apa yang dicatat pemimpin saat menerima \code{GET}, apa yang ditunggunya, dan mengapa masing-masing dari kedua eksekusi itu kemudian dijawab dengan benar atau tidak sama sekali.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:8}
+Dengan tiga replika, tanpa kehilangan dan tanpa lalu lintas lain, hitung pesan \omterm{def:b3:replication-and-consensus:raft}{Raft} dari saat pemimpin mengusulkan penulisan sampai saat ia menerapkannya, serta pesan yang membuat pengikut mengetahui bahwa penulisan itu sudah di-commit. Berapa jumlahnya untuk $N$ replika?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:b3:project-replicated-store:9}
+Berkas log hanya bertambah: setiap rekaman suara tetap ada, begitu pula setiap entri yang kemudian digantikan oleh entri lain. Tulis sebuah fungsi yang memadatkan daftar rekaman menjadi daftar terpendek yang diputar ulang menjadi \omterm{def:b3:replication-and-consensus:raft}{term pemilihan}, suara, dan log yang sama, lalu uji bahwa keduanya diputar ulang menjadi keadaan yang sama pada log yang diawali entri kosong di indeks 1, kemudian memiliki 20 \omterm{def:b3:replication-and-consensus:raft}{term pemilihan} dengan setiap term $t$ menulis satu rekaman suara dan lima entri mulai dari indeks $2t$. Berapa dari 121 rekamannya yang tersisa?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:10}
+Buktikan bahwa pencarian pada \cref{lst:b3:project-replicated-store:lincheck} mengembalikan true jika dan hanya jika riwayat kunci tersebut memiliki linearisasi yang dari situ beberapa operasi tanpa balasan telah dihapus. Buktikan dahulu bahwa suatu operasi hanya dapat menjadi yang pertama dari linearisasi semacam itu jika ia dimulai sebelum setiap operasi dengan balasan selesai, lalu bahwa mengingat keadaan yang sudah ditolak tidak mengubah hasil apa pun.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:11}
+Fault pertama simulator memulai ulang sebuah simpul tanpa rekaman suaranya; fault kedua menghilangkan, saat mogok, rekaman dari langkah terakhir simpul, setelah pesan-pesannya terkirim. Untuk masing-masing, jelaskan \omterm{def:b3:concurrency:properties}{properti keamanan} mana yang rusak dan bagaimana, lalu susun eksekusi singkat yang merusaknya. Dari 2\,000 eksekusi dengan kehilangan 5\,\% dan mogok 0.5\,\% per simpul dan tick, fault pertama merusak keamanan dalam 107 eksekusi, 106 di antaranya pertama lewat keamanan pemilihan, dan fault kedua dalam 18 eksekusi, 17 di antaranya pertama lewat kelengkapan pemimpin. Mengapa setiap fault paling sering merusak properti itu?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:b3:project-replicated-store:12}
+Taksir waktu satu flush paksa pada laptop penulis dari \cref{out:b3:project-replicated-store:bench}. Bangun model dari keempat angka itu, dengan waktu flush dan jumlah penulisan yang menunggu saat perulangan utama mengambil peristiwanya, lalu jelaskan apa yang membatasi keuntungan batching dengan 16 klien. Mengapa keuntungannya lebih kecil dengan tiga replika daripada dengan satu?
+\end{exercise}
